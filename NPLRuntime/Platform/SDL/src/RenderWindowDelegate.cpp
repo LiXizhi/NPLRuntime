@@ -18,7 +18,13 @@ ParaEngine::IRenderWindow *CreateParaRenderWindow(const int width, const int hei
 namespace ParaEngine
 {
 
-	static std::unordered_map<EVirtualKey, uint64_t> s_keydown_map;
+	struct HeldKey
+	{
+		uint64_t lastKeyDown = 0;
+		SDL_Scancode scancode = SDL_SCANCODE_UNKNOWN;
+	};
+
+	static std::unordered_map<EVirtualKey, HeldKey> s_keydown_map;
 	static EVirtualKey s_ctrl_shift_alt_keys[] = {EVirtualKey::KEY_LCONTROL, EVirtualKey::KEY_RCONTROL, EVirtualKey::KEY_LSHIFT, EVirtualKey::KEY_RSHIFT, EVirtualKey::KEY_LMENU, EVirtualKey::KEY_RMENU};
 	static int s_ctrl_shift_alt_keys_size = sizeof(s_ctrl_shift_alt_keys) / sizeof(s_ctrl_shift_alt_keys[0]);
 
@@ -32,6 +38,7 @@ namespace ParaEngine
 		}
 
 		last_refresh_timestamp = timestamp;
+		const Uint8* keyboardState = SDL_GetKeyboardState(nullptr);
 		for (auto it = s_keydown_map.begin(); it != s_keydown_map.end();)
 		{
 			int timeout = 2000;
@@ -43,7 +50,11 @@ namespace ParaEngine
 				}
 			}
 
-			if ((it->second + timeout) < timestamp)
+			// Changing modifiers can stop browser key repeat while the movement key is still down.
+			// Keep the timeout for injected keys and lost releases that SDL no longer reports as held.
+			const HeldKey& held = it->second;
+			if ((held.lastKeyDown + timeout) < timestamp &&
+				(held.scancode == SDL_SCANCODE_UNKNOWN || !keyboardState[held.scancode]))
 			{
 				CGUIRoot::GetInstance()->SendKeyUpEvent(it->first);
 				it = s_keydown_map.erase(it);
@@ -110,7 +121,7 @@ namespace ParaEngine
 		RenderWindowSDL2::PollEvents();
 	}
 
-	void RenderWindowDelegate::OnKey(EVirtualKey key, EKeyState state)
+	void RenderWindowDelegate::OnKey(EVirtualKey key, EKeyState state, SDL_Scancode scancode)
 	{
 		if (CGlobals::GetApp()->GetAppState() != PEAppState_Ready)
 		{
@@ -121,14 +132,18 @@ namespace ParaEngine
 		if (pressed)
 		{
 			CGUIRoot::GetInstance()->SendKeyDownEvent(key);
-			s_keydown_map.insert_or_assign(key, timestamp);
+			HeldKey& held = s_keydown_map[key];
+			held.lastKeyDown = timestamp;
+			if (scancode != SDL_SCANCODE_UNKNOWN)
+				held.scancode = scancode;
 
 			for (int i = 0; i < s_ctrl_shift_alt_keys_size; i++)
 			{
 				auto i_key = s_ctrl_shift_alt_keys[i];
-				if (s_keydown_map.find(i_key) != s_keydown_map.end())
+				auto modifier = s_keydown_map.find(i_key);
+				if (modifier != s_keydown_map.end())
 				{
-					s_keydown_map.insert_or_assign(i_key, timestamp);
+					modifier->second.lastKeyDown = timestamp;
 				}
 			}
 		}

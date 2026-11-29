@@ -571,7 +571,7 @@ namespace ParaEngine
 				auto key = SDL2VirtualKeyToParaVK(msgKey);
 				if (key != EVirtualKey::KEY_UNKNOWN)
 					m_KeyState[(uint32_t)key] = state;
-				OnKey(key, state);
+				OnKey(key, state, sdl_event.key.keysym.scancode);
 				char c = GetKeyChar(msgKey);
 #ifdef __EMSCRIPTEN__
 				if (JS::GetOperatingSystem() == "mac")
@@ -654,7 +654,7 @@ namespace ParaEngine
 				auto key = SDL2VirtualKeyToParaVK(msgKey);
 				if (key != EVirtualKey::KEY_UNKNOWN)
 					m_KeyState[(uint32_t)key] = state;
-				OnKey(key, state);
+				OnKey(key, state, sdl_event.key.keysym.scancode);
 			}
 			else if (sdl_event.type == SDL_TEXTINPUT)
 			{

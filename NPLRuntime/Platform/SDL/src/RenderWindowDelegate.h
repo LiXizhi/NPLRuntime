@@ -17,7 +17,7 @@ namespace ParaEngine
 
 		void PollEvents();
 
-		virtual void OnKey(EVirtualKey key, EKeyState state) override;
+		virtual void OnKey(EVirtualKey key, EKeyState state, SDL_Scancode scancode = SDL_SCANCODE_UNKNOWN) override;
 
 		virtual void OnChar(unsigned int character) override;
 		virtual void OnChar(std::string text) override;
