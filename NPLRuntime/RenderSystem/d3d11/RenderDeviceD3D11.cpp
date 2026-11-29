@@ -746,6 +746,12 @@ namespace ParaEngine
 				if (FAILED(device->CreateRenderTargetView(colorTex.Get(), nullptr, m_rtvs[i].GetAddressOf())))
 					return;
 
+				if (context && m_rtvs[i])
+				{
+					const FLOAT zeroRgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+					context->ClearRenderTargetView(m_rtvs[i].Get(), zeroRgba);
+				}
+
 				ComPtr<ID3D11ShaderResourceView> srv;
 				if (sampleCount == 1)
 				{

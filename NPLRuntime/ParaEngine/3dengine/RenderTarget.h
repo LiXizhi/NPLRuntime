@@ -143,6 +143,7 @@ namespace ParaEngine
 
 		int GetTextureWidth() const { return m_nTextureWidth; }
 		int GetTextureHeight() const { return m_nTextureHeight; }
+		bool IsInitialized() const { return m_bInitialized; }
 
 		/** whether render target is dirty and should be redraw on the next frame. */
 		bool IsDirty() const;

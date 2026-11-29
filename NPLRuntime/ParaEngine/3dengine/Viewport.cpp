@@ -20,7 +20,7 @@
 using namespace ParaEngine;
 
 CViewport::CViewport(CViewportManager* pViewportManager)
-	:m_position(), m_pScene(NULL), m_pGUIRoot(NULL), m_pViewportManager(pViewportManager), m_fScalingX(1.f), m_fScalingY(1.f), m_fAspectRatio(1.f), m_bIsModifed(true), m_nZOrder(0), m_bIsEnabled(true), m_nEyeMode(STEREO_EYE_NORMAL), m_nPipelineOrder(-1), m_bDisableDeltaTime(false)
+	:m_position(), m_pScene(NULL), m_pGUIRoot(NULL), m_pViewportManager(pViewportManager), m_fScalingX(1.f), m_fScalingY(1.f), m_fAspectRatio(1.f), m_bIsModifed(true), m_nZOrder(0), m_bIsEnabled(true), m_nEyeMode(STEREO_EYE_NORMAL), m_nPipelineOrder(-1), m_bDisableDeltaTime(false), m_bTransparentSky(false)
 {
 	memset(&m_rect, 0, sizeof(m_rect));
 }
@@ -294,8 +294,17 @@ HRESULT ParaEngine::CViewport::Render(double dTimeDelta, int nPipelineOrder)
 			if (m_pRenderTarget && nPipelineOrder == PIPELINE_3D_SCENE)
 			{
 				if (m_stereoODSparam.ods_group_size <= 0 || (m_stereoODSparam.ods_group_size > 0 && m_stereoODSparam.ods_group_idx == 0)) {
-					m_pRenderTarget->Clear(pRootScene->GetFogColor());
+					if (m_bTransparentSky)
+						m_pRenderTarget->Clear(LinearColor(0.f, 0.f, 0.f, 0.f));
+					else
+						m_pRenderTarget->Clear(pRootScene->GetFogColor());
 				}
+			}
+
+			const bool bOldRenderSky = pRootScene->IsRenderSky();
+			if (m_bTransparentSky && m_pRenderTarget)
+			{
+				pRootScene->EnableSkyRendering(false);
 			}
 
 			auto pLastCamera = pRootScene->GetCurrentCamera();
@@ -339,6 +348,10 @@ HRESULT ParaEngine::CViewport::Render(double dTimeDelta, int nPipelineOrder)
 				}
 			}
 			pRootScene->SetCurrentCamera(pLastCamera);
+			if (m_bTransparentSky && m_pRenderTarget)
+			{
+				pRootScene->EnableSkyRendering(bOldRenderSky);
+			}
 		}
 	}
 	else if (nPipelineOrder == PIPELINE_UI)
@@ -394,6 +407,7 @@ int ParaEngine::CViewport::InstallFields(CAttributeClass* pClass, bool bOverride
 	pClass->AddField("enabled", FieldType_Bool, (void*)SetIsEnabled_s, (void*)IsEnabled_s, NULL, NULL, bOverride);
 	pClass->AddField("zorder", FieldType_Int, (void*)SetZOrder_s, (void*)GetZOrder_s, NULL, NULL, bOverride);
 	pClass->AddField("IsDeltaTimeDisabled", FieldType_Bool, (void*)DisableDeltaTime_s, (void*)IsDeltaTimeDisabled_s, NULL, NULL, bOverride);
+	pClass->AddField("TransparentSky", FieldType_Bool, (void*)SetTransparentSky_s, (void*)IsTransparentSky_s, NULL, NULL, bOverride);
 	return S_OK;
 }
 

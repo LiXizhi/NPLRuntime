@@ -687,6 +687,42 @@ namespace ParaEngine
 				m_attachedDepthOwnerId = m_selfId;
 
 				m_valid = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+				if (m_valid && (rtCount > 0 || HasDepthAttachment()))
+				{
+					const GLboolean wasScissor = glIsEnabled(GL_SCISSOR_TEST);
+					if (wasScissor)
+						glDisable(GL_SCISSOR_TEST);
+
+					GLfloat prevClearColor[4] = { 0.f, 0.f, 0.f, 0.f };
+					GLboolean prevColorMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+					GLboolean prevDepthMask = GL_TRUE;
+					glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClearColor);
+					glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+					glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+
+					GLbitfield clearMask = 0;
+					if (rtCount > 0)
+					{
+						glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+						glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+						clearMask |= GL_COLOR_BUFFER_BIT;
+					}
+					if (HasDepthAttachment())
+					{
+						glDepthMask(GL_TRUE);
+						clearMask |= GL_DEPTH_BUFFER_BIT;
+						if (m_depthHasStencil)
+							clearMask |= GL_STENCIL_BUFFER_BIT;
+					}
+					if (clearMask != 0)
+						glClear(clearMask);
+
+					glClearColor(prevClearColor[0], prevClearColor[1], prevClearColor[2], prevClearColor[3]);
+					glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+					glDepthMask(prevDepthMask);
+					if (wasScissor)
+						glEnable(GL_SCISSOR_TEST);
+				}
 				while (glGetError() != GL_NO_ERROR) {}
 				glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(oldFbo));
 			}

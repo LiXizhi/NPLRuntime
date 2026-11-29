@@ -2371,10 +2371,12 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	RenderHeadOnDisplay(3);
 	//////////////////////////////////////////////////////////////////////////
 	/// Draw SkyBox : we shall render sky after terrain but before transparent meshes, to make z-buffer work better. 
-	if (!(sceneState.m_bSkipSky))
+	if (IsRenderSky() && !(sceneState.m_bSkipSky))
+	{
 		RenderSelection(RENDER_SKY_BOX);
-	// this function should be called after sky box is drawn.
-	BlockWorldClient::GetInstance()->DrawMultiFrameBlockWorldOnSky();
+		// this function should be called after sky box is drawn.
+		BlockWorldClient::GetInstance()->DrawMultiFrameBlockWorldOnSky();
+	}
 
 	//////////////////////////////////////////////////////////////////////////
 	/// draw missile objects

@@ -60,6 +60,7 @@ float HasWaterDepth = 0;
 float4 WaterView = float4(0, 0, 0, 0);
 float QualityLevel = 4.0f;
 float SkyVisibilityView = 0.0f;
+float TransparentSky = 0.0f;
 #ifdef BLOCK_SURFACE_EFFECTS
 float BevelEnabled = 0.0f;
 float ZigZagEnabled = 0.0f;
@@ -2415,11 +2416,15 @@ float4 FinalPS(VSOutput input) :COLOR
 		color = saturate(color * (1.0f - 0.18f * PhotoGrade.z) + 0.13f * PhotoGrade.z);
 	}
 
-	return float4(color, 1.0f);
+	float outAlpha = (TransparentSky > 0.5f && GetDepth(texCoord) < 0.01f) ? 0.0f : 1.0f;
+	return float4(color, outAlpha);
 }
 
 float4 CompositeFXAA(VSOutput input) :COLOR
 {
+	if (TransparentSky > 0.5f && GetDepth(input.texCoord) < 0.01f)
+		return float4(0.0f, 0.0f, 0.0f, 0.0f);
+
 	float4 filtered = FxaaPixelShader(
 	input.texCoord,							// FxaaFloat2 pos,
 		FxaaFloat4(0.0f, 0.0f, 0.0f, 0.0f),		// FxaaFloat4 fxaaConsolePosPos,
@@ -2477,6 +2482,7 @@ technique Default_Normal
 		ZEnable = false;
 		ZWriteEnable = false;
 		FogEnable = False;
+		AlphaBlendEnable = false;
 		VertexShader = compile vs_3_0 CompositeQuadVS();
 		PixelShader = compile ps_3_0 FinalPS();
 	}
