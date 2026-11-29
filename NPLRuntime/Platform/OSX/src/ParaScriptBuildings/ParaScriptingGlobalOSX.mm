@@ -96,6 +96,22 @@ bool ParaScripting::ParaGlobal::OpenFileDialog(const object& inout)
     {
         [panel setAllowedFileTypes:[NSArray arrayWithObjects:@"jpg", @"png", @"jpeg", @"bmp", @"gif", @"webp", nil]];
     }
+    else if (strncmp(filter, "*.", 2) == 0)
+    {
+        NSMutableOrderedSet* extensions = [NSMutableOrderedSet orderedSet];
+        for (NSString* pattern in [[NSString stringWithUTF8String:filter] componentsSeparatedByString:@";"])
+        {
+            if (![pattern hasPrefix:@"*."] || pattern.length <= 2 || [pattern isEqualToString:@"*.*"])
+            {
+                [extensions removeAllObjects];
+                break;
+            }
+            [extensions addObject:[[pattern substringFromIndex:2] lowercaseString]];
+        }
+        if (extensions.count)
+            [panel setAllowedFileTypes:extensions.array];
+        [panel setCanChooseDirectories:NO];
+    }
     else
     {
         [panel setAllowsOtherFileTypes:YES];

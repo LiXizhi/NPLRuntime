@@ -127,8 +127,10 @@ namespace
     {
     public:
         std::string receivedUtf8;
+        int receivedCommits = 0;
         int OnHandleWinMsgChars(const std::wstring& sChars) override
         {
+            ++receivedCommits;
             AppendWideCharsToUtf8(sChars, receivedUtf8);
             return 0;
         }
@@ -277,6 +279,16 @@ int main(int argc, char** argv)
         TEST_CHECK([view hasMarkedText] == NO);
         TEST_CHECK(imeEdit->receivedUtf8 == "我是的");
 
+        // Cocoa can commit a whole candidate, including supplementary characters and variation selectors.
+        imeEdit->receivedUtf8.clear();
+        imeEdit->receivedCommits = 0;
+        [view setMarkedText:@"hao" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+        NSAttributedString* candidate = [[[NSAttributedString alloc] initWithString:@"好👌❤️"] autorelease];
+        [view insertText:candidate replacementRange:NSMakeRange(NSNotFound, 0)];
+        TEST_CHECK([view hasMarkedText] == NO);
+        TEST_CHECK(imeEdit->receivedUtf8 == "好👌❤️");
+        TEST_CHECK(imeEdit->receivedCommits == 1);
+
         // 4. Leaving the edit box back to the scene discards any uncommitted marked text and disables IME again.
         [view setMarkedText:@"ni" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
         TEST_CHECK([view hasMarkedText] == YES);
@@ -289,7 +301,7 @@ int main(int argc, char** argv)
         TEST_CHECK([view inputContext] == nil);
         TEST_CHECK([view hasMarkedText] == NO);
         TEST_CHECK(view.interpretKeyEventsCount == countBeforeSceneWASD);
-        TEST_CHECK(imeEdit->receivedUtf8 == "我是的");
+        TEST_CHECK(imeEdit->receivedUtf8 == "好👌❤️");
 
         // 5. Focused plain CGUIEditBox (InputMethodEnabled == false, e.g. password / slash command) -> IME stays disabled, ASCII still inserts.
         CTestASCIIEditBox* asciiEdit = new CTestASCIIEditBox();

@@ -70,6 +70,41 @@ int RunMacTrackpadDragTest(RenderView* view, RenderWindowOSX& window)
     [view rightMouseUp:event];
     frame();
 
+    auto shiftDown = [&]() { return root->GetKeyboard()->IsKeyPressed(EVirtualKey::KEY_LSHIFT); };
+    event.modifierFlags = NSEventModifierFlagShift;
+    [view flagsChanged:event];
+    CHECK(shiftDown() && !ctrlDown());
+    // AppKit delivered the Shift release elsewhere before the click.
+    event.modifierFlags = 0;
+    [view rightMouseDown:event];
+    CHECK(!shiftDown());
+    [view rightMouseUp:event];
+    frame();
+
+    // A held Shift still enables batch placement. A release missed during
+    // the click must be reflected before the scene handles the mouse-up.
+    event.modifierFlags = NSEventModifierFlagShift;
+    [view rightMouseDown:event];
+    CHECK(shiftDown());
+    [view rightMouseUp:event];
+    CHECK(shiftDown());
+    frame();
+    [view rightMouseDown:event];
+    event.modifierFlags = 0;
+    [view rightMouseUp:event];
+    CHECK(!shiftDown());
+    frame();
+
+    event.modifierFlags = NSEventModifierFlagShift;
+    [view flagsChanged:event];
+    window.SyncInputModifiers(0); // The window lost keyboard focus.
+    CHECK(!shiftDown());
+    window.SyncInputModifiers(NSEventModifierFlagShift); // Shift is still held on return.
+    CHECK(shiftDown());
+    event.modifierFlags = 0;
+    [view flagsChanged:event];
+    CHECK(!shiftDown());
+
     event.modifierFlags = NSEventModifierFlagControl | NSEventModifierFlagCommand;
     [view flagsChanged:event];
     event.modifierFlags = NSEventModifierFlagControl;

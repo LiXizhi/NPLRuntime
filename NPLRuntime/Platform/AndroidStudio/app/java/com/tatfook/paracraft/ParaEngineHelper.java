@@ -15,6 +15,8 @@ import java.net.NetworkInterface;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
 
 import android.app.Activity;
 import android.content.ClipData;
@@ -31,6 +33,7 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Environment;
 import android.os.FileUtils;
+import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
@@ -71,58 +74,29 @@ public class ParaEngineHelper {
 		return Locale.getDefault().getLanguage();
 	}
 
-	public static boolean CopyTextToClipboard(final String text) {
-		ParaEngineActivity context = (ParaEngineActivity)ParaEngineActivity.getContext();
+	private static <T> T onClipboardThread(Callable<T> operation, T fallback) {
 		try {
-			final boolean[] result = {false};
-			final Object obj = new Object();
-			Runnable runnable = new Runnable() {
-				@Override
-				public void run() {
-					synchronized(obj)
-					{
-						result[0] = _CopyTextToClipboard(text);
-						obj.notify();
-					}
-				}
-			};
-			context.runOnUiThread(runnable);
-			synchronized(obj)
-			{
-				obj.wait();
+			if (Looper.myLooper() == Looper.getMainLooper()) {
+				return operation.call();
 			}
-			return  result[0];
-		}
-		catch (Exception e) {
-			return false;
+			ParaEngineActivity activity = (ParaEngineActivity) ParaEngineActivity.getContext();
+			FutureTask<T> task = new FutureTask<>(operation);
+			activity.runOnUiThread(task);
+			return task.get();
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			return fallback;
+		} catch (Exception error) {
+			return fallback;
 		}
 	}
 
+	public static boolean CopyTextToClipboard(final String text) {
+		return onClipboardThread(() -> _CopyTextToClipboard(text), false);
+	}
+
 	public static String GetTextFromClipboard() {
-		ParaEngineActivity context = (ParaEngineActivity)ParaEngineActivity.getContext();
-		try {
-			final String[] result = {""};
-			final Object obj = new Object();
-			Runnable runnable = new Runnable() {
-				@Override
-				public void run() {
-					synchronized(obj)
-					{
-						result[0] = _GetTextFromClipboard();
-						obj.notify();
-					}
-				}
-			};
-			context.runOnUiThread(runnable);
-			synchronized(obj)
-			{
-				obj.wait();
-			}
-			return  result[0];
-		}
-		catch (Exception e) {
-			return "";
-		}
+		return onClipboardThread(ParaEngineHelper::_GetTextFromClipboard, "");
 	}
 
 	private static boolean _CopyTextToClipboard(String text) {
