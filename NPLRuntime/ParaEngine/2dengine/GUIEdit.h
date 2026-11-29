@@ -207,6 +207,9 @@ namespace ParaEngine
         
         const RECT& GetCaretRect() const;
 
+		/** Render blinking caret on screen backbuffer after a SelfPaint ancestor blits its cached render target. */
+		void RenderSelfPaintCaretOverlay(GUIState* pGUIState, const RECT& rcSelfPaintRoot);
+
 		bool IsMultipleLine() { return m_bMultipleLine; }
 
 		//Whether to use an independent input box that follows the keyboard suspension
@@ -287,6 +290,8 @@ namespace ParaEngine
 		std::string m_empty_text_utf8;
         
         RECT       m_rcCaret;
+		RECT       m_rcCaretLocal;
+		bool       m_bHasCaretLocal;
 
         bool 		m_bIsUseFloatEditBox;
         int 		m_nMaxWordLength;

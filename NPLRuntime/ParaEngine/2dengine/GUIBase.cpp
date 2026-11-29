@@ -37,6 +37,7 @@
 #include "EffectManager.h"
 #include "ViewportManager.h"
 #include "GUIIME.h"
+#include "GUIEdit.h"
 #include "memdebug.h"
 using namespace ParaEngine;
 
@@ -982,7 +983,7 @@ static string MouseWheelScript(int steps, int x, int y)
 
 bool CGUIBase::OnMouseWheel(int Delta, int X, int Y)
 {
-	return HasEvent(EM_MOUSE_WHEEL) && ActivateScript("mouse_wheel_precise=nil;" + MouseWheelScript(Delta, X, Y), EM_MOUSE_WHEEL);
+	return HasEvent(EM_MOUSE_WHEEL) && ActivateScript("mouse_wheel_precise=nil;mouse_wheel_pinch=nil;mouse_wheel_magnify=nil;" + MouseWheelScript(Delta, X, Y), EM_MOUSE_WHEEL);
 }
 
 bool CGUIBase::OnMouseMove(int MouseState, int X, int Y)
@@ -2438,7 +2439,12 @@ HRESULT ParaEngine::CGUIBase::DoRender(GUIState* pGUIState, float fElapsedTime)
 			int nHeight = RectHeight(rect);
 			if (nWidth > 0 && nHeight > 0)
 			{
-				pRenderTarget->SetRenderTargetSize(Math::NextPowerOf2(nWidth), Math::NextPowerOf2(nHeight));
+				float fScaleX = 1.f;
+				float fScaleY = 1.f;
+				CGUIRoot::GetInstance()->GetUIScale(&fScaleX, &fScaleY);
+				int nPixelWidth = Math::Max(1, (int)(nWidth * fScaleX + 0.5f));
+				int nPixelHeight = Math::Max(1, (int)(nHeight * fScaleY + 0.5f));
+				pRenderTarget->SetRenderTargetSize(Math::NextPowerOf2(nPixelWidth), Math::NextPowerOf2(nPixelHeight));
 				if (pRenderTarget->IsDirty() || IsDirtyRecursive())
 				{
 					pGUIState->AddToPostRenderingList(this);
@@ -2447,14 +2453,34 @@ HRESULT ParaEngine::CGUIBase::DoRender(GUIState* pGUIState, float fElapsedTime)
 				{
 					OnFrameMoveRecursive(fElapsedTime);
 				}
-				// copy render target to back buffer. 
+				// copy render target to back buffer once initialized by DoSelfPaint.
+				if (pRenderTarget->IsInitialized() && pRenderTarget->GetTexture() != nullptr)
 				{
 					auto oldPen = pGUIState->painter->pen();
 					pGUIState->painter->setPen(Color::White);
 					QRect destRect(rect);
 					pGUIState->painter->setWorldTransform(QTransform());
-					pGUIState->painter->drawTexture(destRect, pRenderTarget->GetTexture(), QRect(0, 0, destRect.width(), destRect.height()));
+					pGUIState->painter->drawTexture(destRect, pRenderTarget->GetTexture(), QRect(0, 0, nPixelWidth, nPixelHeight));
 					pGUIState->painter->setPen(oldPen);
+
+					CGUIBase* pFocus = CGUIRoot::GetInstance()->GetUIKeyFocus();
+					if (pFocus != nullptr && pFocus->GetVisibleRecursive())
+					{
+						int nFocusType = pFocus->GetType()->GetTypeValue();
+						if (nFocusType == Type_GUIEditBox || nFocusType == Type_GUIIMEEditBox)
+						{
+							CGUIBase* pTopSelfPaint = nullptr;
+							for (CGUIBase* node = pFocus; node != nullptr; node = node->GetParent())
+							{
+								if (node->IsSelfPaintEnabled())
+									pTopSelfPaint = node;
+							}
+							if (pTopSelfPaint == this)
+							{
+								static_cast<CGUIEditBox*>(pFocus)->RenderSelfPaintCaretOverlay(pGUIState, rect);
+							}
+						}
+					}
 				}
 			}
 		}
@@ -2503,11 +2529,23 @@ HRESULT ParaEngine::CGUIBase::DoSelfPaint(GUIState* pGUIState, float fElapsedTim
 							CPainter painter(pRenderTarget);
 							pGUIState->painter = &painter;
 
+							if (m_bNeedUpdate)
+							{
+								UpdateRects();
+							}
+
 							CGUIPosition windowPos;
 							GetAbsolutePosition(&windowPos, &m_position);
 							RECT rect = windowPos.rect;
-							// offset viewport
-							painter.setViewport(QRect(-rect.left, -rect.top, 0, 0));
+							float fScaleX = 1.f;
+							float fScaleY = 1.f;
+							CGUIRoot::GetInstance()->GetUIScale(&fScaleX, &fScaleY);
+							if (fScaleX != 1.f || fScaleY != 1.f)
+							{
+								painter.setUIScaling(QPointF(fScaleX, fScaleY));
+							}
+							// offset viewport in device pixels
+							painter.setViewport(QRect(-static_cast<int>(std::lround(rect.left * fScaleX)), -static_cast<int>(std::lround(rect.top * fScaleY)), 0, 0));
 
 							if (CanPaintOnDevice(painter.device()))
 							{

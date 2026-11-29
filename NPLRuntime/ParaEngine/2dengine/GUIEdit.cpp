@@ -86,6 +86,8 @@ CGUIEditBox::CGUIEditBox() :CGUIBase()
 	m_sComfirmType = "done";
 	m_sInputType = "text";
     memset(&m_rcCaret, 0, sizeof(m_rcCaret));
+	memset(&m_rcCaretLocal, 0, sizeof(m_rcCaretLocal));
+	m_bHasCaretLocal = false;
 }
 
 
@@ -1559,15 +1561,14 @@ HRESULT CGUIEditBox::Render(GUIState* pGUIState, float fElapsedTime)
 	//
 	if ((GetTickCount() / 1000.f) - m_dfLastBlink >= m_dfBlink)
 	{
-		// do not blink the caret if the control is self-painted in parent
-		m_bCaretOn = IsSelfPaintInParent() ? true : (!m_bCaretOn);
+		m_bCaretOn = !m_bCaretOn;
 		m_dfLastBlink = (GetTickCount() / 1000.f);
 	}
 
 	//
 	// Render the caret if this control has the focus
 	//
-	if (!IsUseFloatEditBox() && m_bHasFocus && m_bCaretOn && !IsHideCaret() && !m_bReadOnly)
+	if (!IsUseFloatEditBox() && m_bHasFocus && !IsHideCaret() && !m_bReadOnly)
 	{
 		// Start the rectangle with insert mode caret
 
@@ -1583,9 +1584,51 @@ HRESULT CGUIEditBox::Render(GUIState* pGUIState, float fElapsedTime)
 			CPtoXY(m_nCaret, TRUE, &nRightEdgeX, &nRightEdgeY, true);
 			m_rcCaret.right = rcText.left + nXFirst + nRightEdgeX;
 		}
-		GetPainter(pGUIState)->DrawRect(&m_rcCaret, m_CaretColor, m_position.GetDepth());
+		m_rcCaretLocal = { m_rcCaret.left - rcWindow.left, m_rcCaret.top - rcWindow.top,
+			m_rcCaret.right - rcWindow.left, m_rcCaret.bottom - rcWindow.top };
+		m_bHasCaretLocal = true;
+		if (m_bCaretOn && !IsSelfPaintInParent())
+		{
+			GetPainter(pGUIState)->DrawRect(&m_rcCaret, m_CaretColor, m_position.GetDepth());
+		}
+	}
+	else
+	{
+		m_bHasCaretLocal = false;
 	}
 	return S_OK;
+}
+
+void CGUIEditBox::RenderSelfPaintCaretOverlay(GUIState* pGUIState, const RECT& rcSelfPaintRoot)
+{
+	if (!pGUIState || !pGUIState->painter || IsUseFloatEditBox() || !m_bHasFocus || IsHideCaret() || m_bReadOnly || !m_bHasCaretLocal)
+		return;
+
+	double nowSec = GetTickCount() / 1000.0;
+	if (m_dfBlink > 0.0 && (nowSec - m_dfLastBlink) >= m_dfBlink)
+	{
+		m_bCaretOn = !m_bCaretOn;
+		m_dfLastBlink = nowSec;
+	}
+	if (!m_bCaretOn)
+		return;
+
+	if (m_bNeedUpdate)
+		UpdateRects();
+	RECT rcWindow = m_objResource->GetDrawingRects(0);
+	RECT rcCaret = {
+		rcWindow.left + m_rcCaretLocal.left,
+		rcWindow.top + m_rcCaretLocal.top,
+		rcWindow.left + m_rcCaretLocal.right,
+		rcWindow.top + m_rcCaretLocal.bottom
+	};
+	RECT rcClip = GetClippingRect(pGUIState);
+	if (!IntersectRect(&rcCaret, rcCaret, rcClip))
+		return;
+	if (!IntersectRect(&rcCaret, rcCaret, rcSelfPaintRoot))
+		return;
+
+	pGUIState->painter->DrawRect(&rcCaret, m_CaretColor, m_position.GetDepth());
 }
 
 
