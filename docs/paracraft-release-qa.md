@@ -157,3 +157,18 @@ The montage follows case order and includes each referenced clip once. An altern
 | `tools/` and `diagnostics/` | Local QA binaries and new diagnostic output |
 
 The current Simplified Chinese MP4 covers 23 clips in 5:29. The current English MP4 covers 15 clips in 2:10. Each starts at 00:00. The result notes in each report identify the editor checks that still need evidence.
+
+## Cross-platform autonomous RSI QA (Windows & macOS, zero-disruption)
+
+For iterative pre-launch QA that runs identically on **Windows** and **macOS** without hijacking mouse, keyboard, or foreground focus, use the Python + `ffmpeg` harness under `tests/paracraft/release_qa/`:
+
+```bash
+python tests/paracraft/release_qa/run_qa_round.py
+```
+
+Key capabilities:
+- **Zero desktop disruption**: launches an isolated background instance (`SW_SHOWNOACTIVATE` on Windows, `open -g` on macOS), drives tests via `paracraft-cli` HTTP (`run_npl_code` / `run_command`), captures frames silently from the engine framebuffer, stitches H.264 MP4 clips and a chaptered round montage with `ffmpeg`, and runs WebParacraft smoke via headless Chromium.
+- **Git-driven RSI feature lifecycle**: `git_triage.py` scans both `NPLRuntimeUnified` and `ParaWorld` commits into `build/paracraft-qa/qa_ledger.json` and graduates stable features (`NEW_HOT → STABILIZING → ROUTINE_BASELINE / COOLING`), automatically re-awakening them when future commits touch their paths.
+- **Baseline + exploratory diversity**: `diversity.py` keeps the minimal full pre-launch P0 baseline consistent while rotating locale (`zh-CN` / `en`), UI skin sequence, block build patterns, vehicle recipes, weather cycles, emoji probes, and negative boundary checks each round.
+- **Dynamic H5 report & living plan**: every round updates `build/paracraft-qa/report/index.html` (multi-round trends, WebP lightbox, inline MP4 videos, montage chapter jumps, and AI auto-fix changelog) and `build/paracraft-qa/QA_PLAN_LIVING.md`.
+
