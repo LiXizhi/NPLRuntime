@@ -2328,6 +2328,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		Their bounding boxes will be rendered as blue boxes.
 	- Biped list: sorted by primary asset. In mesh report, it will display "Biped:%d". Their bounding boxes will be rendered as green boxes.
 	*/
+	sceneState.collectBMaxGlass = true;
 	int nMeshRendered = 0;
 	{
 		PERF1("Render_Mesh");
@@ -2363,6 +2364,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		nCharacterRendered += RenderSelection(RENDER_CHARACTERS);
 	}
 
+	sceneState.collectBMaxGlass = false;
 	m_pBlockWorldClient->RenderDeferredLighting();
 
 	RenderSelection(RENDER_SELECTION);
@@ -2404,6 +2406,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		nCharacterRendered += RenderSelection(RENDER_TRANSPARENT_CHARACTERS);
 	}
 
+	CParaXModel::RenderQueuedGlass(sceneState);
 	m_pBlockWorldClient->DoPostRenderingProcessing(BlockRenderPass_AlphaBlended);
 
 	// draw the head on display GUI

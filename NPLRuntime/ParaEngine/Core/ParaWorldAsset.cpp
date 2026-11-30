@@ -18,6 +18,7 @@
 //  in order to enable this function, one needs to create an empty file at "temp/assetmap.txt". Check the log file for information at runtime. "temp/assetmap.txt" will be read and written at at loading and exiting time.
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include "BMaxModel/BMaxRenderMode.h"
 #include "Engine/OcclusionQueryBank.h"
 #include "VertexFVF.h"
 #ifdef USE_XACT_AUDIO_ENGINE
@@ -898,9 +899,29 @@ ParaXEntity* CParaWorldAsset::LoadParaX(const string& sIdentifier, const string&
 {
 	string sFileName;
 	CParaFile::ToCanonicalFilePath(sFileName, fileName, false);
+	auto mode = GetBMaxRenderMode(sFileName);
+	if (mode != BMaxRenderMode::FileDefault)
+		sFileName.resize(sFileName.rfind('#'));
 	if (m_bUseAssetSearch)
 		DoAssetSearch(sFileName, CParaFile::GetCurDirectory(CParaFile::APP_CHARACTER_DIR).c_str());
-	pair<ParaXEntity*, bool> res = GetParaXManager().CreateEntity(sIdentifier, sFileName);
+
+	auto& manager = GetParaXManager();
+	const bool useDeclaration = mode == BMaxRenderMode::FileDefault && IsBMaxPath(sFileName, sFileName.size());
+	if (useDeclaration)
+	{
+		auto standard = static_cast<ParaXEntity*>(manager.get(sFileName));
+		auto smooth = static_cast<ParaXEntity*>(manager.get(sFileName + "#marching_cubes"));
+		if (standard && standard->m_isDeclaredBMaxVariant)
+			mode = BMaxRenderMode::Standard;
+		else if (smooth && smooth->m_isDeclaredBMaxVariant)
+			mode = BMaxRenderMode::MarchingCubes;
+		else
+			mode = ReadBMaxFileRenderMode(standard && !standard->GetLocalFileName().empty() ? standard->GetLocalFileName() : sFileName);
+	}
+	const auto key = mode == BMaxRenderMode::MarchingCubes ? sFileName + "#marching_cubes" : sFileName;
+	auto res = manager.CreateEntity(sIdentifier, key);
+	if (useDeclaration && mode != BMaxRenderMode::FileDefault)
+		res.first->m_isDeclaredBMaxVariant = true;
 	if (res.second == true)
 	{
 		bool bIsRemoteFile = false;
@@ -919,7 +940,10 @@ ParaXEntity* CParaWorldAsset::LoadParaX(const string& sIdentifier, const string&
 			pNewEntity->SetState(AssetEntity::ASSET_STATE_REMOTE);
 			// this new version uses local Resource store. 
 			string sCode = "ParaAsset.GetRemoteParaX(\"";
-			sCode += sFileName;
+			sCode += pNewEntity->GetKey();
+			// The download callback reloads by URL. Keep its selected variant explicit.
+			if (IsBMaxPath(key, key.size()))
+				sCode += "#standard";
 			sCode += "\");";
 			CGlobals::GetNPLRuntime()->GetMainRuntimeState()->DoString(sCode.c_str(), (int)sCode.size());
 		}

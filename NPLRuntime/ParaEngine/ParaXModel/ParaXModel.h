@@ -12,6 +12,7 @@
 namespace ParaEngine
 {
 	struct PlayerReflectionMesh;
+	struct bmax_vertex;
 	class Bone;
 	class ParticleSystem;
 	class RibbonEmitter;
@@ -253,6 +254,8 @@ namespace ParaEngine
 		void DrawPass_NoAnim_VB(ModelRenderPass& p, size_t start);
 		void DrawPass_BMax_VB(ModelRenderPass& p, size_t start);
 		void DrawPass_BMax(ModelRenderPass& p);
+		void FillBMaxVertices(ModelRenderPass& p, int first, int count, bmax_vertex* output);
+		static void RenderQueuedGlass(SceneState& scene);
 		/** clear all face groups. */
 		void ClearFaceGroups();
 		bool HasAlphaBlendedObjects();

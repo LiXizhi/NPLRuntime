@@ -158,9 +158,6 @@ namespace ParaEngine
 
 		/// ...
 		static const int msEdgeTable[256];
-		/// ...
-		static const int msTriangleTable[256][16];
-	//#include "IsoSurfaceBuilderTables.h"
 
 		/** Creates the iso vertex arrays.
 			@remarks

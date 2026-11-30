@@ -448,8 +448,7 @@ int CParaFile::OpenAssetFile(const char* filename, bool bDownloadIfNotUpToDate, 
 	{
 		string sTmp = string("ParaFile.OpenAssetFile using local file:") + filename + "\n";
 		CAsyncLoader::GetSingleton().log(sTmp);
-#if defined(PARAENGINE_MOBILE) || defined(__EMSCRIPTEN__)
-// #if defined(PARAENGINE_MOBILE)
+#ifdef PARAENGINE_MOBILE
 		if (relativePath == NULL)
 		{
 			uint32 dwFound = FILE_NOT_FOUND;

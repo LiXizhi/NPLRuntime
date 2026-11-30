@@ -1,6 +1,8 @@
 // Author: ParaEngine Unified Runtime
 // Desc: Hardware GPU-skinned BMaxModel forward & shadow shader (up to 58 bones, 4x3 affine palette)
 
+float3 cameraPosition : worldcamerapos;
+float4 bmaxCategory : ConstVector1;
 float4x4 mWorldViewProj : worldviewprojection;
 float4x4 mWorld : world;
 float4 g_mWorldMatrixArray[174] : WORLDMATRIXARRAY;
@@ -111,6 +113,15 @@ VSOut MainVS(
 	float3 worldNormal = normalize(mul(skinnedNorm, (float3x3)mWorld));
 	float3 sun_lightmap = colorAmbient + colorDiffuse * saturate(dot(sun_vec.xyz, worldNormal));
 	output.color.xyz = color.rgb * sun_lightmap;
+	if (bmaxCategory.x == 50.0)
+	{
+		float3 viewDir = normalize(cameraPosition - mul(skinnedPos, mWorld).xyz);
+		float3 halfDir = normalize(sun_vec.xyz + viewDir);
+		float highlight = pow(saturate(dot(worldNormal, halfDir)), 24.0);
+		float fresnel = pow(1.0 - saturate(dot(worldNormal, viewDir)), 5.0);
+		float3 reflectionTint = lerp(color.rgb, float3(1, 1, 1), 0.35);
+		output.color.xyz += reflectionTint * (colorDiffuse * highlight + colorAmbient * fresnel);
+	}
 
 	if (g_bEnableFog)
 		output.color.w = CalcFogFactor(length(output.pos.xyz));

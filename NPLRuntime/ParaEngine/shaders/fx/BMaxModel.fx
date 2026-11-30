@@ -4,6 +4,8 @@
 
 ////////////////////////////////////////////////////////////////////////////////
 //  Per frame parameters
+float3 cameraPosition : worldcamerapos;
+float4 bmaxCategory : ConstVector1;
 float4x4 mWorldViewProj : worldviewprojection;
 float4x4 mWorld: world;
 
@@ -80,6 +82,15 @@ VSOut MainVS(	float4 pos		: POSITION,
 	float3 sun_lightmap = colorAmbient + colorDiffuse*saturate(dot(sun_vec.xyz, worldNormal));
 	// float sun_lightmap = 0.7 + 0.3*saturate(dot(sun_vec.xyz, worldNormal));
 	output.color.xyz = color.rgb * sun_lightmap;
+	if (bmaxCategory.x == 50.0)
+	{
+		float3 viewDir = normalize(cameraPosition - mul(pos, mWorld).xyz);
+		float3 halfDir = normalize(sun_vec.xyz + viewDir);
+		float highlight = pow(saturate(dot(worldNormal, halfDir)), 24.0);
+		float fresnel = pow(1.0 - saturate(dot(worldNormal, viewDir)), 5.0);
+		float3 reflectionTint = lerp(color.rgb, float3(1, 1, 1), 0.35);
+		output.color.xyz += reflectionTint * (colorDiffuse * highlight + colorAmbient * fresnel);
+	}
 
 	// calculate the fog factor
 	if (g_bEnableFog)

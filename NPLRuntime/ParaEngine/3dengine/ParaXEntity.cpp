@@ -88,6 +88,7 @@ CAnimInstanceBase* ParaXEntity::CreateAnimInstance()
 
 void ParaXEntity::Refresh( const char* sFilename/*=NULL*/,bool bLazyLoad /*= false*/ )
 {
+	m_isDeclaredBMaxVariant = false;
 	// TODO: not implemented yet. ParaX does not support remote sync at the moment
 	m_bIsValid = true;
 	if(sFilename != NULL && sFilename[0] != '\0')

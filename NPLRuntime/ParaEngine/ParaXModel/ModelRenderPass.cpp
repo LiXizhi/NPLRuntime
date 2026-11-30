@@ -9,6 +9,7 @@
 #include "ParaEngine.h"
 #include "EffectManager.h"
 #include "SceneObject.h"
+#include "BlockEngine/BlockWorldClient.h"
 #include "TextureEntity.h"
 #include "ParaXBone.h"
 #include "ParaXModel.h"
@@ -22,7 +23,7 @@ ParaEngine::ModelRenderPass::ModelRenderPass()
 	memset(this, 0, sizeof(ModelRenderPass));
 }
 
-bool ParaEngine::ModelRenderPass::init_bmax_FX(CParaXModel *m, SceneState* pSceneState, CParameterBlock* pMaterialParams /*= NULL*/, bool bApplyRigidBone /*= false*/)
+bool ParaEngine::ModelRenderPass::init_bmax_FX(CParaXModel *m, SceneState* pSceneState, BMaxDrawState& state, CParameterBlock* pMaterialParams /*= NULL*/, bool bApplyRigidBone /*= false*/)
 {
 	if (m->showGeosets[geoset] == false || indexCount == 0)
 		return false;
@@ -37,25 +38,66 @@ bool ParaEngine::ModelRenderPass::init_bmax_FX(CParaXModel *m, SceneState* pScen
 		if (pParams && (bool)(*pParams) == false)
 			nozwrite_ = true;
 	}
+	const int category = GetCategoryId();
+	const bool glass = IsBMaxGlass();
+	if (glass)
+	{
+		if (pSceneState->IsShadowPass() || pSceneState->IsIgnoreTransparent())
+			return false;
+		materialAlpha *= 0.35f;
+	}
 	if (materialAlpha <= 0.f)
 		return false;
 
-	else if (materialAlpha < 0.999f)
+	if (glass && pSceneState->collectBMaxGlass)
 	{
-		CEffectFile* pEffect = CGlobals::GetEffectManager()->GetCurrentEffectFile();
-		blendmode |= BM_TEMP_FORCEALPHABLEND;
-		CGlobals::GetRenderDevice()->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
-		pEffect->EnableAlphaBlending(true);
-		pEffect->setFloat(CEffectFile::k_opacity, materialAlpha);
+		// Capture this instance's pose before another instance animates the shared model.
+		pSceneState->bmaxGlass.emplace_back();
+		auto& batch = pSceneState->bmaxGlass.back();
+		batch.vertices.resize(indexCount);
+		m->FillBMaxVertices(*this, 0, indexCount, batch.vertices.data());
+		batch.world = CGlobals::GetWorldMatrixStack().SafeGetTop();
+		batch.object = pSceneState->GetCurrentSceneObject();
+		batch.distance = pSceneState->GetCameraToCurObjectDistance();
+		batch.effectPass = m->GetRenderPass(pMaterialParams);
+		batch.opacity = materialAlpha;
+		batch.cull = cull;
+		batch.ambient = pSceneState->GetCurrentMaterial().Ambient;
+		batch.diffuse = pSceneState->HasLocalMaterial() ? pSceneState->GetCurrentMaterial().Diffuse : LinearColor::White;
+		if (pSceneState->IsDeferredShading() && batch.object && batch.object->CheckAttribute(MESH_USE_LIGHT))
+		{
+			const auto& light = pSceneState->GetCurrentLightStrength();
+			const float brightness = (std::max)(light.y, light.x * BlockWorldClient::GetInstance()->GetSunIntensity());
+			batch.ambient = LinearColor(brightness * 0.7f, brightness * 0.7f, brightness * 0.7f, 1.f);
+			batch.diffuse *= brightness * 0.4f;
+		}
+		return false;
 	}
-	else
+
+	auto* device = CGlobals::GetRenderDevice();
+	auto* effect = CGlobals::GetEffectManager()->GetCurrentEffectFile();
+	Vector4 surface((float)category, 0.f, 0.f, 0.f);
+	effect->setParameter(CEffectFile::k_ConstVector1, &surface);
+	effect->setFloat(CEffectFile::k_opacity, materialAlpha);
+	if (materialAlpha < 0.999f)
 	{
-		CEffectFile* pEffect = CGlobals::GetEffectManager()->GetCurrentEffectFile();
-		pEffect->setFloat(CEffectFile::k_opacity, 1.f);
-		// BMAX_MODEL(.x) exported from CAD, then model shape is a plane, need to set the BackFaceCulling false
-		if (blendmode == BM_ALPHA_BLEND || !cull)
-			CGlobals::GetEffectManager()->SetCullingMode(false);
+		state.blending = true;
+		state.alphaBlend = device->GetRenderState(ERenderState::ALPHABLENDENABLE);
+		state.srcBlend = device->GetRenderState(ERenderState::SRCBLEND);
+		state.destBlend = device->GetRenderState(ERenderState::DESTBLEND);
+		device->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
+		device->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
+		device->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
+		effect->EnableAlphaBlending(true);
 	}
+	if (nozwrite_)
+	{
+		state.depthWriteChanged = true;
+		state.depthWrite = device->GetRenderState(ERenderState::ZWRITEENABLE);
+		device->SetRenderState(ERenderState::ZWRITEENABLE, FALSE);
+	}
+	if ((!glass && blendmode == BM_ALPHA_BLEND) || !cull)
+		CGlobals::GetEffectManager()->SetCullingMode(false);
 
 	if (bApplyRigidBone && is_rigid_body)
 	{
@@ -81,10 +123,8 @@ bool ParaEngine::ModelRenderPass::init_bmax_FX(CParaXModel *m, SceneState* pScen
 	return true;
 }
 
-void ParaEngine::ModelRenderPass::deinit_bmax_FX(SceneState* pSceneState, CParameterBlock* pMaterialParams /*= NULL*/, bool bApplyRigidBone /*= false*/)
+void ParaEngine::ModelRenderPass::deinit_bmax_FX(const BMaxDrawState& state, bool bApplyRigidBone)
 {
-	(void)pSceneState;
-	(void)pMaterialParams;
 	if (bApplyRigidBone && is_rigid_body)
 	{
 		CGlobals::GetWorldMatrixStack().pop();
@@ -92,16 +132,19 @@ void ParaEngine::ModelRenderPass::deinit_bmax_FX(SceneState* pSceneState, CParam
 		if (pEffect)
 			pEffect->applyWorldMatrices();
 	}
-	if ((blendmode & BM_TEMP_FORCEALPHABLEND) == BM_TEMP_FORCEALPHABLEND)
+	auto* device = CGlobals::GetRenderDevice();
+	if (state.depthWriteChanged)
+		device->SetRenderState(ERenderState::ZWRITEENABLE, state.depthWrite);
+	if (state.blending)
 	{
-		CEffectFile* pEffect = CGlobals::GetEffectManager()->GetCurrentEffectFile();
-		blendmode &= (~BM_TEMP_FORCEALPHABLEND);
-		CGlobals::GetRenderDevice()->SetRenderState(ERenderState::ALPHABLENDENABLE, FALSE);
-		pEffect->EnableAlphaBlending(false);
-		pEffect->setFloat(CEffectFile::k_opacity, 1.f);
-		pEffect->EnableAlphaTesting(false);
+		auto* effect = CGlobals::GetEffectManager()->GetCurrentEffectFile();
+		device->SetRenderState(ERenderState::SRCBLEND, state.srcBlend);
+		device->SetRenderState(ERenderState::DESTBLEND, state.destBlend);
+		device->SetRenderState(ERenderState::ALPHABLENDENABLE, state.alphaBlend);
+		effect->EnableAlphaBlending(state.alphaBlend != 0);
+		effect->setFloat(CEffectFile::k_opacity, 1.f);
 	}
-	if (blendmode == BM_ALPHA_BLEND || !cull)
+	if ((GetCategoryId() != BMaxGlassCategory && blendmode == BM_ALPHA_BLEND) || !cull)
 		CGlobals::GetEffectManager()->SetCullingMode(true);
 }
 
@@ -398,6 +441,11 @@ bool ModelRenderPass::init(CParaXModel* /*m*/, SceneState* /*pSceneState*/)
 
 void ModelRenderPass::deinit()
 {
+}
+
+bool ModelRenderPass::IsBMaxGlass()
+{
+	return blendmode == BM_ALPHA_BLEND && GetCategoryId() == BMaxGlassCategory;
 }
 
 bool ParaEngine::ModelRenderPass::IsAlphaBlended()

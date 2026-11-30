@@ -6,9 +6,17 @@ namespace ParaEngine
 	class CParameterBlock;
 	struct SceneState;
 
+	struct BMaxDrawState
+	{
+		bool blending = false;
+		bool depthWriteChanged = false;
+		DWORD alphaBlend, srcBlend, destBlend, depthWrite;
+	};
+
 	struct ModelRenderPass
 	{
 	public:
+		enum { BMaxMetalCategory = 50, BMaxGlassCategory = 73 };
 		ModelRenderPass();
 	public:
 		/** Fix LiXizhi 2010.1.14. we may run out of 65535 vertices. so if indexStart is 0xffff, then we will use m_nIndexStart instead */
@@ -47,11 +55,12 @@ namespace ParaEngine
 		void deinit_FX(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL, bool bGpuSkinning = false);
 
 		/// for programmable pipeline
-		bool init_bmax_FX(CParaXModel* m, SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL, bool bApplyRigidBone = false);
-		void deinit_bmax_FX(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL, bool bApplyRigidBone = false);
+		bool init_bmax_FX(CParaXModel* m, SceneState* pSceneState, BMaxDrawState& state, CParameterBlock* pMaterialParams = NULL, bool bApplyRigidBone = false);
+		void deinit_bmax_FX(const BMaxDrawState& state, bool bApplyRigidBone = false);
 
 		/** for deferred shading, we will render alpha blended blocks after final effect. */
 		bool IsAlphaBlended();
+		bool IsBMaxGlass();
 
 		/** get the physics group. */
 		int GetPhysicsGroup();

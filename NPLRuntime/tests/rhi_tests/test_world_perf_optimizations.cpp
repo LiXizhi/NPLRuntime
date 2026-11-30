@@ -1054,6 +1054,98 @@ namespace
 		TEST_CHECK(totalBytes > 64 * 1024);
 		TEST_CHECK(msPerChunk < 5.0);
 	}
+
+	void TestVicinityFirstBudgetedLighting()
+	{
+		LightingTestWorld world;
+		auto& grid = static_cast<CBlockLightGridClient&>(world.GetLightGrid());
+		grid.SetLightGridSize(16);
+		world.RegisterTemplate(1, BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel, 0);
+		auto* lamp = world.RegisterTemplate(2, BlockTemplate::batt_light | BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel, 0);
+		lamp->SetTorchLight(14);
+		lamp->SetLightOpacity(15);
+
+		grid.SuspendLightUpdate();
+		for (uint16_t cz = 0; cz <= 11; ++cz)
+		{
+			for (uint16_t cx = 0; cx <= 11; ++cx)
+			{
+				world.region.SetChunkColumnTimeStamp(cx * 16, cz * 16, 1);
+				for (uint16_t lz = 0; lz < 16; ++lz)
+				{
+					for (uint16_t lx = 0; lx < 16; ++lx)
+					{
+						world.region.SetBlockTemplateByIndex(cx * 16 + lx, 62, cz * 16 + lz, world.GetBlockTemplate(1));
+					}
+				}
+			}
+		}
+
+		// Build an overhang/alcove room (open on +Z side, like Project 530) in player chunk (5, 5)
+		const int roomX0 = 5 * 16 + 4, roomZ0 = 5 * 16 + 4;
+		for (int z = roomZ0; z <= roomZ0 + 6; ++z)
+		{
+			for (int x = roomX0; x <= roomX0 + 6; ++x)
+			{
+				// Solid roof at y = 67
+				world.region.SetBlockTemplateByIndex(x, 67, z, world.GetBlockTemplate(1));
+				// Side and back walls (leave z == roomZ0 + 6 open as doorway)
+				if (x == roomX0 || x == roomX0 + 6 || z == roomZ0)
+				{
+					for (int y = 63; y <= 66; ++y)
+						world.region.SetBlockTemplateByIndex(x, y, z, world.GetBlockTemplate(1));
+				}
+			}
+		}
+
+		// Place an emissive solid lamp in distant chunk (9, 9)
+		world.region.SetBlockTemplateByIndex(9 * 16 + 8, 63, 9 * 16 + 8, lamp);
+
+		grid.ResumeLightUpdate();
+		grid.OnWorldMove(5, 5);
+
+		// 1. Trigger budgeted single-step starting from player chunk (5, 5): closest column solved first
+		grid.UpdateLightingBudgeted(1);
+		TEST_CHECK(grid.IsChunkColumnLoaded(5, 5));
+		TEST_CHECK(!grid.IsChunkColumnLoaded(9, 9));
+
+		// 2. Drain remaining lighting budget and verify interior alcove receives propagated sunlight (> 0, < 15)
+		while (grid.UpdateLightingBudgeted(50000)) {}
+		TEST_CHECK(grid.IsChunkColumnLoaded(9, 9));
+
+		uint8_t interiorLight[2] = {};
+		Uint16x3 alcoveInside(roomX0 + 3, 64, roomZ0 + 4);
+		grid.GetBrightness(alcoveInside, interiorLight, 1, 2);
+		TEST_CHECK(interiorLight[1] > 6 && interiorLight[1] < 15);
+
+		uint8_t lampNeighborLight[2] = {};
+		Uint16x3 nearLamp(9 * 16 + 9, 63, 9 * 16 + 8);
+		grid.GetBrightness(nearLamp, lampNeighborLight, 1, 2);
+		TEST_CHECK(lampNeighborLight[0] == 13);
+
+		// 3. Verify flat grass chunks visited 0 cells when initialized
+		LightingTestWorld flatWorld;
+		auto& flatGrid = static_cast<CBlockLightGridClient&>(flatWorld.GetLightGrid());
+		flatGrid.SetLightGridSize(8);
+		flatWorld.RegisterTemplate(1, BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel, 0);
+		flatGrid.SuspendLightUpdate();
+		for (uint16_t cz = 0; cz <= 4; ++cz)
+		{
+			for (uint16_t cx = 0; cx <= 4; ++cx)
+			{
+				flatWorld.region.SetChunkColumnTimeStamp(cx * 16, cz * 16, 1);
+				for (uint16_t lz = 0; lz < 16; ++lz)
+					for (uint16_t lx = 0; lx < 16; ++lx)
+						flatWorld.region.SetBlockTemplateByIndex(cx * 16 + lx, 62, cz * 16 + lz, flatWorld.GetBlockTemplate(1));
+			}
+		}
+		flatGrid.ResumeLightUpdate();
+		flatGrid.OnWorldMove(2, 2);
+		const uint64_t flatBefore = flatGrid.GetLightCellsVisited();
+		while (flatGrid.UpdateLightingBudgeted(50000)) {}
+		TEST_CHECK(flatGrid.IsChunkColumnLoaded(2, 2));
+		TEST_CHECK(flatGrid.GetLightCellsVisited() == flatBefore);
+	}
 }
 
 int main()
@@ -1075,6 +1167,7 @@ int main()
 	TestChunkCompactMemoryAndBucketPool();
 	TestWaveBRuntimeOptimizations();
 	TestProceduralWorldGenFast();
+	TestVicinityFirstBudgetedLighting();
 
 	std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
 	return (g_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -11,6 +11,7 @@
 #include "IsoSurfaceBuilder.h"
 #include "TextureEntity.h"
 #include "IsoSurfaceBuilderTables.h"
+#include "MarchingCubesTriangles.h"
 #include "memdebug.h"
 
 using namespace ParaEngine;
@@ -268,11 +269,11 @@ void IsoSurfaceBuilder::buildIsoSurface()
 		if (msEdgeTable[flags] & 2048) USE_ISO_VERTEX(11, 3, 7);
 
 		// Generate triangles for this cube
-		for (int i = 0; msTriangleTable[flags][i] != -1; i += 3)
+		for (int i = 0; MarchingCubesTriangles[flags][i] != -1; i += 3)
 		{
-			isoTriangle.vertices[0] = gridCell->isoVertices[msTriangleTable[flags][i]];
-			isoTriangle.vertices[1] = gridCell->isoVertices[msTriangleTable[flags][i+1]];
-			isoTriangle.vertices[2] = gridCell->isoVertices[msTriangleTable[flags][i+2]];
+			isoTriangle.vertices[0] = gridCell->isoVertices[MarchingCubesTriangles[flags][i]];
+			isoTriangle.vertices[1] = gridCell->isoVertices[MarchingCubesTriangles[flags][i+1]];
+			isoTriangle.vertices[2] = gridCell->isoVertices[MarchingCubesTriangles[flags][i+2]];
 			addIsoTriangle(isoTriangle);
 		}
 

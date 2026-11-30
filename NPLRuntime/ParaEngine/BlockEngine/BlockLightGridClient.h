@@ -60,6 +60,11 @@ namespace ParaEngine
 		bool IsSectionLightPending(int x, int y, int z) override;
 		// The caller holds the world lock. Passing no lock processes synchronously.
 		bool ProcessPendingLightCells(int maxCells, Scoped_ReadLock<BlockReadWriteLock>* lock = nullptr, int* yields = nullptr);
+		/** Process dirty cells and columns radially outward from the current player within a microsecond budget.
+		* Pass maxBudgetUS < 0 to use the adaptive frame budget (6ms near player, 2.5ms outer ring, 12ms during loading).
+		* @return true if more pending lighting work remains.
+		*/
+		bool UpdateLightingBudgeted(int64 maxBudgetUS = -1);
 		size_t GetPendingLightCellCount() const { return m_dirtyCells.size(); }
 		uint64_t GetLightCellsVisited() const { return m_lightCellsVisited; }
 
@@ -110,6 +115,9 @@ namespace ParaEngine
 		/** only used during load time */
 		void QueueSkyInterval(uint16_t x, uint16_t z, int low, int high, bool edit = false);
 		void EmitSunLight(uint16_t blockIdX_ws, uint16_t blockIdZ_ws, bool bInitialSet = false);
+		bool EmitSunLightColumn(uint16_t chunkX_ws, uint16_t chunkZ_ws, Scoped_ReadLock<BlockReadWriteLock>* Lock_ = nullptr, int* pnCpuYieldCount = nullptr);
+		ChunkLocation GetFocusChunkLocation() const;
+		void SelectClosestDirtyColumns(int32_t maxColumnPerFrame, const ChunkLocation& chunkEye, int* outNearReadyColumns = nullptr);
 
 		/** light thread proc */
 #ifdef EMSCRIPTEN_SINGLE_THREAD
@@ -166,6 +174,8 @@ namespace ParaEngine
 		uint32  m_nDirtyBlocksCount;
 		uint64_t m_lightCellsVisited = 0;
 		uint64_t m_processingLightKey = UINT64_MAX;
+		bool m_isEmittingColumn = false;
+		bool m_hasPriorityEditCells = false;
 
 		// temporary array used by Relight function
 		std::vector<LightBlock> m_blocksNeedLightRecalcuation;

@@ -35,6 +35,7 @@ namespace ParaEngine
 		IAttributeFields* GetAnimInstanceFields();
 
 		virtual HRESULT Draw(SceneState * sceneState);
+		bool HasAlphaBlendedObjects() override;
 
 		void ApplyBlockLighting(SceneState * sceneState);
 

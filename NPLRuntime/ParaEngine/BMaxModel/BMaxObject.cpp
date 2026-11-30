@@ -338,6 +338,12 @@ namespace ParaEngine
 		return true;
 	}
 
+	bool BMaxObject::HasAlphaBlendedObjects()
+	{
+		auto* model = m_pAnimatedMesh ? m_pAnimatedMesh->TryGetModel() : nullptr;
+		return GetOpacity() < 1.f || (model && model->HasAlphaBlendedObjects());
+	}
+
 	HRESULT BMaxObject::Draw(SceneState * sceneState)
 	{
 		if (!m_pAnimatedMesh)

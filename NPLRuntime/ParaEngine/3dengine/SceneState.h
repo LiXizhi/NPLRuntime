@@ -2,6 +2,7 @@
 
 #include "util/unordered_array.hpp"
 #include "SortedFaceGroups.h"
+#include "renderer/VertexFVF.h"
 #include "util/ParaMemPool.h"
 #include "IRefObject.h"
 #include "ParaXModel/ParticleSystemRef.h"
@@ -28,6 +29,17 @@ namespace ParaEngine
 	class CLightObject;
 
 	struct SceneState;
+
+	struct BMaxGlassBatch
+	{
+		vector<bmax_vertex> vertices;
+		Matrix4 world;
+		LinearColor ambient, diffuse;
+		CBaseObject::WeakPtr_type object;
+		float distance, opacity;
+		int effectPass;
+		bool cull;
+	};
 
 	enum RENDER_GROUP{
 		RENDER_SKY_BOX = 1,
@@ -417,6 +429,8 @@ namespace ParaEngine
 		bool			m_bGlobalLOD : 1;
 		
 		/// translucent face sorting is enabled. 
+		bool collectBMaxGlass = false;
+		vector<BMaxGlassBatch> bmaxGlass;
 		bool			m_bEnableTranslucentFaceSorting;
 		/** how many times the scene has been rendered since its creation. If this is 0, we may be pre-render stage or rendering is disabled.*/
 		int				m_nRenderCount;

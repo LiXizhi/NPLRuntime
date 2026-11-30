@@ -4,6 +4,7 @@
 #include "BMaxFrameNode.h"
 #include "ParaXModel/ParaXModel.h"
 #include "Rectangle.h"
+#include "BMaxRenderMode.h"
 
 #include <unordered_map>
 
@@ -52,6 +53,8 @@ namespace ParaEngine
 		void SetFilename(const std::string& val);
 
 		void SetMergeCoplanerBlockFace(bool val);
+		void SetRenderMode(BMaxRenderMode mode) { m_renderMode = mode; }
+		bool UsesMarchingCubes() const { return m_renderMode == BMaxRenderMode::MarchingCubes; }
 
 		void Load(const char* pBuffer, int32 nSize);
 	protected:
@@ -73,6 +76,7 @@ namespace ParaEngine
 		void FindCoplanerFace(BMaxNode* node, uint32 nFaceIndex);
 		void FindNeighbourFace(Rectangle* rectangle, uint32 i, uint32 nFaceIndex);
 
+		template <typename Emit> void MarchSolidBlocks(Emit emit);
 		void CalculateLod(uint32 nMaxTriangleCount);
 		void GetLodTable(uint32 faceCount, vector<uint32>& lodTable);
 		void PerformLod();
@@ -206,6 +210,7 @@ namespace ParaEngine
 		int m_nLodLevel;
 		BMaxAnimGenerator* m_pAnimGenerator;
 
+		BMaxRenderMode m_renderMode = BMaxRenderMode::FileDefault;
 		bool m_bMergeCoplanerBlockFace;
 		std::string m_sDefaultPhysicsProperty;
 
