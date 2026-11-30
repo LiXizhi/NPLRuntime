@@ -389,68 +389,68 @@
     <content url="file://$MODULE_DIR$/../../../externals/dxEffectsParser/src">
       <sourceFolder url="file://$MODULE_DIR$/../../../externals/dxEffectsParser/src" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/autofit">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/autofit" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/autofit">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/autofit" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/base">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/base" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/base">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/base" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/bdf">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/bdf" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/bdf">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/bdf" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/bzip2">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/bzip2" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/bzip2">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/bzip2" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/cache">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/cache" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/cache">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/cache" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/cff">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/cff" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/cff">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/cff" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/cid">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/cid" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/cid">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/cid" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/gzip">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/gzip" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/gzip">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/gzip" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/lzw">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/lzw" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/lzw">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/lzw" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/pcf">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/pcf" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/pcf">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/pcf" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/pfr">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/pfr" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/pfr">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/pfr" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/psaux">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/psaux" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/psaux">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/psaux" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/pshinter">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/pshinter" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/pshinter">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/pshinter" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/psnames">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/psnames" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/psnames">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/psnames" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/raster">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/raster" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/raster">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/raster" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/sfnt">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/sfnt" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/sfnt">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/sfnt" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/smooth">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/smooth" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/smooth">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/smooth" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/truetype">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/truetype" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/truetype">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/truetype" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/type1">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/type1" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/type1">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/type1" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/type42">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/type42" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/type42">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/type42" isTestSource="false" />
     </content>
-    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/winfonts">
-      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.8.1/src/winfonts" isTestSource="false" />
+    <content url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/winfonts">
+      <sourceFolder url="file://$MODULE_DIR$/../../../externals/freetype-2.14.1/src/winfonts" isTestSource="false" />
     </content>
     <content url="file://$MODULE_DIR$/../../../externals/glad/core/src">
       <sourceFolder url="file://$MODULE_DIR$/../../../externals/glad/core/src" isTestSource="false" />

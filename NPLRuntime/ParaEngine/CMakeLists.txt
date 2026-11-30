@@ -83,7 +83,7 @@ if (NPLRUNTIME_SERVER)
 else ()
     set(RenderSystem RenderSystemRHICore RenderSystemNull RenderSystemShaderCompiler)
     ucm_add_dirs(OpenGLWrapper TO sources_rendersystem RECURSIVE)
-    list(APPEND NPLRUNTIME_INCLUDES ${PROJECT_SOURCE_DIR}/externals/freetype-2.8.1/include)
+    list(APPEND NPLRUNTIME_INCLUDES ${PROJECT_SOURCE_DIR}/externals/freetype-2.14.1/include)
     list(APPEND NPLRUNTIME_LIBS freetype)
 
     if (NPLRUNTIME_ENABLE_OPENGL OR NPLRUNTIME_RENDERER STREQUAL "OPENGL")

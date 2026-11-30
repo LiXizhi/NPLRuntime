@@ -73,7 +73,7 @@ if (NOT EMSCRIPTEN)
 	add_subdirectory(png)
 	add_subdirectory(jpeg)
 endif()
-add_subdirectory(freetype-2.8.1)
+add_subdirectory(freetype-2.14.1)
 
 if (NPLRUNTIME_SERVER OR (${NPLRUNTIME_RENDERER} STREQUAL "NULL" AND NOT NPLRUNTIME_ENABLE_OPENGL AND NOT NPLRUNTIME_ENABLE_D3D11 AND NOT NPLRUNTIME_ENABLE_D3D12 AND NOT NPLRUNTIME_ENABLE_VULKAN AND NOT NPLRUNTIME_ENABLE_METAL AND NOT NPLRUNTIME_ENABLE_WEBGPU))
     # exclude graphics lib for headless server builds

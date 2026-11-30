@@ -46,7 +46,7 @@ include_directories(
     ${NPLRUNTIME_ROOT}/externals/LuaJIT2_1/include
     ${NPLRUNTIME_ROOT}/externals/luabind
     ${NPLRUNTIME_ROOT}/externals
-    ${NPLRUNTIME_ROOT}/externals/freetype-2.8.1/include
+    ${NPLRUNTIME_ROOT}/externals/freetype-2.14.1/include
     ${NPLRUNTIME_ROOT}/externals/dxEffectsParser/src
     ${NPLRUNTIME_ROOT}/externals/hlsl2glslfork/include
     ${NPLRUNTIME_ROOT}/externals/hlsl2glslfork/hlslang/GLSLCodeGen
