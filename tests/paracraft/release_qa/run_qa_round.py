@@ -729,6 +729,90 @@ def run_b08_web_smoke(engine_dir: Path, scripts_dir: Path, media_dir: Path) -> d
             proc.kill()
 
 
+def preflight_git_sync(repo_dir: Path, label: str) -> None:
+    """Fetch origin and merge/ff upstream into current branch before testing."""
+    print(f"[Preflight/Git] Fetching and merging latest remote for {label} ({repo_dir.name})...")
+    subprocess.run(["git", "-C", str(repo_dir), "fetch", "origin"], check=False)
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "merge", "--no-edit", "@{u}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Git merge failed in {label} ({repo_dir}):\n{proc.stdout}\n{proc.stderr}\n"
+            "Resolve conflicts or commit/stash local changes before running QA."
+        )
+    out_line = (proc.stdout or "").strip().splitlines()[-1:] or ["up to date"]
+    print(f"[Preflight/Git] {label}: {out_line[0]}")
+
+
+def _latest_cpp_commit_ts(engine_dir: Path) -> float:
+    proc = subprocess.run(
+        ["git", "-C", str(engine_dir), "log", "-1", "--format=%ct", "--", "NPLRuntime/"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        return float(proc.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def _deploy_win64_release_to_paraworld(build_bin: Path, target_bin64: Path) -> int:
+    """Deploy only client exe, runtime DLLs, and helper exes (skip tests, pdbs, logs)."""
+    skip_prefixes = ("test_", "rhi_", "luabind_", "frame_pacing", "adaptive_", "cape_", "texture_", "world_perf", "particle_", "physics_", "vehicle_", "block_sky")
+    copied = 0
+    target_bin64.mkdir(parents=True, exist_ok=True)
+    for item in build_bin.iterdir():
+        if not item.is_file():
+            continue
+        low = item.name.lower()
+        if item.suffix.lower() not in (".exe", ".dll"):
+            continue
+        if low.endswith("_d.exe") or low.endswith("_d.dll") or low.startswith(skip_prefixes):
+            continue
+        dst = target_bin64 / item.name
+        if not dst.exists() or item.stat().st_mtime > dst.stat().st_mtime or item.stat().st_size != dst.stat().st_size:
+            shutil.copy2(item, dst)
+            copied += 1
+    return copied
+
+
+def preflight_ensure_built(engine_dir: Path, scripts_dir: Path) -> None:
+    """Rebuild canonical Release binary if missing or older than latest C++ commit."""
+    cpp_ts = _latest_cpp_commit_ts(engine_dir)
+    if is_windows():
+        build_dir = engine_dir / "build-win64"
+        exe = build_dir / "bin" / "ParaEngineClient.exe"
+        need_build = (not exe.is_file()) or (cpp_ts > 0 and exe.stat().st_mtime < cpp_ts)
+        if need_build:
+            print("[Preflight/Build] build-win64 Release is missing or stale; running incremental CMake build...")
+            proc = subprocess.run(
+                ["cmake", "--build", str(build_dir), "--config", "Release", "--parallel", "--", "/v:minimal"],
+                cwd=str(engine_dir),
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Windows Release build failed (exit {proc.returncode})")
+        copied = _deploy_win64_release_to_paraworld(build_dir / "bin", scripts_dir / "bin64")
+        print(f"[Preflight/Build] Windows Release ready (deployed {copied} updated binaries to ParaWorld/bin64).")
+    elif is_macos():
+        app_bin = engine_dir / "build" / "mac" / "bin" / "Paracraft.app" / "Contents" / "MacOS" / "Paracraft"
+        need_build = (not app_bin.is_file()) or (cpp_ts > 0 and app_bin.stat().st_mtime < cpp_ts)
+        if need_build:
+            print("[Preflight/Build] build/mac Release is missing or stale; running ./build_linux.sh client...")
+            proc = subprocess.run(["bash", "./build_linux.sh", "client"], cwd=str(engine_dir), check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"macOS client build failed (exit {proc.returncode})")
+        else:
+            print("[Preflight/Build] macOS build/mac binary is up to date.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine-dir", type=Path, default=Path(__file__).resolve().parents[3])
@@ -738,6 +822,8 @@ def main() -> None:
     parser.add_argument("--locale", choices=("zh-CN", "en"), default=None)
     parser.add_argument("--skip-ctest", action="store_true")
     parser.add_argument("--skip-web", action="store_true")
+    parser.add_argument("--no-sync", action="store_true", help="Skip pre-test git fetch/merge")
+    parser.add_argument("--no-build", action="store_true", help="Skip pre-test incremental Release build")
     args = parser.parse_args()
 
     engine_dir = args.engine_dir.resolve()
@@ -746,6 +832,13 @@ def main() -> None:
     ledger_path = out_root / "qa_ledger.json"
     plan_md = out_root / "QA_PLAN_LIVING.md"
     report_html = out_root / "report" / "index.html"
+
+    # 0. Pre-flight: sync latest remote code and ensure canonical Release binary is compiled
+    if not args.no_sync:
+        preflight_git_sync(engine_dir, "NPLRuntimeUnified")
+        preflight_git_sync(scripts_dir, "ParaWorld")
+    if not args.no_build:
+        preflight_ensure_built(engine_dir, scripts_dir)
 
     # 1. Git triage -> update ledger
     ledger = triage_and_update_ledger(engine_dir, scripts_dir, ledger_path)

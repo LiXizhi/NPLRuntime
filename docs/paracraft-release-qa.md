@@ -167,6 +167,7 @@ python tests/paracraft/release_qa/run_qa_round.py
 ```
 
 Key capabilities:
+- **Mandatory pre-test sync & smart build**: before every round, automatically fetches and merges the latest remote commits in both `NPLRuntimeUnified` and `ParaWorld`, checks whether the canonical Release binary (`build-win64` on Windows, `build/mac` on macOS) is missing or older than the latest C++ commit, runs an incremental build (and deploys updated Windows Release runtime files to `ParaWorld/bin64/`), and then starts testing.
 - **Zero desktop disruption**: launches an isolated background instance (`SW_SHOWNOACTIVATE` on Windows, `open -g` on macOS), drives tests via `paracraft-cli` HTTP (`run_npl_code` / `run_command`), captures frames silently from the engine framebuffer, stitches H.264 MP4 clips and a chaptered round montage with `ffmpeg`, and runs WebParacraft smoke via headless Chromium.
 - **Git-driven RSI feature lifecycle**: `git_triage.py` scans both `NPLRuntimeUnified` and `ParaWorld` commits into `build/paracraft-qa/qa_ledger.json` and graduates stable features (`NEW_HOT → STABILIZING → ROUTINE_BASELINE / COOLING`), automatically re-awakening them when future commits touch their paths.
 - **Baseline + exploratory diversity**: `diversity.py` keeps the minimal full pre-launch P0 baseline consistent while rotating locale (`zh-CN` / `en`), UI skin sequence, block build patterns, vehicle recipes, weather cycles, emoji probes, and negative boundary checks each round.

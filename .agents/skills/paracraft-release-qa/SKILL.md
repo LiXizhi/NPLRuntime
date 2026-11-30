@@ -20,15 +20,18 @@ description: >-
 
 ## 每轮标准执行流程（RSI 闭环）
 
-### 1. 拉取状态并执行本轮自动化 QA
+### 1. 测前强制同步远端代码并确保已编译，再执行本轮自动化 QA
 
-在 `NPLRuntimeUnified` 根目录运行（Windows 与 macOS 命令一致）：
+**硬规则**：每次测试前，必须先对 `NPLRuntimeUnified` 与 `ParaWorld` 拉取并合并远端最新代码（`git fetch origin && git merge @{u}`），并检查规范构建目录（Windows `build-win64` / macOS `build/mac`）的二进制是否落后于最新 C++ 提交；若未编译或已过期，先增量编译 Release 并同步（Windows 需同步客户端可执行文件与运行时 DLL 至 `ParaWorld/bin64/`），再开始测试。
+
+在 `NPLRuntimeUnified` 根目录运行（Windows 与 macOS 命令一致，脚本默认自动执行上述同步与增量编译）：
 
 ```bash
 python tests/paracraft/release_qa/run_qa_round.py
 ```
 
 可选参数：
+- `--no-sync` / `--no-build`：仅在同一次提交内做快速复测时跳过同步或编译
 - `--locale zh-CN|en`：手动指定语言（默认每轮自动交替中/英文）
 - `--port 8099`：指定 `paracraft-cli` 端口
 - `--skip-ctest` / `--skip-web`：复测单个领域时跳过无关层
