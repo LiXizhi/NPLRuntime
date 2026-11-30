@@ -285,7 +285,7 @@
                 "--build",
                 "${workspaceFolder}/build-win64",
                 "--target",
-                "WindowsApplication",
+                "DeployParaWorldClient",
                 "--config",
                 "Release",
                 "--parallel",

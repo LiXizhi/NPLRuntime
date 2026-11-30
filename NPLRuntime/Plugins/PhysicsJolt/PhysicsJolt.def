@@ -1,0 +1,8 @@
+LIBRARY PhysicsJolt
+EXPORTS
+	LibDescription		@1
+	LibNumberClasses	@2
+	LibVersion			@3
+	LibClassDesc		@4
+	LibInit				@5
+	LibActivate			@6

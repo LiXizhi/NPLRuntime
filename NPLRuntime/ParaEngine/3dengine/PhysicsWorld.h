@@ -52,8 +52,8 @@ namespace ParaEngine
 
 		uint64_t GetID() { return m_id; }
 
-		void SetFrameId(int16_t frameId) { m_frameId = frameId; }
-		int16_t GetFrameId() { return m_frameId; }
+		void SetFrameId(uint32_t frameId) { m_frameId = frameId; }
+		uint32_t GetFrameId() const { return m_frameId; }
 		void SetKey(uint32_t key) { m_key = key; }
 		uint32_t GetKey() { return m_key; }
 
@@ -69,7 +69,9 @@ namespace ParaEngine
 			by = (uint16_t)((id >> 32) & 0xffff);
 		}
 
-		std::shared_ptr<CPhysicsBlockShape> GetShape(BlockModel& model, IParaPhysics* world);
+		std::shared_ptr<CPhysicsBlockShape> GetShape(BlockModel& model, IParaPhysics* world,
+			std::unordered_map<uint32_t, uint16_t>* shapeIndexMap = nullptr,
+			std::vector<std::shared_ptr<CPhysicsBlockShape>>* shapeList = nullptr);
 
 		static std::unordered_map<uint32_t, uint16_t>* GetShapeIndexMap() 
 		{
@@ -86,14 +88,16 @@ namespace ParaEngine
 		bool IsLoaded() { return m_actor != nullptr; }
 		IParaPhysicsActor* GetActor() { return m_actor; }
 
-		void Load(BlockModel& model, IParaPhysics* world);
+		void Load(BlockModel& model, IParaPhysics* world,
+			std::unordered_map<uint32_t, uint16_t>* shapeIndexMap = nullptr,
+			std::vector<std::shared_ptr<CPhysicsBlockShape>>* shapeList = nullptr);
 		void Unload();
 	private:
 		uint64_t m_id;   
 		uint32_t m_key;
 		IParaPhysicsActor* m_actor;  
 		IParaPhysics* m_world;
-		int16_t m_frameId;
+		uint32_t m_frameId;
 	};
 
 	/**
@@ -302,7 +306,7 @@ namespace ParaEngine
 		IParaPhysicsActor* CreateDynamicShape(CBaseObject* obj);
 		
 		std::shared_ptr<CPhysicsBlock> LoadPhysicsBlock(uint16_t bx, int16_t by, uint16_t bz);
-		void LoadPhysicsBlock(CShapeAABB* aabb, int16_t frameId = 0, float extend = 0.5f);
+		void LoadPhysicsBlock(CShapeAABB* aabb, uint32_t frameId = 0, float extend = 0.5f);
 
 		/** release an actor by calling this function. */
 		void ReleaseActor(IParaPhysicsActor* pActor);
@@ -556,11 +560,38 @@ namespace ParaEngine
 		/** comma separated list of supported physics extensions. */
 		static const char* GetPhysicsFeatures();
 
+		/** Select preferred physics engine backend ("bt" for Bullet, "jolt" for Jolt Physics).
+		* If a world is already initialized with a different backend, this cleanly resets and reloads the requested plugin. */
+		void SetPhysicsEngine(const char* sEngine);
+		const char* GetPhysicsEngine() const;
+		const char* GetActivePhysicsBackendName() const;
+
+		/** Number of non-overlapping frames before an auto-streamed terrain block collider is unloaded (default 30 = 0.5s). */
+		void SetBlockUnloadGraceFrames(int nFrames) { m_nBlockUnloadGraceFrames = (nFrames < 2) ? 2u : (uint32_t)nFrames; }
+		int GetBlockUnloadGraceFrames() const { return (int)m_nBlockUnloadGraceFrames; }
+
+		/** Diagnostics & telemetry queries. */
+		int GetLoadedPhysicsBlockCount() const { return (int)m_mapPhysicsBlocks.size(); }
+		int GetDynamicActorCount() const { return (int)m_mapDynamicActors.size(); }
+		float GetLastStepTimeMs() const { return m_fLastStepTimeMs; }
+
 		/** apply automatic CCD settings (from actor AABB) to a dynamic actor.
 		* @param bOnlyIfSmall: only enable when the smallest extent < 0.5m and no CCD threshold is configured yet. */
 		void ApplyAutoCCD(IParaPhysicsActor* actor, bool bEnable, bool bOnlyIfSmall = false);
 
+		struct CachedBlockTemplatePhysProp
+		{
+			bool m_isEmpty = true;
+			bool m_isSimpleMaterialOnly = false;
+			bool m_hasFriction = false;
+			bool m_hasRestitution = false;
+			float m_friction = 0.5f;
+			float m_restitution = 0.0f;
+			std::string m_rawProperty;
+		};
+
 	protected:
+		void ApplyCachedBlockTemplateProperty(IParaPhysicsActor* actor, uint16_t tplId, const std::string& rawProp);
 		/** collect joint break / sensor / impact events after a simulation step. */
 		void UpdatePhysicsEvents();
 		void ForgetActorInEvents(IParaPhysicsActor* actor);
@@ -578,6 +609,9 @@ namespace ParaEngine
 		std::unordered_map<IParaPhysicsActor*, KinematicMotionDesc> m_mapKinematicMotions;
 		std::unordered_map<IParaPhysicsActor*, ActorFramePose> m_mapActorFramePoses;
 		std::unordered_map<uint64_t, std::shared_ptr<CPhysicsBlock>> m_mapPhysicsBlocks;
+		std::unordered_map<uint32_t, uint16_t> m_blockShapeIndexMap;
+		std::vector<std::shared_ptr<CPhysicsBlockShape>> m_blockShapeList;
+		std::unordered_map<uint16_t, CachedBlockTemplatePhysProp> m_blockTemplatePropCache;
 
 		/// all constraints/joints created in the physics world
 		IParaPhysicsConstraint_Set_Type m_constraints;
@@ -589,6 +623,10 @@ namespace ParaEngine
 		bool m_bRunDynamicSimulation;
 		double m_dSimulationTime = 0.0;
 		uint64_t m_nextActorPoseUid = 1;
+		uint32_t m_nBlockFrameId = 0;
+		uint32_t m_nBlockUnloadGraceFrames = 30;
+		float m_fLastStepTimeMs = 0.0f;
+		mutable std::string m_sPreferredEngine;
 
 		/// contraption v2 state
 		bool m_bKinematicSubstep = true;

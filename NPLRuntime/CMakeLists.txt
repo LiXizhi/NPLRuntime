@@ -337,6 +337,9 @@ if (MSVC)
 endif ()
 
 option(NPLRUNTIME_DARKNET "darknet support" OFF)
+option(NPLRUNTIME_PHYSICS_BT "Build Bullet Physics (PhysicsBT) plugin when NPLRUNTIME_PHYSICS is ON" ON)
+option(NPLRUNTIME_PHYSICS_JOLT "Build Jolt Physics (PhysicsJolt) plugin when NPLRUNTIME_PHYSICS is ON" ON)
+set(NPLRUNTIME_PHYSICS_DEFAULT "jolt" CACHE STRING "Default physics engine backend: 'jolt' (Jolt Physics) or 'bt' (Bullet)")
 option(NPLRUNTIME_BUILD_TESTS "Enable ParaRHI and NPLRuntime CTest verification suite" ON)
 
 add_subdirectory(externals)

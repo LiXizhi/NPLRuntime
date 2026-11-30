@@ -162,6 +162,94 @@ if(TARGET test_world_perf_optimizations)
             "${BULLET_PHYSICS_SOURCE_DIR}/src")
         add_test(NAME vehicle_physics_unit COMMAND VehiclePhysicsTest)
     endif()
+    if(TARGET PhysicsJolt)
+        if(PHYSICS_STATICLIB)
+            add_executable(PhysicsContraptionJoltTest
+                "${PROJECT_SOURCE_DIR}/tests/PhysicsContraptionTest.cpp"
+                headless_platform_stubs.cpp)
+            target_link_libraries(PhysicsContraptionJoltTest PRIVATE
+                ${texture_test_libraries}
+                PhysicsJolt Jolt)
+        else()
+            add_executable(PhysicsContraptionJoltTest
+                "${PROJECT_SOURCE_DIR}/tests/PhysicsContraptionTest.cpp"
+                "${PROJECT_SOURCE_DIR}/Plugins/PhysicsJolt/JoltPhysicsWorld.cpp"
+                "${PROJECT_SOURCE_DIR}/Plugins/PhysicsJolt/JoltDebugDraw.cpp"
+                headless_platform_stubs.cpp)
+            target_link_libraries(PhysicsContraptionJoltTest PRIVATE
+                ${texture_test_libraries}
+                Jolt)
+        endif()
+        set_target_properties(PhysicsContraptionJoltTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_compile_definitions(PhysicsContraptionJoltTest PRIVATE TEST_USE_JOLT)
+        target_include_directories(PhysicsContraptionJoltTest PRIVATE
+            "${PROJECT_SOURCE_DIR}/ParaEngine"
+            "${PROJECT_SOURCE_DIR}/ParaEngine/Core"
+            "${PROJECT_SOURCE_DIR}/ParaEngine/util"
+            "${PROJECT_SOURCE_DIR}/ParaEngine/Framework/Interface"
+            "${PROJECT_SOURCE_DIR}/Plugins/PhysicsJolt")
+        add_test(NAME physics_contraption_jolt_unit COMMAND PhysicsContraptionJoltTest)
+
+        if(PHYSICS_STATICLIB)
+            add_executable(VehiclePhysicsJoltTest
+                "${PROJECT_SOURCE_DIR}/tests/VehiclePhysicsTest.cpp"
+                headless_platform_stubs.cpp)
+            target_link_libraries(VehiclePhysicsJoltTest PRIVATE
+                ${texture_test_libraries}
+                PhysicsJolt Jolt)
+        else()
+            add_executable(VehiclePhysicsJoltTest
+                "${PROJECT_SOURCE_DIR}/tests/VehiclePhysicsTest.cpp"
+                "${PROJECT_SOURCE_DIR}/Plugins/PhysicsJolt/JoltPhysicsWorld.cpp"
+                "${PROJECT_SOURCE_DIR}/Plugins/PhysicsJolt/JoltDebugDraw.cpp"
+                headless_platform_stubs.cpp)
+            target_link_libraries(VehiclePhysicsJoltTest PRIVATE
+                ${texture_test_libraries}
+                Jolt)
+        endif()
+        set_target_properties(VehiclePhysicsJoltTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_compile_definitions(VehiclePhysicsJoltTest PRIVATE TEST_USE_JOLT)
+        target_include_directories(VehiclePhysicsJoltTest PRIVATE
+            "${PROJECT_SOURCE_DIR}/ParaEngine"
+            "${PROJECT_SOURCE_DIR}/ParaEngine/Core"
+            "${PROJECT_SOURCE_DIR}/ParaEngine/util"
+            "${PROJECT_SOURCE_DIR}/ParaEngine/Framework/Interface"
+            "${PROJECT_SOURCE_DIR}/Plugins/PhysicsJolt")
+        add_test(NAME vehicle_physics_jolt_unit COMMAND VehiclePhysicsJoltTest)
+    endif()
+    if(TARGET PhysicsBT AND TARGET PhysicsJolt)
+        if(PHYSICS_STATICLIB)
+            add_executable(PhysicsBenchmarkAndSeamTest
+                "${PROJECT_SOURCE_DIR}/tests/PhysicsBenchmarkAndSeamTest.cpp"
+                headless_platform_stubs.cpp)
+            target_link_libraries(PhysicsBenchmarkAndSeamTest PRIVATE
+                ${texture_test_libraries}
+                PhysicsBT BulletDynamics BulletCollision LinearMath BulletSoftBody
+                PhysicsJolt Jolt)
+        else()
+            add_executable(PhysicsBenchmarkAndSeamTest
+                "${PROJECT_SOURCE_DIR}/tests/PhysicsBenchmarkAndSeamTest.cpp"
+                "${PROJECT_SOURCE_DIR}/Plugins/PhysicsBT/ParaPhysicsWorld.cpp"
+                "${PROJECT_SOURCE_DIR}/Plugins/PhysicsBT/PhysicsDebugDraw.cpp"
+                "${PROJECT_SOURCE_DIR}/Plugins/PhysicsJolt/JoltPhysicsWorld.cpp"
+                "${PROJECT_SOURCE_DIR}/Plugins/PhysicsJolt/JoltDebugDraw.cpp"
+                headless_platform_stubs.cpp)
+            target_link_libraries(PhysicsBenchmarkAndSeamTest PRIVATE
+                ${texture_test_libraries}
+                BulletDynamics BulletCollision LinearMath BulletSoftBody
+                Jolt)
+        endif()
+        set_target_properties(PhysicsBenchmarkAndSeamTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_include_directories(PhysicsBenchmarkAndSeamTest PRIVATE
+            "${PROJECT_SOURCE_DIR}/ParaEngine"
+            "${PROJECT_SOURCE_DIR}/ParaEngine/Core"
+            "${PROJECT_SOURCE_DIR}/ParaEngine/util"
+            "${PROJECT_SOURCE_DIR}/ParaEngine/Framework/Interface"
+            "${PROJECT_SOURCE_DIR}/Plugins/PhysicsBT"
+            "${PROJECT_SOURCE_DIR}/Plugins/PhysicsJolt"
+            "${BULLET_PHYSICS_SOURCE_DIR}/src")
+        add_test(NAME physics_benchmark_seam_unit COMMAND PhysicsBenchmarkAndSeamTest)
+    endif()
     if(WIN32 AND TARGET RenderSystemD3D12 AND BLOCK_SKY_DXC)
         add_executable(test_block_sky_dxr test_block_sky_dxr.cpp headless_platform_stubs.cpp)
         target_include_directories(test_block_sky_dxr PRIVATE "${PROJECT_SOURCE_DIR}/RenderSystem")

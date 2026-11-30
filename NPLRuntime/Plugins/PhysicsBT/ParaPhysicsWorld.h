@@ -328,6 +328,8 @@ namespace ParaEngine
 		/** register a pre-tick callback invoked before each fixed 1/60 substep. */
 		virtual void SetSubstepCallback(ParaPhysicsSubstepCallback pCallback, void* pUserData) override;
 
+		virtual const char* GetBackendName() const override { return "bt"; }
+
 	public:
 		/** get a pointer to physics scene object */
 		virtual btDynamicsWorld* GetScene()

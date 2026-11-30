@@ -66,7 +66,12 @@ endif ()
 set_property(GLOBAL PROPERTY ICONV_LIB_NAME ${ICONV_LIB_NAME})
 
 if (NPLRUNTIME_PHYSICS)
-	add_subdirectory(bullet3 ${PROJECT_BINARY_DIR}/bullet3)
+	if (NOT DEFINED NPLRUNTIME_PHYSICS_BT OR NPLRUNTIME_PHYSICS_BT)
+		add_subdirectory(bullet3 ${PROJECT_BINARY_DIR}/bullet3)
+	endif ()
+	if (NOT DEFINED NPLRUNTIME_PHYSICS_JOLT OR NPLRUNTIME_PHYSICS_JOLT)
+		add_subdirectory(JoltPhysics ${PROJECT_BINARY_DIR}/JoltPhysics)
+	endif ()
 endif ()
 
 if (NOT EMSCRIPTEN)

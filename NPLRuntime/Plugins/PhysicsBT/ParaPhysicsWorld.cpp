@@ -1065,7 +1065,7 @@ IParaPhysicsShape* CParaPhysicsWorld::CreateTriangleMeshShape(const ParaPhysicsT
 {
 	BulletPhysicsShape*  pShape = new BulletPhysicsShape();
 
-	pShape->m_triangleIndices = new int32[12 * meshDesc.m_numTriangles];
+	pShape->m_triangleIndices = new int32[3 * meshDesc.m_numTriangles];
 	if (meshDesc.m_triangleStrideBytes == 12)
 	{
 		// 32 bits index

@@ -7,11 +7,16 @@
 //			4. Filtered raycaster skips vehicle's own chassis and CF_NO_CONTACT_RESPONSE sensors
 //			5. VehicleState NPL serialization (Speed, GroundedWheels, per-wheel suspension/spin/center)
 //-----------------------------------------------------------------------------
+#ifdef TEST_USE_JOLT
+#include "../Plugins/PhysicsJolt/JoltPhysicsWorld.h"
+#endif
 #include "ParaEngine.h"
 #include "Core/ParaEngineAppBase.h"
 #include "ParaWorldAsset.h"
 #include "Framework/Interface/IParaPhysics.h"
+#ifndef TEST_USE_JOLT
 #include "../Plugins/PhysicsBT/ParaPhysicsWorld.h"
+#endif
 #include "3dengine/PhysicsWorld.h"
 #include "NPL/NPLHelper.h"
 #include "NPL/NPLTable.h"
@@ -22,6 +27,12 @@
 #include <string>
 
 using namespace ParaEngine;
+
+#ifdef TEST_USE_JOLT
+using TestPhysicsWorldImpl = ParaEngine::JoltPhysics::CJoltPhysicsWorld;
+#else
+using TestPhysicsWorldImpl = ParaEngine::CParaPhysicsWorld;
+#endif
 
 namespace
 {
@@ -69,7 +80,7 @@ namespace
 		CPhysicsWorld pw;
 		ScopedEnginePhysics()
 		{
-			pw.m_pPhysicsWorld = new CParaPhysicsWorld();
+			pw.m_pPhysicsWorld = new TestPhysicsWorldImpl();
 			pw.m_pPhysicsWorld->InitPhysics();
 			pw.SetDynamicsSimulationEnabled(true);
 		}

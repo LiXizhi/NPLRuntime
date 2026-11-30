@@ -272,6 +272,14 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(CSceneObject, IsPhysicsKinematicSubstep_s, bool*) { *p1 = cls->IsPhysicsKinematicSubstep(); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, SetPhysicsKinematicSubstep_s, bool) { cls->SetPhysicsKinematicSubstep(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsFeatures_s, const char**) { *p1 = cls->GetPhysicsFeatures(); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsEngine_s, const char**) { *p1 = cls->GetPhysicsEngine(); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, SetPhysicsEngine_s, const char*) { cls->SetPhysicsEngine(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsBackendName_s, const char**) { *p1 = cls->GetPhysicsBackendName(); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsBlockUnloadGraceFrames_s, int*) { *p1 = cls->GetPhysicsBlockUnloadGraceFrames(); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, SetPhysicsBlockUnloadGraceFrames_s, int) { cls->SetPhysicsBlockUnloadGraceFrames(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, GetLoadedPhysicsBlockCount_s, int*) { *p1 = cls->GetLoadedPhysicsBlockCount(); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsDynamicActorCount_s, int*) { *p1 = cls->GetPhysicsDynamicActorCount(); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsLastStepTimeMs_s, float*) { *p1 = cls->GetPhysicsLastStepTimeMs(); return S_OK; }
 
 		ATTRIBUTE_METHOD1(CSceneObject, IsBlockInput_s, bool*) { *p1 = cls->IsBlockInput(); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, SetBlockInput_s, bool) { cls->SetBlockInput(p1); return S_OK; }
@@ -1097,6 +1105,14 @@ namespace ParaEngine
 		bool IsPhysicsKinematicSubstep();
 		void SetPhysicsKinematicSubstep(bool bEnable);
 		const char* GetPhysicsFeatures();
+		const char* GetPhysicsEngine();
+		void SetPhysicsEngine(const char* sEngine);
+		const char* GetPhysicsBackendName();
+		int GetPhysicsBlockUnloadGraceFrames();
+		void SetPhysicsBlockUnloadGraceFrames(int nFrames);
+		int GetLoadedPhysicsBlockCount();
+		int GetPhysicsDynamicActorCount();
+		float GetPhysicsLastStepTimeMs();
 
 		bool IsDropShadow() { return m_renderDropShadow; }
 		void SetDropShadow(bool useDropShadow) { m_renderDropShadow = useDropShadow; }

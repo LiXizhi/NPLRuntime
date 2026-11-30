@@ -4827,6 +4827,12 @@ int CSceneObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("PhysicsImpactThreshold", FieldType_Float, (void*)SetPhysicsImpactThreshold_s, (void*)GetPhysicsImpactThreshold_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsKinematicSubstep", FieldType_Bool, (void*)SetPhysicsKinematicSubstep_s, (void*)IsPhysicsKinematicSubstep_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsFeatures", FieldType_String, NULL, (void*)GetPhysicsFeatures_s, NULL, NULL, bOverride);
+	pClass->AddField("PhysicsEngine", FieldType_String, (void*)SetPhysicsEngine_s, (void*)GetPhysicsEngine_s, NULL, NULL, bOverride);
+	pClass->AddField("PhysicsBackendName", FieldType_String, NULL, (void*)GetPhysicsBackendName_s, NULL, NULL, bOverride);
+	pClass->AddField("PhysicsBlockUnloadGraceFrames", FieldType_Int, (void*)SetPhysicsBlockUnloadGraceFrames_s, (void*)GetPhysicsBlockUnloadGraceFrames_s, NULL, NULL, bOverride);
+	pClass->AddField("LoadedPhysicsBlockCount", FieldType_Int, NULL, (void*)GetLoadedPhysicsBlockCount_s, NULL, NULL, bOverride);
+	pClass->AddField("PhysicsDynamicActorCount", FieldType_Int, NULL, (void*)GetPhysicsDynamicActorCount_s, NULL, NULL, bOverride);
+	pClass->AddField("PhysicsLastStepTimeMs", FieldType_Float, NULL, (void*)GetPhysicsLastStepTimeMs_s, NULL, NULL, bOverride);
 	pClass->AddField("BlockInput", FieldType_Bool, (void*)SetBlockInput_s, (void*)IsBlockInput_s, NULL, NULL, bOverride);
 	pClass->AddField("AllMiniSceneGraphNames", FieldType_String, NULL, (void*)GetAllMiniSceneGraphNames_s, NULL, NULL, bOverride);
 	pClass->AddField("ShadowRadius", FieldType_Float, (void*)SetShadowRadius_s, (void*)GetShadowRadius_s, NULL, NULL, bOverride);
@@ -4920,4 +4926,44 @@ void CSceneObject::SetPhysicsKinematicSubstep(bool bEnable)
 const char* CSceneObject::GetPhysicsFeatures()
 {
 	return CPhysicsWorld::GetPhysicsFeatures();
+}
+
+const char* CSceneObject::GetPhysicsEngine()
+{
+	return CGlobals::GetPhysicsWorld()->GetPhysicsEngine();
+}
+
+void CSceneObject::SetPhysicsEngine(const char* sEngine)
+{
+	CGlobals::GetPhysicsWorld()->SetPhysicsEngine(sEngine);
+}
+
+const char* CSceneObject::GetPhysicsBackendName()
+{
+	return CGlobals::GetPhysicsWorld()->GetActivePhysicsBackendName();
+}
+
+int CSceneObject::GetPhysicsBlockUnloadGraceFrames()
+{
+	return CGlobals::GetPhysicsWorld()->GetBlockUnloadGraceFrames();
+}
+
+void CSceneObject::SetPhysicsBlockUnloadGraceFrames(int nFrames)
+{
+	CGlobals::GetPhysicsWorld()->SetBlockUnloadGraceFrames(nFrames);
+}
+
+int CSceneObject::GetLoadedPhysicsBlockCount()
+{
+	return CGlobals::GetPhysicsWorld()->GetLoadedPhysicsBlockCount();
+}
+
+int CSceneObject::GetPhysicsDynamicActorCount()
+{
+	return CGlobals::GetPhysicsWorld()->GetDynamicActorCount();
+}
+
+float CSceneObject::GetPhysicsLastStepTimeMs()
+{
+	return CGlobals::GetPhysicsWorld()->GetLastStepTimeMs();
 }

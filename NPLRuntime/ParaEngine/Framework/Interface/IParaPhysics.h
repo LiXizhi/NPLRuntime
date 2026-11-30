@@ -532,6 +532,13 @@ namespace ParaEngine
 		/** Register a callback that is invoked before every internal fixed substep (Bullet pre-tick).
 		* Pass nullptr to unregister. Physics engines that do not substep may ignore this. */
 		virtual void SetSubstepCallback(ParaPhysicsSubstepCallback pCallback, void* pUserData) {}
+
+		/** Short backend identifier, e.g. "bt", "jolt", or "null". */
+		virtual const char* GetBackendName() const { return "bt"; }
+
+		/** Optional batch bracket around bulk static actor creation/removal (e.g. Jolt broadphase quadtree batching). */
+		virtual void BeginBatchActors() {}
+		virtual void EndBatchActors() {}
 	};
 
 	typedef std::set<IParaPhysicsActor*> IParaPhysicsActor_Map_Type;

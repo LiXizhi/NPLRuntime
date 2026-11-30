@@ -190,16 +190,26 @@ if (NPLRUNTIME_AUDIO AND NOT AUDIO_STATICLIB)
 endif ()
 
 if (NPLRUNTIME_PHYSICS AND NOT PHYSICS_STATICLIB)
-    add_dependencies(Paracraft PhysicsBT)
-
-    set(LIBSPHYSICS_DYPATH "${DYLIB_PATH}/libPhysicsBT.dylib")
-    set(LIBSPHYSICS_DYNAME "libPhysicsBT.dylib")
-
-    add_custom_command(TARGET Paracraft POST_BUILD
-        COMMAND ${CMAKE_COMMAND} ARGS -E copy "${LIBSPHYSICS_DYPATH}" "${DEST_FRAMEWORK_PATH}/${LIBSPHYSICS_DYNAME}"
-        MAIN_DEPENDENCY Paracraft
-        DEPENDS "${LIBSPHYSICS_DYPATH}" PhysicsBT
-    )
+    if (TARGET PhysicsBT)
+        add_dependencies(Paracraft PhysicsBT)
+        set(LIBSPHYSICS_DYPATH "${DYLIB_PATH}/libPhysicsBT.dylib")
+        set(LIBSPHYSICS_DYNAME "libPhysicsBT.dylib")
+        add_custom_command(TARGET Paracraft POST_BUILD
+            COMMAND ${CMAKE_COMMAND} ARGS -E copy "${LIBSPHYSICS_DYPATH}" "${DEST_FRAMEWORK_PATH}/${LIBSPHYSICS_DYNAME}"
+            MAIN_DEPENDENCY Paracraft
+            DEPENDS "${LIBSPHYSICS_DYPATH}" PhysicsBT
+        )
+    endif ()
+    if (TARGET PhysicsJolt)
+        add_dependencies(Paracraft PhysicsJolt)
+        set(LIBSPHYSICS_JOLT_DYPATH "${DYLIB_PATH}/libPhysicsJolt.dylib")
+        set(LIBSPHYSICS_JOLT_DYNAME "libPhysicsJolt.dylib")
+        add_custom_command(TARGET Paracraft POST_BUILD
+            COMMAND ${CMAKE_COMMAND} ARGS -E copy "${LIBSPHYSICS_JOLT_DYPATH}" "${DEST_FRAMEWORK_PATH}/${LIBSPHYSICS_JOLT_DYNAME}"
+            MAIN_DEPENDENCY Paracraft
+            DEPENDS "${LIBSPHYSICS_JOLT_DYPATH}" PhysicsJolt
+        )
+    endif ()
 endif ()
 
 if (NPL_HAS_DESKTOP_MUJOCO)

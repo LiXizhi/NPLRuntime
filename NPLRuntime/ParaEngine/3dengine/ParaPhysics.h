@@ -38,6 +38,8 @@ namespace ParaEngine
 		virtual void SetDebugDrawMode(int debugMode);
 
 		virtual int GetDebugDrawMode();
+
+		virtual const char* GetBackendName() const override { return "null"; }
 	protected:
 		IParaDebugDraw* m_pDebugDrawer;
 		int m_nDebugMode;
