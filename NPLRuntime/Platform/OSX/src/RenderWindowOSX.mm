@@ -752,7 +752,7 @@ void RenderWindowOSX::CancelScrollGesture()
     }
 }
 
-bool RenderWindowOSX::SampleTrackpadDrag(DeviceMouseState& frame)
+bool RenderWindowOSX::SampleTrackpadDrag(DeviceMouseState& frame, DeviceMouseState& cursor)
 {
     if (m_trackpadDrag == TrackpadDrag::Idle)
         return false;
@@ -763,7 +763,12 @@ bool RenderWindowOSX::SampleTrackpadDrag(DeviceMouseState& frame)
     frame.y = std::lround(m_dragPosition.y) - std::lround(m_lastDragSample.y);
     m_lastDragSample = m_dragPosition;
     if (m_trackpadDrag == TrackpadDrag::Active)
+    {
         frame.buttons[(int)EMouseButton::RIGHT] = EKeyState::PRESS;
+        // Keep the virtual cursor stable when a held gesture produces no move event.
+        cursor.x = static_cast<int>(m_dragPosition.x);
+        cursor.y = static_cast<int>(m_dragPosition.y);
+    }
     else
         m_trackpadDrag = TrackpadDrag::Idle;
     return true;

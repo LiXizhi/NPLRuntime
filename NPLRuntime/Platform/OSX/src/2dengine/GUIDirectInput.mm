@@ -383,7 +383,7 @@ void CDirectMouse::Update()
     ReadBufferedData();
 
     auto* window = static_cast<RenderWindowOSX*>(CGlobals::GetApp()->GetRenderWindow());
-    if (window && window->SampleTrackpadDrag(m_dims2))
+    if (window && window->SampleTrackpadDrag(m_dims2, m_curMouseState))
     {
         // Keep the hardware baseline from ReadImmediateData for the next physical move.
         m_bLastMouseReset = false;

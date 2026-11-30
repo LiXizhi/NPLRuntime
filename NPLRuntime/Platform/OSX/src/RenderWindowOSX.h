@@ -44,7 +44,7 @@ namespace ParaEngine
         void OnScrollWheel(NSEvent* event);
         void OnMagnify(NSEvent* event);
         void CancelScrollGesture();
-        bool SampleTrackpadDrag(DeviceMouseState& frame);
+        bool SampleTrackpadDrag(DeviceMouseState& frame, DeviceMouseState& cursor);
         void OnInsertText(NSString* string);
         bool ShouldAcceptTextInput() const;
         bool ShouldEnableIME() const;
