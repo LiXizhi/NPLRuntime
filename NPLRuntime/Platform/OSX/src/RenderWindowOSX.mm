@@ -4,6 +4,7 @@
 #include "2dengine/GUIRoot.h"
 #include "2dengine/GUIEdit.h"
 #include "Core/Variable.h"
+#include "Core/DynamicAttributeField.h"
 #include "AutoCamera.h"
 #include "SceneObject.h"
 #include "ViewportManager.h"
@@ -477,7 +478,7 @@ NSPoint RenderWindowOSX::GetMousePosition(NSEvent* event) const
 
 void RenderWindowOSX::OnMouseMove(NSEvent* event)
 {
-    SyncShortcutModifiers(event.modifierFlags);
+    SyncInputModifiers(event.modifierFlags);
     if (m_trackpadDrag != TrackpadDrag::Active)
     {
         NSPoint point = GetMousePosition(event);
@@ -487,7 +488,7 @@ void RenderWindowOSX::OnMouseMove(NSEvent* event)
 
 void RenderWindowOSX::OnMouseEvent(EMouseButton button, EKeyState state, NSEvent* event)
 {
-    SyncShortcutModifiers(event.modifierFlags);
+    SyncInputModifiers(event.modifierFlags);
     NSPoint point = GetMousePosition(event);
     OnMouseButton(button, state, point.x, point.y);
 }
@@ -497,7 +498,7 @@ void RenderWindowOSX::OnKey(EKeyState state, NSEvent* event)
     uint32_t keycode = (uint32_t)[event keyCode];
     EVirtualKey vk = toVirtualKey(keycode);
     uint32_t flags = (uint32_t)[event modifierFlags];
-    SyncShortcutModifiers(flags);
+    SyncInputModifiers(flags);
 
     bool pressed = state == EKeyState::PRESS ? true : false;
 
@@ -515,23 +516,30 @@ void RenderWindowOSX::OnKey(EKeyState state, NSEvent* event)
     OnKey(vk,state);
 }
 
-void RenderWindowOSX::SyncShortcutModifiers(NSEventModifierFlags flags)
+void RenderWindowOSX::SyncInputModifiers(NSEventModifierFlags flags)
 {
-    // Either native modifier holds the same engine Ctrl key. Mouse events carry
-    // this snapshot even if AppKit delivered the flagsChanged release elsewhere.
-    const auto held = flags & (NSEventModifierFlagControl | NSEventModifierFlagCommand);
-    if (held == m_shortcutModifiers || !CGlobals::GetApp() || CGlobals::GetApp()->GetAppState() != PEAppState_Ready)
+    // Mouse events carry a modifier snapshot even when AppKit delivers the
+    // flagsChanged release to another responder or window.
+    const auto shortcutMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+    const auto held = flags & (shortcutMask | NSEventModifierFlagShift);
+    const auto changed = held ^ m_inputModifiers;
+    if (!changed || !CGlobals::GetApp() || CGlobals::GetApp()->GetAppState() != PEAppState_Ready)
         return;
 
-    if ((m_shortcutModifiers & NSEventModifierFlagCommand) && !(held & NSEventModifierFlagCommand)
+    if (changed & NSEventModifierFlagShift)
+        OnKey(EVirtualKey::KEY_LSHIFT, (held & NSEventModifierFlagShift) ? EKeyState::PRESS : EKeyState::RELEASE);
+
+    if ((changed & NSEventModifierFlagCommand) && !(held & NSEventModifierFlagCommand)
         && m_curPressKey != EVirtualKey::KEY_UNKNOWN)
     {
         OnKey(m_curPressKey, EKeyState::RELEASE);
         m_curPressKey = EVirtualKey::KEY_UNKNOWN;
     }
-    if ((m_shortcutModifiers != 0) != (held != 0))
-        OnKey(EVirtualKey::KEY_LCONTROL, held ? EKeyState::PRESS : EKeyState::RELEASE);
-    m_shortcutModifiers = held;
+    // Either native shortcut modifier holds the same engine Ctrl key.
+    const bool ctrlHeld = (held & shortcutMask) != 0;
+    if (ctrlHeld != ((m_inputModifiers & shortcutMask) != 0))
+        OnKey(EVirtualKey::KEY_LCONTROL, ctrlHeld ? EKeyState::PRESS : EKeyState::RELEASE);
+    m_inputModifiers = held;
 }
 
 void RenderWindowOSX::OnFlagsChanged(NSEvent* event)
@@ -559,17 +567,6 @@ void RenderWindowOSX::OnFlagsChanged(NSEvent* event)
         NSLog(@"HELP release");
     }
     
-    ///////
-    if((flags & NSEventModifierFlagShift) && !(last_flags & NSEventModifierFlagShift))
-    {
-        OnKey(EVirtualKey::KEY_LSHIFT, EKeyState::PRESS);
-    }
-    
-    if(!(flags & NSEventModifierFlagShift) && (last_flags & NSEventModifierFlagShift))
-    {
-        OnKey(EVirtualKey::KEY_LSHIFT, EKeyState::RELEASE);
-    }
-    
     /////////
     if((flags & NSEventModifierFlagOption) && !(last_flags & NSEventModifierFlagOption))
     {
@@ -581,7 +578,7 @@ void RenderWindowOSX::OnFlagsChanged(NSEvent* event)
         OnKey(EVirtualKey::KEY_LMENU, EKeyState::RELEASE);
     }
 
-    SyncShortcutModifiers(flags);
+    SyncInputModifiers(flags);
     
     ///////////////
     if((flags & NSEventModifierFlagFunction) && !(last_flags & NSEventModifierFlagFunction))
@@ -609,7 +606,7 @@ void RenderWindowOSX::OnFlagsChanged(NSEvent* event)
 
 void RenderWindowOSX::OnScrollWheel(NSEvent* event)
 {
-    SyncShortcutModifiers(event.modifierFlags);
+    SyncInputModifiers(event.modifierFlags);
     NSEventPhase phase = [event phase];
     NSEventPhase momentumPhase = [event momentumPhase];
     
@@ -685,13 +682,33 @@ void RenderWindowOSX::OnMagnify(NSEvent* event)
     if (phase == NSEventPhaseBegan)
     {
         CancelScrollGesture();
+        m_pinchMilliRemainder = 0.0;
         m_magnifyingWorld = !gui->IsMouseOverScrollableUI() && !gui->GetTopLevelControl();
     }
     const bool wasMagnifyingWorld = m_magnifyingWorld;
     if (phase == NSEventPhaseEnded || phase == NSEventPhaseCancelled)
+    {
         m_magnifyingWorld = false;
-    if (!wasMagnifyingWorld || phase == NSEventPhaseCancelled || event.magnification == 0)
+        m_pinchMilliRemainder = 0.0;
+    }
+    if (phase == NSEventPhaseCancelled || event.magnification == 0)
         return;
+
+    auto pushPinchToGUI = [&]() {
+        const double scaled = event.magnification * 1000.0 + m_pinchMilliRemainder;
+        const int magMilli = static_cast<int>(std::lround(scaled));
+        m_pinchMilliRemainder = scaled - static_cast<double>(magMilli);
+        if (magMilli != 0)
+            gui->GetMouse()->PushMouseEvent(DeviceMouseEventPtr(new DeviceMouseWheelEvent(magMilli, false, false, true)));
+    };
+
+    if (!wasMagnifyingWorld)
+    {
+        auto* pEnableUIPinch = gui ? gui->GetDynamicField("EnableUIPinchZoom") : nullptr;
+        if (pEnableUIPinch && (bool)(*pEnableUIPinch))
+            pushPinchToGUI();
+        return;
+    }
 
     auto* scene = CGlobals::GetScene();
     if (!scene || !scene->IsSceneEnabled() || scene->IsBlockInput() || gui->GetTopLevelControl())
@@ -752,21 +769,29 @@ bool RenderWindowOSX::SampleTrackpadDrag(DeviceMouseState& frame)
     return true;
 }
 
- void RenderWindowOSX::OnInsertText(NSString* string)
+void RenderWindowOSX::OnInsertText(NSString* string)
 {
-    auto length = [string length];
-    
+    if (!ShouldAcceptTextInput())
+        return;
+
+    const NSUInteger length = [string length];
+    std::wstring text;
+    text.reserve(length);
     for (NSUInteger i = 0; i < length; i++)
     {
-        auto codepoint = [string characterAtIndex:i];
-        if ((codepoint & 0xff00) == 0xf700)
+        const unichar codeUnit = [string characterAtIndex:i];
+        if ((codeUnit & 0xff00) == 0xf700)
             continue;
-        
-        if (codepoint < 32 || (codepoint > 126 && codepoint < 160))
+
+        if (codeUnit < 32 || (codeUnit > 126 && codeUnit < 160))
             continue;
-        
-        OnChar(codepoint);
+
+        text.push_back(static_cast<wchar_t>(codeUnit));
     }
+
+    // Keep each Cocoa commit together so the GUI can decode its UTF-16 surrogate pairs.
+    if (!text.empty())
+        CGUIRoot::GetInstance()->GetUIKeyFocus()->OnHandleWinMsgChars(text);
 }
 
 bool RenderWindowOSX::ShouldAcceptTextInput() const
@@ -899,24 +924,6 @@ void RenderWindowOSX::OnMouseButton(ParaEngine::EMouseButton button, ParaEngine:
         ->GetMouse()
         ->PushMouseEvent(DeviceMouseEventPtr(new DeviceMouseButtonEvent(button,state,x,y)));
 }
-
-void RenderWindowOSX::OnChar(unsigned int character)
-{
-    if (CGlobals::GetApp()->GetAppState() != PEAppState_Ready)
-    {
-        return;
-    }
-
-    auto pGUI = CGUIRoot::GetInstance()->GetUIKeyFocus();
-
-    if (pGUI)
-    {
-        std::wstring s;
-        s += (WCHAR)character;
-        pGUI->OnHandleWinMsgChars(s);
-    }
-}
-
 
 void RenderWindowOSX::OnKey(ParaEngine::EVirtualKey key, ParaEngine::EKeyState state)
 {

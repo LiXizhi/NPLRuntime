@@ -4,7 +4,12 @@
 # ModifyDate: 2021.10.28
 
 if (NPLRUNTIME_PHYSICS)
-	add_subdirectory(PhysicsBT ${PROJECT_BINARY_DIR}/PhysicsBT)
+	if (TARGET BulletDynamics AND (NOT DEFINED NPLRUNTIME_PHYSICS_BT OR NPLRUNTIME_PHYSICS_BT))
+		add_subdirectory(PhysicsBT ${PROJECT_BINARY_DIR}/PhysicsBT)
+	endif ()
+	if (TARGET Jolt AND (NOT DEFINED NPLRUNTIME_PHYSICS_JOLT OR NPLRUNTIME_PHYSICS_JOLT))
+		add_subdirectory(PhysicsJolt ${PROJECT_BINARY_DIR}/PhysicsJolt)
+	endif ()
 endif ()
 
 if (NPLRUNTIME_SERVER)

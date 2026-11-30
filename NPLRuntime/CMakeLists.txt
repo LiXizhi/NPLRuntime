@@ -337,6 +337,14 @@ if (MSVC)
 endif ()
 
 option(NPLRUNTIME_DARKNET "darknet support" OFF)
+if (EMSCRIPTEN)
+    set(_physics_bt_default OFF)
+else()
+    set(_physics_bt_default ON)
+endif()
+option(NPLRUNTIME_PHYSICS_BT "Build Bullet Physics (PhysicsBT) plugin when NPLRUNTIME_PHYSICS is ON" ${_physics_bt_default})
+option(NPLRUNTIME_PHYSICS_JOLT "Build Jolt Physics (PhysicsJolt) plugin when NPLRUNTIME_PHYSICS is ON" ON)
+set(NPLRUNTIME_PHYSICS_DEFAULT "jolt" CACHE STRING "Default physics engine backend: 'jolt' (Jolt Physics) or 'bt' (Bullet)")
 option(NPLRUNTIME_BUILD_TESTS "Enable ParaRHI and NPLRuntime CTest verification suite" ON)
 
 add_subdirectory(externals)
@@ -378,6 +386,10 @@ if (NPLRUNTIME_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/rhi_tes
 		add_executable(WebSocketAndAudioResampleTest
 			tests/WebSocketAndAudioResampleTest.cpp
 			ParaEngine/WebSocket/ParaWebSocketClient.cpp)
+		if (MSVC)
+			# The ASR fixtures contain UTF-8 text that is sent over the wire.
+			target_compile_options(WebSocketAndAudioResampleTest PRIVATE /utf-8)
+		endif()
 		target_include_directories(WebSocketAndAudioResampleTest PRIVATE
 			${CMAKE_CURRENT_SOURCE_DIR}/ParaEngine
 			${CMAKE_CURRENT_SOURCE_DIR}/ParaEngine/Framework/Interface

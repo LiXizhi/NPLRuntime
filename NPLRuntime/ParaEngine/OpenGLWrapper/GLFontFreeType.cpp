@@ -540,6 +540,8 @@ const char* FontFreeType::getFontFamily() const
 
 namespace
 {
+	constexpr float kColorEmojiScale = 1.30f;
+
 	bool isDefaultColorEmoji(char32_t cp, bool explicitEmojiVS)
 	{
 		if (explicitEmojiVS)
@@ -571,7 +573,7 @@ namespace
 
 #if defined(__APPLE__)
 	unsigned char* rasterizeCoreTextFallbackOrEmoji(
-		char32_t cp, float scaledFontSize, bool bold, bool wantColorEmoji,
+		char32_t cp, float scaledFontSize, int lineHeight, bool bold, bool wantColorEmoji,
 		long& outWidth, long& outHeight, CCRect& outRect, int& xAdvance, bool& outIsColor)
 	{
 		if (cp == 0 || scaledFontSize <= 1.0f)
@@ -598,10 +600,10 @@ namespace
 
 		CTFontRef targetFont = nullptr;
 		bool isEmojiFont = false;
+		const CGFloat emojiPt = (std::min)(scaledFontSize * (0.90f * kColorEmojiScale), static_cast<float>(lineHeight));
 
 		if (wantColorEmoji)
 		{
-			const CGFloat emojiPt = static_cast<CGFloat>(scaledFontSize * 0.90f);
 			targetFont = CTFontCreateWithName(CFSTR("Apple Color Emoji"), emojiPt, nullptr);
 			if (targetFont)
 			{
@@ -642,6 +644,14 @@ namespace
 				if (CFStringFind(famName, CFSTR("Emoji"), kCFCompareCaseInsensitive).location != kCFNotFound)
 					isEmojiFont = true;
 				CFRelease(famName);
+			}
+			if (isEmojiFont)
+			{
+				if (CTFontRef largerFont = CTFontCreateCopyWithAttributes(targetFont, emojiPt, nullptr, nullptr))
+				{
+					CFRelease(targetFont);
+					targetFont = largerFont;
+				}
 			}
 		}
 
@@ -939,7 +949,7 @@ unsigned char* FontFreeType::getGlyphBitmap(char32_t rawCharKey, long &outWidth,
     {
         const float scaledSize = _requestedFontSize * GL_CONTENT_SCALE_FACTOR();
         unsigned char* emojiBmp = rasterizeCoreTextFallbackOrEmoji(
-            theChar, scaledSize, _bold, true, outWidth, outHeight, outRect, xAdvance, outIsColor);
+            theChar, scaledSize, _lineHeight, _bold, true, outWidth, outHeight, outRect, xAdvance, outIsColor);
         if (emojiBmp && outWidth > 0 && outHeight > 0)
         {
             outOwnsBuffer = true;
@@ -1000,7 +1010,7 @@ unsigned char* FontFreeType::getGlyphBitmap(char32_t rawCharKey, long &outWidth,
             {
                 const float scaledSize = _requestedFontSize * GL_CONTENT_SCALE_FACTOR();
                 unsigned char* ctBmp = rasterizeCoreTextFallbackOrEmoji(
-                    theChar, scaledSize, _bold, wantColorEmoji, outWidth, outHeight, outRect, xAdvance, outIsColor);
+                    theChar, scaledSize, _lineHeight, _bold, wantColorEmoji, outWidth, outHeight, outRect, xAdvance, outIsColor);
                 if (ctBmp || xAdvance > 0)
                 {
                     outOwnsBuffer = (ctBmp != nullptr);
@@ -1047,7 +1057,8 @@ unsigned char* FontFreeType::getGlyphBitmap(char32_t rawCharKey, long &outWidth,
             const int srcW = static_cast<int>(face->glyph->bitmap.width);
             const int srcH = static_cast<int>(face->glyph->bitmap.rows);
             const int srcPitch = face->glyph->bitmap.pitch;
-            const float targetMaxH = (std::max)(8.0f, _requestedFontSize * GL_CONTENT_SCALE_FACTOR() * 1.15f);
+            const float scaledSize = _requestedFontSize * GL_CONTENT_SCALE_FACTOR();
+            const float targetMaxH = (std::min)(static_cast<float>(_lineHeight), (std::max)(8.0f, scaledSize * (1.15f * kColorEmojiScale)));
             const float downScale = (srcH > targetMaxH) ? (targetMaxH / static_cast<float>(srcH)) : 1.0f;
             const int dstW = (std::max)(1, static_cast<int>(std::floor(srcW * downScale + 0.5f)));
             const int dstH = (std::max)(1, static_cast<int>(std::floor(srcH * downScale + 0.5f)));

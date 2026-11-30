@@ -209,6 +209,111 @@ window.applyGameCanvasLayout = function (opts) {
 var Module = typeof Module != 'undefined' ? Module : {};
 Module.canvas = canvas;
 
+(function installMacTrackpadInput() {
+    if (getOperatingSystem() !== "mac" || navigator.maxTouchPoints > 0) return;
+
+    // Keep these in sync with RenderWindowDelegate::TrackpadInput.
+    const end = 0, scroll = 1, pinch = 2, momentum = 3;
+    let active = end;
+    let idleTimer;
+    let safariScale = 0;
+    let coasting = false;
+    let pointerX = 0, pointerY = 0;
+
+    function rememberPointer(event) {
+        if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+            pointerX = event.clientX;
+            pointerY = event.clientY;
+        }
+    }
+
+    function send(input, dx, dy) {
+        if (!Module.isRuntimeInitialized || !Module._WebTrackpadInput) return false;
+        const bounds = canvas.getBoundingClientRect();
+        if (!bounds.width || !bounds.height) return false;
+        const x = (pointerX - bounds.left) * canvas.width / bounds.width;
+        const y = (pointerY - bounds.top) * canvas.height / bounds.height;
+        return Module._WebTrackpadInput(input, dx, dy, x, y);
+    }
+
+    function finish() {
+        clearTimeout(idleTimer);
+        if (active !== end) send(end, 0, 0);
+        active = end;
+        safariScale = 0;
+        coasting = false;
+    }
+
+    function consume(event, input, dx, dy) {
+        if (active !== input) finish();
+        const isMomentum = input === scroll && event.momentum === true;
+        if (!send(isMomentum ? momentum : input, dx, dy)) return false;
+        active = input;
+        coasting = isMomentum;
+        event.preventDefault();
+        // SDL listens for wheel on the same canvas. Deliver this event just once.
+        event.stopImmediatePropagation();
+        return true;
+    }
+
+    canvas.addEventListener("wheel", event => {
+        rememberPointer(event);
+        const mode = event.deltaMode;
+        const {deltaX, deltaY} = event;
+        if (safariScale) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return;
+        }
+        const isPinch = event.ctrlKey && mode === WheelEvent.DOM_DELTA_PIXEL;
+        if (coasting && !event.momentum) finish();
+        // macOS can report a mouse wheel in pixels too. Preserve discrete notches.
+        // Chromium can report the legacy wheel ticks in device-pixel-scaled units.
+        const notches = [event.wheelDeltaX, event.wheelDeltaY ?? event.wheelDelta].filter(Boolean);
+        const scale = window.devicePixelRatio || 1;
+        const discrete = notches.length && notches.every(delta => {
+            const units = Math.abs(delta * scale);
+            const ticks = Math.round(units / 120);
+            return delta % 120 === 0 || (ticks > 0 && Math.abs(units - ticks * 120) < scale);
+        });
+        if (event.buttons || mode !== WheelEvent.DOM_DELTA_PIXEL || (!isPinch && discrete && active !== scroll && !event.momentum)) {
+            finish();
+            return;
+        }
+        if (!deltaX && !deltaY) return;
+        // Chromium encodes magnification as -100 * log(scale) in deltaY.
+        if (consume(event, isPinch ? pinch : scroll, isPinch ? 0 : deltaX, isPinch ? -deltaY / 100 : deltaY)) {
+            // DOM wheel events have no finger-up phase.
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(finish, 120);
+        }
+    }, {capture: true, passive: false});
+
+    // Safari exposes the cumulative scale through its gesture events.
+    canvas.addEventListener("gesturestart", event => {
+        finish();
+        rememberPointer(event);
+        if (consume(event, pinch, 0, 0)) safariScale = 1;
+    }, {capture: true, passive: false});
+    canvas.addEventListener("gesturechange", event => {
+        if (!safariScale || !(event.scale > 0)) return;
+        if (consume(event, pinch, 0, Math.log(event.scale / safariScale))) safariScale = event.scale;
+    }, {capture: true, passive: false});
+    canvas.addEventListener("gestureend", event => {
+        if (!safariScale) return;
+        event.preventDefault();
+        finish();
+    }, {capture: true, passive: false});
+
+    canvas.addEventListener("pointermove", rememberPointer);
+    canvas.addEventListener("pointerleave", finish);
+    window.addEventListener("pointerdown", finish, true);
+    window.addEventListener("blur", finish);
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) finish();
+    });
+})();
+
 (function installLocalDevLogBridge() {
     const host = window.location.hostname;
     if (host !== "127.0.0.1" && host !== "localhost") return;

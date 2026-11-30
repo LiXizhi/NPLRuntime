@@ -163,13 +163,12 @@ HRESULT ParaEngine::CSpriteRendererOpenGL::DrawQuad(TextureEntity* pTexture, con
 	if (pTexture == NULL || !m_ready)
 		return E_FAIL;
 
-	if (m_batchEffect && !m_bNeedUpdateShader && m_pEffectFile == CGlobals::GetEffectManager()->GetCurrentEffectFile())
-	{
-		// Preserve primitive order across triangles/lines. Quads carry their
-		// own glyph mode, so changing from a label to its neighbor can wait.
-		if (m_thickline_count || m_triangles_count) Flush();
-	}
-	else
+	// Quads and vector primitives use separate queues. Finish the previous
+	// run before a later background or texture can overtake it.
+	if (m_thickline_count || m_triangles_count)
+		Flush();
+
+	if (!m_batchEffect || m_bNeedUpdateShader || m_pEffectFile != CGlobals::GetEffectManager()->GetCurrentEffectFile())
 		PrepareDraw();
 
 	if (m_sprites.size() == 0)
@@ -484,7 +483,6 @@ void ParaEngine::CSpriteRendererOpenGL::PrepareDraw()
 	if (!m_pEffectFile)
 		return;
 
-	if (m_batchEffect && m_sprite_count) Flush(); // Non-quad commands consume the previous quad run.
 	if (m_bIsTextMode != m_bIsTextModeDevice)
 	{
 		Flush();

@@ -136,8 +136,8 @@ cmd_ios() {
             local boost_ios="${BOOST_ROOT:-$REPO_ROOT/NPLRuntime/externals/boost/prebuild/apple/build/boost/1.84.0/ios/prefix}"
             rm -rf "$fw_build" "$fw_install"
             mkdir -p "$fw_build/builds/mac"
-            if [ -f "$REPO_ROOT/NPLRuntime/externals/freetype-2.8.1/builds/mac/freetype-Info.plist" ]; then
-                cp "$REPO_ROOT/NPLRuntime/externals/freetype-2.8.1/builds/mac/freetype-Info.plist" "$fw_build/builds/mac/"
+            if [ -f "$REPO_ROOT/NPLRuntime/externals/freetype-2.14.1/builds/mac/freetype-Info.plist" ]; then
+                cp "$REPO_ROOT/NPLRuntime/externals/freetype-2.14.1/builds/mac/freetype-Info.plist" "$fw_build/builds/mac/"
             fi
             BOOST_ROOT="$boost_ios" cmake -S "$REPO_ROOT/NPLRuntime" -B "$fw_build" \
                 -G Xcode \

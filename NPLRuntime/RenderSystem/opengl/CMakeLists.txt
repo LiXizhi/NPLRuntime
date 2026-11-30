@@ -31,7 +31,7 @@ add_library(RenderSystemOpenGL
 target_include_directories(RenderSystemOpenGL PUBLIC
     ${PROJECT_SOURCE_DIR}/ParaEngine/
     ${PROJECT_SOURCE_DIR}/ParaEngine/renderer/
-    ${PROJECT_SOURCE_DIR}/externals/freetype-2.8.1/include/
+    ${PROJECT_SOURCE_DIR}/externals/freetype-2.14.1/include/
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 

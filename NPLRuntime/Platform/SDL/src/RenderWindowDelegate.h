@@ -15,6 +15,11 @@ namespace ParaEngine
 
 		virtual void OnMouseWheel(float x, float y, float delta, bool horizontal = false) override;
 
+#ifdef __EMSCRIPTEN__
+		enum class TrackpadInput { End, Scroll, Pinch, Momentum };
+		bool OnTrackpadInput(TrackpadInput input, double dx, double dy, double x, double y);
+#endif
+
 		void PollEvents();
 
 		virtual void OnKey(EVirtualKey key, EKeyState state, SDL_Scancode scancode = SDL_SCANCODE_UNKNOWN) override;
@@ -27,5 +32,13 @@ namespace ParaEngine
 
 		virtual void OnDropFiles(const std::string& files) override;
 
+#ifdef __EMSCRIPTEN__
+	private:
+		enum class TrackpadTarget { None, ScrollUI, DragCamera, PinchUI, ZoomCamera, Blocked };
+		TrackpadTarget m_trackpadTarget = TrackpadTarget::None;
+		double m_trackpadX = 0;
+		double m_trackpadY = 0;
+		double m_pinchRemainder = 0;
+#endif
 	};
 }

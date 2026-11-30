@@ -40,6 +40,8 @@ DWORD ParaEngine::BMaxNode::GetColor()
 		auto node_template = pBlockWorld ? pBlockWorld->GetBlockTemplate((uint16)template_id) : nullptr;
 		if (node_template)
 			SetColor(node_template->GetBlockColor(block_data));
+		else if (template_id == BMaxParser::MetalBlockId || template_id == ModelRenderPass::BMaxGlassCategory)
+			SetColor(0xff000000 | Color::convert16_32((uint16)block_data));
 		else
 			SetColor(Color::White);
 	}
@@ -300,7 +302,7 @@ int ParaEngine::BMaxNode::TessellateBlock(BlockModel* tessellatedModel)
 	auto* pBlockWorld = BlockWorldClient::GetInstance();
 	BlockTemplate* block_template = pBlockWorld ? pBlockWorld->GetBlockTemplate((uint16)template_id) : nullptr;
 	
-	if (block_template == 0 || block_template->isSolidBlock() || block_template->GetID() == BMaxParser::BoneBlockId)
+	if (block_template == 0 || (isSolid() && materialCategory == ModelRenderPass::BMaxGlassCategory) || block_template->isSolidBlock() || block_template->GetID() == BMaxParser::BoneBlockId)
 	{
 		// standard cube 
 		DWORD dwBlockColor = GetColor();
@@ -311,6 +313,12 @@ int ParaEngine::BMaxNode::TessellateBlock(BlockModel* tessellatedModel)
 		neighborBlocks[rbp_center] = this;
 		memset(neighborBlocks + 1, 0, sizeof(BMaxNode*) * (nNearbyBlockCount - 1));
 		QueryNeighborBlockData(neighborBlocks + 1, 1, nNearbyBlockCount - 1);
+
+		// Glass does not occlude opaque surfaces or contribute to their AO.
+		if (materialCategory != ModelRenderPass::BMaxGlassCategory)
+			for (auto& neighbor : neighborBlocks)
+				if (neighbor && neighbor->materialCategory == ModelRenderPass::BMaxGlassCategory)
+					neighbor = nullptr;
 
 		//ao
 		uint32 aoFlags = (block_template && block_template->GetID() != BMaxParser::MetalBlockId) ? CalculateCubeAO(neighborBlocks) : 0;
@@ -392,6 +400,8 @@ int ParaEngine::BMaxNode::TessellateBlock(BlockModel* tessellatedModel)
 				if (face < 6)
 				{
 					auto pCurBlock = neighborBlocks[BlockCommon::RBP_SixNeighbors[face]];
+					if (pCurBlock && pCurBlock->materialCategory == ModelRenderPass::BMaxGlassCategory && pCurBlock->materialCategory != materialCategory)
+						pCurBlock = nullptr;
 					bRemoveFace = !(!pCurBlock || blockModel.GetFaceShape(face) == 0 || (!pCurBlock->isSolid() &&
 						(pCurBlock->GetFaceShape(oppositeSides[face]) != blockModel.GetFaceShape(face))));
 				}
@@ -401,7 +411,7 @@ int ParaEngine::BMaxNode::TessellateBlock(BlockModel* tessellatedModel)
 					if (nFaceId >= 0 && blockModel.GetFaceShape(nFaceId) != 0)
 					{
 						auto pCurBlock = neighborBlocks[BlockCommon::RBP_SixNeighbors[nFaceId]];
-						if (pCurBlock)
+						if (pCurBlock && (pCurBlock->materialCategory != ModelRenderPass::BMaxGlassCategory || pCurBlock->materialCategory == materialCategory))
 						{
 							auto neighbourFaceShape = pCurBlock->GetFaceShape(oppositeSides[nFaceId]);
 							if (neighbourFaceShape == 0xf || neighbourFaceShape == blockModel.GetFaceShape(nFaceId))

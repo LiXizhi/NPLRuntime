@@ -224,7 +224,9 @@ HRESULT ParaEngine::CParaXProcessor::CopyToResource()
 
 		bool bLoadHeaderFromXFile = true;
 		bool bSingleLOD = true;
-		sRootFileExt = ParaXFileFormat(filename);
+		const auto& key = m_asset->GetKey();
+		sRootFileExt = IsBMaxPath(key, key.size()) || GetBMaxRenderMode(key) != BMaxRenderMode::FileDefault
+			? "bmax" : ParaXFileFormat(filename);
 		bool bIsXML = (sRootFileExt == "xml");
 		string sParentDirectory = CParaFile::GetParentDirectoryFromPath(filename);
 
@@ -318,7 +320,9 @@ HRESULT ParaEngine::CParaXProcessor::CopyToResource()
 				}
 				std::string sExt;
 				if (sRootFileExt.empty()) {
-					sExt = ParaXFileFormat(iCur->m_sMeshFileName);
+					const auto& key = m_asset->GetKey();
+					sExt = IsBMaxPath(key, key.size()) || GetBMaxRenderMode(key) != BMaxRenderMode::FileDefault
+						? "bmax" : ParaXFileFormat(iCur->m_sMeshFileName);
 				}
 				else {
 					sExt = sRootFileExt;
@@ -328,6 +332,8 @@ HRESULT ParaEngine::CParaXProcessor::CopyToResource()
 				{
 					// block max model. 
 					BMaxParser p;
+					const auto& key = m_asset->GetKey();
+					p.SetRenderMode(IsBMaxPath(key, key.size()) ? BMaxRenderMode::Standard : GetBMaxRenderMode(key));
 					ParaXEntity* pParaEntity = dynamic_cast<ParaXEntity*>(m_asset.get());
 					if (pParaEntity != nullptr) {
 						p.SetMergeCoplanerBlockFace(pParaEntity->GetMergeCoplanerBlockFace());
@@ -383,7 +389,7 @@ HRESULT ParaEngine::CParaXProcessor::CopyToResource()
 								MeshLOD lod;
 								lod.m_pParaXMesh = p.ParseParaXModel((std::min)(nLodsMaxTriangleCounts[i].nMaxTriangleCount, (int)(pParaXMesh->GetPolyCount() / 2) - 4));
 								lod.m_fromDepthSquared = Math::Sqr(120.f * fModelSizeScale);
-								if (lod.m_pParaXMesh)
+								if (lod.m_pParaXMesh && (!p.UsesMarchingCubes() || lod.m_pParaXMesh->GetPolyCount() > 0))
 								{
 									pMeshLODs.back().m_fromDepthSquared = Math::Sqr(nLodsMaxTriangleCounts[i].fSwitchDistance * fModelSizeScale);
 									pParaXMesh = lod.m_pParaXMesh;

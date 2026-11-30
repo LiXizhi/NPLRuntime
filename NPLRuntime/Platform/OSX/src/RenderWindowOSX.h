@@ -40,7 +40,7 @@ namespace ParaEngine
         void OnMouseMove(NSEvent* event);
         void OnKey(EKeyState state, NSEvent* event);
         void OnFlagsChanged(NSEvent* event);
-        void SyncShortcutModifiers(NSEventModifierFlags flags);
+        void SyncInputModifiers(NSEventModifierFlags flags);
         void OnScrollWheel(NSEvent* event);
         void OnMagnify(NSEvent* event);
         void CancelScrollGesture();
@@ -60,13 +60,12 @@ namespace ParaEngine
         
         void OnMouseMove(int x, int y);
         void SendWheel(float deltaX, float deltaY, bool precise = false);
-               
-        void OnChar(unsigned int character);
     protected:
         bool m_shouldClose;
         NSWindow* m_window;
         bool m_scrollGestureOverUI = false;
         bool m_magnifyingWorld = false;
+        double m_pinchMilliRemainder = 0.0;
         enum class TrackpadDrag { Idle, Active, Released };
         TrackpadDrag m_trackpadDrag = TrackpadDrag::Idle;
         NSPoint m_dragPosition = NSZeroPoint;
@@ -76,6 +75,6 @@ namespace ParaEngine
         uint32_t m_lastPhysicalHeight = 0;
         int m_startupLuaSyncFrames = 8;
         EVirtualKey m_curPressKey = ParaEngine::EVirtualKey::KEY_UNKNOWN;
-        NSEventModifierFlags m_shortcutModifiers = 0;
+        NSEventModifierFlags m_inputModifiers = 0;
     };
 }

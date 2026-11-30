@@ -179,3 +179,35 @@ endif()
 if(WIN32 AND NOT PARAENGINE_COMPILE_LIB)
     add_subdirectory(ParaApplyWaiter)
 endif()
+
+if(_D3D_REDIST_ARCH STREQUAL "x64" AND NOT PARAENGINE_COMPILE_LIB)
+    set(deploy_targets WindowsApplication ParaApplyWaiter)
+    foreach(plugin IN ITEMS PhysicsBT PhysicsJolt cAudioEngine ParaSqlite ParaWebView webview libcurl lua luajit20 luajit21)
+        if(TARGET ${plugin})
+            get_target_property(plugin_type ${plugin} TYPE)
+            if(plugin_type MATCHES "^(EXECUTABLE|SHARED_LIBRARY|MODULE_LIBRARY)$")
+                list(APPEND deploy_targets ${plugin})
+            endif()
+        endif()
+    endforeach()
+    set(deploy_files)
+    foreach(runtime_target IN LISTS deploy_targets)
+        list(APPEND deploy_files "$<TARGET_FILE:${runtime_target}>")
+    endforeach()
+    if(D3DCOMPILER_47_REDIST_DLL)
+        list(APPEND deploy_files "${D3DCOMPILER_47_REDIST_DLL}")
+    endif()
+    if(NPL_HAS_DESKTOP_MUJOCO)
+        list(APPEND deploy_files "$<TARGET_FILE:mujoco::mujoco>")
+    endif()
+    if(NPL_HAS_DESKTOP_ONNXRUNTIME)
+        list(APPEND deploy_files "$<TARGET_FILE:onnxruntime::onnxruntime>")
+    endif()
+    add_custom_target(DeployParaWorldClient ALL
+        COMMAND "${CMAKE_COMMAND}" "-DCONFIG=$<CONFIG>"
+            "-DDESTINATION=${PROJECT_SOURCE_DIR}/../../ParaEngine/ParaWorld/bin64"
+            "-DRUNTIME_FILES=${deploy_files}"
+            -P "${PROJECT_SOURCE_DIR}/cmake/DeployParaWorldClient.cmake"
+        DEPENDS ${deploy_targets}
+        VERBATIM)
+endif()

@@ -170,6 +170,7 @@ AI agents **must** build active changes in the canonical build directory so the 
 - **macOS Client:** `build/mac` (`build/mac/bin/Paracraft.app`)
 - **Linux Client:** `build-client` (`build-client/bin/ParaCraftSDL2`)
 - **Windows Client:** `build-win64` (`build-win64/bin/ParaEngineClient.exe`)
+  After a Windows Release client build, deploy only the client executable, runtime DLLs, and helper executables staged by that build in `ParaWorld/bin64/`. Copy the matching Release files from `build-win64/bin/` to `../ParaEngine/ParaWorld/bin64/`. Skip tests, build tools, and logs.
 - **Headless Server:** `build-server` (`build-server/bin/ParaEngineServer`)
 - **WebAssembly:** `web/auto_generate_files/`
 

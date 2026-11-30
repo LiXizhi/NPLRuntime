@@ -940,7 +940,13 @@ namespace ParaEngine
 				m_rtvSlots[i] = owner->GetRtvAllocator().Allocate();
 				if (m_rtvSlots[i] == UINT32_MAX)
 					return;
-				dev->CreateRenderTargetView(colorRes.Get(), nullptr, owner->GetRtvAllocator().GetHandle(m_rtvSlots[i]));
+				const D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = owner->GetRtvAllocator().GetHandle(m_rtvSlots[i]);
+				dev->CreateRenderTargetView(colorRes.Get(), nullptr, rtvHandle);
+				if (ID3D12GraphicsCommandList* cmd = owner->EnsureRecording())
+				{
+					const FLOAT zeroRgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+					cmd->ClearRenderTargetView(rtvHandle, zeroRgba, 0, nullptr);
+				}
 
 				uint32_t srvSlot = UINT32_MAX;
 				if (m_sampleCount == 1)

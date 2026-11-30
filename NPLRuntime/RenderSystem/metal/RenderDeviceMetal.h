@@ -131,6 +131,7 @@ namespace ParaEngine
 		bool EnsureDrawableAcquired();
 		void ReleaseCurrentDrawable();
 		bool EnsureRenderPassEncoder(bool clearColor, bool clearDepth, bool clearStencil);
+		void ClearNewRenderTargetAttachments(const std::vector<MetalTexture*>& colors, MetalTexture* depthRhi);
 		void* GetOrCreatePipelineState(EPrimitiveType primitiveType);
 		void* GetOrCreateDepthStencilState();
 		void* GetOrCreateSamplerState(uint32_t stage, bool forceNearestNoMip = false);

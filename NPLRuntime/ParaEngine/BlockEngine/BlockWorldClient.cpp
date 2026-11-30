@@ -2339,7 +2339,8 @@ namespace ParaEngine
 				}
 			}
 		}
-		CGlobals::GetSceneState()->SetDeferredShading(true);
+		// Transparent objects now use forward shaders and need forward material lighting.
+		CGlobals::GetSceneState()->SetDeferredShading(false);
 	}
 
 	void BlockWorldClient::DoPostRenderingProcessing(BlockRenderPass nRenderPass)

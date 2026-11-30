@@ -55,24 +55,33 @@ ray collision		<-> dSpaceCollide2(...);
 #include "BlockEngine/BlockWorldClient.h"
 #include "util/StringHelper.h"
 #include "NPL/NPLHelper.h"
+#include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 
 using namespace ParaEngine;
 
-/** the bullet physics engine plugin dll file path */
+/** physics engine plugin dll file paths */
 #if defined(WIN32)
 #define DLL_FILE_EXT  "dll"
+#define DLL_FILE_PREFIX ""
 #elif defined(PLATFORM_MAC)
 #define DLL_FILE_EXT "dylib"
+#define DLL_FILE_PREFIX "lib"
 #else
 #define DLL_FILE_EXT "so"
+#define DLL_FILE_PREFIX "lib"
 #endif
 
 
 #if defined(_DEBUG) && defined(WIN32)
 const char* PHYSICS_DLL_FILE_PATH = ("PhysicsBT_d." DLL_FILE_EXT);
+const char* PHYSICS_JOLT_DLL_FILE_PATH = ("PhysicsJolt_d." DLL_FILE_EXT);
 #else
 const char* PHYSICS_DLL_FILE_PATH = ("PhysicsBT." DLL_FILE_EXT);
+const char* PHYSICS_JOLT_DLL_FILE_PATH = ("PhysicsJolt." DLL_FILE_EXT);
 #endif
 
 /** btCollisionObject::CF_NO_CONTACT_RESPONSE (the engine does not include bullet headers) */
@@ -111,11 +120,15 @@ namespace
 }
 
 
-std::shared_ptr<CPhysicsBlockShape> CPhysicsBlock::GetShape(BlockModel& model, IParaPhysics* world)
+std::shared_ptr<CPhysicsBlockShape> CPhysicsBlock::GetShape(BlockModel& model, IParaPhysics* world,
+	std::unordered_map<uint32_t, uint16_t>* shapeIndexMap,
+	std::vector<std::shared_ptr<CPhysicsBlockShape>>* shapeList)
 {
 	uint32_t key = GetKey();
-	auto shapeIndexMap = GetShapeIndexMap();
-	auto shapeList = GetShapeList();
+	if (!shapeIndexMap)
+		shapeIndexMap = GetShapeIndexMap();
+	if (!shapeList)
+		shapeList = GetShapeList();
 	auto it = shapeIndexMap->find(key);
 	if (it != shapeIndexMap->end()) return (*shapeList)[it->second];
 	
@@ -255,10 +268,12 @@ std::shared_ptr<CPhysicsBlockShape> CPhysicsBlock::GetShape(BlockModel& model, I
 	return pShape;
 }
 
-void CPhysicsBlock::Load(BlockModel& model, IParaPhysics* world)
+void CPhysicsBlock::Load(BlockModel& model, IParaPhysics* world,
+	std::unordered_map<uint32_t, uint16_t>* shapeIndexMap,
+	std::vector<std::shared_ptr<CPhysicsBlockShape>>* shapeList)
 {
 	if (m_actor) return;
-	auto pShape = GetShape(model, world);
+	auto pShape = GetShape(model, world, shapeIndexMap, shapeList);
 	if (!pShape->m_shape) return;
 
 	ParaPhysicsActorDesc ActorDesc;
@@ -325,7 +340,26 @@ void CPhysicsWorld::SetActorPhysicsProperty(IParaPhysicsActor* actor, const char
 			}
 			else if (method == "CreateVehicle")
 			{
-				CreateVehicle(actor);
+				IParaPhysicsVehicle* pVehicle = GetVehicleByActor(actor);
+				if (!pVehicle)
+					pVehicle = CreateVehicle(actor);
+				if (pVehicle)
+				{
+					// Bullet's updateWheelTransform places wheelAxle in basis column 0, so rightAxis stays 0 unless explicitly overridden.
+					if (msg["RightAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number ||
+						msg["UpAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number ||
+						msg["ForwardAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						int rightAxis = (msg["RightAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number) ? (int)(double)msg["RightAxis"] : 0;
+						int upAxis = (msg["UpAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number) ? (int)(double)msg["UpAxis"] : 1;
+						int fwdAxis = (msg["ForwardAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number) ? (int)(double)msg["ForwardAxis"] : 0;
+						pVehicle->SetCoordinateSystem(rightAxis, upAxis, fwdAxis);
+					}
+				}
+			}
+			else if (method == "ReleaseVehicle")
+			{
+				ReleaseVehicleByActor(actor);
 			}
 			else if (method == "ResetSuspension")
 			{
@@ -338,6 +372,53 @@ void CPhysicsWorld::SetActorPhysicsProperty(IParaPhysicsActor* actor, const char
 				if (pVehicle)
 				{
 					int wheelCount = pVehicle->GetNumWheels();
+
+					// Process shorthand controls first so per-wheel overrides can refine them
+					if (msg["SteeringAll"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["SteeringAll"];
+						for (int i = 0; i < wheelCount; ++i) pVehicle->SetSteeringValue(val, i);
+					}
+					if (msg["SteeringFront"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["SteeringFront"];
+						int frontCount = (wheelCount >= 2) ? (wheelCount / 2) : wheelCount;
+						for (int i = 0; i < frontCount; ++i) pVehicle->SetSteeringValue(val, i);
+					}
+					if (msg["EngineForceAll"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["EngineForceAll"];
+						for (int i = 0; i < wheelCount; ++i) pVehicle->ApplyEngineForce(val, i);
+					}
+					if (msg["EngineForceRear"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["EngineForceRear"];
+						int frontCount = wheelCount / 2;
+						for (int i = frontCount; i < wheelCount; ++i) pVehicle->ApplyEngineForce(val, i);
+					}
+					if (msg["EngineForceFront"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["EngineForceFront"];
+						int frontCount = (wheelCount >= 2) ? (wheelCount / 2) : wheelCount;
+						for (int i = 0; i < frontCount; ++i) pVehicle->ApplyEngineForce(val, i);
+					}
+					if (msg["BrakeAll"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["BrakeAll"];
+						for (int i = 0; i < wheelCount; ++i) pVehicle->SetBrake(val, i);
+					}
+					if (msg["BrakeRear"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["BrakeRear"];
+						int frontCount = wheelCount / 2;
+						for (int i = frontCount; i < wheelCount; ++i) pVehicle->SetBrake(val, i);
+					}
+					if (msg["BrakeFront"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["BrakeFront"];
+						int frontCount = (wheelCount >= 2) ? (wheelCount / 2) : wheelCount;
+						for (int i = 0; i < frontCount; ++i) pVehicle->SetBrake(val, i);
+					}
 
 					// Process individual wheel controls
 					for (int i = 0; i < wheelCount; ++i)
@@ -354,18 +435,6 @@ void CPhysicsWorld::SetActorPhysicsProperty(IParaPhysicsActor* actor, const char
 						snprintf(keyBuf, sizeof(keyBuf), "Brake%d", i);
 						if (msg[(const char*)keyBuf].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
 							pVehicle->SetBrake((float)(double)msg[(const char*)keyBuf], i);
-					}
-					// Process shorthand controls
-					if (msg["SteeringAll"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
-					{
-						float val = (float)(double)msg["SteeringAll"];
-						for (int i = 0; i < wheelCount; ++i) pVehicle->SetSteeringValue(val, i);
-					}
-					if (msg["SteeringFront"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
-					{
-						float val = (float)(double)msg["SteeringFront"];
-						int frontCount = wheelCount / 2;
-						for (int i = 0; i < frontCount; ++i) pVehicle->SetSteeringValue(val, i);
 					}
 				}
 			}
@@ -874,7 +943,8 @@ const char* CPhysicsWorld::GetActorPhysicsProperty(IParaPhysicsActor* actor, con
 				{
 					IParaPhysicsVehicle* pVehicle = GetVehicleByActor(actor);
 					msg["HasVehicle"] = (pVehicle != nullptr);
-					msg["WheelCount"] = (double)(pVehicle ? pVehicle->GetNumWheels() : 0);
+					int wheelCount = pVehicle ? pVehicle->GetNumWheels() : 0;
+					msg["WheelCount"] = (double)wheelCount;
 					msg["Speed"] = (double)(pVehicle ? pVehicle->GetCurrentSpeedKmHour() : 0.0f);
 					if (pVehicle)
 					{
@@ -882,6 +952,32 @@ const char* CPhysicsWorld::GetActorPhysicsProperty(IParaPhysicsActor* actor, con
 						msg["ForwardX"] = (double)fwd.x;
 						msg["ForwardY"] = (double)fwd.y;
 						msg["ForwardZ"] = (double)fwd.z;
+						int groundedCount = 0;
+						for (int i = 0; i < wheelCount; ++i)
+						{
+							ParaPhysicsWheelState ws;
+							if (pVehicle->GetWheelState(i, ws))
+							{
+								if (ws.m_isInContact)
+									++groundedCount;
+								char keyBuf[40];
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_InContact", i);
+								msg[(const char*)keyBuf] = ws.m_isInContact;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_Suspension", i);
+								msg[(const char*)keyBuf] = (double)ws.m_suspensionLength;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_Rotation", i);
+								msg[(const char*)keyBuf] = (double)ws.m_rotation;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_Steering", i);
+								msg[(const char*)keyBuf] = (double)ws.m_steering;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_CenterX", i);
+								msg[(const char*)keyBuf] = (double)ws.m_centerWorld.x;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_CenterY", i);
+								msg[(const char*)keyBuf] = (double)ws.m_centerWorld.y;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_CenterZ", i);
+								msg[(const char*)keyBuf] = (double)ws.m_centerWorld.z;
+							}
+						}
+						msg["GroundedWheels"] = (double)groundedCount;
 					}
 					NPL::NPLHelper::NPLTableToString(NULL, msg, sCode);
 					return sCode.c_str();
@@ -1034,16 +1130,27 @@ void CPhysicsWorld::InitPhysics()
 	IParaPhysics* pPhysics = GetPhysicsInterface();
 	if (pPhysics == 0)
 	{
-		OUTPUT_LOG("error: failed loading physics lib at %s \n", PHYSICS_DLL_FILE_PATH);
+		OUTPUT_LOG("error: failed loading physics lib (%s) \n", GetPhysicsEngine());
 		return;
 	}
 	pPhysics->InitPhysics();
-	pPhysics->SetDebugDrawer(CGlobals::GetScene()->GetDebugDrawer());
+	if (CGlobals::GetScene())
+	{
+		pPhysics->SetDebugDrawer(CGlobals::GetScene()->GetDebugDrawer());
+	}
 }
 
 
 void CPhysicsWorld::ExitPhysics()
 {
+	// Release block actor wrappers first while m_pPhysicsWorld is still alive (or let ExitPhysics bulk-reclaim)
+	m_mapPhysicsBlocks.clear();
+	m_blockShapeIndexMap.clear();
+	m_blockShapeList.clear();
+	m_blockTemplatePropCache.clear();
+	CPhysicsBlock::GetShapeIndexMap()->clear();
+	CPhysicsBlock::GetShapeList()->clear();
+
 	if (m_pPhysicsWorld)
 	{
 		// Release vehicles first (they depend on actors)
@@ -1072,10 +1179,7 @@ void CPhysicsWorld::ExitPhysics()
 	m_sensorOverlaps.clear();
 	m_contactPairs.clear();
 	m_physicsEvents.clear();
-	// 清空块
-	m_mapPhysicsBlocks.clear();
-	CPhysicsBlock::GetShapeIndexMap()->clear();
-	CPhysicsBlock::GetShapeList()->clear();
+	m_fLastStepTimeMs = 0.0f;
 }
 
 void CPhysicsWorld::ResetPhysics()
@@ -1576,13 +1680,14 @@ bool CPhysicsWorld::GetActorPointVelocity(IParaPhysicsActor* actor, const Vector
 
 void CPhysicsWorld::StepSimulation(double dTime)
 {
-	static int16_t s_block_frame_id = 0;
-	s_block_frame_id++;
+	++m_nBlockFrameId;
 	
 	if (IsDynamicsSimulationEnabled())
 	{
+		const auto stepClockStart = std::chrono::steady_clock::now();
+
 		// Snapshot pre-step poses from last completed step so both kinematic controllers,
-		// script SetKinematicTransform calls, and Bullet dynamic substeps yield exact frame deltas.
+		// script SetKinematicTransform calls, and physics dynamic substeps yield exact frame deltas.
 		for (IParaPhysicsActor* actor : m_mapDynamicActors)
 		{
 			if (!actor)
@@ -1615,6 +1720,9 @@ void CPhysicsWorld::StepSimulation(double dTime)
 		
 		if (isAutoPhysicsBlock)
 		{
+			if (m_pPhysicsWorld)
+				m_pPhysicsWorld->BeginBatchActors();
+
 			CShapeAABB aabb;
 			for (itCurCP = m_mapDynamicActors.begin(); itCurCP != itEndCP; itCurCP++)
 			{
@@ -1623,10 +1731,35 @@ void CPhysicsWorld::StepSimulation(double dTime)
 				
 				if (obj && !actor->IsStaticOrKinematicObject())
 				{
-					obj->GetAABB(&aabb); 
-					LoadPhysicsBlock(&aabb, s_block_frame_id);
+					obj->GetAABB(&aabb);
+					PARAVECTOR3 lv = actor->GetLinearVelocity();
+					float speed = std::sqrt(lv.x * lv.x + lv.y * lv.y + lv.z * lv.z);
+					bool isVehicle = (GetVehicleByActor(actor) != nullptr);
+					if (isVehicle || speed > 5.0f)
+					{
+						Vector3 vMin, vMax;
+						aabb.GetMin(vMin);
+						aabb.GetMax(vMax);
+						float horizPad = (std::min)(4.0f, 0.75f + speed * (float)(std::max)(0.016, dTime) * 1.5f);
+						float downPad = isVehicle ? 1.75f : horizPad;
+						vMin.x -= horizPad;
+						vMin.y -= downPad;
+						vMin.z -= horizPad;
+						vMax.x += horizPad;
+						vMax.y += horizPad;
+						vMax.z += horizPad;
+						aabb.SetMinMax(vMin, vMax);
+						LoadPhysicsBlock(&aabb, m_nBlockFrameId, 0.25f);
+					}
+					else
+					{
+						LoadPhysicsBlock(&aabb, m_nBlockFrameId);
+					}
 				}
 			}
+
+			if (m_pPhysicsWorld)
+				m_pPhysicsWorld->EndBatchActors();
 		}
 
 		if (m_pPhysicsWorld)
@@ -1637,18 +1770,21 @@ void CPhysicsWorld::StepSimulation(double dTime)
 			m_pPhysicsWorld->StepSimulation((float)dTime);
 		}
 
-		// Re-lock kinematic controllers to exact render-frame m_dSimulationTime pose after Bullet substeps
+		// Re-lock kinematic controllers to exact render-frame m_dSimulationTime pose after substeps
 		// so visual mesh, raycast broadphase AABB, and platform delta carry agree to sub-millimeter precision.
 		StepKinematicControllers(0.0);
 
 		// Update transforms for active dynamic actors and record post-step poses
+		std::vector<IParaPhysicsActor*> fallenActors;
+		const bool bCheckMinY = (m_fPhysicsMinY > -1e8f);
 		for (itCurCP = m_mapDynamicActors.begin(); itCurCP != itEndCP; itCurCP++)
 		{
 			IParaPhysicsActor* actor = *itCurCP;
 			if (!actor)
 				continue;
 			
-			if (!actor->IsStaticOrKinematicObject())
+			const bool bIsDynamicBody = !actor->IsStaticOrKinematicObject();
+			if (bIsDynamicBody)
 			{
 				int activationState = actor->GetActivationState();
 				if (activationState != 2) // Skip ISLAND_SLEEPING actors
@@ -1675,15 +1811,20 @@ void CPhysicsWorld::StepSimulation(double dTime)
 			pose.m_curOrigin = curO;
 			pose.m_curRot = curQ;
 			pose.m_hasPrev = true;
+
+			if (bCheckMinY && bIsDynamicBody && curO.y < m_fPhysicsMinY)
+			{
+				fallenActors.push_back(actor);
+			}
 		}
 
-		// Remove stale physics blocks
+		// Remove stale physics blocks using wrap-safe unsigned age arithmetic (fixes int16_t 9-minute wrap spike)
 		if (isAutoPhysicsBlock)
 		{
 			auto it = m_mapPhysicsBlocks.begin();
 			while (it != m_mapPhysicsBlocks.end())
 			{
-				if (std::abs(s_block_frame_id - it->second->GetFrameId()) > 2)
+				if ((uint32_t)(m_nBlockFrameId - it->second->GetFrameId()) > m_nBlockUnloadGraceFrames)
 				{
 					it = m_mapPhysicsBlocks.erase(it);
 				}
@@ -1695,6 +1836,34 @@ void CPhysicsWorld::StepSimulation(double dTime)
 		}
 
 		UpdatePhysicsEvents();
+
+		// Unload dynamic bodies that fell below PhysicsMinY so they do not fall forever or stretch broadphase trees
+		if (!fallenActors.empty())
+		{
+			CSceneObject* pScene = CGlobals::GetScene();
+			const bool bIsGlobalSceneWorld = (pScene != nullptr && pScene->GetPhysicsWorld() == this);
+			for (IParaPhysicsActor* fallenActor : fallenActors)
+			{
+				if (!fallenActor || m_mapDynamicActors.find(fallenActor) == m_mapDynamicActors.end())
+					continue;
+				const std::string actorName = GetActorName(fallenActor);
+				const float finalY = fallenActor->GetOrigin().y;
+				PushPhysicsEvent("fallOut", actorName, "", finalY);
+
+				CBaseObject* obj = (CBaseObject*)(fallenActor->GetUserData());
+				if (bIsGlobalSceneWorld && obj && obj->GetDynamicPhysicsActor() == fallenActor)
+				{
+					obj->EnableDynamicPhysics(false);
+				}
+				if (m_mapDynamicActors.find(fallenActor) != m_mapDynamicActors.end())
+				{
+					ReleaseActor(fallenActor);
+				}
+			}
+		}
+
+		const auto stepClockEnd = std::chrono::steady_clock::now();
+		m_fLastStepTimeMs = std::chrono::duration<float, std::milli>(stepClockEnd - stepClockStart).count();
 	}
 }
 
@@ -1906,7 +2075,84 @@ IParaPhysicsActor* ParaEngine::CPhysicsWorld::CreateDynamicShape(CBaseObject* ob
 	return pActor;
 }
 
-void ParaEngine::CPhysicsWorld::LoadPhysicsBlock(CShapeAABB* aabb, int16_t frameId, float extend)
+namespace
+{
+	inline bool IsSolidFullCubeObstruction(CBlockWorld* pWorld, uint16_t bx, int16_t by, uint16_t bz)
+	{
+		if (by < BlockConfig::MinBlockY || by > BlockConfig::MaxBlockY)
+			return false;
+		Block* nb = pWorld->GetBlock(bx, by, bz);
+		if (!nb)
+			return false;
+		const BlockTemplate* tpl = nb->GetTemplate();
+		if (!tpl)
+			return false;
+		constexpr uint32_t kRequired = BlockTemplate::batt_obstruction | BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel;
+		constexpr uint32_t kMask = kRequired | BlockTemplate::batt_customModel | BlockTemplate::batt_invisible;
+		return tpl->IsMatchAttributes(kMask, kRequired);
+	}
+}
+
+void ParaEngine::CPhysicsWorld::ApplyCachedBlockTemplateProperty(IParaPhysicsActor* actor, uint16_t tplId, const std::string& rawProp)
+{
+	if (!actor || rawProp.empty())
+		return;
+
+	auto it = m_blockTemplatePropCache.find(tplId);
+	if (it == m_blockTemplatePropCache.end() || it->second.m_rawProperty != rawProp)
+	{
+		CachedBlockTemplatePhysProp entry;
+		entry.m_rawProperty = rawProp;
+		entry.m_isEmpty = rawProp.empty();
+		if (!entry.m_isEmpty)
+		{
+			NPL::NPLObjectProxy msg = NPL::NPLHelper::StringToNPLTable(rawProp.c_str(), (int)rawProp.size());
+			if (msg.GetType() == NPL::NPLObjectBase::NPLObjectType_Table)
+			{
+				int fieldCount = 0;
+				for (auto fIt = msg.begin(); fIt != msg.end(); ++fIt)
+					++fieldCount;
+
+				int recognizedCount = 0;
+				if (msg["Friction"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+				{
+					entry.m_hasFriction = true;
+					entry.m_friction = (float)(double)msg["Friction"];
+					++recognizedCount;
+				}
+				if (msg["Restitution"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+				{
+					entry.m_hasRestitution = true;
+					entry.m_restitution = (float)(double)msg["Restitution"];
+					++recognizedCount;
+				}
+				entry.m_isSimpleMaterialOnly = (recognizedCount == fieldCount);
+			}
+			else
+			{
+				entry.m_isEmpty = true;
+			}
+		}
+		it = m_blockTemplatePropCache.insert_or_assign(tplId, std::move(entry)).first;
+	}
+
+	const CachedBlockTemplatePhysProp& cached = it->second;
+	if (cached.m_isEmpty)
+		return;
+	if (cached.m_isSimpleMaterialOnly)
+	{
+		if (cached.m_hasFriction)
+			actor->SetFriction(cached.m_friction);
+		if (cached.m_hasRestitution)
+			actor->SetRestitution(cached.m_restitution);
+	}
+	else
+	{
+		SetActorPhysicsProperty(actor, cached.m_rawProperty.c_str());
+	}
+}
+
+void ParaEngine::CPhysicsWorld::LoadPhysicsBlock(CShapeAABB* aabb, uint32_t frameId, float extend)
 {
 	Vector3 min, max;
 	aabb->GetMin(min);
@@ -1914,7 +2160,10 @@ void ParaEngine::CPhysicsWorld::LoadPhysicsBlock(CShapeAABB* aabb, int16_t frame
 	min -= extend;  // extend for next frame's possible distance
 	max += extend;
 	
-	float offset_y = BlockWorldClient::GetInstance()->GetVerticalOffset();
+	CBlockWorld* pBlockWorld = BlockWorldClient::GetInstance();
+	if (!pBlockWorld)
+		return;
+	float offset_y = pBlockWorld->GetVerticalOffset();
 	float inv_blockSize = (float) BlockConfig::g_dBlockSizeInverse;
 	
 	// Use inverse multiplication instead of division for better performance
@@ -1933,6 +2182,18 @@ void ParaEngine::CPhysicsWorld::LoadPhysicsBlock(CShapeAABB* aabb, int16_t frame
 		{
 			for (int16_t bz = min_z; bz <= max_z; bz++)
 			{
+				// Skip completely buried interior blocks sealed on all 6 faces by solid full cubes
+				if (bx > 0 && bz > 0 && by > BlockConfig::MinBlockY && by < BlockConfig::MaxBlockY &&
+					IsSolidFullCubeObstruction(pBlockWorld, (uint16_t)bx, (int16_t)(by + 1), (uint16_t)bz) &&
+					IsSolidFullCubeObstruction(pBlockWorld, (uint16_t)bx, (int16_t)(by - 1), (uint16_t)bz) &&
+					IsSolidFullCubeObstruction(pBlockWorld, (uint16_t)(bx - 1), by, (uint16_t)bz) &&
+					IsSolidFullCubeObstruction(pBlockWorld, (uint16_t)(bx + 1), by, (uint16_t)bz) &&
+					IsSolidFullCubeObstruction(pBlockWorld, (uint16_t)bx, by, (uint16_t)(bz - 1)) &&
+					IsSolidFullCubeObstruction(pBlockWorld, (uint16_t)bx, by, (uint16_t)(bz + 1)))
+				{
+					continue;
+				}
+
 				std::shared_ptr<CPhysicsBlock> pBlock = LoadPhysicsBlock(bx, by, bz);
 				if (pBlock != nullptr)
 				{
@@ -1946,6 +2207,8 @@ void ParaEngine::CPhysicsWorld::LoadPhysicsBlock(CShapeAABB* aabb, int16_t frame
 std::shared_ptr<CPhysicsBlock> ParaEngine::CPhysicsWorld::LoadPhysicsBlock(uint16_t bx, int16_t by, uint16_t bz)
 {
 	CBlockWorld* pWorld = BlockWorldClient::GetInstance();
+	if (!pWorld)
+		return nullptr;
 	
 	Block* pBlock = pWorld->GetBlock(bx, by, bz);
 	
@@ -1979,8 +2242,8 @@ std::shared_ptr<CPhysicsBlock> ParaEngine::CPhysicsWorld::LoadPhysicsBlock(uint1
 			if (!pBlock->IsLoaded())
 			{
 				BlockModel& model = pTemplate->GetBlockModel(pWorld, bx, by, bz, blockData);
-				pBlock->Load(model, m_pPhysicsWorld);
-				SetActorPhysicsProperty(pBlock->GetActor(), pTemplate->GetPhysicsProperty().c_str());
+				pBlock->Load(model, m_pPhysicsWorld, &m_blockShapeIndexMap, &m_blockShapeList);
+				ApplyCachedBlockTemplateProperty(pBlock->GetActor(), tplId, pTemplate->GetPhysicsProperty());
 			}
 			return pBlock;
 		}
@@ -1991,8 +2254,8 @@ std::shared_ptr<CPhysicsBlock> ParaEngine::CPhysicsWorld::LoadPhysicsBlock(uint1
 	// Create new physics block
 	BlockModel& model = pTemplate->GetBlockModel(pWorld, bx, by, bz, blockData);
 	std::shared_ptr<CPhysicsBlock> newBlock = std::make_shared<CPhysicsBlock>(id, key);
-	newBlock->Load(model, m_pPhysicsWorld);
-	SetActorPhysicsProperty(newBlock->GetActor(), pTemplate->GetPhysicsProperty().c_str());
+	newBlock->Load(model, m_pPhysicsWorld, &m_blockShapeIndexMap, &m_blockShapeList);
+	ApplyCachedBlockTemplateProperty(newBlock->GetActor(), tplId, pTemplate->GetPhysicsProperty());
 	m_mapPhysicsBlocks.insert(std::make_pair(id, newBlock));
 
 	return newBlock;
@@ -2323,42 +2586,155 @@ void CPhysicsWorld::ReleaseActor(IParaPhysicsActor* pActor)
 	}
 }
 
-// iOS does not support dynamically loaded dll, hence we will use statically linked plugin. 
+// Static plugin descriptors for platforms without dynamic DLL loading (WASM, mobile, static desktop)
 #if defined(PHYSICS_STATICLIB)
+#if defined(PHYSICS_HAS_BT) || !defined(PHYSICS_HAS_JOLT)
 extern ClassDescriptor* PhysicsBT_GetClassDesc();
 #endif
+#if defined(PHYSICS_HAS_JOLT)
+extern ClassDescriptor* PhysicsJolt_GetClassDesc();
+#endif
+#endif
+
+namespace
+{
+	std::string NormalizePhysicsEngineName(const char* raw)
+	{
+		if (!raw || !raw[0])
+			return std::string();
+		std::string s(raw);
+		for (char& ch : s)
+			ch = (char)std::tolower((unsigned char)ch);
+		if (s == "jolt" || s == "physicsjolt" || s == "joltphysics")
+			return "jolt";
+		if (s == "bt" || s == "bullet" || s == "physicsbt")
+			return "bt";
+		return std::string();
+	}
+
+#if !defined(PHYSICS_STATICLIB)
+	IParaPhysics* TryCreatePhysicsFromDLL(const char* dllPath)
+	{
+		if (!dllPath || !CGlobals::GetPluginManager())
+			return nullptr;
+		DLLPlugInEntity* pPluginEntity = CGlobals::GetPluginManager()->GetPluginEntity(dllPath);
+		if (pPluginEntity == nullptr)
+		{
+			pPluginEntity = ParaEngine::CGlobals::GetPluginManager()->LoadDLL("", dllPath);
+#if !defined(WIN32)
+			if (pPluginEntity == nullptr)
+			{
+				std::string prefixed = std::string(DLL_FILE_PREFIX) + dllPath;
+				pPluginEntity = ParaEngine::CGlobals::GetPluginManager()->LoadDLL("", prefixed.c_str());
+			}
+#endif
+		}
+		if (pPluginEntity != nullptr)
+		{
+			for (int i = 0; i < pPluginEntity->GetNumberOfClasses(); ++i)
+			{
+				ClassDescriptor* pClassDesc = pPluginEntity->GetClassDescriptor(i);
+				if (pClassDesc && (strcmp(pClassDesc->ClassName(), "IParaPhysics") == 0))
+				{
+					return (IParaPhysics*)pClassDesc->Create();
+				}
+			}
+		}
+		return nullptr;
+	}
+#endif
+}
+
+const char* CPhysicsWorld::GetPhysicsEngine() const
+{
+	if (m_sPreferredEngine.empty())
+	{
+		std::string resolved;
+		if (CGlobals::GetApp())
+		{
+			const char* cliVal = CGlobals::GetApp()->GetAppCommandLineByParam("physics", nullptr);
+			resolved = NormalizePhysicsEngineName(cliVal);
+		}
+		if (resolved.empty())
+		{
+			const char* envVal = std::getenv("PARAENGINE_PHYSICS");
+			resolved = NormalizePhysicsEngineName(envVal);
+		}
+		if (resolved.empty())
+		{
+#if defined(NPLRUNTIME_PHYSICS_DEFAULT_BT)
+			resolved = "bt";
+#else
+			resolved = "jolt";
+#endif
+		}
+		m_sPreferredEngine = resolved;
+	}
+	return m_sPreferredEngine.c_str();
+}
+
+const char* CPhysicsWorld::GetActivePhysicsBackendName() const
+{
+	return m_pPhysicsWorld ? m_pPhysicsWorld->GetBackendName() : "none";
+}
+
+void CPhysicsWorld::SetPhysicsEngine(const char* sEngine)
+{
+	std::string normalized = NormalizePhysicsEngineName(sEngine);
+	if (normalized.empty())
+		return;
+	const bool hadWorld = (m_pPhysicsWorld != nullptr);
+	const std::string activeBackend = hadWorld ? m_pPhysicsWorld->GetBackendName() : std::string();
+	m_sPreferredEngine = normalized;
+	if (hadWorld && activeBackend != normalized)
+	{
+		ExitPhysics();
+		SAFE_RELEASE(m_pPhysicsWorld);
+		InitPhysics();
+	}
+}
 
 IParaPhysics* CPhysicsWorld::GetPhysicsInterface()
 {
 	if (m_pPhysicsWorld)
 		return m_pPhysicsWorld;
 
+	const bool wantJolt = (strcmp(GetPhysicsEngine(), "jolt") == 0);
+
 #ifdef PHYSICS_STATICLIB
-	ClassDescriptor* pClassDesc = PhysicsBT_GetClassDesc();
+	ClassDescriptor* pClassDesc = nullptr;
+	if (wantJolt)
+	{
+#if defined(PHYSICS_HAS_JOLT)
+		pClassDesc = PhysicsJolt_GetClassDesc();
+#elif defined(PHYSICS_HAS_BT)
+		pClassDesc = PhysicsBT_GetClassDesc();
+#endif
+	}
+	else
+	{
+#if defined(PHYSICS_HAS_BT) || !defined(PHYSICS_HAS_JOLT)
+		pClassDesc = PhysicsBT_GetClassDesc();
+#elif defined(PHYSICS_HAS_JOLT)
+		pClassDesc = PhysicsJolt_GetClassDesc();
+#endif
+	}
 	if (pClassDesc && (strcmp(pClassDesc->ClassName(), "IParaPhysics") == 0))
 	{
 		m_pPhysicsWorld = (IParaPhysics*)pClassDesc->Create();
-		OUTPUT_LOG("physics BT engine loaded statically\n");
+		OUTPUT_LOG("physics engine '%s' loaded statically\n", m_pPhysicsWorld ? m_pPhysicsWorld->GetBackendName() : "unknown");
 	}
 #else
-	DLLPlugInEntity* pPluginEntity = CGlobals::GetPluginManager()->GetPluginEntity(PHYSICS_DLL_FILE_PATH);
-	if (pPluginEntity == 0)
+	const char* primaryDll = wantJolt ? PHYSICS_JOLT_DLL_FILE_PATH : PHYSICS_DLL_FILE_PATH;
+	const char* fallbackDll = wantJolt ? PHYSICS_DLL_FILE_PATH : PHYSICS_JOLT_DLL_FILE_PATH;
+	m_pPhysicsWorld = TryCreatePhysicsFromDLL(primaryDll);
+	if (m_pPhysicsWorld == nullptr)
 	{
-		// load the plug-in if it has never been loaded before. 
-		pPluginEntity = ParaEngine::CGlobals::GetPluginManager()->LoadDLL("", PHYSICS_DLL_FILE_PATH);
+		m_pPhysicsWorld = TryCreatePhysicsFromDLL(fallbackDll);
 	}
-
-	if (pPluginEntity != 0)
+	if (m_pPhysicsWorld != nullptr)
 	{
-		for (int i = 0; i < pPluginEntity->GetNumberOfClasses(); ++i)
-		{
-			ClassDescriptor* pClassDesc = pPluginEntity->GetClassDescriptor(i);
-
-			if (pClassDesc && (strcmp(pClassDesc->ClassName(), "IParaPhysics") == 0))
-			{
-				m_pPhysicsWorld = (IParaPhysics*)pClassDesc->Create();
-			}
-		}
+		OUTPUT_LOG("physics engine '%s' loaded dynamically\n", m_pPhysicsWorld->GetBackendName());
 	}
 #endif
 	if (m_pPhysicsWorld == nullptr)
@@ -2847,6 +3223,10 @@ int ParaEngine::CPhysicsWorld::AddWheelToVehicle(IParaPhysicsVehicle* pVehicle, 
 		desc.m_frictionSlip = (float)(double)msg["FrictionSlip"];
 	if (msg["RollInfluence"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
 		desc.m_rollInfluence = (float)(double)msg["RollInfluence"];
+	if (msg["MaxSuspensionTravelCm"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+		desc.m_maxSuspensionTravelCm = (float)(double)msg["MaxSuspensionTravelCm"];
+	if (msg["MaxSuspensionForce"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+		desc.m_maxSuspensionForce = (float)(double)msg["MaxSuspensionForce"];
 	if (msg["IsFrontWheel"].GetType() == NPL::NPLObjectBase::NPLObjectType_Bool)
 		desc.m_isFrontWheel = (bool)msg["IsFrontWheel"];
 
@@ -3771,7 +4151,7 @@ void ParaEngine::CPhysicsWorld::UpdatePhysicsEvents()
 
 const char* ParaEngine::CPhysicsWorld::GetPhysicsFeatures()
 {
-	return "path,sensor,mask,forcezone,events,substep,limits3d,autoccd,localclock";
+	return "path,sensor,mask,forcezone,events,substep,limits3d,autoccd,localclock,vehicle_v2,jolt,miny";
 }
 
 void ParaEngine::CPhysicsWorld::ApplyAutoCCD(IParaPhysicsActor* actor, bool bEnable, bool bOnlyIfSmall)

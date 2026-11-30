@@ -229,6 +229,8 @@ namespace ParaEngine
 		virtual PARAVECTOR3 GetForwardVector() override;
 
 		virtual void ResetSuspension() override;
+		virtual void SetCoordinateSystem(int rightIndex, int upIndex, int forwardIndex) override;
+		virtual bool GetWheelState(int wheelIndex, ParaPhysicsWheelState& outState) override;
 
 		btRaycastVehicle* m_pVehicle;
 		btVehicleRaycaster* m_pRaycaster;
@@ -325,6 +327,8 @@ namespace ParaEngine
 
 		/** register a pre-tick callback invoked before each fixed 1/60 substep. */
 		virtual void SetSubstepCallback(ParaPhysicsSubstepCallback pCallback, void* pUserData) override;
+
+		virtual const char* GetBackendName() const override { return "bt"; }
 
 	public:
 		/** get a pointer to physics scene object */

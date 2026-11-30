@@ -69,6 +69,9 @@ namespace ParaEngine
 		m_centerChunkIdX_ws = -1;
 		m_centerChunkIdZ_ws = -1;
 		m_nDirtyBlocksCount = 0;
+		m_processingLightKey = UINT64_MAX;
+		m_isEmittingColumn = false;
+		m_hasPriorityEditCells = false;
 
 		m_dirtyColumns.clear();
 		m_loaded_columns.clear();
@@ -105,6 +108,10 @@ namespace ParaEngine
 #else 
 	    CoroutineThread::DestroyCoroutineThread(&m_light_thread);
 #endif
+		m_bIsLightThreadStarted = false;
+		m_processingLightKey = UINT64_MAX;
+		m_isEmittingColumn = false;
+		m_hasPriorityEditCells = false;
 		{
 			std::lock_guard<std::recursive_mutex> Lock_(m_mutex);
 			m_dirtyCells.clear();
@@ -329,6 +336,12 @@ namespace ParaEngine
 			else if (!isSunLight && nUpdateRange > got->second.pointLightUpdateRange)
 				got->second.pointLightUpdateRange = nUpdateRange;
 		}
+		if (!m_isEmittingColumn)
+			m_hasPriorityEditCells = true;
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+		if (m_light_thread != nullptr)
+			m_light_thread->WakeUp();
+#endif
 	}
 
 	void CBlockLightGridClient::NotifyBlockHeightChanged(uint16_t blockIdX_ws, uint16_t blockIdZ_ws, ChunkMaxHeight& prevBlockHeight)
@@ -350,7 +363,8 @@ namespace ParaEngine
 		// Include the two air samples immediately outside a stored section.
 		// The existing two-pass solver propagates lateral light from these seeds.
 		int nextY = (std::max<int>)(low, BlockConfig::MinBlockY);
-		std::vector<Uint16x3> sections;
+		static thread_local std::vector<Uint16x3> sections;
+		sections.clear();
 		const int halo = edit ? 14 : 0;
 		const int x0 = (std::max)(0, x - halo) >> 4, x1 = (x + halo) >> 4;
 		const int z0 = (std::max)(0, z - halo) >> 4, z1 = (z + halo) >> 4;
@@ -384,8 +398,116 @@ namespace ParaEngine
 		}
 	}
 
+	ChunkLocation CBlockLightGridClient::GetFocusChunkLocation() const
+	{
+		if (m_centerChunkIdX_ws >= 0 && m_centerChunkIdZ_ws >= 0)
+			return ChunkLocation((uint16_t)m_centerChunkIdX_ws, (uint16_t)m_centerChunkIdZ_ws);
+		if (m_pBlockWorld)
+		{
+			const Uint16x3& eyeChunk = m_pBlockWorld->GetEyeChunkId();
+			if (eyeChunk.x != 0xffff && eyeChunk.z != 0xffff)
+				return ChunkLocation(eyeChunk.x, eyeChunk.z);
+		}
+		return ChunkLocation((uint16_t)((m_minChunkIdX_ws + m_maxChunkIdX_ws) / 2), (uint16_t)((m_minChunkIdZ_ws + m_maxChunkIdZ_ws) / 2));
+	}
+
+	void CBlockLightGridClient::SelectClosestDirtyColumns(int32_t maxColumnPerFrame, const ChunkLocation& chunkEye, int* outNearReadyColumns)
+	{
+		m_closest_chunks.clear();
+		int nearReadyCount = 0;
+
+		std::unique_lock<std::recursive_mutex> DirtyColumnLock_(m_mutex);
+		int worstBestDist = INT32_MAX;
+
+		for (auto it = m_dirtyColumns.begin(); it != m_dirtyColumns.end();)
+		{
+			const ChunkLocation& curChunkId_ws = *it;
+			const uint16_t chunkX_ws = curChunkId_ws.m_chunkX;
+			const uint16_t chunkZ_ws = curChunkId_ws.m_chunkZ;
+			if (chunkX_ws >= m_minChunkIdX_ws && chunkX_ws < m_maxChunkIdX_ws
+				&& chunkZ_ws >= m_minChunkIdZ_ws && chunkZ_ws < m_maxChunkIdZ_ws)
+			{
+				const int nDist = curChunkId_ws.DistanceToSquared(chunkEye);
+				const bool needCandidateCheck = (int)m_closest_chunks.size() < maxColumnPerFrame || nDist < worstBestDist;
+				const bool needNearCountCheck = (outNearReadyColumns != nullptr) && (nDist <= 16);
+				if ((needCandidateCheck || needNearCountCheck)
+					&& m_pBlockWorld->DoChunksNearChunkExist(curChunkId_ws.GetCenterWorldX(), 0, curChunkId_ws.GetCenterWorldZ(), 16))
+				{
+					if (needNearCountCheck)
+						++nearReadyCount;
+
+					if (maxColumnPerFrame > 0)
+					{
+						int nSize = (int)m_closest_chunks.size();
+						if (nSize < maxColumnPerFrame)
+						{
+							m_closest_chunks.push_back(std::pair<ChunkLocation, int32_t>(curChunkId_ws, nDist));
+							++nSize;
+						}
+						else if (nDist < worstBestDist)
+						{
+							int worstIdx = 0;
+							for (int i = 1; i < nSize; ++i)
+							{
+								if (m_closest_chunks[i].second > m_closest_chunks[worstIdx].second)
+									worstIdx = i;
+							}
+							m_closest_chunks[worstIdx] = std::pair<ChunkLocation, int32_t>(curChunkId_ws, nDist);
+						}
+
+						if (nSize >= maxColumnPerFrame)
+						{
+							worstBestDist = m_closest_chunks[0].second;
+							for (int i = 1; i < nSize; ++i)
+							{
+								if (m_closest_chunks[i].second > worstBestDist)
+									worstBestDist = m_closest_chunks[i].second;
+							}
+						}
+					}
+				}
+				++it;
+			}
+			else
+			{
+				it = m_dirtyColumns.erase(it);
+			}
+		}
+
+		int nNumOfForceChunk = 0;
+		while (!m_forced_chunks.empty() && (nNumOfForceChunk < maxColumnPerFrame))
+		{
+			m_closest_chunks.push_back(std::pair<ChunkLocation, int32_t>(m_forced_chunks.back(), 0));
+			m_forced_chunks.pop_back();
+			nNumOfForceChunk++;
+		}
+
+		const int nSize = (int)m_closest_chunks.size();
+		for (int i = 0; i < nSize; ++i)
+		{
+			const ChunkLocation& curChunkId_ws = m_closest_chunks[i].first;
+			if (outNearReadyColumns != nullptr && m_closest_chunks[i].second <= 16 && nearReadyCount > 0)
+				--nearReadyCount;
+			RemoveDirtyColumn(curChunkId_ws);
+		}
+
+		if (outNearReadyColumns != nullptr)
+			*outNearReadyColumns = nearReadyCount;
+	}
+
 	void CBlockLightGridClient::StartLightThread()
 	{
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+		if (m_light_thread != nullptr && m_light_thread->IsFinished())
+		{
+			CoroutineThread::DestroyCoroutineThread(&m_light_thread);
+			m_bIsLightThreadStarted = false;
+		}
+		if (m_light_thread == nullptr)
+		{
+			m_bIsLightThreadStarted = false;
+		}
+#endif
 		if (!m_bIsLightThreadStarted)
 		{
 			m_bIsLightThreadStarted = true;
@@ -452,66 +574,8 @@ namespace ParaEngine
 
 			if ((int)m_dirtyCells.size() < max_cells_per_frame * 2 && (m_dirtyColumns.size() > 0 || !m_forced_chunks.empty()))
 			{
-				m_closest_chunks.clear();
-				ChunkLocation chunkEye((m_minChunkIdX_ws + m_maxChunkIdX_ws) / 2, (m_minChunkIdZ_ws + m_maxChunkIdZ_ws) / 2);
-
-				{
-					std::unique_lock<std::recursive_mutex> DirtyColumnLock_(m_mutex);
-					for (auto it = m_dirtyColumns.begin(); it != m_dirtyColumns.end();)
-					{
-						const ChunkLocation& curChunkId_ws = *it;
-						uint16_t chunkX_ws = curChunkId_ws.m_chunkX;
-						uint16_t chunkZ_ws = curChunkId_ws.m_chunkZ;
-						if (chunkX_ws >= m_minChunkIdX_ws && chunkX_ws < m_maxChunkIdX_ws
-							&& chunkZ_ws >= m_minChunkIdZ_ws && chunkZ_ws < m_maxChunkIdZ_ws)
-						{
-							if (m_pBlockWorld->DoChunksNearChunkExist(curChunkId_ws.GetCenterWorldX(), 0, curChunkId_ws.GetCenterWorldZ(), 16))
-							{
-								// only fully executed insertions may happen, so iterators are still valid. 
-								int nDist = curChunkId_ws.DistanceToSquared(chunkEye);
-								int nSize = (int)(m_closest_chunks.size());
-								if (nSize < maxColumnPerFrame)
-									m_closest_chunks.push_back(std::pair<ChunkLocation, int32_t>(curChunkId_ws, nDist));
-								else
-								{
-
-									for (int i = 0; i < nSize; ++i)
-									{
-										if (m_closest_chunks[i].second > nDist)
-										{
-											m_closest_chunks[i] = std::pair<ChunkLocation, int32_t>(curChunkId_ws, nDist);
-											break;
-										}
-									}
-								}
-								it++;
-							}
-							else
-							{
-								it++;
-							}
-						}
-						else
-						{
-							it = m_dirtyColumns.erase(it);
-						}
-					}
-
-					int nNumOfForceChunk = 0;
-					while (!m_forced_chunks.empty() && (nNumOfForceChunk < maxColumnPerFrame))
-					{
-						m_closest_chunks.push_back(std::pair<ChunkLocation, int32_t>(m_forced_chunks.back(), 0));
-						m_forced_chunks.pop_back();
-						nNumOfForceChunk++;
-					}
-
-					int nSize = (int)(m_closest_chunks.size());
-					for (int i = 0; i < nSize; ++i)
-					{
-						const ChunkLocation& curChunkId_ws = m_closest_chunks[i].first;
-						RemoveDirtyColumn(curChunkId_ws);
-					}
-				}
+				const ChunkLocation chunkEye = GetFocusChunkLocation();
+				SelectClosestDirtyColumns(maxColumnPerFrame, chunkEye);
 
 				int nSize = (int)(m_closest_chunks.size());
 				for (int i = 0; i < nSize; ++i)
@@ -521,22 +585,23 @@ namespace ParaEngine
 					uint16_t chunkX_ws = curChunkId_ws.m_chunkX;
 					uint16_t chunkZ_ws = curChunkId_ws.m_chunkZ;
 
+					m_isEmittingColumn = true;
 					if (!m_pBlockWorld->RefreshAllLightsInColumn(chunkX_ws, chunkZ_ws))
 					{
+						m_isEmittingColumn = false;
 						SetColumnPreloaded(chunkX_ws, chunkZ_ws);
 						continue;
 					}
+					m_isEmittingColumn = false;
 					CHECK_YIELD_CPU_TO_WRITER;
 
-					uint16_t chunkBlockX = chunkX_ws * BlockConfig::g_chunkBlockDim;
-					uint16_t chunkBlockZ = chunkZ_ws * BlockConfig::g_chunkBlockDim;
-					for (int x = 0; x < BlockConfig::g_chunkBlockDim; x++)
+					m_isEmittingColumn = true;
+					const bool columnOk = EmitSunLightColumn(chunkX_ws, chunkZ_ws, &lock_, &nYieldCPUTimes);
+					m_isEmittingColumn = false;
+					if (!columnOk)
 					{
-						for (int z = 0; z < BlockConfig::g_chunkBlockDim; z++)
-						{
-							EmitSunLight(chunkBlockX + x, chunkBlockZ + z);
-							CHECK_YIELD_CPU_TO_WRITER;
-						}
+						m_bIsLightThreadStarted = false;
+						goto exit_function;
 					}
 					SetLightingInChunkColumnInitialized(chunkX_ws, chunkZ_ws);
 
@@ -583,6 +648,12 @@ namespace ParaEngine
 					SLEEP(10);
 #endif
 				}
+#if defined(EMSCRIPTEN_SINGLE_THREAD)
+				else
+				{
+					CO_AWAIT(co_thread->Sleep(0));
+				}
+#endif
 				while (IsLightUpdateSuspended() && m_pBlockWorld->IsInBlockWorld()){
 #if defined(EMSCRIPTEN_SINGLE_THREAD)
 					CO_AWAIT(co_thread->Sleep(30));
@@ -629,9 +700,32 @@ exit_function:
 		while (!m_dirtyCells.empty() && maxCells-- > 0 && !IsLightUpdateSuspended())
 		{
 			auto it = m_dirtyCells.begin();
+			if (m_hasPriorityEditCells && m_dirtyCells.size() > 1 && m_dirtyCells.size() <= 1024)
+			{
+				const ChunkLocation chunkEye = GetFocusChunkLocation();
+				int bestDistSq = INT32_MAX;
+				int worstDistSq = 0;
+				for (auto cur = m_dirtyCells.begin(); cur != m_dirtyCells.end(); ++cur)
+				{
+					const uint16_t cx = static_cast<uint16_t>((cur->first >> 32) & 0xffffu);
+					const uint16_t cz = static_cast<uint16_t>((cur->first >> 16) & 0xffffu);
+					const int distSq = ChunkLocation(cx, cz).DistanceToSquared(chunkEye);
+					if (distSq < bestDistSq)
+					{
+						bestDistSq = distSq;
+						it = cur;
+					}
+					if (distSq > worstDistSq)
+						worstDistSq = distSq;
+				}
+				if (bestDistSq == worstDistSq)
+					m_hasPriorityEditCells = false;
+			}
 			m_processingLightKey = it->first;
 			const auto seed = it->second;
 			m_dirtyCells.erase(it);
+			if (m_dirtyCells.empty())
+				m_hasPriorityEditCells = false;
 			// A writer can edit this same cell while propagation yields. Leave its
 			// newly queued work intact and keep the active neighborhood unsaveable.
 			const bool completed = (seed.sunlightUpdateRange < 0 || RefreshLight(seed.blockId, true, seed.sunlightUpdateRange, lock, yields))
@@ -642,6 +736,96 @@ exit_function:
 		return true;
 	}
 
+	bool CBlockLightGridClient::UpdateLightingBudgeted(int64 maxBudgetUS)
+	{
+		if (IsLightUpdateSuspended() || !m_pBlockWorld->IsInBlockWorld())
+			return false;
+
+		if (m_dirtyCells.empty() && m_dirtyColumns.empty() && m_forced_chunks.empty())
+		{
+			m_nDirtyBlocksCount = 0;
+			return false;
+		}
+
+		Scoped_ReadLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock());
+		const int64 startUS = GetTimeUS();
+		const bool autoBudget = (maxBudgetUS < 0);
+		int64 budgetUS = maxBudgetUS;
+		if (autoBudget)
+		{
+			if (GetLightCalculationStep() > 0)
+				budgetUS = 12000;
+			else if (m_hasPriorityEditCells)
+				budgetUS = 6000;
+			else
+				budgetUS = 2500;
+		}
+
+		const ChunkLocation chunkEye = GetFocusChunkLocation();
+		int nearReadyColumns = 0;
+		bool computedNearReady = false;
+		bool exhaustedReadyColumns = false;
+
+		do
+		{
+			if (!m_dirtyCells.empty())
+			{
+				if (autoBudget && budgetUS < 6000)
+				{
+					const auto first = m_dirtyCells.begin();
+					const uint16_t cx = static_cast<uint16_t>((first->first >> 32) & 0xffffu);
+					const uint16_t cz = static_cast<uint16_t>((first->first >> 16) & 0xffffu);
+					if (ChunkLocation(cx, cz).DistanceToSquared(chunkEye) <= 4)
+						budgetUS = 6000;
+				}
+				if (!ProcessPendingLightCells(16, &lock_, nullptr))
+					break;
+				continue;
+			}
+
+			if (m_dirtyColumns.empty() && m_forced_chunks.empty())
+			{
+				exhaustedReadyColumns = true;
+				break;
+			}
+
+			SelectClosestDirtyColumns(1, chunkEye, &nearReadyColumns);
+			computedNearReady = true;
+			if (m_closest_chunks.empty())
+			{
+				exhaustedReadyColumns = true;
+				break;
+			}
+
+			const ChunkLocation curChunkId_ws = m_closest_chunks[0].first;
+			const int32_t curDistSq = m_closest_chunks[0].second;
+			m_closest_chunks.clear();
+
+			if (autoBudget && curDistSq <= 4 && budgetUS < 6000)
+				budgetUS = 6000;
+
+			const uint16_t chunkX_ws = curChunkId_ws.m_chunkX;
+			const uint16_t chunkZ_ws = curChunkId_ws.m_chunkZ;
+
+			m_isEmittingColumn = true;
+			const bool needsLighting = m_pBlockWorld->RefreshAllLightsInColumn(chunkX_ws, chunkZ_ws);
+			if (needsLighting)
+			{
+				EmitSunLightColumn(chunkX_ws, chunkZ_ws, &lock_, nullptr);
+				SetLightingInChunkColumnInitialized(chunkX_ws, chunkZ_ws);
+			}
+			m_isEmittingColumn = false;
+			SetColumnPreloaded(chunkX_ws, chunkZ_ws);
+		} while ((GetTimeUS() - startUS) < budgetUS && !IsLightUpdateSuspended() && m_pBlockWorld->IsInBlockWorld());
+
+		if (!computedNearReady && !m_dirtyColumns.empty())
+		{
+			SelectClosestDirtyColumns(0, chunkEye, &nearReadyColumns);
+		}
+		m_nDirtyBlocksCount = static_cast<uint32>(m_dirtyCells.size() + nearReadyColumns + m_forced_chunks.size());
+		return !m_dirtyCells.empty() || !m_forced_chunks.empty() || (!exhaustedReadyColumns && !m_dirtyColumns.empty());
+	}
+
 	void CBlockLightGridClient::UpdateLighting()
 	{
 		if (!(m_pBlockWorld->IsInBlockWorld()))
@@ -649,6 +833,9 @@ exit_function:
 			return;
 		}
 
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+		UpdateLightingBudgeted(-1);
+#else
 		if (IsAsyncLightCalculation())
 		{
 			StartLightThread();
@@ -785,6 +972,7 @@ exit_function:
 			}
 #endif
 		}
+#endif
 	}
 
 	int CBlockLightGridClient::ForceAddChunkColumn(int chunkX_ws, int chunkZ_ws)
@@ -1210,13 +1398,147 @@ exit_function:
 		m_pBlockWorld->GetMaxBlockHeightWatchingSky(blockIdX_ws, blockIdZ_ws, heights);
 		int high = heights[0].GetMaxHeight();
 		int low = heights[0].GetMaxSolidHeight();
+		int maxSolid = low;
 		for (int i = 1; i < 5; ++i)
 		{
 			high = (std::max<int>)(high, heights[i].GetMaxHeight());
 			low = (std::min<int>)(low, heights[i].GetMaxSolidHeight());
+			maxSolid = (std::max<int>)(maxSolid, heights[i].GetMaxSolidHeight());
 		}
 		if (high >= BlockConfig::MinBlockY)
+		{
+			if (low == maxSolid && high == maxSolid)
+			{
+				BlockTemplate* topTemplate = m_pBlockWorld->GetBlockTemplate(blockIdX_ws, maxSolid, blockIdZ_ws);
+				if (topTemplate && topTemplate->GetLightOpacity() >= 15 && topTemplate->GetLightValue() == 0)
+					return;
+			}
 			QueueSkyInterval(blockIdX_ws, blockIdZ_ws, low, high + 1);
+		}
+	}
+
+	bool CBlockLightGridClient::EmitSunLightColumn(uint16_t chunkX_ws, uint16_t chunkZ_ws, Scoped_ReadLock<BlockReadWriteLock>* Lock_, int* pnCpuYieldCount)
+	{
+		const uint16_t chunkBlockX = chunkX_ws * BlockConfig::g_chunkBlockDim;
+		const uint16_t chunkBlockZ = chunkZ_ws * BlockConfig::g_chunkBlockDim;
+		BlockRegion* centerRegion = m_pBlockWorld->GetRegion(chunkX_ws >> 5, chunkZ_ws >> 5);
+		if (!centerRegion || centerRegion->IsLocked())
+			return true;
+
+		// Pre-fetch 18x18 padded column heights (center 16x16 + 1-block halo on 4 sides)
+		// to avoid 1,280 world region map lookups per chunk column.
+		ChunkMaxHeight paddedHeights[18 * 18];
+		auto at = [&paddedHeights](int lx, int lz) -> ChunkMaxHeight& {
+			return paddedHeights[(lz + 1) * 18 + (lx + 1)];
+		};
+
+		const uint16_t rxBase = (chunkX_ws & 31) * 16;
+		const uint16_t rzBase = (chunkZ_ws & 31) * 16;
+		for (int z = 0; z < 16; ++z)
+		{
+			for (int x = 0; x < 16; ++x)
+			{
+				at(x, z) = *centerRegion->GetHighestBlock(rxBase + x, rzBase + z);
+			}
+		}
+
+		for (int z = 0; z < 16; ++z)
+		{
+			if (chunkBlockX > 0)
+			{
+				if (rxBase > 0)
+					at(-1, z) = *centerRegion->GetHighestBlock(rxBase - 1, rzBase + z);
+				else if (const auto* h = m_pBlockWorld->GetHighestBlock(chunkBlockX - 1, chunkBlockZ + z))
+					at(-1, z) = *h;
+			}
+			if (static_cast<uint32_t>(chunkBlockX) + 16u <= 0xffffu)
+			{
+				if (rxBase + 16 < 512)
+					at(16, z) = *centerRegion->GetHighestBlock(rxBase + 16, rzBase + z);
+				else if (const auto* h = m_pBlockWorld->GetHighestBlock(chunkBlockX + 16, chunkBlockZ + z))
+					at(16, z) = *h;
+			}
+		}
+
+		for (int x = 0; x < 16; ++x)
+		{
+			if (chunkBlockZ > 0)
+			{
+				if (rzBase > 0)
+					at(x, -1) = *centerRegion->GetHighestBlock(rxBase + x, rzBase - 1);
+				else if (const auto* h = m_pBlockWorld->GetHighestBlock(chunkBlockX + x, chunkBlockZ - 1))
+					at(x, -1) = *h;
+			}
+			if (static_cast<uint32_t>(chunkBlockZ) + 16u <= 0xffffu)
+			{
+				if (rzBase + 16 < 512)
+					at(x, 16) = *centerRegion->GetHighestBlock(rxBase + x, rzBase + 16);
+				else if (const auto* h = m_pBlockWorld->GetHighestBlock(chunkBlockX + x, chunkBlockZ + 16))
+					at(x, 16) = *h;
+			}
+		}
+
+		int cachedSecY = INT32_MIN;
+		BlockChunk* cachedSecChunk = nullptr;
+
+		for (int x = 0; x < 16; ++x)
+		{
+			for (int z = 0; z < 16; ++z)
+			{
+				const ChunkMaxHeight& h0 = at(x, z);
+				const ChunkMaxHeight& h1 = at(x + 1, z);
+				const ChunkMaxHeight& h2 = at(x - 1, z);
+				const ChunkMaxHeight& h3 = at(x, z + 1);
+				const ChunkMaxHeight& h4 = at(x, z - 1);
+
+				int high = h0.GetMaxHeight();
+				int low = h0.GetMaxSolidHeight();
+				int maxSolid = low;
+
+				high = (std::max<int>)(high, (std::max<int>)((std::max<int>)(h1.GetMaxHeight(), h2.GetMaxHeight()), (std::max<int>)(h3.GetMaxHeight(), h4.GetMaxHeight())));
+				low = (std::min<int>)(low, (std::min<int>)((std::min<int>)(h1.GetMaxSolidHeight(), h2.GetMaxSolidHeight()), (std::min<int>)(h3.GetMaxSolidHeight(), h4.GetMaxSolidHeight())));
+				maxSolid = (std::max<int>)(maxSolid, (std::max<int>)((std::max<int>)(h1.GetMaxSolidHeight(), h2.GetMaxSolidHeight()), (std::max<int>)(h3.GetMaxSolidHeight(), h4.GetMaxSolidHeight())));
+
+				if (high >= BlockConfig::MinBlockY)
+				{
+					bool skipFlatOpaque = false;
+					if (low == maxSolid && high == maxSolid)
+					{
+						const int secY = BlockConfig::SectionY(maxSolid);
+						if (secY != cachedSecY)
+						{
+							cachedSecY = secY;
+							cachedSecChunk = centerRegion->GetChunk(PackChunkIndex(chunkX_ws & 31, secY, chunkZ_ws & 31), false);
+						}
+						if (cachedSecChunk)
+						{
+							BlockTemplate* topTemplate = cachedSecChunk->GetBlockTemplate(PackBlockId(x, maxSolid & 15, z));
+							if (topTemplate && topTemplate->GetLightOpacity() >= 15 && topTemplate->GetLightValue() == 0)
+								skipFlatOpaque = true;
+						}
+					}
+					if (!skipFlatOpaque)
+					{
+						QueueSkyInterval(chunkBlockX + x, chunkBlockZ + z, low, high + 1);
+					}
+				}
+
+				if (Lock_ && Lock_->mutex().HasWaitingWritersAndSingleReader())
+				{
+					if (pnCpuYieldCount) ++(*pnCpuYieldCount);
+					Lock_->unlock();
+					Lock_->lock();
+					if (!m_pBlockWorld->IsInBlockWorld())
+						return false;
+					centerRegion = m_pBlockWorld->GetRegion(chunkX_ws >> 5, chunkZ_ws >> 5);
+					if (!centerRegion || centerRegion->IsLocked())
+						return true;
+					cachedSecY = INT32_MIN;
+					cachedSecChunk = nullptr;
+				}
+			}
+		}
+		return true;
 	}
 
 	void CBlockLightGridClient::AddDirtyColumn(uint16_t chunkX_ws, uint16_t chunkZ_ws)
@@ -1227,6 +1549,10 @@ exit_function:
 		{
 			m_dirtyColumns.insert(chunkPos);
 			Lock_.unlock();
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+			if (m_light_thread != nullptr)
+				m_light_thread->WakeUp();
+#endif
 		}
 	}
 

@@ -46,7 +46,7 @@ include_directories(
     ${NPLRUNTIME_ROOT}/externals/LuaJIT2_1/include
     ${NPLRUNTIME_ROOT}/externals/luabind
     ${NPLRUNTIME_ROOT}/externals
-    ${NPLRUNTIME_ROOT}/externals/freetype-2.8.1/include
+    ${NPLRUNTIME_ROOT}/externals/freetype-2.14.1/include
     ${NPLRUNTIME_ROOT}/externals/dxEffectsParser/src
     ${NPLRUNTIME_ROOT}/externals/hlsl2glslfork/include
     ${NPLRUNTIME_ROOT}/externals/hlsl2glslfork/hlslang/GLSLCodeGen
@@ -142,7 +142,19 @@ set(BOOST_ROOT ${BOOST_COMPAT_ROOT})
 
 # 设置 HARMONY_OS 标识供子目录使用
 set(HARMONY_OS TRUE)
+option(NPLRUNTIME_PHYSICS "Enable physics plugins on HarmonyOS" ON)
+if(NPLRUNTIME_PHYSICS)
+    set(PHYSICS_STATICLIB TRUE)
+endif()
 add_subdirectory(${NPLRUNTIME_ROOT}/externals ${CMAKE_CURRENT_BINARY_DIR}/externals)
+if(NPLRUNTIME_PHYSICS)
+    if(TARGET BulletDynamics)
+        add_subdirectory(${NPLRUNTIME_ROOT}/Plugins/PhysicsBT ${CMAKE_CURRENT_BINARY_DIR}/Plugins/PhysicsBT)
+    endif()
+    if(TARGET Jolt)
+        add_subdirectory(${NPLRUNTIME_ROOT}/Plugins/PhysicsJolt ${CMAKE_CURRENT_BINARY_DIR}/Plugins/PhysicsJolt)
+    endif()
+endif()
 add_subdirectory(${NPLRUNTIME_ROOT}/RenderSystem ${CMAKE_CURRENT_BINARY_DIR}/RenderSystem)
 add_subdirectory(${NPLRUNTIME_ROOT}/Plugins/sqlite3 ${CMAKE_CURRENT_BINARY_DIR}/Plugins/sqlite3)
 add_subdirectory(${NPLRUNTIME_ROOT}/ParaEngine ${CMAKE_CURRENT_BINARY_DIR}/ParaEngine)

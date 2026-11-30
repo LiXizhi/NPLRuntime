@@ -2,17 +2,22 @@
 // File:	PhysicsContraptionTest.cpp
 // Desc:	Unit & physics integration tests for:
 //			1. BMaxParser concave greedy box compound shapes & BoneBlock joint extraction
-//			2. PhysicsBT CompoundShape concave raycast accuracy
+//			2. PhysicsBT / PhysicsJolt CompoundShape concave raycast accuracy
 //			3. Arbitrary-axis Slider (vertical elevator), Hinge motor, and Spring constraints
 //			4. Live Kinematic <-> Dynamic mode switching, SetMass, and GetActiveContacts
 //-----------------------------------------------------------------------------
+#ifdef TEST_USE_JOLT
+#include "../Plugins/PhysicsJolt/JoltPhysicsWorld.h"
+#endif
 #include "ParaEngine.h"
 #include "Core/ParaEngineAppBase.h"
 #include "ParaWorldAsset.h"
 #include "ParaXModel/ParaXModel.h"
 #include "BMaxModel/BMaxParser.h"
 #include "Framework/Interface/IParaPhysics.h"
+#ifndef TEST_USE_JOLT
 #include "../Plugins/PhysicsBT/ParaPhysicsWorld.h"
+#endif
 #include "3dengine/PhysicsWorld.h"
 #include "3dengine/BaseObject.h"
 #include "NPL/NPLHelper.h"
@@ -25,6 +30,12 @@
 #include <vector>
 
 using namespace ParaEngine;
+
+#ifdef TEST_USE_JOLT
+using TestPhysicsWorldImpl = ParaEngine::JoltPhysics::CJoltPhysicsWorld;
+#else
+using TestPhysicsWorldImpl = ParaEngine::CParaPhysicsWorld;
+#endif
 
 namespace
 {
@@ -115,7 +126,7 @@ namespace
 		}
 
 		// Verify Bullet CompoundShape concave raycast accuracy (arm hits, empty corner quadrant misses)
-		CParaPhysicsWorld world;
+		TestPhysicsWorldImpl world;
 		world.InitPhysics();
 
 		const float halfH = pModel->GetHeader().maxExtent.y * 0.5f;
@@ -157,7 +168,7 @@ namespace
 
 	void TestSliderHingeAndSpringConstraints()
 	{
-		CParaPhysicsWorld world;
+		TestPhysicsWorldImpl world;
 		world.InitPhysics();
 
 		ParaPhysicsSimpleShapeDesc boxDesc;
@@ -273,7 +284,7 @@ namespace
 
 	void TestKinematicToggleSetMassAndActiveContacts()
 	{
-		CParaPhysicsWorld world;
+		TestPhysicsWorldImpl world;
 		world.InitPhysics();
 
 		ParaPhysicsSimpleShapeDesc floorShapeDesc;
@@ -371,7 +382,7 @@ namespace
 		CPhysicsWorld pw;
 		ScopedEnginePhysics()
 		{
-			pw.m_pPhysicsWorld = new CParaPhysicsWorld();
+			pw.m_pPhysicsWorld = new TestPhysicsWorldImpl();
 			pw.m_pPhysicsWorld->InitPhysics();
 		}
 		~ScopedEnginePhysics()
@@ -402,7 +413,7 @@ namespace
 
 	void TestGroupMaskAndSensor()
 	{
-		CParaPhysicsWorld world;
+		TestPhysicsWorldImpl world;
 		world.InitPhysics();
 		IParaPhysicsActor* floor = MakeFloor(&world); // group 1 => bit 0x2
 		TEST_CHECK(floor != nullptr);
@@ -782,6 +793,105 @@ namespace
 		e.Step(1.f / 60.f, 10);
 		TEST_CHECK(small->GetOrigin().x < 3.f);
 	}
+
+	void TestReleaseActorPurgesContactsAndConstraints()
+	{
+		ScopedEnginePhysics e;
+		IParaPhysicsActor* floor = MakeBox(e.bt(), 10.f, 0.5f, 10.f, PARAVECTOR3(0.f, -0.5f, 0.f), 0.f);
+		TEST_CHECK(floor != nullptr);
+
+		CBaseObject* objA = new CBaseObject();
+		objA->SetIdentifier("projA");
+		CBaseObject* objB = new CBaseObject();
+		objB->SetIdentifier("projB");
+
+		IParaPhysicsActor* actorA = e.Track(MakeBox(e.bt(), 0.5f, 0.5f, 0.5f, PARAVECTOR3(0.f, 0.5f, 0.f), 1.f));
+		actorA->SetUserData(objA);
+		IParaPhysicsActor* actorB = e.Track(MakeBox(e.bt(), 0.5f, 0.5f, 0.5f, PARAVECTOR3(0.f, 1.45f, 0.f), 1.f));
+		actorB->SetUserData(objB);
+
+		// Also attach a direct IParaPhysics constraint to actorB so releasing actorB before constraint tests safe detachment
+		ParaPhysicsConstraintDesc cd;
+		cd.m_type = ConstraintType_PointToPoint;
+		cd.m_pActorA = actorA;
+		cd.m_pActorB = actorB;
+		cd.m_pivotInA = PARAVECTOR3(0.f, 0.5f, 0.f);
+		cd.m_pivotInB = PARAVECTOR3(0.f, -0.5f, 0.f);
+		IParaPhysicsConstraint* rawJoint = e.bt()->CreateConstraint(cd);
+		TEST_CHECK(rawJoint != nullptr);
+
+		e.Step(1.f / 60.f, 20);
+
+		std::vector<ParaPhysicsContactPair> beforeRelease;
+		e.bt()->GetActiveContacts(beforeRelease, 0.f);
+		TEST_CHECK(!beforeRelease.empty());
+
+		// Reproduce exact front-page Physics Demo crash sequence:
+		// release actorB and destroy objB AFTER StepSimulation, then immediately call GetActiveContacts & QueryPhysicsWorld!
+		e.pw.ReleaseActor(actorB);
+		delete objB;
+
+		std::vector<ParaPhysicsContactPair> afterRelease;
+		e.bt()->GetActiveContacts(afterRelease, 0.f);
+		bool foundReleased = false;
+		for (const auto& cp : afterRelease)
+		{
+			if (cp.m_pActorA == actorB || cp.m_pActorB == actorB)
+				foundReleased = true;
+		}
+		TEST_CHECK(!foundReleased);
+
+		const char* queryRes = e.pw.GetActiveContactsStr("");
+		TEST_CHECK(queryRes != nullptr && std::strstr(queryRes, "projB") == nullptr);
+
+		// Sub-frame (< 1/60s, 0 substeps) + full step with detached rawJoint must also run cleanly
+		e.Step(0.002f, 1);
+		e.Step(1.f / 60.f, 5);
+
+		e.bt()->ReleaseConstraint(rawJoint);
+		e.pw.ReleaseActor(actorA);
+		delete objA;
+	}
+
+	void TestPhysicsMinYFallOut()
+	{
+		ScopedEnginePhysics e;
+		TEST_CHECK(std::fabs(e.pw.GetPhysicsMinY() - (-500.f)) < 1e-3f);
+		TEST_CHECK(std::strstr(CPhysicsWorld::GetPhysicsFeatures(), "miny") != nullptr);
+
+		e.pw.SetPhysicsMinY(-5.f);
+
+		CBaseObject* fallObj = new CBaseObject();
+		fallObj->SetIdentifier("fallingCrate");
+		IParaPhysicsActor* falling = e.Track(MakeBox(e.bt(), 0.5f, 0.5f, 0.5f, PARAVECTOR3(0.f, 0.f, 0.f), 1.f));
+		falling->SetUserData(fallObj);
+
+		// A kinematic platform below PhysicsMinY must NOT be removed
+		IParaPhysicsActor* kinBelow = e.Track(MakeBox(e.bt(), 1.f, 0.2f, 1.f, PARAVECTOR3(10.f, -20.f, 0.f), 1.f));
+		kinBelow->SetKinematic(true);
+
+		TEST_CHECK(e.pw.GetDynamicActorCount() == 2);
+
+		bool sawFallOut = false;
+		for (int i = 0; i < 90; ++i)
+		{
+			e.Step(1.f / 60.f, 1);
+			NPL::NPLObjectProxy evs = ParseTable(e.pw.PopPhysicsEventsStr());
+			int n = (int)(double)evs["count"];
+			for (int k = 1; k <= n; ++k)
+			{
+				if (evs[k]["type"] == "fallOut" && evs[k]["a"] == "fallingCrate")
+					sawFallOut = true;
+			}
+		}
+
+		TEST_CHECK(sawFallOut);
+		TEST_CHECK(e.pw.GetDynamicActorCount() == 1); // fallingCrate removed, kinBelow preserved
+		TEST_CHECK(!e.pw.IsValidDynamicActor(falling));
+		TEST_CHECK(e.pw.IsValidDynamicActor(kinBelow));
+
+		delete fallObj;
+	}
 }
 
 int main()
@@ -799,6 +909,8 @@ int main()
 	TestForceZones();
 	TestPhysicsEventsAndLimits();
 	TestAutoCCD();
+	TestReleaseActorPurgesContactsAndConstraints();
+	TestPhysicsMinYFallOut();
 
 	std::printf("PhysicsContraptionTest: %d passed, %d failed\n", g_passed, g_failed);
 	return (g_failed == 0) ? 0 : 1;

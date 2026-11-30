@@ -30,6 +30,7 @@ namespace ParaEngine
 
 	public:
 		friend class CParaXProcessor;
+		friend class CParaWorldAsset;
 
 		virtual void Cleanup();
 		virtual AssetEntity::AssetType GetType(){ return AssetEntity::parax; };
@@ -156,6 +157,7 @@ namespace ParaEngine
 
 		/** an option whether merge coplaner block faces when loading a bmax model*/
 		bool m_bMergeCoplanerBlockFace;
+		bool m_isDeclaredBMaxVariant = false;
 	};
 
 	typedef AssetManager<ParaXEntity>  ParaXEntityManager;

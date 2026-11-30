@@ -28,6 +28,9 @@
 #include "BMaxParser.h"
 
 #include "ZipArchive.h"
+#include "UrlLoaders.h"
+#include "AsyncLoader.h"
+#include "VoxelMesh/MarchingCubesTriangles.h"
 
 /** @def define this to use algorithm that is not recursive for merging coplanar faces. */
 #define USE_COPLANER_ALGORITHM_NON_RECURSIVE
@@ -65,12 +68,8 @@ namespace ParaEngine
 		SAFE_DELETE(m_pAnimGenerator);
 	}
 
-	void BMaxParser::Load(const char* pBuffer, int32 nSize)
+	static void ParseBMaxDocument(BMaxXMLDocument& doc, const char* pBuffer, int32 nSize)
 	{
-		m_nLodLevel = 0;
-
-		BMaxXMLDocument doc;
-
 		std::string uncompressedData;
 
 		if (IsZipData(pBuffer, nSize))
@@ -83,6 +82,46 @@ namespace ParaEngine
 
 
 		doc.Parse(pBuffer);
+	}
+
+	static BMaxRenderMode DeclaredRenderMode(BMaxXMLElement* root)
+	{
+		const char* mode = root ? root->Attribute("render_mode") : nullptr;
+		return mode && strcmp(mode, "marching_cubes") == 0 ? BMaxRenderMode::MarchingCubes : BMaxRenderMode::Standard;
+	}
+
+	BMaxRenderMode ReadBMaxFileRenderMode(const std::string& filename)
+	{
+		BMaxXMLDocument doc;
+		if (filename.compare(0, 7, "http://") == 0 || filename.compare(0, 8, "https://") == 0 ||
+			filename.compare(0, 6, "ftp://") == 0)
+		{
+			CUrlLoader loader;
+			CUrlProcessor processor;
+			loader.SetUrl(filename.c_str());
+			processor.SetUrl(filename.c_str());
+			if (CAsyncLoader::GetSingleton().RunWorkItem(&loader, &processor, nullptr, nullptr) != S_OK ||
+				processor.m_responseCode >= 400 || processor.GetData().empty())
+				return BMaxRenderMode::FileDefault;
+			auto& bytes = processor.GetData();
+			bytes.push_back(0);
+			ParseBMaxDocument(doc, bytes.data(), (int32)bytes.size() - 1);
+		}
+		else
+		{
+			CParaFile file;
+			if (!file.OpenAssetFile(filename.c_str()) || file.isEof())
+				return BMaxRenderMode::FileDefault;
+			ParseBMaxDocument(doc, file.getBuffer(), file.getSize());
+		}
+		return DeclaredRenderMode(doc.FirstChildElement("pe:blocktemplate"));
+	}
+
+	void BMaxParser::Load(const char* pBuffer, int32 nSize)
+	{
+		m_nLodLevel = 0;
+		BMaxXMLDocument doc;
+		ParseBMaxDocument(doc, pBuffer, nSize);
 		ParseHead(doc);
 		ParseBlocks(doc);
 	}
@@ -100,7 +139,10 @@ namespace ParaEngine
 				ParseBlocks_Internal(value);
 				ParseBlockFrames();
 				CalculateBoneWeights();
-				if (m_bMergeCoplanerBlockFace) {
+				if (UsesMarchingCubes()) {
+					ParseVisibleBlocks();
+				}
+				else if (m_bMergeCoplanerBlockFace) {
 					MergeCoplanerBlockFace();
 				}
 				else {
@@ -250,26 +292,32 @@ namespace ParaEngine
 						}
 					}
 				}
-				else if (pBlockTemplate && pBlockTemplate->IsMatchAttribute(BlockTemplate::batt_obstruction) && pBlockTemplate->IsMatchAttribute(BlockTemplate::batt_cubeModel) && !pBlockTemplate->IsMatchAttribute(BlockTemplate::batt_solid))
-				{
-					// non-solid, but obstruction blocks such as slope, stairs, and other custom models
-					BMaxNodePtr node(new BMaxNode(this, x, y, z, template_id, block_data));
-					node->setSolid(false);
-					nodes.push_back(node);
-				}
-				else if (template_id == TransparentBlockId || (pBlockTemplate && !pBlockTemplate->IsMatchAttribute(BlockTemplate::batt_solid)))
-				{
-					// non-solid non-obstruction blocks,like web, grass, will not be rendered. but can be used to connect bones
-					template_id = TransparentBlockId;
-					BMaxBlockModelNodePtr node(new BMaxBlockModelNode(this, x, y, z, template_id, block_data));
-					node->setSolid(false);
-					nodes.push_back(BMaxNodePtr(node.get()));
-				}
 				else
 				{
-					// treat as standard cube
-					BMaxNodePtr node(new BMaxNode(this, x, y, z, template_id, block_data));
-					nodes.push_back(node);
+					const bool solid = !pBlockTemplate || pBlockTemplate->isSolidBlock();
+					const bool obstruction = pBlockTemplate && pBlockTemplate->IsMatchAttribute(BlockTemplate::batt_obstruction);
+					const bool glass = pBlockTemplate
+						? obstruction && pBlockTemplate->IsAlphaBlendedTexture() && pBlockTemplate->IsTransparentModel()
+						: template_id == ModelRenderPass::BMaxGlassCategory || template_id == 95;
+					const bool shaped = obstruction && pBlockTemplate->IsMatchAttribute(BlockTemplate::batt_cubeModel);
+					if (template_id == TransparentBlockId || (!solid && !shaped && !glass))
+					{
+						// Invisible connectors still transmit bone weights.
+						BMaxNodePtr node(new BMaxBlockModelNode(this, x, y, z, TransparentBlockId, block_data));
+						node->setSolid(false);
+						nodes.push_back(node);
+					}
+					else
+					{
+						BMaxNodePtr node(new BMaxNode(this, x, y, z, template_id, block_data));
+						node->setSolid(solid || (glass && shaped && !pBlockTemplate->IsMatchAttribute(BlockTemplate::batt_customModel)));
+						if (glass)
+							node->materialCategory = ModelRenderPass::BMaxGlassCategory;
+						else if (template_id == MetalBlockId || (template_id >= 286 && template_id <= 288) ||
+							(pBlockTemplate && pBlockTemplate->GetCategoryID() == MetalBlockId))
+							node->materialCategory = ModelRenderPass::BMaxMetalCategory;
+						nodes.push_back(node);
+					}
 				}
 			}
 		}
@@ -310,9 +358,9 @@ namespace ParaEngine
 			BMaxNode* node = item.second.get();
 			if (node != NULL)
 			{
-				if (node->template_id == TransparentBlockId)
+				if (node->template_id == TransparentBlockId || (UsesMarchingCubes() && node->isSolid()))
 				{
-					// total skipped for cobweb
+					// Connectors are invisible. Marching cubes handles solid nodes directly.
 				}
 				else
 				{
@@ -409,6 +457,8 @@ namespace ParaEngine
 		BMaxXMLElement* element = doc.FirstChildElement("pe:blocktemplate");
 		if (element != NULL)
 		{
+			if (m_renderMode == BMaxRenderMode::FileDefault)
+				m_renderMode = DeclaredRenderMode(element);
 			std::string auto_scale;
 			ReadValue(element, "auto_scale", auto_scale);
 			if (auto_scale == "false" || auto_scale == "False")
@@ -438,6 +488,7 @@ namespace ParaEngine
 		CParaXModel* pMesh = NULL;
 		ParaXHeaderDef m_xheader;
 		pMesh = new CParaXModel(m_xheader);
+		FillVerticesAndIndices();
 		FillParaXModelData(pMesh);
 		pMesh->SetBmaxModel();
 		return pMesh;
@@ -445,16 +496,29 @@ namespace ParaEngine
 
 	CParaXModel * BMaxParser::ParseParaXModel(uint32 nMaxTriangleCount)
 	{
-		ClearModel();
-		CalculateLod(nMaxTriangleCount);
+		if (UsesMarchingCubes())
+		{
+			if (m_indices.empty() && m_nLodLevel == 0)
+				FillVerticesAndIndices();
+			while (m_indices.size() / 3 > nMaxTriangleCount)
+			{
+				PerformLod();
+				ClearModel();
+				FillVerticesAndIndices(nMaxTriangleCount);
+			}
+		}
+		else
+		{
+			ClearModel();
+			CalculateLod(nMaxTriangleCount);
+			FillVerticesAndIndices(nMaxTriangleCount);
+		}
 
 		CParaXModel* pMesh = NULL;
 		ParaXHeaderDef m_xheader;
 		pMesh = new CParaXModel(m_xheader);
 		pMesh->SetBmaxModel();
 		FillParaXModelData(pMesh, nMaxTriangleCount);
-		if (m_rectangles.size() == 0)
-			return pMesh;
 		return pMesh;
 	}
 
@@ -525,10 +589,12 @@ namespace ParaEngine
 		for (auto& item : m_nodes)
 		{
 			BMaxNode *node = item.second.get();
-			if (node->GetBlockModel())
+			if (node->GetBlockModel() && node->isSolid() && !node->GetBlockModel()->IsUniformLighting())
 			{
 				for (int i = 0; i < 6; i++)
 				{
+					if (!node->IsFaceNotUse(i))
+						continue;
 					RectanglePtr rectangle(new Rectangle(node, i));
 					rectangle->CloneNodes();
 					m_rectangles.push_back(rectangle);
@@ -552,6 +618,7 @@ namespace ParaEngine
 	{
 		return (node1 && node2 && node1->isSolid() && node2->isSolid() &&
 			node2->IsFaceNotUse(nFaceIndex) &&
+			node1->materialCategory == node2->materialCategory &&
 			node1->GetColor() == node2->GetColor() &&
 			node1->GetBoneIndex() == node2->GetBoneIndex() &&
 			node2->GetBlockModel() && node2->GetBlockModel()->GetVerticesCount() > 0);
@@ -665,7 +732,7 @@ namespace ParaEngine
 			do
 			{
 				BMaxNode *neighbourNode = currentNode->GetNeighbourByOffset(offset);
-				if (!currentNode->isSolid() || neighbourNode == NULL || !neighbourNode->isSolid() || currentNode->GetColor() != neighbourNode->GetColor() || currentNode->GetBoneIndex() != neighbourNode->GetBoneIndex())
+				if (!currentNode->isSolid() || neighbourNode == NULL || !neighbourNode->isSolid() || currentNode->materialCategory != neighbourNode->materialCategory || currentNode->GetColor() != neighbourNode->GetColor() || currentNode->GetBoneIndex() != neighbourNode->GetBoneIndex())
 					return;
 				BlockModel* neighbourCube = neighbourNode->GetBlockModel();
 
@@ -832,7 +899,7 @@ namespace ParaEngine
 	{
 		int32 cnt = 0;
 
-		map<int32, int32> colorMap;
+		map<std::pair<int32, int>, int32> colorMap;
 		map<int32, int32> boneMap;
 
 		for (int16 dx = 0; dx <= 1; dx++)
@@ -879,16 +946,7 @@ namespace ParaEngine
 								}
 							}
 
-							int32 myColor = node->GetColor();
-							auto iter = colorMap.find(myColor);
-							if (iter != colorMap.end())
-							{
-								iter->second++;
-							}
-							else
-							{
-								colorMap.insert(make_pair(myColor, 1));
-							}
+							++colorMap[std::make_pair((int32)node->GetColor(), node->materialCategory)];
 						}
 					}
 				}
@@ -905,13 +963,16 @@ namespace ParaEngine
 			BMaxNodePtr node(new BMaxNode(this, newX, newY, newZ, 0, 0));
 
 			int32 color = 0;
-			auto itColor = std::max_element(colorMap.begin(), colorMap.end(), [](const std::pair<int32, int32>& a, const std::pair<int32, int32>& b)
+			auto itColor = std::max_element(colorMap.begin(), colorMap.end(), [](const decltype(colorMap)::value_type& a, const decltype(colorMap)::value_type& b)
 			{
 				return a.second < b.second;
 			});
 
 			if (itColor != colorMap.end())
-				color = itColor->first;
+			{
+				color = itColor->first.first;
+				node->materialCategory = itColor->first.second;
+			}
 			node->SetColor(color);
 
 			int32 boneIndex = -1;
@@ -957,17 +1018,139 @@ namespace ParaEngine
 		return m_pAnimGenerator;
 	}
 
+	// Sample occupancy at block centers. Store only cells touching a solid block,
+	// including the one-cell halo needed to close the surface at coordinate zero.
+	template <typename Emit>
+	void BMaxParser::MarchSolidBlocks(Emit emit)
+	{
+		static const int corner[8][3] = {
+			{0,0,0}, {1,0,0}, {1,1,0}, {0,1,0},
+			{0,0,1}, {1,0,1}, {1,1,1}, {0,1,1}
+		};
+		static const int edge[12][2] = {
+			{0,1}, {1,2}, {2,3}, {3,0}, {4,5}, {5,6},
+			{6,7}, {7,4}, {0,4}, {1,5}, {2,6}, {3,7}
+		};
+		const float scale = std::ldexp(m_fScale, m_nLodLevel);
+		std::unordered_map<uint64, uint8> cells;
+		for (const auto& item : m_nodes)
+		{
+			auto node = item.second.get();
+			if (!node->isSolid())
+				continue;
+			for (int c = 0; c < 8; ++c)
+			{
+				auto key = GetNodeIndex(node->x + 1 - corner[c][0], node->y + 1 - corner[c][1], node->z + 1 - corner[c][2]);
+				cells[key] |= 1 << c;
+			}
+		}
+		auto occupied = [&](int x, int y, int z) -> int {
+			auto node = GetBMaxNode(x, y, z);
+			return node && node->isSolid();
+		};
+		auto gradient = [&](int x, int y, int z) {
+			return Vector3(float(occupied(x-1,y,z) - occupied(x+1,y,z)),
+				float(occupied(x,y-1,z) - occupied(x,y+1,z)),
+				float(occupied(x,y,z-1) - occupied(x,y,z+1)));
+		};
+		for (const auto& cell : cells)
+		{
+			const auto& triangles = MarchingCubesTriangles[cell.second];
+			if (triangles[0] < 0)
+				continue;
+			const int x = int(cell.first & 0xffff) - 1;
+			const int y = int(cell.first >> 32) - 1;
+			const int z = int((cell.first >> 16) & 0xffff) - 1;
+			ModelVertex vertices[12]{};
+			int categories[12]{};
+			int prepared = 0;
+			for (int i = 0; triangles[i] >= 0; i += 3)
+			{
+				for (int k = 0; k < 3; ++k)
+				{
+					int e = triangles[i+k];
+					if (prepared & (1 << e))
+						continue;
+					prepared |= 1 << e;
+					int a = edge[e][0], b = edge[e][1];
+					if (!(cell.second & (1 << a)))
+						std::swap(a, b);
+					const int ax = x + corner[a][0], ay = y + corner[a][1], az = z + corner[a][2];
+					const int bx = x + corner[b][0], by = y + corner[b][1], bz = z + corner[b][2];
+					auto node = GetBMaxNode(ax, ay, az);
+					auto& v = vertices[e];
+					v.pos = (Vector3((ax+bx+1)*0.5f, (ay+by+1)*0.5f, (az+bz+1)*0.5f) - m_centerPos) * scale;
+					v.normal = gradient(ax,ay,az) + gradient(bx,by,bz);
+					if (v.normal.squaredLength() == 0.f)
+						v.normal = Vector3(float(bx-ax), float(by-ay), float(bz-az));
+					v.normal.normalise();
+					v.color0 = node->GetColor();
+					v.bones[0] = (uint8)(std::max)(0, node->GetBoneIndex());
+					v.weights[0] = 255;
+					categories[e] = node->materialCategory;
+				}
+				int a = triangles[i], b = triangles[i+1], c = triangles[i+2];
+				int category = categories[b] == categories[c] ? categories[b] : categories[a];
+				emit(vertices[a], vertices[c], vertices[b], category);
+			}
+		}
+	}
+
 	void BMaxParser::FillVerticesAndIndices(int32 nMaxTriangleCount)
 	{
 		ModelGeoset* geoset = AddGeoset();
-		ModelRenderPass* pass = AddRenderPass();
-		pass->geoset = geoset->id;
-
-		int32 nStartIndex = 0;
+		// Keep indices local to the geoset while batching equal materials.
+		vector<uint16> plain, metal, glass;
+		auto indicesFor = [&](int category) -> vector<uint16>& {
+			if (category == ModelRenderPass::BMaxGlassCategory) return glass;
+			if (category == ModelRenderPass::BMaxMetalCategory) return metal;
+			return plain;
+		};
+		auto flush = [&]() {
+			for (int category : {0, (int)ModelRenderPass::BMaxMetalCategory, (int)ModelRenderPass::BMaxGlassCategory})
+			{
+				auto& indices = indicesFor(category);
+				if (indices.empty()) continue;
+				auto* pass = AddRenderPass();
+				pass->geoset = geoset->id;
+				pass->SetStartIndex((int)m_indices.size());
+				pass->SetCategoryId(category);
+				pass->indexCount = (uint16)indices.size();
+				if (category == ModelRenderPass::BMaxGlassCategory)
+				{
+					pass->blendmode = BM_ALPHA_BLEND;
+					pass->nozwrite = true;
+					pass->force_local_tranparency = true;
+					pass->force_physics = true;
+				}
+				m_indices.insert(m_indices.end(), indices.begin(), indices.end());
+				indices.clear();
+			}
+		};
 
 		CShapeAABB aabb;
 		int total_count = 0;
 		int nStartVertex = 0;
+
+		if (UsesMarchingCubes())
+		{
+			MarchSolidBlocks([&](const ModelVertex& a, const ModelVertex& b, const ModelVertex& c, int category) {
+				if (geoset->icount + 3 >= 0xffff)
+				{
+					flush();
+					geoset = AddGeoset();
+					geoset->SetVertexStart((int)m_vertices.size());
+				}
+				auto& indices = indicesFor(category);
+				for (const auto* vertex : {&a, &b, &c})
+				{
+					indices.push_back((uint16)(m_vertices.size() - geoset->GetVertexStart()));
+					m_vertices.push_back(*vertex);
+					aabb.Extend(vertex->pos);
+				}
+				geoset->icount += 3;
+			});
+		}
 
 		int nRootBoneIndex = 0;
 		for (uint32 i = 0; i < m_rectangles.size(); i++)
@@ -981,17 +1164,14 @@ namespace ParaEngine
 			if ((nIndexCount + geoset->icount) >= 0xffff)
 			{
 				// break geoset, if it is too big
-				nStartIndex = (int32)m_indices.size();
+				flush();
 				geoset = AddGeoset();
-				pass = AddRenderPass();
-				pass->geoset = geoset->id;
-				pass->SetStartIndex(nStartIndex);
 				geoset->SetVertexStart(total_count);
 				nStartVertex = 0;
 			}
 
 			geoset->icount += nIndexCount;
-			pass->indexCount += nIndexCount;
+			auto& indices = indicesFor(rectangle->GetFromNode(0)->materialCategory);
 
 			uint8 vertex_weight = 0xff;
 
@@ -1014,12 +1194,12 @@ namespace ParaEngine
 			}
 
 			int start_index = nStartVertex;
-			m_indices.push_back(start_index + 0);
-			m_indices.push_back(start_index + 1);
-			m_indices.push_back(start_index + 2);
-			m_indices.push_back(start_index + 0);
-			m_indices.push_back(start_index + 2);
-			m_indices.push_back(start_index + 3);
+			indices.push_back(start_index + 0);
+			indices.push_back(start_index + 1);
+			indices.push_back(start_index + 2);
+			indices.push_back(start_index + 0);
+			indices.push_back(start_index + 2);
+			indices.push_back(start_index + 3);
 			total_count += nVertices;
 			nStartVertex += nVertices;
 		}
@@ -1043,19 +1223,16 @@ namespace ParaEngine
 
 						int nIndexCount = nFace * 6;
 
-						if ((nIndexCount + geoset->icount) >= 0xffff)
+						if ((nIndexCount + geoset->icount) >= 0xffff || nFromVertex + nVertices - geoset->GetVertexStart() > 0xffff)
 						{
 							// break geoset, if it is too big
-							nStartIndex = (int32)m_indices.size();
+							flush();
 							geoset = AddGeoset();
-							pass = AddRenderPass();
-							pass->geoset = geoset->id;
-							pass->SetStartIndex(nStartIndex);
 							geoset->SetVertexStart((int32)m_vertices.size());
 						}
 
 						geoset->icount += nIndexCount;
-						pass->indexCount += nIndexCount;
+						auto& indices = indicesFor(node->materialCategory);
 
 						int nBoneIndex = node->GetBoneIndex();
 						// if no bone is found, use the default root bone
@@ -1083,12 +1260,12 @@ namespace ParaEngine
 						for (int k = 0; k < nFace; k++)
 						{
 							int start_index = k * 4 + nVertexOffset;
-							m_indices.push_back(start_index + 0);
-							m_indices.push_back(start_index + 1);
-							m_indices.push_back(start_index + 2);
-							m_indices.push_back(start_index + 0);
-							m_indices.push_back(start_index + 2);
-							m_indices.push_back(start_index + 3);
+							indices.push_back(start_index + 0);
+							indices.push_back(start_index + 1);
+							indices.push_back(start_index + 2);
+							indices.push_back(start_index + 0);
+							indices.push_back(start_index + 2);
+							indices.push_back(start_index + 3);
 						}
 					}
 				}
@@ -1101,9 +1278,7 @@ namespace ParaEngine
 						nBoneIndex = nRootBoneIndex;
 					uint8 vertex_weight = 0xff;
 
-					int nFromIndices = (int)m_indices.size();
-					int total_count = (int)m_vertices.size();
-					int nFromVertex = total_count;
+					int nFromVertex = (int)m_vertices.size();
 					CParaXModel* pModel = node->GetParaXModel();
 
 					Matrix4 matLocalTrans;
@@ -1113,12 +1288,10 @@ namespace ParaEngine
 						matLocalTrans = node->GetTransform();
 					}
 					int nPasses = (int)pModel->passes.size();
-					int nTotalFaceCount = 0;
 
 					const Vector3& vCenter = GetCenterPos();
 					Vector3 vOffset((float)node->x - vCenter.x + BlockConfig::g_half_blockSize, (float)node->y, (float)node->z - vCenter.z + BlockConfig::g_half_blockSize);
 
-					ModelVertex *ov = pModel->m_origVertices;
 					int nModelVerticesCount = pModel->GetObjectNum().nVertices;
 					for (int i = 0; i < nModelVerticesCount; i++)
 					{
@@ -1154,34 +1327,33 @@ namespace ParaEngine
 						{
 							int nIndexCount = p.indexCount;
 							int nIndexOffset = p.GetStartIndex();
-
-							if ((nIndexCount + geoset->icount) >= 0xffff)
+							const int childBase = nFromVertex + p.GetVertexStart(pModel);
+							// Material sorting can revisit an earlier child geoset.
+							const int offset = childBase - geoset->GetVertexStart();
+							if (offset < 0 || (offset > 0 && nFromVertex + nModelVerticesCount - geoset->GetVertexStart() > 0xffff) ||
+								nIndexCount + geoset->icount >= 0xffff)
 							{
 								// break geoset, if it is too big
-								nStartIndex = (int32)m_indices.size();
+								flush();
 								geoset = AddGeoset();
-								pass = AddRenderPass();
-								pass->geoset = geoset->id;
-								pass->SetStartIndex(nStartIndex);
-								geoset->SetVertexStart(total_count);
+								geoset->SetVertexStart(childBase);
 							}
 
 							geoset->icount += nIndexCount;
-							pass->indexCount += nIndexCount;
+							auto& indices = indicesFor(p.GetCategoryId());
 
-							int nVertexOffset = p.GetVertexStart(pModel) + nFromVertex - geoset->GetVertexStart();
-
-							for (int i = 0; i < p.indexCount; ++i)
-							{
-								int a = pModel->m_indices[nIndexOffset + i] + nVertexOffset;
-								m_indices.push_back((uint16)a);
-							}
+							const int localBase = childBase - geoset->GetVertexStart();
+							for (int i = 0; i < nIndexCount; ++i)
+								indices.push_back((uint16)(localBase + pModel->m_indices[nIndexOffset + i]));
 						}
 					}
 				}
 			}
 		}
 
+		flush();
+		std::stable_partition(m_renderPasses.begin(), m_renderPasses.end(),
+			[](const ModelRenderPass& pass) { return pass.blendmode == BM_OPAQUE; });
 		aabb.GetMin(m_minExtent);
 		aabb.GetMax(m_maxExtent);
 	}
@@ -1200,7 +1372,6 @@ namespace ParaEngine
 		{
 			return;
 		}
-		FillVerticesAndIndices(nMaxTriangleCount);
 		pMesh->m_objNum.nVertices = m_vertices.size();
 		if (m_vertices.size() == 0)
 			return;

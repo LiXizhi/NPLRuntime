@@ -1352,7 +1352,7 @@ int CGUIRoot::HandleUserInput()
 				const auto* wheel = static_cast<const DeviceMouseWheelEvent*>(e.get());
 				newMsg.message = wheel->IsHorizontal() ? EM_MOUSE_HWHEEL : EM_MOUSE_WHEEL;
 				newMsg.lParam = wheel->GetWheel();
-				newMsg.wParam = wheel->IsPrecise();
+				newMsg.wParam = wheel->IsPinch() ? 2 : (wheel->IsPrecise() ? 1 : 0);
 			}break;
 			}
 			if (newMsg.message == EM_MOUSE_MOVE)
@@ -2302,6 +2302,17 @@ bool ParaEngine::CGUIRoot::IsMouseOverScrollableUI() const
 {
     return m_bMouseOverScrollableUI;
 }
+
+#ifdef __EMSCRIPTEN__
+bool ParaEngine::CGUIRoot::IsScrollableUIAt(int x, int y)
+{
+	TranslateMousePos(x, y);
+	if (Is3DGUIMode() && !TransformMousePos(x, y))
+		return false;
+	auto* target = GetUIObject(x, y);
+	return target && target->IsScrollableOrHasMouseWheelRecursive();
+}
+#endif
 
 bool ParaEngine::CGUIRoot::PushEvent(const MSG& msg)
 {

@@ -42,6 +42,10 @@ namespace ParaEngine
 
 		/** push a standard windows mouse event to the buffer for processing in the next frame move. */
 		virtual void PushMouseEvent(const DeviceMouseEventPtr &msg);
+#ifdef __EMSCRIPTEN__
+		void SetTrackpadDrag(bool active) { m_trackpadDrag = active; }
+		void AddTrackpadMotion(int dx, int dy);
+#endif
 
 		virtual void SetCapture(CGUIBase* obj);
 		virtual void ReleaseCapture(CGUIBase* obj);
@@ -99,6 +103,11 @@ namespace ParaEngine
 		bool m_bSwapMouseButton;
 		bool m_bLastMouseReset;
 		bool m_bHasSimulatedMouseEvent;
+#ifdef __EMSCRIPTEN__
+		bool m_trackpadDrag = false;
+		int m_trackpadDX = 0;
+		int m_trackpadDY = 0;
+#endif
 		std::string m_szCursorName;
 		int m_XHotSpot = 0;
 		int m_YHotSpot = 0;

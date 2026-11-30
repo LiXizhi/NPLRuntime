@@ -187,7 +187,7 @@ void DLLPlugInEntity::Init(const char* sFilename)
 	// check for core dll files (case-insensitive so external working dirs like Paraworld always prefer matching x64 build DLLs)
 	std::string sKeyLower = GetKey();
 	std::transform(sKeyLower.begin(), sKeyLower.end(), sKeyLower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-	if (sKeyLower.find("caudioengine") != std::string::npos || sKeyLower.find("physicsbt") != std::string::npos || sKeyLower.find("sqlite") != std::string::npos || sKeyLower.find("parawebview") != std::string::npos)
+	if (sKeyLower.find("caudioengine") != std::string::npos || sKeyLower.find("physicsbt") != std::string::npos || sKeyLower.find("physicsjolt") != std::string::npos || sKeyLower.find("sqlite") != std::string::npos || sKeyLower.find("parawebview") != std::string::npos)
 	{
 		// we will try to find core dll files only in executable directory first, such as in "bin64/..." or "build-win64/bin/..."
 		std::string sModuleDir = CGlobals::GetApp()->GetModuleDir();

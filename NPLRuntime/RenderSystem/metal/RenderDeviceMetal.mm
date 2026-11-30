@@ -1270,7 +1270,12 @@ namespace ParaEngine
 
 		auto* rhiTex = new MetalTexture(this, width, height, mips, format, mtlFmt, isCube, isBC, expandedToRGBA8, bytesPerBlock, tex);
 
-		if (initialMips && initialMipCount > 0 && !isDepth && !isRT)
+		if (isRT && !isDepth && !isCube)
+		{
+			std::vector<MetalTexture*> singleColor{ rhiTex };
+			ClearNewRenderTargetAttachments(singleColor, nullptr);
+		}
+		else if (initialMips && initialMipCount > 0 && !isDepth && !isRT)
 		{
 			uint32_t slices = isCube ? 6u : 1u;
 			uint32_t idx = 0;
@@ -1378,7 +1383,87 @@ namespace ParaEngine
 				depthRhi = new MetalTexture(this, width, height, 1, depthFormat, df, false, false, false, 4, dt);
 		}
 
+		ClearNewRenderTargetAttachments(colors, depthRhi);
 		return new MetalRenderTarget(width, height, colorFormat, colors, depthRhi);
+	}
+
+	void RenderDeviceMetal::ClearNewRenderTargetAttachments(const std::vector<MetalTexture*>& colors, MetalTexture* depthRhi)
+	{
+		if (colors.empty() && !depthRhi)
+			return;
+		id<MTLCommandQueue> queue = reinterpret_cast<id<MTLCommandQueue>>(m_commandQueue);
+		if (!queue)
+			return;
+
+		@autoreleasepool
+		{
+			// If a render pass is currently open on m_activeCmdBuf (e.g. lazy RT creation during GUI draw),
+			// encode the initial clear on a separate command buffer and commit it immediately. Because
+			// m_activeCmdBuf is not pre-enqueued, clearCmd executes strictly ahead of m_activeCmdBuf on queue
+			// without interrupting m_activeEncoder.
+			const bool useSeparateCmdBuf = (m_activeEncoder != nullptr);
+			id<MTLCommandBuffer> cmd = nil;
+			if (useSeparateCmdBuf)
+			{
+				cmd = [queue commandBuffer];
+			}
+			else if (EnsureCommandBuffer())
+			{
+				cmd = reinterpret_cast<id<MTLCommandBuffer>>(m_activeCmdBuf);
+			}
+			if (!cmd)
+				return;
+
+			MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+			const uint32_t rtCount = (std::min)(static_cast<uint32_t>(colors.size()), 4u);
+			for (uint32_t i = 0; i < rtCount; ++i)
+			{
+				MetalTexture* ct = colors[i];
+				if (!ct || !ct->GetMTLTexture())
+					continue;
+				id<MTLTexture> msaa = ct->GetMSAATexture();
+				if (msaa)
+				{
+					rp.colorAttachments[i].texture = msaa;
+					rp.colorAttachments[i].resolveTexture = ct->GetMTLTexture();
+					rp.colorAttachments[i].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+				}
+				else
+				{
+					rp.colorAttachments[i].texture = ct->GetMTLTexture();
+					rp.colorAttachments[i].storeAction = MTLStoreActionStore;
+				}
+				rp.colorAttachments[i].loadAction = MTLLoadActionClear;
+				rp.colorAttachments[i].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+			}
+
+			if (depthRhi && depthRhi->GetMTLTexture())
+			{
+				id<MTLTexture> dt = depthRhi->GetMTLTexture();
+				rp.depthAttachment.texture = dt;
+				rp.depthAttachment.loadAction = MTLLoadActionClear;
+				rp.depthAttachment.storeAction = MTLStoreActionStore;
+				rp.depthAttachment.clearDepth = 1.0;
+
+				if (depthRhi->GetMTLPixelFormat() == MTLPixelFormatDepth32Float_Stencil8)
+				{
+					rp.stencilAttachment.texture = dt;
+					rp.stencilAttachment.loadAction = MTLLoadActionClear;
+					rp.stencilAttachment.storeAction = MTLStoreActionStore;
+					rp.stencilAttachment.clearStencil = 0;
+				}
+			}
+
+			id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+			if (enc)
+			{
+				[enc endEncoding];
+			}
+			if (useSeparateCmdBuf)
+			{
+				[cmd commit];
+			}
+		}
 	}
 
 	IRHIOcclusionQuery* RenderDeviceMetal::CreateOcclusionQuery()

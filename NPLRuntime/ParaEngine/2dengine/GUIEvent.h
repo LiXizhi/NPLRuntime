@@ -112,12 +112,15 @@ namespace ParaEngine
 			public:
 			short x,y;
 			bool preciseWheel = false;
+			bool pinchWheel = false;
 			short WheelDelta;//if the mouse wheel scrolls, it is the the number of detents the mouse wheel has rotated.
 			int HoverDuration;//how long the mouse is on the control, set by InterpretEvent()
 			GUI_SIMPLE_EVENT_MOUSE LastLDown,LastRDown,LastMDown;//store the last click 
 			void init()
 			{
 				x=y=0;
+				preciseWheel=false;
+				pinchWheel=false;
 				HoverDuration=0;
 				WheelDelta=0;
 				LastMDown.init();

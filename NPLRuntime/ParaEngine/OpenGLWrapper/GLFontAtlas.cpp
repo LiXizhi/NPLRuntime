@@ -5,6 +5,7 @@
 #include "GLTexture2D.h"
 #include "GLFontFreeType.h"
 #include "StringHelper.h"
+#include <cmath>
 
 
 using namespace ParaEngine;
@@ -332,8 +333,11 @@ bool GLFontAtlas::prepareLetterDefinitions(const std::u16string& utf16Text)
                 const int colorHalfExt = colorExtend / 2;
                 tempDef.width = tempRect.size.width + colorExtend;
                 tempDef.height = tempRect.size.height + colorExtend;
-                tempDef.offsetX = tempRect.origin.x - colorHalfExt;
-                tempDef.offsetY = _fontAscender + tempRect.origin.y - colorHalfExt;
+                const float leftBearing = (std::max)(0.0f, tempRect.origin.x);
+                tempDef.offsetX = leftBearing - colorHalfExt;
+                // Center the emoji in the existing line and keep its ink before the next caret stop.
+                tempDef.offsetY = std::floor((_lineHeight - tempRect.size.height) * 0.5f) - colorHalfExt;
+                tempDef.xAdvance = (std::max)(tempDef.xAdvance, static_cast<int>(std::ceil(leftBearing + tempRect.size.width)));
 
                 glyphHeight = static_cast<int>(bitmapHeight) + colorExtend;
                 if (_currentColorOrigX + tempDef.width > CacheTextureWidth)

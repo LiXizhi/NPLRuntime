@@ -127,8 +127,10 @@ namespace
     {
     public:
         std::string receivedUtf8;
+        int receivedCommits = 0;
         int OnHandleWinMsgChars(const std::wstring& sChars) override
         {
+            ++receivedCommits;
             AppendWideCharsToUtf8(sChars, receivedUtf8);
             return 0;
         }
@@ -262,20 +264,42 @@ int main(int argc, char** argv)
         TEST_CHECK([view isIMEEnabled] == YES);
         TEST_CHECK([view inputContext] != nil);
 
-        [view setMarkedText:@"wsd" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
-        TEST_CHECK([view hasMarkedText] == YES);
-        TEST_CHECK(NSEqualRanges([view markedRange], NSMakeRange(0, 3)));
+        // Both Enter keys go to the IME while composing and reach the editor after commit.
+        const struct { unsigned short vk; NSString* ch; EVirtualKey expectedKey; } enterKeys[] = {
+            { kVK_Return, @"\r", EVirtualKey::KEY_RETURN },
+            { kVK_ANSI_KeypadEnter, @"\x03", EVirtualKey::KEY_NUMPADENTER },
+        };
+        for (const auto& key : enterKeys)
+        {
+            imeEdit->receivedUtf8.clear();
+            [view setMarkedText:@"wsd" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            TEST_CHECK([view hasMarkedText] == YES);
+            TEST_CHECK(NSEqualRanges([view markedRange], NSMakeRange(0, 3)));
 
-        // While marked text is active, Return/Backspace must go to interpretKeyEvents: without prematurely triggering OnKey.
-        root->GetKeyboard()->SetKeyPressed(EVirtualKey::KEY_RETURN, false);
-        const int prevInterpretCount = view.interpretKeyEventsCount;
-        [view keyDown:MakeKeyEvent(NSEventTypeKeyDown, kVK_Return, @"\r")];
-        TEST_CHECK(view.interpretKeyEventsCount == prevInterpretCount + 1);
-        TEST_CHECK(!root->GetKeyboard()->IsKeyPressed(EVirtualKey::KEY_RETURN));
+            const int prevInterpretCount = view.interpretKeyEventsCount;
+            [view keyDown:MakeKeyEvent(NSEventTypeKeyDown, key.vk, key.ch)];
+            TEST_CHECK(view.interpretKeyEventsCount == prevInterpretCount + 1);
+            TEST_CHECK(!root->GetKeyboard()->IsKeyPressed(key.expectedKey));
+            [view keyUp:MakeKeyEvent(NSEventTypeKeyUp, key.vk, key.ch)];
 
-        [view insertText:@"我是的" replacementRange:NSMakeRange(NSNotFound, 0)];
+            [view insertText:@"我是的" replacementRange:NSMakeRange(NSNotFound, 0)];
+            TEST_CHECK([view hasMarkedText] == NO);
+            TEST_CHECK(imeEdit->receivedUtf8 == "我是的");
+
+            [view keyDown:MakeKeyEvent(NSEventTypeKeyDown, key.vk, key.ch)];
+            TEST_CHECK(root->GetKeyboard()->IsKeyPressed(key.expectedKey));
+            [view keyUp:MakeKeyEvent(NSEventTypeKeyUp, key.vk, key.ch)];
+        }
+
+        // Cocoa can commit a whole candidate, including supplementary characters and variation selectors.
+        imeEdit->receivedUtf8.clear();
+        imeEdit->receivedCommits = 0;
+        [view setMarkedText:@"hao" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+        NSAttributedString* candidate = [[[NSAttributedString alloc] initWithString:@"好👌❤️"] autorelease];
+        [view insertText:candidate replacementRange:NSMakeRange(NSNotFound, 0)];
         TEST_CHECK([view hasMarkedText] == NO);
-        TEST_CHECK(imeEdit->receivedUtf8 == "我是的");
+        TEST_CHECK(imeEdit->receivedUtf8 == "好👌❤️");
+        TEST_CHECK(imeEdit->receivedCommits == 1);
 
         // 4. Leaving the edit box back to the scene discards any uncommitted marked text and disables IME again.
         [view setMarkedText:@"ni" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
@@ -289,7 +313,7 @@ int main(int argc, char** argv)
         TEST_CHECK([view inputContext] == nil);
         TEST_CHECK([view hasMarkedText] == NO);
         TEST_CHECK(view.interpretKeyEventsCount == countBeforeSceneWASD);
-        TEST_CHECK(imeEdit->receivedUtf8 == "我是的");
+        TEST_CHECK(imeEdit->receivedUtf8 == "好👌❤️");
 
         // 5. Focused plain CGUIEditBox (InputMethodEnabled == false, e.g. password / slash command) -> IME stays disabled, ASCII still inserts.
         CTestASCIIEditBox* asciiEdit = new CTestASCIIEditBox();

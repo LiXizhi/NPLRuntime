@@ -80,6 +80,9 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(CViewport, IsDeltaTimeDisabled_s, bool*) { *p1 = cls->IsDeltaTimeDisabled(); return S_OK; }
 		ATTRIBUTE_METHOD1(CViewport, DisableDeltaTime_s, bool) { cls->DisableDeltaTime(p1); return S_OK; }
 
+		ATTRIBUTE_METHOD1(CViewport, IsTransparentSky_s, bool*) { *p1 = cls->IsTransparentSky(); return S_OK; }
+		ATTRIBUTE_METHOD1(CViewport, SetTransparentSky_s, bool) { cls->SetTransparentSky(p1); return S_OK; }
+
 	public:
 
 		struct ZOrderLessCompare
@@ -277,6 +280,10 @@ namespace ParaEngine
 		/** we will ignore animation frame move when this viewport is rendered. */
 		void DisableDeltaTime(bool bDisabled = true);
 
+		/** when true and rendering to a RenderTarget, clears alpha to 0 and skips skybox so the 3D scene composites transparently over HTML/CSS UI. */
+		bool IsTransparentSky() const { return m_bTransparentSky; }
+		void SetTransparentSky(bool bTransparent) { m_bTransparentSky = bTransparent; }
+
 	protected:
 		float GetStereoEyeSeparation();
 	private:
@@ -294,6 +301,7 @@ namespace ParaEngine
 		bool m_bIsModifed;
 		bool m_bIsEnabled;
 		bool m_bDisableDeltaTime;
+		bool m_bTransparentSky;
 		
 		int m_nZOrder;
 		std::string m_sName;

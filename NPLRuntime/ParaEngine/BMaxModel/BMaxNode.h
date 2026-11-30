@@ -77,6 +77,7 @@ namespace ParaEngine
 		int16 z;
 		int32 template_id;
 		int32 block_data;
+		int materialCategory = 0;
 		int m_nBoneIndex;
 		bool m_bIsSolid;
 	protected:

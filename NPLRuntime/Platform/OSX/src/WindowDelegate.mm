@@ -62,7 +62,7 @@ static WindowDelegate* sInstance = nil;
 {
     if (_renderWindow)
     {
-        _renderWindow->SyncShortcutModifiers(0);
+        _renderWindow->SyncInputModifiers(0);
         _renderWindow->CancelScrollGesture();
     }
 }
@@ -71,7 +71,7 @@ static WindowDelegate* sInstance = nil;
 {
     if (_renderWindow)
     {
-        _renderWindow->SyncShortcutModifiers([NSEvent modifierFlags]);
+        _renderWindow->SyncInputModifiers([NSEvent modifierFlags]);
         _renderWindow->SyncIMEState();
     }
 }

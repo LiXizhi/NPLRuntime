@@ -6,6 +6,15 @@
 #include "SDL2Application.h"
 #include "EventsCenter.h"
 #include "util/StringHelper.h"
+#ifdef __EMSCRIPTEN__
+#include <algorithm>
+#include <cmath>
+#include <emscripten.h>
+#include "AutoCamera.h"
+#include "Core/DynamicAttributeField.h"
+#include "Core/Variable.h"
+#include "SceneObject.h"
+#endif
 
 extern HINSTANCE g_hAppInstance;
 ParaEngine::IRenderWindow *CreateParaRenderWindow(const int width, const int height)
@@ -114,6 +123,128 @@ namespace ParaEngine
 		}
 		CGUIRoot::GetInstance()->GetMouse()->PushMouseEvent(DeviceMouseEventPtr(new DeviceMouseWheelEvent(delta, horizontal)));
 	}
+
+#ifdef __EMSCRIPTEN__
+	extern "C" EMSCRIPTEN_KEEPALIVE bool WebTrackpadInput(int input, double dx, double dy, double x, double y)
+	{
+		auto* app = CGlobals::GetApp();
+		if (!app || app->GetAppState() != PEAppState_Ready || !app->GetRenderWindow())
+			return false;
+		auto* window = static_cast<RenderWindowDelegate*>(app->GetRenderWindow());
+		return window->OnTrackpadInput(static_cast<RenderWindowDelegate::TrackpadInput>(input), dx, dy, x, y);
+	}
+
+	bool RenderWindowDelegate::OnTrackpadInput(TrackpadInput input, double dx, double dy, double x, double y)
+	{
+		auto* gui = CGUIRoot::GetInstance();
+		auto* mouse = gui->GetMouse();
+		const auto setUIScrollActive = [gui](bool active) {
+			CVariable tracking;
+			tracking = active;
+			gui->SetDynamicField("TrackpadScrollActive", tracking);
+		};
+
+		const bool momentum = input == TrackpadInput::Momentum;
+		if (input == TrackpadInput::End || (momentum && m_trackpadTarget != TrackpadTarget::ScrollUI))
+		{
+			if (m_trackpadTarget == TrackpadTarget::DragCamera)
+			{
+				mouse->SetTrackpadDrag(false);
+				OnMouseButton(EMouseButton::RIGHT, EKeyState::RELEASE, std::lround(m_trackpadX), std::lround(m_trackpadY));
+				// Restore the cursor to the browser's actual pointer position.
+				OnMouseMove(std::lround(x), std::lround(y));
+			}
+			else if (m_trackpadTarget == TrackpadTarget::ScrollUI)
+				setUIScrollActive(false);
+			m_trackpadTarget = momentum ? TrackpadTarget::Blocked : TrackpadTarget::None;
+			m_pinchRemainder = 0;
+			return true;
+		}
+
+		const bool overUI = gui->IsScrollableUIAt(std::lround(x), std::lround(y));
+		const bool modal = gui->GetTopLevelControl() != nullptr;
+		if (m_trackpadTarget == TrackpadTarget::None)
+		{
+			if (input == TrackpadInput::Pinch)
+				m_trackpadTarget = (overUI || modal) ? TrackpadTarget::PinchUI : TrackpadTarget::ZoomCamera;
+			else if (overUI)
+			{
+				m_trackpadTarget = TrackpadTarget::ScrollUI;
+				setUIScrollActive(true);
+			}
+			else if (modal)
+				m_trackpadTarget = TrackpadTarget::Blocked;
+			else
+			{
+				m_trackpadTarget = TrackpadTarget::DragCamera;
+				m_trackpadX = x;
+				m_trackpadY = y;
+				mouse->SetTrackpadDrag(true);
+				OnMouseButton(EMouseButton::RIGHT, EKeyState::PRESS, std::lround(x), std::lround(y));
+			}
+		}
+
+		switch (m_trackpadTarget)
+		{
+		case TrackpadTarget::ScrollUI:
+			if (momentum)
+				setUIScrollActive(false);
+			if (overUI)
+			{
+				// Match the native conversion from trackpad points to wheel ticks.
+				if (int ticks = std::lround(-dx * 3))
+					mouse->PushMouseEvent(std::make_shared<DeviceMouseWheelEvent>(ticks, true, true));
+				if (int ticks = std::lround(-dy * 3))
+					mouse->PushMouseEvent(std::make_shared<DeviceMouseWheelEvent>(ticks, false, true));
+			}
+			break;
+		case TrackpadTarget::DragCamera:
+			if (!modal && std::abs(dx) + std::abs(dy) > 0)
+			{
+				const int oldX = std::lround(m_trackpadX);
+				const int oldY = std::lround(m_trackpadY);
+				m_trackpadX -= dx;
+				m_trackpadY -= dy;
+				const int newX = std::lround(m_trackpadX);
+				const int newY = std::lround(m_trackpadY);
+				mouse->AddTrackpadMotion(newX - oldX, newY - oldY);
+				OnMouseMove(newX, newY);
+			}
+			break;
+		case TrackpadTarget::PinchUI:
+			if (auto* enabled = gui->GetDynamicField("EnableUIPinchZoom"); enabled && static_cast<bool>(*enabled))
+			{
+				const double scaled = dy * 1000.0 + m_pinchRemainder;
+				const int ticks = std::lround(scaled);
+				m_pinchRemainder = scaled - ticks;
+				if (ticks)
+					mouse->PushMouseEvent(std::make_shared<DeviceMouseWheelEvent>(ticks, false, false, true));
+			}
+			break;
+		case TrackpadTarget::ZoomCamera:
+		{
+			auto* scene = CGlobals::GetScene();
+			if (modal || !scene || !scene->IsSceneEnabled() || scene->IsBlockInput())
+				break;
+			auto* camera = dynamic_cast<CAutoCamera*>(scene->GetCurrentCamera());
+			if (!camera || camera->IsBlockInput() || camera->GetMaxCameraObjectDistance() <= 0.5)
+				break;
+			const auto mode = camera->GetCameraMode();
+			if (mode != CameraFollowFirstPerson && mode != CameraFollowThirdPerson)
+				break;
+			if (!camera->GetEnableMouseWheel() && !camera->IsEnableMouseRightDrag() && !camera->IsEnableMouseLeftDrag())
+				break;
+			const double minDistance = std::max(camera->GetMinCameraObjectDistance(), static_cast<double>(camera->GetNearPlane()));
+			const double distance = camera->GetCameraObjectDistance() * std::exp(-dy);
+			camera->SetCameraObjectDistance(std::min(camera->GetMaxCameraObjectDistance(), std::max(minDistance, distance)));
+			break;
+		}
+		default:
+			break;
+		}
+		return true;
+	}
+#endif
 
 	void RenderWindowDelegate::PollEvents()
 	{

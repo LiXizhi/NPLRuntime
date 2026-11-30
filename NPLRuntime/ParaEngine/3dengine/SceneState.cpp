@@ -86,6 +86,8 @@ namespace ParaEngine
 		listShadowCasters.clear();
 		listDeferredLightObjects.clear();
 
+		collectBMaxGlass = false;
+		bmaxGlass.clear();
 		m_SortedFaceGroups.Clear();
 		//listParticleSystems.clear();
 		listZones.clear();

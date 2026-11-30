@@ -4,6 +4,7 @@
 
 ////////////////////////////////////////////////////////////////////////////////
 //  Per frame parameters
+float4 bmaxCategory : ConstVector1;
 float4x4 mWorldViewProj : worldviewprojection;
 float4x4 mWorldView: worldview;
 float4x4 mWorld: world;
@@ -99,9 +100,12 @@ BlockPSOut MainPS(VSOut input)
 {
 	BlockPSOut output;
 	output.Color = float4(input.color.rgb, g_opacity);
-	output.BlockInfo = float4(1, BlockLightStrength.x, BlockLightStrength.y, 1);
-	output.Depth = float4(input.color.w, 0, 0, 1);
-	output.Normal = float4(input.normal.xyz, 1);
+	// Glass tints the color target while preserving the surface behind it in the G-buffer.
+	float coverage = bmaxCategory.x == 73.0 ? 0.0 : 1.0;
+	float category = bmaxCategory.x == 50.0 ? 50.0 / 255.0 : 1.0;
+	output.BlockInfo = float4(category, BlockLightStrength.x, BlockLightStrength.y, coverage);
+	output.Depth = float4(input.color.w, 0, 0, coverage);
+	output.Normal = float4(input.normal.xyz, bmaxCategory.x == 50.0 ? 0.25 : coverage);
 	return output;
 }
 

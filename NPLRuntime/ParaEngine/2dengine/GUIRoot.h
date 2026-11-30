@@ -539,6 +539,9 @@ namespace ParaEngine
 		void SendMouseButtonEvent(float x, float y, EMouseButton button, EKeyState state, bool bSimulated = false);
 		void SendMouseMoveEvent(float x, float y);
 		void SendMouseWheelEvent(int delta);
+#ifdef __EMSCRIPTEN__
+		bool IsScrollableUIAt(int x, int y);
+#endif
 
 		/** get world transform if GUI is rendered on 3d surface. */
 		bool GetWorldTransform(Matrix4& matWorld);

@@ -1254,11 +1254,12 @@ void CParaXModel::RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMat
 					if (p.geoset >= 0 && showGeosets[p.geoset])
 					{
 						// do not combine render pass. this appears to be faster than combined render passes. 
-						if (p.init_bmax_FX(this, pSceneState, pMaterialParams))
+						BMaxDrawState drawState;
+						if (p.init_bmax_FX(this, pSceneState, drawState, pMaterialParams))
 						{
 							pEffect->CommitChanges();
 							DrawPass_BMax_VB(p, startVB);
-							p.deinit_bmax_FX(pSceneState);
+							p.deinit_bmax_FX(drawState);
 						}
 						startVB += p.indexCount;
 					}
@@ -1515,6 +1516,100 @@ void CParaXModel::DrawPass_NoAnim(ModelRenderPass& p)
 }
 
 
+void CParaXModel::RenderQueuedGlass(SceneState& scene)
+{
+	auto& batches = scene.bmaxGlass;
+	if (batches.empty())
+		return;
+	auto* manager = CGlobals::GetEffectManager();
+	auto* device = CGlobals::GetRenderDevice();
+	CEffectFile* effect = nullptr;
+	if (manager->BeginEffect(TECH_BMAX_MODEL, &effect) && effect && effect->begin())
+	{
+		std::stable_sort(batches.begin(), batches.end(), [](const BMaxGlassBatch& a, const BMaxGlassBatch& b) {
+			return a.distance > b.distance;
+		});
+		const DWORD depthWrite = device->GetRenderState(ERenderState::ZWRITEENABLE);
+		const DWORD blend = device->GetRenderState(ERenderState::ALPHABLENDENABLE);
+		const DWORD src = device->GetRenderState(ERenderState::SRCBLEND);
+		const DWORD dst = device->GetRenderState(ERenderState::DESTBLEND);
+		for (auto& batch : batches)
+		{
+			if (!effect->BeginPass(batch.effectPass, true))
+				continue;
+			CGlobals::GetWorldMatrixStack().push(batch.world);
+			effect->applyWorldMatrices();
+			if (batch.object)
+				batch.object->ApplyMaterial();
+			effect->setParameter(CEffectFile::k_diffuseMaterialColor, &batch.diffuse, sizeof(batch.diffuse));
+			effect->setParameter(CEffectFile::k_ambientLight, &batch.ambient, sizeof(batch.ambient));
+			effect->setFloat(CEffectFile::k_opacity, batch.opacity);
+			Vector4 category((float)ModelRenderPass::BMaxGlassCategory, 0, 0, 0);
+			effect->setParameter(CEffectFile::k_ConstVector1, &category);
+			effect->EnableAlphaBlending(true);
+			manager->SetCullingMode(batch.cull);
+			device->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
+			device->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
+			device->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
+			device->SetRenderState(ERenderState::ZWRITEENABLE, FALSE);
+			effect->CommitChanges();
+			RenderDevice::DrawPrimitiveUP(device, RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER, EPrimitiveType::TRIANGLELIST,
+				(uint32)batch.vertices.size() / 3, batch.vertices.data(), sizeof(bmax_vertex));
+			CGlobals::GetWorldMatrixStack().pop();
+			effect->EndPass(true);
+		}
+		effect->end(true);
+		manager->EndEffect();
+		device->SetRenderState(ERenderState::ZWRITEENABLE, depthWrite);
+		device->SetRenderState(ERenderState::ALPHABLENDENABLE, blend);
+		device->SetRenderState(ERenderState::SRCBLEND, src);
+		device->SetRenderState(ERenderState::DESTBLEND, dst);
+	}
+	batches.clear();
+}
+
+void CParaXModel::FillBMaxVertices(ModelRenderPass& pass, int first, int count, bmax_vertex* output)
+{
+	const int base = pass.GetVertexStart(this);
+	const uint16* indices = m_indices + pass.GetStartIndex() + first;
+	const bool skin = HasAnimation() && bones && m_objNum.nBones;
+	const bool cache = skin && m_frame_number_vertices && m_vertices && m_normals;
+	for (int i = 0; i < count; ++i)
+	{
+		const int index = base + indices[i];
+		const ModelVertex& v = m_origVertices[index];
+		auto& out = output[i];
+		out.color = v.color0;
+		if (!skin)
+		{
+			out.p = v.pos;
+			out.n = v.normal;
+		}
+		else if (cache && m_frame_number_vertices[index] == m_nCurrentFrameNumber)
+		{
+			out.p = m_vertices[index];
+			out.n = m_normals[index];
+		}
+		else
+		{
+			out.p = out.n = Vector3::ZERO;
+			for (int j = 0; j < 4 && v.weights[j]; ++j)
+			{
+				const Bone& bone = bones[v.bones[j] < m_objNum.nBones ? v.bones[j] : 0];
+				const float w = v.weights[j] / 255.f;
+				out.p += (v.pos * bone.mat) * w;
+				out.n += v.normal.TransformNormal(bone.mrot) * w;
+			}
+			if (cache)
+			{
+				m_vertices[index] = out.p;
+				m_normals[index] = out.n;
+				m_frame_number_vertices[index] = m_nCurrentFrameNumber;
+			}
+		}
+	}
+}
+
 void CParaXModel::DrawPass_BMax(ModelRenderPass& p)
 {
 	if (p.indexCount == 0)
@@ -1522,12 +1617,9 @@ void CParaXModel::DrawPass_BMax(ModelRenderPass& p)
 
 	RenderDevicePtr pd3dDevice = CGlobals::GetRenderDevice();
 	bmax_vertex* vb_vertices = NULL;
-	ModelVertex* ov = m_origVertices;
 	int nNumLockedVertice;
 	int nNumFinishedVertice = 0;
 	DynamicVertexBufferEntity* pBufEntity = CGlobals::GetAssetManager()->GetDynamicBuffer(DVB_XYZ_NORM_DIF);
-	const bool bUseVertexSkinCache = (m_frame_number_vertices != NULL && m_vertices != NULL && m_normals != NULL);
-	const uint32 nMaxBoneIdx = (m_objNum.nBones > 0) ? (m_objNum.nBones - 1) : 0;
 	do
 	{
 		if ((nNumLockedVertice = pBufEntity->Lock((p.indexCount - nNumFinishedVertice),
@@ -1535,69 +1627,7 @@ void CParaXModel::DrawPass_BMax(ModelRenderPass& p)
 		{
 			int nLockedNum = nNumLockedVertice / 3;
 
-			int nIndexOffset = p.m_nIndexStart + nNumFinishedVertice;
-			int nVertexOffset = p.GetVertexStart(this);
-			ModelVertex* origVertices = m_origVertices + nVertexOffset;
-			if (HasAnimation() && m_objNum.nBones > 0 && bones != NULL)
-			{
-				for (int i = 0; i < nLockedNum; ++i)
-				{
-					int nVB = 3 * i;
-					for (int k = 0; k < 3; ++k, ++nVB)
-					{
-						int localIdx = m_indices[nIndexOffset + nVB];
-						int absIdx = localIdx + nVertexOffset;
-						bmax_vertex& out_vertex = vb_vertices[nVB];
-						ov = origVertices + localIdx;
-
-						if (bUseVertexSkinCache && m_frame_number_vertices[absIdx] == m_nCurrentFrameNumber)
-						{
-							out_vertex.p = m_vertices[absIdx];
-							out_vertex.n = m_normals[absIdx];
-						}
-						else
-						{
-							uint8 b0 = (ov->bones[0] <= nMaxBoneIdx) ? ov->bones[0] : 0;
-							float weight = ov->weights[0] * (1 / 255.0f);
-							Bone& bone = bones[b0];
-							Vector3 v = (ov->pos * bone.mat) * weight;
-							Vector3 n = ov->normal.TransformNormal(bone.mrot) * weight;
-							for (int b = 1; b < 4 && ov->weights[b] > 0; b++) {
-								uint8 bi = (ov->bones[b] <= nMaxBoneIdx) ? ov->bones[b] : 0;
-								weight = ov->weights[b] * (1 / 255.0f);
-								Bone& boneExtra = bones[bi];
-								v += (ov->pos * boneExtra.mat) * weight;
-								n += ov->normal.TransformNormal(boneExtra.mrot) * weight;
-							}
-							out_vertex.p = v;
-							out_vertex.n = n;
-							if (bUseVertexSkinCache)
-							{
-								m_frame_number_vertices[absIdx] = m_nCurrentFrameNumber;
-								m_vertices[absIdx] = v;
-								m_normals[absIdx] = n;
-							}
-						}
-						out_vertex.color = ov->color0;
-					}
-				}
-			}
-			else
-			{
-				for (int i = 0; i < nLockedNum; ++i)
-				{
-					int nVB = 3 * i;
-					for (int k = 0; k < 3; ++k, ++nVB)
-					{
-						uint16 a = m_indices[nIndexOffset + nVB];
-						bmax_vertex& out_vertex = vb_vertices[nVB];
-						ov = origVertices + a;
-						out_vertex.p = ov->pos;
-						out_vertex.n = ov->normal;
-						out_vertex.color = ov->color0;
-					}
-				}
-			}
+			FillBMaxVertices(p, nNumFinishedVertice, nLockedNum * 3, vb_vertices);
 
 			pBufEntity->Unlock();
 
@@ -2094,7 +2124,8 @@ void CParaXModel::RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock*
 				ModelRenderPass& p = passes[nPass];
 				if (p.geoset >= 0 && showGeosets[p.geoset])
 				{
-					if (p.init_bmax_FX(this, pSceneState, pMaterialParams))
+					BMaxDrawState drawState;
+					if (p.init_bmax_FX(this, pSceneState, drawState, pMaterialParams))
 					{
 						if (p.indexCount > 0)
 						{
@@ -2103,7 +2134,7 @@ void CParaXModel::RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock*
 							uint32 numVerts = (m_objNum.nVertices > (uint32)vStart) ? (m_objNum.nVertices - (uint32)vStart) : m_objNum.nVertices;
 							RenderDevice::DrawIndexedPrimitive(pd3dDevice, RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER, EPrimitiveType::TRIANGLELIST, vStart, 0, numVerts, p.m_nIndexStart, p.indexCount / 3);
 						}
-						p.deinit_bmax_FX(pSceneState);
+						p.deinit_bmax_FX(drawState);
 					}
 				}
 			}
@@ -2311,7 +2342,8 @@ void CParaXModel::RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock
 				{
 					if (bIsBmax)
 					{
-						if (p.init_bmax_FX(this, pSceneState, pMaterialParams, true))
+						BMaxDrawState drawState;
+						if (p.init_bmax_FX(this, pSceneState, drawState, pMaterialParams, true))
 						{
 							if (p.indexCount > 0)
 							{
@@ -2320,7 +2352,7 @@ void CParaXModel::RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock
 								uint32 numVerts = (m_objNum.nVertices > (uint32)vStart) ? (m_objNum.nVertices - (uint32)vStart) : m_objNum.nVertices;
 								RenderDevice::DrawIndexedPrimitive(pd3dDevice, RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER, EPrimitiveType::TRIANGLELIST, vStart, 0, numVerts, p.m_nIndexStart, p.indexCount / 3);
 							}
-							p.deinit_bmax_FX(pSceneState, pMaterialParams, true);
+							p.deinit_bmax_FX(drawState, true);
 						}
 					}
 					else
@@ -3022,16 +3054,22 @@ bool CParaXModel::HasAlphaBlendedObjects()
 		return m_nHasAlphaBlendedRenderPass > 0;
 	else
 	{
+		bool hasSolid = false, hasGlass = false;
 		for (ModelRenderPass& p : passes)
 		{
-			if (p.blendmode != BM_OPAQUE && p.blendmode != BM_TRANSPARENT)
+			if (!p.IsAlphaBlended())
+				hasSolid = true;
+			else if (m_RenderMethod == BMAX_MODEL && p.IsBMaxGlass())
+				hasGlass = true;
+			else
 			{
 				m_nHasAlphaBlendedRenderPass = 1;
 				return true;
 			}
 		}
-		m_nHasAlphaBlendedRenderPass = 0;
-		return false;
+		// A mixed BMax writes solid geometry in the opaque phase and queues its glass separately.
+		m_nHasAlphaBlendedRenderPass = hasGlass && !hasSolid;
+		return m_nHasAlphaBlendedRenderPass != 0;
 	}
 }
 
