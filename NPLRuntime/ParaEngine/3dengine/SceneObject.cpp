@@ -4830,6 +4830,7 @@ int CSceneObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("PhysicsEngine", FieldType_String, (void*)SetPhysicsEngine_s, (void*)GetPhysicsEngine_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsBackendName", FieldType_String, NULL, (void*)GetPhysicsBackendName_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsBlockUnloadGraceFrames", FieldType_Int, (void*)SetPhysicsBlockUnloadGraceFrames_s, (void*)GetPhysicsBlockUnloadGraceFrames_s, NULL, NULL, bOverride);
+	pClass->AddField("PhysicsMinY", FieldType_Float, (void*)SetPhysicsMinY_s, (void*)GetPhysicsMinY_s, NULL, NULL, bOverride);
 	pClass->AddField("LoadedPhysicsBlockCount", FieldType_Int, NULL, (void*)GetLoadedPhysicsBlockCount_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsDynamicActorCount", FieldType_Int, NULL, (void*)GetPhysicsDynamicActorCount_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsLastStepTimeMs", FieldType_Float, NULL, (void*)GetPhysicsLastStepTimeMs_s, NULL, NULL, bOverride);
@@ -4951,6 +4952,16 @@ int CSceneObject::GetPhysicsBlockUnloadGraceFrames()
 void CSceneObject::SetPhysicsBlockUnloadGraceFrames(int nFrames)
 {
 	CGlobals::GetPhysicsWorld()->SetBlockUnloadGraceFrames(nFrames);
+}
+
+float CSceneObject::GetPhysicsMinY()
+{
+	return CGlobals::GetPhysicsWorld()->GetPhysicsMinY();
+}
+
+void CSceneObject::SetPhysicsMinY(float fMinY)
+{
+	CGlobals::GetPhysicsWorld()->SetPhysicsMinY(fMinY);
 }
 
 int CSceneObject::GetLoadedPhysicsBlockCount()

@@ -277,6 +277,8 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsBackendName_s, const char**) { *p1 = cls->GetPhysicsBackendName(); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsBlockUnloadGraceFrames_s, int*) { *p1 = cls->GetPhysicsBlockUnloadGraceFrames(); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, SetPhysicsBlockUnloadGraceFrames_s, int) { cls->SetPhysicsBlockUnloadGraceFrames(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsMinY_s, float*) { *p1 = cls->GetPhysicsMinY(); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, SetPhysicsMinY_s, float) { cls->SetPhysicsMinY(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, GetLoadedPhysicsBlockCount_s, int*) { *p1 = cls->GetLoadedPhysicsBlockCount(); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsDynamicActorCount_s, int*) { *p1 = cls->GetPhysicsDynamicActorCount(); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsLastStepTimeMs_s, float*) { *p1 = cls->GetPhysicsLastStepTimeMs(); return S_OK; }
@@ -1110,6 +1112,8 @@ namespace ParaEngine
 		const char* GetPhysicsBackendName();
 		int GetPhysicsBlockUnloadGraceFrames();
 		void SetPhysicsBlockUnloadGraceFrames(int nFrames);
+		float GetPhysicsMinY();
+		void SetPhysicsMinY(float fMinY);
 		int GetLoadedPhysicsBlockCount();
 		int GetPhysicsDynamicActorCount();
 		float GetPhysicsLastStepTimeMs();

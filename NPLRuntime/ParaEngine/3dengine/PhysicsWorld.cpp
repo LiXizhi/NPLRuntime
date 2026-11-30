@@ -1775,13 +1775,16 @@ void CPhysicsWorld::StepSimulation(double dTime)
 		StepKinematicControllers(0.0);
 
 		// Update transforms for active dynamic actors and record post-step poses
+		std::vector<IParaPhysicsActor*> fallenActors;
+		const bool bCheckMinY = (m_fPhysicsMinY > -1e8f);
 		for (itCurCP = m_mapDynamicActors.begin(); itCurCP != itEndCP; itCurCP++)
 		{
 			IParaPhysicsActor* actor = *itCurCP;
 			if (!actor)
 				continue;
 			
-			if (!actor->IsStaticOrKinematicObject())
+			const bool bIsDynamicBody = !actor->IsStaticOrKinematicObject();
+			if (bIsDynamicBody)
 			{
 				int activationState = actor->GetActivationState();
 				if (activationState != 2) // Skip ISLAND_SLEEPING actors
@@ -1808,6 +1811,11 @@ void CPhysicsWorld::StepSimulation(double dTime)
 			pose.m_curOrigin = curO;
 			pose.m_curRot = curQ;
 			pose.m_hasPrev = true;
+
+			if (bCheckMinY && bIsDynamicBody && curO.y < m_fPhysicsMinY)
+			{
+				fallenActors.push_back(actor);
+			}
 		}
 
 		// Remove stale physics blocks using wrap-safe unsigned age arithmetic (fixes int16_t 9-minute wrap spike)
@@ -1828,6 +1836,31 @@ void CPhysicsWorld::StepSimulation(double dTime)
 		}
 
 		UpdatePhysicsEvents();
+
+		// Unload dynamic bodies that fell below PhysicsMinY so they do not fall forever or stretch broadphase trees
+		if (!fallenActors.empty())
+		{
+			CSceneObject* pScene = CGlobals::GetScene();
+			const bool bIsGlobalSceneWorld = (pScene != nullptr && pScene->GetPhysicsWorld() == this);
+			for (IParaPhysicsActor* fallenActor : fallenActors)
+			{
+				if (!fallenActor || m_mapDynamicActors.find(fallenActor) == m_mapDynamicActors.end())
+					continue;
+				const std::string actorName = GetActorName(fallenActor);
+				const float finalY = fallenActor->GetOrigin().y;
+				PushPhysicsEvent("fallOut", actorName, "", finalY);
+
+				CBaseObject* obj = (CBaseObject*)(fallenActor->GetUserData());
+				if (bIsGlobalSceneWorld && obj && obj->GetDynamicPhysicsActor() == fallenActor)
+				{
+					obj->EnableDynamicPhysics(false);
+				}
+				if (m_mapDynamicActors.find(fallenActor) != m_mapDynamicActors.end())
+				{
+					ReleaseActor(fallenActor);
+				}
+			}
+		}
 
 		const auto stepClockEnd = std::chrono::steady_clock::now();
 		m_fLastStepTimeMs = std::chrono::duration<float, std::milli>(stepClockEnd - stepClockStart).count();
@@ -4118,7 +4151,7 @@ void ParaEngine::CPhysicsWorld::UpdatePhysicsEvents()
 
 const char* ParaEngine::CPhysicsWorld::GetPhysicsFeatures()
 {
-	return "path,sensor,mask,forcezone,events,substep,limits3d,autoccd,localclock,vehicle_v2,jolt";
+	return "path,sensor,mask,forcezone,events,substep,limits3d,autoccd,localclock,vehicle_v2,jolt,miny";
 }
 
 void ParaEngine::CPhysicsWorld::ApplyAutoCCD(IParaPhysicsActor* actor, bool bEnable, bool bOnlyIfSmall)

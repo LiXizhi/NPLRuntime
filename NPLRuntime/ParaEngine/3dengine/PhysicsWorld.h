@@ -570,6 +570,11 @@ namespace ParaEngine
 		void SetBlockUnloadGraceFrames(int nFrames) { m_nBlockUnloadGraceFrames = (nFrames < 2) ? 2u : (uint32_t)nFrames; }
 		int GetBlockUnloadGraceFrames() const { return (int)m_nBlockUnloadGraceFrames; }
 
+		/** Minimum world Y kill-plane for dynamic physics bodies (default -500.0f; set <= -1e8f to disable).
+		* Dynamic actors falling below PhysicsMinY are cleanly unloaded from the physics engine and emit a "fallOut" event. */
+		void SetPhysicsMinY(float fMinY) { m_fPhysicsMinY = fMinY; }
+		float GetPhysicsMinY() const { return m_fPhysicsMinY; }
+
 		/** Diagnostics & telemetry queries. */
 		int GetLoadedPhysicsBlockCount() const { return (int)m_mapPhysicsBlocks.size(); }
 		int GetDynamicActorCount() const { return (int)m_mapDynamicActors.size(); }
@@ -625,6 +630,7 @@ namespace ParaEngine
 		uint64_t m_nextActorPoseUid = 1;
 		uint32_t m_nBlockFrameId = 0;
 		uint32_t m_nBlockUnloadGraceFrames = 30;
+		float m_fPhysicsMinY = -500.0f;
 		float m_fLastStepTimeMs = 0.0f;
 		mutable std::string m_sPreferredEngine;
 

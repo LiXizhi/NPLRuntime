@@ -38,6 +38,7 @@ namespace ParaEngine
 		/** whether to set text mode.*/
 		virtual void SetTextMode(bool bIsTextMode = true);
 
+		bool HasQueuedQuads() const override { return m_sprite_count > 0; }
 		virtual void PrepareDraw();
 
 	protected:

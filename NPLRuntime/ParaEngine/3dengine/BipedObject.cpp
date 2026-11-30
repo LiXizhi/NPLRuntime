@@ -5238,7 +5238,7 @@ const char* ParaEngine::CBipedObject::GetPhysicsProperty(const char* inputTable)
 
 void ParaEngine::CBipedObject::EnableDynamicPhysics(bool bEnable)
 {
-	if (IsPhysicsEnabled()) return;
+	if (bEnable && IsPhysicsEnabled()) return;
 
 	if (bEnable) 
 	{

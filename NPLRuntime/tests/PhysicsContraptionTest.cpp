@@ -852,6 +852,46 @@ namespace
 		e.pw.ReleaseActor(actorA);
 		delete objA;
 	}
+
+	void TestPhysicsMinYFallOut()
+	{
+		ScopedEnginePhysics e;
+		TEST_CHECK(std::fabs(e.pw.GetPhysicsMinY() - (-500.f)) < 1e-3f);
+		TEST_CHECK(std::strstr(CPhysicsWorld::GetPhysicsFeatures(), "miny") != nullptr);
+
+		e.pw.SetPhysicsMinY(-5.f);
+
+		CBaseObject* fallObj = new CBaseObject();
+		fallObj->SetIdentifier("fallingCrate");
+		IParaPhysicsActor* falling = e.Track(MakeBox(e.bt(), 0.5f, 0.5f, 0.5f, PARAVECTOR3(0.f, 0.f, 0.f), 1.f));
+		falling->SetUserData(fallObj);
+
+		// A kinematic platform below PhysicsMinY must NOT be removed
+		IParaPhysicsActor* kinBelow = e.Track(MakeBox(e.bt(), 1.f, 0.2f, 1.f, PARAVECTOR3(10.f, -20.f, 0.f), 1.f));
+		kinBelow->SetKinematic(true);
+
+		TEST_CHECK(e.pw.GetDynamicActorCount() == 2);
+
+		bool sawFallOut = false;
+		for (int i = 0; i < 90; ++i)
+		{
+			e.Step(1.f / 60.f, 1);
+			NPL::NPLObjectProxy evs = ParseTable(e.pw.PopPhysicsEventsStr());
+			int n = (int)(double)evs["count"];
+			for (int k = 1; k <= n; ++k)
+			{
+				if (evs[k]["type"] == "fallOut" && evs[k]["a"] == "fallingCrate")
+					sawFallOut = true;
+			}
+		}
+
+		TEST_CHECK(sawFallOut);
+		TEST_CHECK(e.pw.GetDynamicActorCount() == 1); // fallingCrate removed, kinBelow preserved
+		TEST_CHECK(!e.pw.IsValidDynamicActor(falling));
+		TEST_CHECK(e.pw.IsValidDynamicActor(kinBelow));
+
+		delete fallObj;
+	}
 }
 
 int main()
@@ -870,6 +910,7 @@ int main()
 	TestPhysicsEventsAndLimits();
 	TestAutoCCD();
 	TestReleaseActorPurgesContactsAndConstraints();
+	TestPhysicsMinYFallOut();
 
 	std::printf("PhysicsContraptionTest: %d passed, %d failed\n", g_passed, g_failed);
 	return (g_failed == 0) ? 0 : 1;

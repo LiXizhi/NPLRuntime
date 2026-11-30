@@ -53,7 +53,7 @@ endif()
 if (MSVC)
 	target_compile_options(PhysicsJolt PRIVATE /MP /GR- /Zi /wd4577 /wd4244 /wd4267)
 else()
-	target_compile_options(PhysicsJolt PRIVATE -fno-rtti -fno-exceptions)
+	target_compile_options(PhysicsJolt PRIVATE -fno-rtti $<$<NOT:$<PLATFORM_ID:Emscripten>>:-fno-exceptions>)
 endif()
 
 target_link_libraries(PhysicsJolt PRIVATE Jolt)

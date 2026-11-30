@@ -71,5 +71,5 @@ set_target_properties(Jolt PROPERTIES
 if (MSVC)
 	target_compile_options(Jolt PRIVATE /MP /GR- /wd4577 /wd4244 /wd4267 /fp:fast)
 else()
-	target_compile_options(Jolt PRIVATE -fno-rtti -fno-exceptions -Wno-unused-parameter)
+	target_compile_options(Jolt PRIVATE -fno-rtti $<$<NOT:$<PLATFORM_ID:Emscripten>>:-fno-exceptions> -Wno-unused-parameter)
 endif()

@@ -85,6 +85,8 @@ HRESULT ParaEngine::CSpriteRenderer::DrawTriangleList(TextureEntity* pTexture, c
 {
 	if (pTexture == NULL)
 		return E_FAIL;
+	if (HasQueuedQuads() || m_thickline_count)
+		Flush();
 	PrepareDraw();
 	if (m_triangles.size() == 0)
 	{
@@ -149,6 +151,8 @@ HRESULT ParaEngine::CSpriteRenderer::DrawLine(TextureEntity* pTexture, const REC
 {
 	if (pTexture == NULL)
 		return E_FAIL;
+	if (HasQueuedQuads() || m_triangles_count)
+		Flush();
 	PrepareDraw();
 	if (m_thickLines.size() == 0)
 	{
