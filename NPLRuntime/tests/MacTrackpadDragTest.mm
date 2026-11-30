@@ -43,6 +43,7 @@ int RunMacTrackpadDragTest(RenderView* view, RenderWindowOSX& window)
     camera->FreeCameraMode();
     camera->EnableAlwaysRotateCameraWhenFPS(false);
     camera->SetEnableTerrainCollision(false);
+    camera->SetLockMouseWhenDragging(false); // Mounted vehicle cameras read the unlocked GUI cursor.
 
     auto frame = [&]() {
         root->HandleUserInput();
@@ -128,11 +129,19 @@ int RunMacTrackpadDragTest(RenderView* view, RenderWindowOSX& window)
         CHECK(mouse->GetMouseXDeltaSteps() == 4 && mouse->GetMouseYDeltaSteps() == -3);
         CHECK(camera->GetWorldAhead() != before);
     }
+    int dragX, dragY, idleX, idleY;
+    root->GetMousePosition(&dragX, &dragY);
+    // The physical cursor remains at the gesture origin while the virtual drag moves.
+    mouse->SetDeviceCursorPos(300, 300);
     frame();
     CHECK(camera->IsMouseRButtonDown() && mouse->GetMouseXDeltaSteps() == 0);
+    root->GetMousePosition(&idleX, &idleY);
+    CHECK(idleX == dragX && idleY == dragY);
     swipe(NSEventPhaseChanged, -7, 2);
     frame();
     CHECK(mouse->GetMouseXDeltaSteps() == -7 && mouse->GetMouseYDeltaSteps() == 2);
+    root->GetMousePosition(&idleX, &idleY);
+    CHECK(idleX < dragX && idleY > dragY);
     swipe(NSEventPhaseEnded, 0, 0);
     frame();
     CHECK(!camera->IsMouseRButtonDown());
