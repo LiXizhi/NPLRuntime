@@ -41,7 +41,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="MCML2 UI rollout, skin hot-swap, and legacy macro replay",
         repo="scripts",
         core=True,
-        case_ids=("B02_mcml2_suites", "B04_ui_skins_locale_emoji"),
+        case_ids=("M01_paracraft_ui_v2", "M02_mcml2_h5_css", "M04_tailwind_utility", "M05_legacy_compat_macros", "R03_settings_skins_i18n_emoji"),
         path_prefixes=(
             "script/apps/Aries/Creator/Game/mcml2/",
             "script/ide/System/Windows/mcml/",
@@ -57,7 +57,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="Jolt default physics backend and PhysicsMinY unloading",
         repo="engine",
         core=True,
-        case_ids=("B01_ctest_gate", "B07_bmax_physics_vehicle_env"),
+        case_ids=("G00_ctest_all", "S01_vehicle_system_full", "S02_contraption_recipes_full"),
         path_prefixes=(
             "NPLRuntime/ParaEngine/3dengine/PhysicsWorld",
             "NPLRuntime/Plugins/PhysicsBT/",
@@ -72,7 +72,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="Vehicle physics, contraption tools, and vehicle HUD",
         repo="both",
         core=True,
-        case_ids=("B07_bmax_physics_vehicle_env", "H01_vehicle_recipes"),
+        case_ids=("G00_ctest_all", "S01_vehicle_system_full", "S02_contraption_recipes_full"),
         path_prefixes=(
             "script/apps/Aries/Creator/Game/Tasks/Vehicle/",
             "script/apps/Aries/Creator/Game/Physics/Vehicle",
@@ -87,7 +87,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="BMax surface render modes and block lighting",
         repo="engine",
         core=True,
-        case_ids=("B07_bmax_physics_vehicle_env", "H02_bmax_render_modes"),
+        case_ids=("G00_ctest_all", "R06_bmax_assets_world_mgmt", "S01_vehicle_system_full"),
         path_prefixes=(
             "NPLRuntime/ParaEngine/BMaxModel/",
             "NPLRuntime/ParaEngine/BlockEngine/BlockLightGrid",
@@ -102,7 +102,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="Weather impacts, wet surfaces, SSR, and live shader grading",
         repo="both",
         core=True,
-        case_ids=("B07_bmax_physics_vehicle_env", "H03_weather_shader_grading"),
+        case_ids=("G00_ctest_all", "R07_weather_shaders_distance"),
         path_prefixes=(
             "NPLRuntime/ParaEngine/shaders/",
             "NPLRuntime/RenderSystem/",
@@ -116,7 +116,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="Distant block terrain and 2048-block full-detail streaming",
         repo="both",
         core=False,
-        case_ids=("B07_bmax_physics_vehicle_env", "H04_render_distance_streaming"),
+        case_ids=("S03_nature_v2_terrain", "R07_weather_shaders_distance"),
         path_prefixes=(
             "NPLRuntime/ParaEngine/BlockEngine/",
             "script/apps/Aries/Creator/Game/World/",
@@ -129,7 +129,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="FreeType 2.14.1 color emoji and scaled GUI surface caching",
         repo="both",
         core=True,
-        case_ids=("B04_ui_skins_locale_emoji",),
+        case_ids=("M02_mcml2_h5_css", "R03_settings_skins_i18n_emoji"),
         path_prefixes=(
             "NPLRuntime/ParaEngine/2dengine/",
             "NPLRuntime/ParaEngine/OpenGLWrapper/GLFont",
@@ -143,7 +143,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="Ambient nature simulation, placeable creatures, and themed hands",
         repo="scripts",
         core=False,
-        case_ids=("H05_nature_creatures",),
+        case_ids=("S03_nature_v2_terrain", "S04_nature_ecology_sim"),
         path_prefixes=(
             "script/apps/Aries/Creator/Game/Tasks/Nature/",
             "script/apps/Aries/Creator/Game/Entity/BlockInEntityHand",
@@ -156,7 +156,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="ParacraftCLI live command catalog and source inventory",
         repo="scripts",
         core=True,
-        case_ids=("B02_mcml2_suites", "B05_code_and_commands"),
+        case_ids=("S05_cli_and_i18n_gate", "R04_codeblock_commands_errors"),
         path_prefixes=(
             "script/apps/Aries/Creator/Game/ParacraftCLI/",
         ),
@@ -168,7 +168,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="WebParacraft boot cache revalidation and WebGL fallback",
         repo="engine",
         core=True,
-        case_ids=("B08_web_paracraft_smoke",),
+        case_ids=("R08_web_paracraft_smoke",),
         path_prefixes=(
             "web/",
             "scripts/serve_webparacraft.py",
@@ -183,7 +183,7 @@ FEATURE_RULES: tuple[FeatureRule, ...] = (
         title_en="Movie multitrack timeline and CodeBlock editor",
         repo="scripts",
         core=True,
-        case_ids=("B05_code_and_commands", "B06_movie_timeline_audio"),
+        case_ids=("M03_movie_editor_v2", "R04_codeblock_commands_errors"),
         path_prefixes=(
             "script/apps/Aries/Creator/Game/Movie/",
             "script/apps/Aries/Creator/Game/Code/",

@@ -205,11 +205,13 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
         verdict_cls = "go" if verdict_raw == "Go" else ("nogo" if "No" in verdict_raw else "conditional")
         s = latest.get("summary", {})
         pass_cnt, fail_cnt, rev_cnt, total_cnt = s.get("pass", 0), s.get("fail", 0), s.get("review", 0), s.get("total", 0)
+        assert_pass = s.get("assertions_passed", 0)
+        assert_fail = s.get("assertions_failed", 0)
         duration_s = s.get("duration_s", 0.0)
         host_info = f'{latest.get("os", "")} · {latest.get("renderer", "auto")} · {latest.get("timestamp", "")}'
     else:
         verdict_raw, verdict_cls = "Pending", "conditional"
-        pass_cnt = fail_cnt = rev_cnt = total_cnt = 0
+        pass_cnt = fail_cnt = rev_cnt = total_cnt = assert_pass = assert_fail = 0
         duration_s = 0.0
         host_info = "No rounds executed yet"
 
@@ -297,9 +299,13 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
             if c.get("details"):
                 details_html = f'<details><summary>查看断言与日志细节</summary><pre>{escape(c["details"])}</pre></details>'
             tags = " ".join(f'<code>{escape(t)}</code>' for t in c.get("tags", []))
+            ap = c.get("assertions_passed", 0)
+            af = c.get("assertions_failed", 0)
+            assert_meta = f" · <b>{ap} 断言通过</b>" + (f" / <b style='color:var(--fail)'>{af} 失败</b>" if af else "") if (ap or af) else ""
+            tier_badge = f'<code>{escape(c["tier"])}</code> ' if c.get("tier") else ""
             case_cards.append(
                 f'<article class="card">'
-                f'<div class="card-head"><div><h3>{escape(c["title"])}</h3><div class="muted">{escape(c["id"])} · {sec:.1f}s {tags}</div></div>'
+                f'<div class="card-head"><div><h3>{escape(c["title"])}</h3><div class="muted">{tier_badge}{escape(c["id"])} · {sec:.1f}s{assert_meta} {tags}</div></div>'
                 f'<span class="pill {st_cls}">{escape(st)}</span></div>'
                 f'<p style="margin:0;font-size:.9rem">{escape(c.get("summary", ""))}</p>'
                 f'{chap_link}'
@@ -308,11 +314,27 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
                 f'</article>'
             )
 
+        gate_html = ""
+        gates = r.get("release_gates") or []
+        if gates:
+            g_rows = "".join(
+                f'<tr><td><b>{escape(g.get("name_zh", g.get("name", "")))}</b><div class="muted">{escape(g.get("name", ""))}</div></td>'
+                f'<td><span class="pill {escape(g.get("status", "Pending").lower())}">{escape(g.get("status", "Pending"))}</span></td>'
+                f'<td class="muted">{escape(g.get("note", ""))}</td></tr>'
+                for g in gates
+            )
+            gate_html = (
+                f'<section class="panel"><h2>📋 第 {r["round"]} 轮 13 大上线发版基线门禁矩阵（对齐 docs/paracraft-release-qa.md）</h2>'
+                f'<div style="overflow-x:auto"><table><thead><tr><th>发版基线批次 (1–13)</th><th>状态</th><th>映射验证套件与说明</th></tr></thead>'
+                f'<tbody>{g_rows}</tbody></table></div></section>'
+            )
+
         round_sections.append(
             f'<div class="round-pane {hidden_cls}" data-round="{r["round"]}">'
+            f'{gate_html}'
             f'<section class="panel"><h2>🎲 第 {r["round"]} 轮变异探索档案（模拟测试人员多样化组合）</h2>'
             f'<div class="badges">{div_badges}</div>{montage_html}</section>'
-            f'<section class="panel"><h2>✅ 第 {r["round"]} 轮最小全量 + 热点专项验证 ({len(r.get("cases", []))} 项)</h2>'
+            f'<section class="panel"><h2>✅ 第 {r["round"]} 轮全量分层测试明细 ({len(r.get("cases", []))} 大套件)</h2>'
             f'<div class="cards">{"".join(case_cards)}</div></section>'
             f'</div>'
         )
@@ -365,11 +387,11 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
       <div class="verdict {verdict_cls}">发版评估：{escape(verdict_raw)}</div>
     </div>
     <dl class="kpis">
-      <div class="kpi"><dt>本轮通过 Pass</dt><dd style="color:var(--pass)">{pass_cnt} / {total_cnt}</dd></div>
+      <div class="kpi"><dt>套件通过 Suites</dt><dd style="color:var(--pass)">{pass_cnt} / {total_cnt}</dd></div>
+      <div class="kpi"><dt>总断言通过 Assertions</dt><dd style="color:var(--pass)">{assert_pass}</dd></div>
       <div class="kpi"><dt>失败 Fail</dt><dd style="color:var(--fail)">{fail_cnt}</dd></div>
       <div class="kpi"><dt>待关注 Review</dt><dd style="color:var(--warn)">{rev_cnt}</dd></div>
       <div class="kpi"><dt>AI 自动修复</dt><dd style="color:var(--accent)">{len(auto_fixes)}</dd></div>
-      <div class="kpi"><dt>热点 / 常规 / 冷却</dt><dd>{hot_cnt} / {routine_cnt} / {cool_cnt}</dd></div>
       <div class="kpi"><dt>本轮耗时</dt><dd>{duration_s:.1f}s</dd></div>
     </dl>
     <div class="round-tabs">{round_tabs}</div>
