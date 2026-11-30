@@ -325,7 +325,26 @@ void CPhysicsWorld::SetActorPhysicsProperty(IParaPhysicsActor* actor, const char
 			}
 			else if (method == "CreateVehicle")
 			{
-				CreateVehicle(actor);
+				IParaPhysicsVehicle* pVehicle = GetVehicleByActor(actor);
+				if (!pVehicle)
+					pVehicle = CreateVehicle(actor);
+				if (pVehicle)
+				{
+					// Bullet's updateWheelTransform places wheelAxle in basis column 0, so rightAxis stays 0 unless explicitly overridden.
+					if (msg["RightAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number ||
+						msg["UpAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number ||
+						msg["ForwardAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						int rightAxis = (msg["RightAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number) ? (int)(double)msg["RightAxis"] : 0;
+						int upAxis = (msg["UpAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number) ? (int)(double)msg["UpAxis"] : 1;
+						int fwdAxis = (msg["ForwardAxis"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number) ? (int)(double)msg["ForwardAxis"] : 0;
+						pVehicle->SetCoordinateSystem(rightAxis, upAxis, fwdAxis);
+					}
+				}
+			}
+			else if (method == "ReleaseVehicle")
+			{
+				ReleaseVehicleByActor(actor);
 			}
 			else if (method == "ResetSuspension")
 			{
@@ -338,6 +357,53 @@ void CPhysicsWorld::SetActorPhysicsProperty(IParaPhysicsActor* actor, const char
 				if (pVehicle)
 				{
 					int wheelCount = pVehicle->GetNumWheels();
+
+					// Process shorthand controls first so per-wheel overrides can refine them
+					if (msg["SteeringAll"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["SteeringAll"];
+						for (int i = 0; i < wheelCount; ++i) pVehicle->SetSteeringValue(val, i);
+					}
+					if (msg["SteeringFront"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["SteeringFront"];
+						int frontCount = (wheelCount >= 2) ? (wheelCount / 2) : wheelCount;
+						for (int i = 0; i < frontCount; ++i) pVehicle->SetSteeringValue(val, i);
+					}
+					if (msg["EngineForceAll"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["EngineForceAll"];
+						for (int i = 0; i < wheelCount; ++i) pVehicle->ApplyEngineForce(val, i);
+					}
+					if (msg["EngineForceRear"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["EngineForceRear"];
+						int frontCount = wheelCount / 2;
+						for (int i = frontCount; i < wheelCount; ++i) pVehicle->ApplyEngineForce(val, i);
+					}
+					if (msg["EngineForceFront"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["EngineForceFront"];
+						int frontCount = (wheelCount >= 2) ? (wheelCount / 2) : wheelCount;
+						for (int i = 0; i < frontCount; ++i) pVehicle->ApplyEngineForce(val, i);
+					}
+					if (msg["BrakeAll"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["BrakeAll"];
+						for (int i = 0; i < wheelCount; ++i) pVehicle->SetBrake(val, i);
+					}
+					if (msg["BrakeRear"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["BrakeRear"];
+						int frontCount = wheelCount / 2;
+						for (int i = frontCount; i < wheelCount; ++i) pVehicle->SetBrake(val, i);
+					}
+					if (msg["BrakeFront"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+					{
+						float val = (float)(double)msg["BrakeFront"];
+						int frontCount = (wheelCount >= 2) ? (wheelCount / 2) : wheelCount;
+						for (int i = 0; i < frontCount; ++i) pVehicle->SetBrake(val, i);
+					}
 
 					// Process individual wheel controls
 					for (int i = 0; i < wheelCount; ++i)
@@ -354,18 +420,6 @@ void CPhysicsWorld::SetActorPhysicsProperty(IParaPhysicsActor* actor, const char
 						snprintf(keyBuf, sizeof(keyBuf), "Brake%d", i);
 						if (msg[(const char*)keyBuf].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
 							pVehicle->SetBrake((float)(double)msg[(const char*)keyBuf], i);
-					}
-					// Process shorthand controls
-					if (msg["SteeringAll"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
-					{
-						float val = (float)(double)msg["SteeringAll"];
-						for (int i = 0; i < wheelCount; ++i) pVehicle->SetSteeringValue(val, i);
-					}
-					if (msg["SteeringFront"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
-					{
-						float val = (float)(double)msg["SteeringFront"];
-						int frontCount = wheelCount / 2;
-						for (int i = 0; i < frontCount; ++i) pVehicle->SetSteeringValue(val, i);
 					}
 				}
 			}
@@ -874,7 +928,8 @@ const char* CPhysicsWorld::GetActorPhysicsProperty(IParaPhysicsActor* actor, con
 				{
 					IParaPhysicsVehicle* pVehicle = GetVehicleByActor(actor);
 					msg["HasVehicle"] = (pVehicle != nullptr);
-					msg["WheelCount"] = (double)(pVehicle ? pVehicle->GetNumWheels() : 0);
+					int wheelCount = pVehicle ? pVehicle->GetNumWheels() : 0;
+					msg["WheelCount"] = (double)wheelCount;
 					msg["Speed"] = (double)(pVehicle ? pVehicle->GetCurrentSpeedKmHour() : 0.0f);
 					if (pVehicle)
 					{
@@ -882,6 +937,32 @@ const char* CPhysicsWorld::GetActorPhysicsProperty(IParaPhysicsActor* actor, con
 						msg["ForwardX"] = (double)fwd.x;
 						msg["ForwardY"] = (double)fwd.y;
 						msg["ForwardZ"] = (double)fwd.z;
+						int groundedCount = 0;
+						for (int i = 0; i < wheelCount; ++i)
+						{
+							ParaPhysicsWheelState ws;
+							if (pVehicle->GetWheelState(i, ws))
+							{
+								if (ws.m_isInContact)
+									++groundedCount;
+								char keyBuf[40];
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_InContact", i);
+								msg[(const char*)keyBuf] = ws.m_isInContact;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_Suspension", i);
+								msg[(const char*)keyBuf] = (double)ws.m_suspensionLength;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_Rotation", i);
+								msg[(const char*)keyBuf] = (double)ws.m_rotation;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_Steering", i);
+								msg[(const char*)keyBuf] = (double)ws.m_steering;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_CenterX", i);
+								msg[(const char*)keyBuf] = (double)ws.m_centerWorld.x;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_CenterY", i);
+								msg[(const char*)keyBuf] = (double)ws.m_centerWorld.y;
+								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_CenterZ", i);
+								msg[(const char*)keyBuf] = (double)ws.m_centerWorld.z;
+							}
+						}
+						msg["GroundedWheels"] = (double)groundedCount;
 					}
 					NPL::NPLHelper::NPLTableToString(NULL, msg, sCode);
 					return sCode.c_str();
@@ -1623,8 +1704,30 @@ void CPhysicsWorld::StepSimulation(double dTime)
 				
 				if (obj && !actor->IsStaticOrKinematicObject())
 				{
-					obj->GetAABB(&aabb); 
-					LoadPhysicsBlock(&aabb, s_block_frame_id);
+					obj->GetAABB(&aabb);
+					PARAVECTOR3 lv = actor->GetLinearVelocity();
+					float speed = std::sqrt(lv.x * lv.x + lv.y * lv.y + lv.z * lv.z);
+					bool isVehicle = (GetVehicleByActor(actor) != nullptr);
+					if (isVehicle || speed > 5.0f)
+					{
+						Vector3 vMin, vMax;
+						aabb.GetMin(vMin);
+						aabb.GetMax(vMax);
+						float horizPad = (std::min)(4.0f, 0.75f + speed * (float)(std::max)(0.016, dTime) * 1.5f);
+						float downPad = isVehicle ? 1.75f : horizPad;
+						vMin.x -= horizPad;
+						vMin.y -= downPad;
+						vMin.z -= horizPad;
+						vMax.x += horizPad;
+						vMax.y += horizPad;
+						vMax.z += horizPad;
+						aabb.SetMinMax(vMin, vMax);
+						LoadPhysicsBlock(&aabb, s_block_frame_id, 0.25f);
+					}
+					else
+					{
+						LoadPhysicsBlock(&aabb, s_block_frame_id);
+					}
 				}
 			}
 		}
@@ -2847,6 +2950,10 @@ int ParaEngine::CPhysicsWorld::AddWheelToVehicle(IParaPhysicsVehicle* pVehicle, 
 		desc.m_frictionSlip = (float)(double)msg["FrictionSlip"];
 	if (msg["RollInfluence"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
 		desc.m_rollInfluence = (float)(double)msg["RollInfluence"];
+	if (msg["MaxSuspensionTravelCm"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+		desc.m_maxSuspensionTravelCm = (float)(double)msg["MaxSuspensionTravelCm"];
+	if (msg["MaxSuspensionForce"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+		desc.m_maxSuspensionForce = (float)(double)msg["MaxSuspensionForce"];
 	if (msg["IsFrontWheel"].GetType() == NPL::NPLObjectBase::NPLObjectType_Bool)
 		desc.m_isFrontWheel = (bool)msg["IsFrontWheel"];
 
@@ -3771,7 +3878,7 @@ void ParaEngine::CPhysicsWorld::UpdatePhysicsEvents()
 
 const char* ParaEngine::CPhysicsWorld::GetPhysicsFeatures()
 {
-	return "path,sensor,mask,forcezone,events,substep,limits3d,autoccd,localclock";
+	return "path,sensor,mask,forcezone,events,substep,limits3d,autoccd,localclock,vehicle_v2";
 }
 
 void ParaEngine::CPhysicsWorld::ApplyAutoCCD(IParaPhysicsActor* actor, bool bEnable, bool bOnlyIfSmall)

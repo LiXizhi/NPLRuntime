@@ -357,11 +357,12 @@ namespace ParaEngine
 		ParaPhysicsWheelDesc() : m_connectionPoint(0.0f, 0.0f, 0.0f), m_wheelDirection(0.0f, -1.0f, 0.0f), m_wheelAxle(-1.0f, 0.0f, 0.0f),
 			m_wheelRadius(0.5f), m_wheelWidth(0.2f), m_suspensionRestLength(0.3f),
 			m_suspensionStiffness(20.0f), m_wheelsDampingCompression(4.4f), m_wheelsDampingRelaxation(2.3f),
-			m_frictionSlip(1000.0f), m_rollInfluence(0.1f), m_isFrontWheel(false) {}
+			m_frictionSlip(1000.0f), m_rollInfluence(0.1f), m_maxSuspensionTravelCm(500.0f), m_maxSuspensionForce(6000.0f),
+			m_isFrontWheel(false) {}
 
 		PARAVECTOR3 m_connectionPoint;      // Where the wheel connects to chassis in local space
 		PARAVECTOR3 m_wheelDirection;       // Usually (0, -1, 0)
-		PARAVECTOR3 m_wheelAxle;            // Usually (-1, 0, 0) or (1, 0, 0)
+		PARAVECTOR3 m_wheelAxle;            // Usually (-1, 0, 0) or (0, 0, 1)
 
 		float m_wheelRadius;
 		float m_wheelWidth;
@@ -371,7 +372,22 @@ namespace ParaEngine
 		float m_wheelsDampingRelaxation;
 		float m_frictionSlip;
 		float m_rollInfluence;
+		float m_maxSuspensionTravelCm;
+		float m_maxSuspensionForce;
 		bool m_isFrontWheel;
+	};
+
+	/** Runtime state of an individual raycast vehicle wheel */
+	struct ParaPhysicsWheelState
+	{
+		bool m_isInContact = false;
+		float m_suspensionLength = 0.0f;
+		float m_rotation = 0.0f;
+		float m_deltaRotation = 0.0f;
+		float m_steering = 0.0f;
+		PARAVECTOR3 m_centerWorld = PARAVECTOR3(0.0f, 0.0f, 0.0f);
+		PARAVECTOR3 m_hitPointWorld = PARAVECTOR3(0.0f, 0.0f, 0.0f);
+		PARAVECTOR3 m_hitNormalWorld = PARAVECTOR3(0.0f, 1.0f, 0.0f);
 	};
 
 	/** Interface for ray cast vehicle */
@@ -404,6 +420,9 @@ namespace ParaEngine
 		virtual PARAVECTOR3 GetForwardVector() = 0;
 		
 		virtual void ResetSuspension() = 0;
+
+		virtual void SetCoordinateSystem(int rightIndex, int upIndex, int forwardIndex) {}
+		virtual bool GetWheelState(int wheelIndex, ParaPhysicsWheelState& outState) { return false; }
 
 		void* m_pUserData;
 	};

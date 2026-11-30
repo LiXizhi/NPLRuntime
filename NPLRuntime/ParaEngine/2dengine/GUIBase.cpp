@@ -1347,16 +1347,22 @@ bool CGUIBase::MsgProc(MSG* event)
 			// Keep sub-notch trackpad motion and deliver it only to horizontal wheel listeners.
 			const string code = "mouse_wheel_x=" + std::to_string((int)event->lParam) +
 				";mouse_x=" + std::to_string(pt.x) + ";mouse_y=" + std::to_string(pt.y) + ";";
-			bHandled = ActivateScript(string("mouse_wheel_precise=") + (m_event->m_mouse.preciseWheel ? "true;" : "nil;") + code, EM_MOUSE_HWHEEL);
+			bHandled = ActivateScript(string("mouse_wheel_precise=") + (m_event->m_mouse.preciseWheel ? "true;" : "nil;") + "mouse_wheel_pinch=nil;mouse_wheel_magnify=nil;" + code, EM_MOUSE_HWHEEL);
 		}
 		else if (m_event->IsMapTo(nEvent, EM_MOUSE_WHEEL)) {
 			// modified 2007.10.12 LXZ: so that the message can be leaked to its container during scrolling
 			int nDelta = ((int32)(event->lParam)) / 120;
 			if (nDelta == 0)
 				nDelta = ((int32)(event->lParam)) > 0 ? 1 : -1;
-			if (m_event->m_mouse.preciseWheel && event->lParam != 0)
+			if (m_event->m_mouse.pinchWheel && event->lParam != 0)
 			{
-				string code = "mouse_wheel_precise=true;mouse_wheel_y=" + std::to_string((int)event->lParam) + ";";
+				const double mag = static_cast<double>((int32)(event->lParam)) / 1000.0;
+				string code = "mouse_wheel_precise=nil;mouse_wheel_pinch=true;mouse_wheel_magnify=" + std::to_string(mag) + ";";
+				bHandled = ActivateScript(code + MouseWheelScript(nDelta, pt.x, pt.y), EM_MOUSE_WHEEL);
+			}
+			else if (m_event->m_mouse.preciseWheel && event->lParam != 0)
+			{
+				string code = "mouse_wheel_precise=true;mouse_wheel_pinch=nil;mouse_wheel_magnify=nil;mouse_wheel_y=" + std::to_string((int)event->lParam) + ";";
 				bHandled = ActivateScript(code + MouseWheelScript(nDelta, pt.x, pt.y), EM_MOUSE_WHEEL);
 			}
 			else if (event->lParam != 0)

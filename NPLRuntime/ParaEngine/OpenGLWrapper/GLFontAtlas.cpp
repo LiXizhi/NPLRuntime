@@ -5,6 +5,7 @@
 #include "GLTexture2D.h"
 #include "GLFontFreeType.h"
 #include "StringHelper.h"
+#include <cmath>
 
 
 using namespace ParaEngine;

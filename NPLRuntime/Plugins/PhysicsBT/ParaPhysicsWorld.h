@@ -229,6 +229,8 @@ namespace ParaEngine
 		virtual PARAVECTOR3 GetForwardVector() override;
 
 		virtual void ResetSuspension() override;
+		virtual void SetCoordinateSystem(int rightIndex, int upIndex, int forwardIndex) override;
+		virtual bool GetWheelState(int wheelIndex, ParaPhysicsWheelState& outState) override;
 
 		btRaycastVehicle* m_pVehicle;
 		btVehicleRaycaster* m_pRaycaster;

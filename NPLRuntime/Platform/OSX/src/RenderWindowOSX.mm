@@ -4,6 +4,7 @@
 #include "2dengine/GUIRoot.h"
 #include "2dengine/GUIEdit.h"
 #include "Core/Variable.h"
+#include "Core/DynamicAttributeField.h"
 #include "AutoCamera.h"
 #include "SceneObject.h"
 #include "ViewportManager.h"
@@ -703,22 +704,18 @@ void RenderWindowOSX::OnMagnify(NSEvent* event)
 
     if (!wasMagnifyingWorld)
     {
-        pushPinchToGUI();
+        auto* pEnableUIPinch = gui ? gui->GetDynamicField("EnableUIPinchZoom") : nullptr;
+        if (pEnableUIPinch && (bool)(*pEnableUIPinch))
+            pushPinchToGUI();
         return;
     }
 
     auto* scene = CGlobals::GetScene();
     if (!scene || !scene->IsSceneEnabled() || scene->IsBlockInput() || gui->GetTopLevelControl())
-    {
-        pushPinchToGUI();
         return;
-    }
     auto* camera = dynamic_cast<CAutoCamera*>(scene->GetCurrentCamera());
     if (!camera || camera->IsBlockInput())
-    {
-        pushPinchToGUI();
         return;
-    }
     const auto mode = camera->GetCameraMode();
     if (mode != CameraFollowFirstPerson && mode != CameraFollowThirdPerson)
         return;

@@ -2303,6 +2303,17 @@ bool ParaEngine::CGUIRoot::IsMouseOverScrollableUI() const
     return m_bMouseOverScrollableUI;
 }
 
+#ifdef __EMSCRIPTEN__
+bool ParaEngine::CGUIRoot::IsScrollableUIAt(int x, int y)
+{
+	TranslateMousePos(x, y);
+	if (Is3DGUIMode() && !TransformMousePos(x, y))
+		return false;
+	auto* target = GetUIObject(x, y);
+	return target && target->IsScrollableOrHasMouseWheelRecursive();
+}
+#endif
+
 bool ParaEngine::CGUIRoot::PushEvent(const MSG& msg)
 {
 	if (msg.message == EM_MOUSE_WHEEL)

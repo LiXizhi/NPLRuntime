@@ -678,6 +678,8 @@ int BulletPhysicsVehicle::AddWheel(const ParaPhysicsWheelDesc& wheelDesc)
 	wheel.m_wheelsDampingRelaxation = wheelDesc.m_wheelsDampingRelaxation;
 	wheel.m_frictionSlip = wheelDesc.m_frictionSlip;
 	wheel.m_rollInfluence = wheelDesc.m_rollInfluence;
+	wheel.m_maxSuspensionTravelCm = wheelDesc.m_maxSuspensionTravelCm;
+	wheel.m_maxSuspensionForce = wheelDesc.m_maxSuspensionForce;
 
 	return m_pVehicle->getNumWheels() - 1;
 }
@@ -752,6 +754,36 @@ void BulletPhysicsVehicle::ResetSuspension()
 {
 	if (m_pVehicle)
 		m_pVehicle->resetSuspension();
+}
+
+void BulletPhysicsVehicle::SetCoordinateSystem(int rightIndex, int upIndex, int forwardIndex)
+{
+	if (m_pVehicle)
+		m_pVehicle->setCoordinateSystem(rightIndex, upIndex, forwardIndex);
+}
+
+bool BulletPhysicsVehicle::GetWheelState(int wheelIndex, ParaPhysicsWheelState& outState)
+{
+	if (!m_pVehicle || wheelIndex < 0 || wheelIndex >= m_pVehicle->getNumWheels())
+		return false;
+
+	// Read btWheelInfo directly without calling updateWheelTransform(), because Bullet's
+	// updateWheelTransformsWS() resets m_raycastInfo.m_isInContact = false!
+	const btWheelInfo& w = m_pVehicle->getWheelInfo(wheelIndex);
+	outState.m_isInContact = w.m_raycastInfo.m_isInContact;
+	outState.m_suspensionLength = (float)w.m_raycastInfo.m_suspensionLength;
+	outState.m_rotation = (float)w.m_rotation;
+	outState.m_deltaRotation = (float)w.m_deltaRotation;
+	outState.m_steering = (float)w.m_steering;
+
+	const btTransform& chassisTrans = m_pVehicle->getChassisWorldTransform();
+	const btVector3 hardPointWS = chassisTrans(w.m_chassisConnectionPointCS);
+	const btVector3 wheelDirWS = chassisTrans.getBasis() * w.m_wheelDirectionCS;
+	const btVector3 center = hardPointWS + wheelDirWS * w.m_raycastInfo.m_suspensionLength;
+	outState.m_centerWorld = PARAVECTOR3((float)center.x(), (float)center.y(), (float)center.z());
+	outState.m_hitPointWorld = PARAVECTOR3((float)w.m_raycastInfo.m_contactPointWS.x(), (float)w.m_raycastInfo.m_contactPointWS.y(), (float)w.m_raycastInfo.m_contactPointWS.z());
+	outState.m_hitNormalWorld = PARAVECTOR3((float)w.m_raycastInfo.m_contactNormalWS.x(), (float)w.m_raycastInfo.m_contactNormalWS.y(), (float)w.m_raycastInfo.m_contactNormalWS.z());
+	return true;
 }
 
 
@@ -1574,6 +1606,67 @@ void CParaPhysicsWorld::ReleaseConstraint(IParaPhysicsConstraint* pConstraint)
 // Vehicle Implementation
 //////////////////////////////////////////////////////////////////////////
 
+namespace
+{
+	/** Vehicle raycaster that skips the vehicle's own chassis body and any sensor / non-contact-response objects. */
+	class BulletFilteredVehicleRaycaster : public btVehicleRaycaster
+	{
+	public:
+		BulletFilteredVehicleRaycaster(btDynamicsWorld* world, const btCollisionObject* ignoreChassis)
+			: m_dynamicsWorld(world), m_ignoreChassis(ignoreChassis)
+		{
+		}
+
+		struct FilteredRayCallback : public btCollisionWorld::ClosestRayResultCallback
+		{
+			const btCollisionObject* m_ignoreObj;
+
+			FilteredRayCallback(const btVector3& from, const btVector3& to, const btCollisionObject* ignoreObj)
+				: btCollisionWorld::ClosestRayResultCallback(from, to), m_ignoreObj(ignoreObj)
+			{
+				// Collide with all broadphase groups (including terrain IParaPhysicsGroup::BLOCK = 15 => -32768)
+				m_collisionFilterGroup = -1;
+				m_collisionFilterMask = -1;
+			}
+
+			virtual bool needsCollision(btBroadphaseProxy* proxy0) const override
+			{
+				if (!proxy0)
+					return false;
+				const btCollisionObject* obj = static_cast<const btCollisionObject*>(proxy0->m_clientObject);
+				if (!obj || obj == m_ignoreObj || !obj->hasContactResponse())
+					return false;
+				return true;
+			}
+		};
+
+		virtual void* castRay(const btVector3& from, const btVector3& to, btVehicleRaycasterResult& result) override
+		{
+			if (!m_dynamicsWorld)
+				return nullptr;
+			FilteredRayCallback rayCallback(from, to, m_ignoreChassis);
+			m_dynamicsWorld->rayTest(from, to, rayCallback);
+			if (rayCallback.hasHit())
+			{
+				const btRigidBody* body = btRigidBody::upcast(rayCallback.m_collisionObject);
+				if (body && body->hasContactResponse())
+				{
+					result.m_hitPointInWorld = rayCallback.m_hitPointWorld;
+					result.m_hitNormalInWorld = rayCallback.m_hitNormalWorld;
+					result.m_hitNormalInWorld.normalize();
+					result.m_distFraction = rayCallback.m_closestHitFraction;
+					return (void*)body;
+				}
+			}
+			return nullptr;
+		}
+
+	private:
+		btDynamicsWorld* m_dynamicsWorld;
+		const btCollisionObject* m_ignoreChassis;
+	};
+}
+
 IParaPhysicsVehicle* CParaPhysicsWorld::CreateVehicle(IParaPhysicsActor* pChassisActor)
 {
 	if (!m_dynamicsWorld || !pChassisActor)
@@ -1587,10 +1680,10 @@ IParaPhysicsVehicle* CParaPhysicsWorld::CreateVehicle(IParaPhysicsActor* pChassi
 	chassis->setActivationState(DISABLE_DEACTIVATION);
 
 	btRaycastVehicle::btVehicleTuning tuning;
-	btVehicleRaycaster* raycaster = new btDefaultVehicleRaycaster(m_dynamicsWorld);
+	btVehicleRaycaster* raycaster = new BulletFilteredVehicleRaycaster(m_dynamicsWorld, chassis);
 	btRaycastVehicle* vehicle = new btRaycastVehicle(tuning, chassis, raycaster);
 
-	// Never deactivate the vehicle
+	// Default coordinate system: wheelBasis right=0, up=1 (+Y), forward=0 (+X in Paracraft when set via SetCoordinateSystem, legacy +Z=2)
 	vehicle->setCoordinateSystem(0, 1, 2);
 
 	m_dynamicsWorld->addVehicle(vehicle);

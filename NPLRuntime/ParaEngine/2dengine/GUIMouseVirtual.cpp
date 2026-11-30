@@ -190,7 +190,27 @@ void ParaEngine::CGUIMouseVirtual::Update()
 		m_lastMouseState.y = m_curMouseState.y;
 		m_dims2.x = m_dims2.y = 0;
 	}
+#ifdef __EMSCRIPTEN__
+	if (m_trackpadDrag)
+	{
+		// Scroll playback supplies relative motion even on the frame that presses
+		// the virtual button, when the ordinary mouse delta is reset.
+		m_dims2.x = m_trackpadDX;
+		m_dims2.y = m_trackpadDY;
+		m_lastMouseState.x = m_curMouseState.x;
+		m_lastMouseState.y = m_curMouseState.y;
+	}
+	m_trackpadDX = m_trackpadDY = 0;
+#endif
 }
+
+#ifdef __EMSCRIPTEN__
+void ParaEngine::CGUIMouseVirtual::AddTrackpadMotion(int dx, int dy)
+{
+	m_trackpadDX += dx;
+	m_trackpadDY += dy;
+}
+#endif
 
 bool ParaEngine::CGUIMouseVirtual::ReadBufferedData()
 {

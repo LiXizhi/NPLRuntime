@@ -264,20 +264,32 @@ int main(int argc, char** argv)
         TEST_CHECK([view isIMEEnabled] == YES);
         TEST_CHECK([view inputContext] != nil);
 
-        [view setMarkedText:@"wsd" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
-        TEST_CHECK([view hasMarkedText] == YES);
-        TEST_CHECK(NSEqualRanges([view markedRange], NSMakeRange(0, 3)));
+        // Both Enter keys go to the IME while composing and reach the editor after commit.
+        const struct { unsigned short vk; NSString* ch; EVirtualKey expectedKey; } enterKeys[] = {
+            { kVK_Return, @"\r", EVirtualKey::KEY_RETURN },
+            { kVK_ANSI_KeypadEnter, @"\x03", EVirtualKey::KEY_NUMPADENTER },
+        };
+        for (const auto& key : enterKeys)
+        {
+            imeEdit->receivedUtf8.clear();
+            [view setMarkedText:@"wsd" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            TEST_CHECK([view hasMarkedText] == YES);
+            TEST_CHECK(NSEqualRanges([view markedRange], NSMakeRange(0, 3)));
 
-        // While marked text is active, Return/Backspace must go to interpretKeyEvents: without prematurely triggering OnKey.
-        root->GetKeyboard()->SetKeyPressed(EVirtualKey::KEY_RETURN, false);
-        const int prevInterpretCount = view.interpretKeyEventsCount;
-        [view keyDown:MakeKeyEvent(NSEventTypeKeyDown, kVK_Return, @"\r")];
-        TEST_CHECK(view.interpretKeyEventsCount == prevInterpretCount + 1);
-        TEST_CHECK(!root->GetKeyboard()->IsKeyPressed(EVirtualKey::KEY_RETURN));
+            const int prevInterpretCount = view.interpretKeyEventsCount;
+            [view keyDown:MakeKeyEvent(NSEventTypeKeyDown, key.vk, key.ch)];
+            TEST_CHECK(view.interpretKeyEventsCount == prevInterpretCount + 1);
+            TEST_CHECK(!root->GetKeyboard()->IsKeyPressed(key.expectedKey));
+            [view keyUp:MakeKeyEvent(NSEventTypeKeyUp, key.vk, key.ch)];
 
-        [view insertText:@"我是的" replacementRange:NSMakeRange(NSNotFound, 0)];
-        TEST_CHECK([view hasMarkedText] == NO);
-        TEST_CHECK(imeEdit->receivedUtf8 == "我是的");
+            [view insertText:@"我是的" replacementRange:NSMakeRange(NSNotFound, 0)];
+            TEST_CHECK([view hasMarkedText] == NO);
+            TEST_CHECK(imeEdit->receivedUtf8 == "我是的");
+
+            [view keyDown:MakeKeyEvent(NSEventTypeKeyDown, key.vk, key.ch)];
+            TEST_CHECK(root->GetKeyboard()->IsKeyPressed(key.expectedKey));
+            [view keyUp:MakeKeyEvent(NSEventTypeKeyUp, key.vk, key.ch)];
+        }
 
         // Cocoa can commit a whole candidate, including supplementary characters and variation selectors.
         imeEdit->receivedUtf8.clear();
