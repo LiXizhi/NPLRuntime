@@ -28,17 +28,6 @@ TABS = {
     "decor-palette": (2200, 504), "tools-palette": (2330, 504), "templates": (2460, 504),
 }
 
-FOLLOW_UP = [
-    ("World editing and input", "Place a distinct block, break it, undo and redo, then save and reopen with the block visible. Repeat with mouse and trackpad. Check movement, jump, camera, flight and edit/play modes."),
-    ("Code and command blocks", "Place one code block and one command block. Run a script that visibly moves an actor and a command that visibly changes time. Verify stop, error feedback and saved source."),
-    ("Movie, animation and sound", "Add an actor, camera keyframes and an audio cue. Play, scrub and reopen the timeline. Capture short video for motion and verify audio through the selected device."),
-    ("Assets and world management", "Search by block ID and name. Import a known model/texture and place it. Verify a texture pack, template save/reuse, rename and Save As. Export a world, import it and verify content."),
-    ("World simulation and physics", "Use a seeded terrain fixture. Exercise weather transition, lighting/time, wildlife, doors, rails, redstone/pistons, collision and vehicle or rigid-body movement."),
-    ("Account, cloud and multiplayer", "Use dedicated QA accounts and a private fixture. Check register/sign-in/recovery, project discovery, publish/update/reopen, invitation or join, and two-client change visibility. Verify offline and reconnect behavior."),
-    ("Platforms and packaging", "Run the core journey on each shipping platform and renderer. Check installer/update, start from OS or URL, macOS Metal/OpenGL, Windows backend, WebGL2 local storage and mobile touch/resume."),
-    ("Accessibility and localization", "Check keyboard focus, CJK IME, small windows, UI scaling and all supported languages. Verify text and clipping at narrow layouts."),
-]
-
 
 def matches(expected, lines):
     if expected.startswith("/") and expected.endswith("/i"):
@@ -146,6 +135,24 @@ def render_card(row):
             f'<p>{escape(row["note"])}</p>{expectation}</article>')
 
 
+def smoke_instructions():
+    guide = Path(__file__).resolve().parents[2] / "docs/paracraft-release-qa.md"
+    section = guide.read_text(encoding="utf-8").split("## Sequential smoke test\n", 1)[1]
+    section = section.split("\n## ", 1)[0]
+    instructions = {}
+    for number, (key, title) in enumerate(GROUPS.items(), 1):
+        block = section.split(f"### {number}. {title}\n", 1)[1].split("\n### ", 1)[0]
+        steps = []
+        for line in block.splitlines():
+            if line.startswith("| ") and not line.startswith(("| How to test", "| ---")):
+                action, expected = (escape(cell.strip()) for cell in line.strip("|").split("|"))
+                steps.append(f"<li>{action}<br><strong>Expected</strong> {expected}</li>")
+        if not steps:
+            raise ValueError(f"Missing smoke instructions for {title}")
+        instructions[key] = "<h3>How to test</h3><ol>" + "".join(steps) + "</ol>"
+    return instructions
+
+
 def render(args, rows):
     counts = Counter(row["result"] for row in rows)
     duration = sum(row["seconds"] or 0 for row in rows)
@@ -159,10 +166,11 @@ def render(args, rows):
     asset_note = (f" Runtime asset fallback <code>{escape(asset_root[1].strip())}</code>."
                   if asset_root else "")
     navigation = "".join(f'<a href="#{key}">{title}</a>' for key, title in GROUPS.items())
+    instructions = smoke_instructions()
     batches = "".join(
-        f'<section id="{key}"><h2>{title}</h2><div class="grid">' +
+        f'<section id="{key}"><h2>{number}. {title}</h2>{instructions[key]}<div class="grid">' +
         "".join(render_card(row) for row in rows if row["batch"] == key) + "</div></section>"
-        for key, title in GROUPS.items()
+        for number, (key, title) in enumerate(GROUPS.items(), 1)
     )
     benchmark = "No timing comparison supplied."
     if args.benchmark:
@@ -182,7 +190,13 @@ def render(args, rows):
         native = escape(summary[0]) if summary else "CTest completed without a parsed summary."
         if wall:
             native += f" in {wall[1]} s."
-    follow_up = "".join(f"<li><strong>{title}</strong> — {escape(text)}</li>" for title, text in FOLLOW_UP)
+    guide = Path(__file__).resolve().parents[2] / "docs/paracraft-release-qa.md"
+    follow_up = ""
+    for line in guide.read_text(encoding="utf-8").splitlines():
+        if re.match(r"^\| \d+\. ", line):
+            title, action, expected = (escape(cell.strip()) for cell in line.strip("|").split("|"))
+            follow_up += (f"<li><strong>{title}</strong><p>{action}</p>"
+                          f"<p><strong>Expected</strong> {expected}</p></li>")
     metrics = "".join(f"<div><dt>{escape(label)}</dt><dd>{value}</dd></div>"
                       for label, value in [("Pass", counts["Pass"]), ("Fail", counts["Fail"]),
                          ("Review / error / pending", len(rows) - counts["Pass"] - counts["Fail"]),
@@ -200,7 +214,7 @@ def render(args, rows):
 <section id="timing"><h2>Smoke-suite timing</h2><p>{benchmark}</p>
 <p>The replay reuses one disposable world across inventory, settings and persistence. Capture both state and image in one call and split execution only at checkpoint boundaries. Keep the full evidence route for release candidates.</p></section>
 <section id="coverage"><h2>Coverage and release checks</h2><p>Native regression suite — {native} The CTest run exercises engine subsystems and the shader verification suite. Instrumented line and branch coverage was unmeasured.</p>
-<p>Group each shipping platform's high-priority user journeys by required outcome. Record a separate instrumented C++ result and Lua coverage for the corresponding suites. Record build revision, renderer, profile and fixture for every run.</p><ul>{follow_up}</ul></section>
+<p>Group each shipping platform's high-priority user journeys by required outcome. Record a separate instrumented C++ result and Lua coverage for the corresponding suites. Record build revision, renderer, profile and fixture for every run.</p><h3>Planned release checks</h3><ul>{follow_up}</ul></section>
 <dialog id="image-view"><form method="dialog"><button aria-label="Close screenshot">Close</button></form><img alt=""></dialog>
 <script>
 const viewer=document.querySelector('#image-view');
