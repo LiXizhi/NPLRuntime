@@ -261,6 +261,8 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
         revision_line = " · ".join(
             f'{escape(repo)} <code>{escape(sha[:12])}</code>' for repo, sha in revisions.items()
         )
+        findings = "".join(f'<li>{escape(item)}</li>' for item in r.get("findings", []))
+        findings_html = f'<ul>{findings}</ul>' if findings else ""
 
         montage_html = ""
         if montage_rel:
@@ -341,7 +343,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
             f'<div class="round-pane {hidden_cls}" data-round="{r["round"]}">'
             f'<section class="panel"><h2>Round {r["round"]} evidence</h2>'
             f'<p>{escape(r.get("timestamp", ""))} · {escape(r.get("os", ""))} · {escape(r.get("renderer", ""))} · {escape(r.get("verdict", ""))}</p>'
-            f'<p>{revision_line}</p><p>{evidence_links}</p></section>'
+            f'<p>{revision_line}</p>{findings_html}<p>{evidence_links}</p></section>'
             f'{gate_html}'
             f'<section class="panel"><h2>🎲 第 {r["round"]} 轮变异探索档案（模拟测试人员多样化组合）</h2>'
             f'<div class="badges">{div_badges}</div>{montage_html}</section>'
