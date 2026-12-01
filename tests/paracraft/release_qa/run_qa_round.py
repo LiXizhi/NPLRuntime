@@ -36,6 +36,7 @@ from git_triage import (
     triage_and_update_ledger,
     write_living_qa_plan,
 )
+from interactive_suite import run_all_52_interactive_scenarios
 from paracraft_driver import (
     ParacraftClient,
     build_round_montage,
@@ -48,19 +49,19 @@ from render_h5_report import render_report_file
 
 # 1-to-1 mapping of all 13 Release Gate Batches from docs/paracraft-release-qa.md
 RELEASE_GATE_BATCHES: list[dict[str, Any]] = [
-    {"batch": 1, "name": "1. Welcome & offline entry", "name_zh": "1. 欢迎页与离线进入", "case_ids": ["M01_paracraft_ui_v2", "R03_settings_skins_i18n_emoji"]},
-    {"batch": 2, "name": "2. World creation & minimap", "name_zh": "2. 世界创建与小地图", "case_ids": ["S03_nature_v2_terrain", "R02_build_undo_save_reopen"]},
-    {"batch": 3, "name": "3. Building & inventory", "name_zh": "3. 方块建造与背包", "case_ids": ["M01_paracraft_ui_v2", "R02_build_undo_save_reopen"]},
-    {"batch": 4, "name": "4. Settings & environment", "name_zh": "4. 系统设置与环境", "case_ids": ["R03_settings_skins_i18n_emoji", "R07_weather_shaders_distance"]},
-    {"batch": 5, "name": "5. Local save & reopen", "name_zh": "5. 本地保存与重进持久化", "case_ids": ["R02_build_undo_save_reopen", "S01_vehicle_system_full"]},
-    {"batch": 6, "name": "6. World editing & input", "name_zh": "6. 世界编辑、撤销重做与输入", "case_ids": ["R02_build_undo_save_reopen", "M05_legacy_compat_macros"]},
-    {"batch": 7, "name": "7. Code & command blocks", "name_zh": "7. 代码方块、图块与斜杠命令", "case_ids": ["R04_codeblock_commands_errors", "S05_cli_and_i18n_gate"]},
-    {"batch": 8, "name": "8. Movie, animation & sound", "name_zh": "8. 电影多轨时间轴、骨骼与音频", "case_ids": ["M03_movie_editor_v2", "G00_ctest_all"]},
-    {"batch": 9, "name": "9. Assets, BMax & world mgmt", "name_zh": "9. BMax 模型、资源搜索与世界管理", "case_ids": ["R06_bmax_assets_world_mgmt", "S01_vehicle_system_full"]},
-    {"batch": 10, "name": "10. World simulation & physics", "name_zh": "10. 物理载具、机关、天气与自然生态", "case_ids": ["S01_vehicle_system_full", "S02_contraption_recipes_full", "S04_nature_ecology_sim", "R07_weather_shaders_distance"]},
+    {"batch": 1, "name": "1. Welcome & offline entry", "name_zh": "1. 欢迎页、主界面与离线进入", "case_ids": ["M01_paracraft_ui_v2", "V01_baseline_hud_minimap", "V11_baseline_desktop_menus"]},
+    {"batch": 2, "name": "2. World creation & minimap", "name_zh": "2. 世界创建、地形与小地图", "case_ids": ["S03_nature_v2_terrain", "V01_baseline_hud_minimap", "V03_baseline_build_break_undo"]},
+    {"batch": 3, "name": "3. Building & inventory", "name_zh": "3. 方块建造与 8 分类背包", "case_ids": ["V02_baseline_inventory_tabs", "V03_baseline_build_break_undo", "V08_baseline_find_block_search"]},
+    {"batch": 4, "name": "4. Settings & environment", "name_zh": "4. 系统设置全标签与环境", "case_ids": ["V04_baseline_esc_world_menu", "V05_baseline_settings_all_tabs", "V06_baseline_skin_hotswap"]},
+    {"batch": 5, "name": "5. Local save & reopen", "name_zh": "5. 本地保存对话与持久化", "case_ids": ["V09_baseline_save_world_dialog", "V03_baseline_build_break_undo", "S01_vehicle_system_full"]},
+    {"batch": 6, "name": "6. World editing & input", "name_zh": "6. 世界编辑、模式切换与输入", "case_ids": ["V03_baseline_build_break_undo", "V10_baseline_play_edit_camera", "M05_legacy_compat_macros"]},
+    {"batch": 7, "name": "7. Code & command blocks", "name_zh": "7. 代码方块、图块与斜杠命令", "case_ids": ["V13_code_place_open_editor", "V14_code_blockly_workspace", "V15_code_text_run_actor", "V16_code_syntax_error_ui", "V52_slash_commands_and_cleanup"]},
+    {"batch": 8, "name": "8. Movie, animation & sound", "name_zh": "8. 电影多轨时间轴、镜头与字幕", "case_ids": ["M03_movie_editor_v2", "V18_movie_place_timeline_simple", "V19_movie_pro_dopesheet", "V20_movie_actor_keyframes", "V21_movie_camera_pip", "V22_movie_subtitle_text", "V23_movie_weather_time_track"]},
+    {"batch": 9, "name": "9. Assets, BMax & world mgmt", "name_zh": "9. BMax 模型、搜索与世界管理", "case_ids": ["V08_baseline_find_block_search", "V25_bmax_place_select", "V26_bmax_edit_transform"]},
+    {"batch": 10, "name": "10. World simulation & physics", "name_zh": "10. 11 款物理载具、60Hz 机关、天气与自然生态", "case_ids": ["S01_vehicle_system_full", "S02_contraption_recipes_full", "S04_nature_ecology_sim", "V27_vehicle_library_categories", "V29_vehicle_sports_car_jolt", "V34_vehicle_hovercraft_land", "V41_contraption_elevator_mover", "V45_nature_animals_showcase", "V48_weather_clear_rain_wet"]},
     {"batch": 11, "name": "11. Account, cloud & multiplayer", "name_zh": "11. 账号登录、云端发布与多人联机", "case_ids": [], "external_note": "需专用 QA 账号与双客户端联机环境人工/独立验收"},
-    {"batch": 12, "name": "12. Platforms, renderers & Web", "name_zh": "12. 跨平台、多渲染后端与 WebParacraft", "case_ids": ["G00_ctest_all", "R08_web_paracraft_smoke"]},
-    {"batch": 13, "name": "13. Accessibility & localization", "name_zh": "13. 多语言翻译、字体 Emoji 与布局适配", "case_ids": ["M02_mcml2_h5_css", "M04_tailwind_utility", "R03_settings_skins_i18n_emoji", "S05_cli_and_i18n_gate"]},
+    {"batch": 12, "name": "12. Platforms, renderers & Web", "name_zh": "12. 跨平台、多渲染后端与 WebParacraft", "case_ids": ["G00_ctest_all", "R08_web_paracraft_smoke", "V50_shader_settings_panel", "V51_render_distance_aerial"]},
+    {"batch": 13, "name": "13. Accessibility & localization", "name_zh": "13. 双语翻译、彩色 Emoji 与 MCML2 布局", "case_ids": ["M02_mcml2_h5_css", "M04_tailwind_utility", "S05_cli_and_i18n_gate", "V07_baseline_chat_emoji_help", "V12_baseline_locale_i18n_audit"]},
 ]
 
 
@@ -949,7 +950,11 @@ def main() -> None:
 
     cases.extend(run_tier1_mcml2_suites(client))
     cases.extend(run_tier2_subsystems(client, scripts_dir, media_dir))
-    cases.extend(run_tier3_e2e_and_media(client, engine_dir, scripts_dir, media_dir, diversity, args.skip_web))
+    print("[Tier 3] Running 52 Interactive UI & 3D Video Scenarios (~7 min montage + 85+ stills)...")
+    cases.extend(run_all_52_interactive_scenarios(client, media_dir, diversity))
+    if not args.skip_web:
+        print("[Tier 4] R08 WebParacraft local server + /fs/manifest + Headless Chrome...")
+        cases.append(run_r08_web_smoke(engine_dir, scripts_dir, media_dir))
 
     clip_inputs = [(c["id"], Path(c["videos"][0]), Path(c["images"][0]) if c["images"] else None) for c in cases if c["videos"]]
     montage_mp4 = media_dir / f"paracraft-qa-r{round_num:03d}.mp4"
@@ -962,6 +967,9 @@ def main() -> None:
     rev_cnt = sum(1 for c in cases if c["status"] not in ("Pass", "Fail", "Error"))
     total_assert_pass = sum(int(c.get("assertions_passed", 0)) for c in cases)
     total_assert_fail = sum(int(c.get("assertions_failed", 0)) for c in cases)
+    total_videos = sum(len(c.get("videos", [])) for c in cases)
+    total_images = sum(len(c.get("images", [])) for c in cases)
+    total_video_sec = round(float(montage_meta.get("duration", 0.0)), 1) if montage_meta else 0.0
     verdict = "No-Go" if fail_cnt > 0 else ("Conditional Go" if rev_cnt > 0 else "Go")
     release_gates = compute_release_gates(cases)
 
@@ -981,6 +989,9 @@ def main() -> None:
             "review": rev_cnt,
             "assertions_passed": total_assert_pass,
             "assertions_failed": total_assert_fail,
+            "videos": total_videos,
+            "images": total_images,
+            "video_duration_s": total_video_sec,
             "auto_fixed": 0,
             "duration_s": round(time.time() - t_start, 2),
         },

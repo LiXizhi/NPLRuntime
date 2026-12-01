@@ -207,12 +207,15 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
         pass_cnt, fail_cnt, rev_cnt, total_cnt = s.get("pass", 0), s.get("fail", 0), s.get("review", 0), s.get("total", 0)
         assert_pass = s.get("assertions_passed", 0)
         assert_fail = s.get("assertions_failed", 0)
+        video_cnt = s.get("videos", sum(len(c.get("videos", [])) for c in latest.get("cases", [])))
+        image_cnt = s.get("images", sum(len(c.get("images", [])) for c in latest.get("cases", [])))
+        video_dur_s = s.get("video_duration_s", (latest.get("montage") or {}).get("duration", 0.0))
         duration_s = s.get("duration_s", 0.0)
         host_info = f'{latest.get("os", "")} · {latest.get("renderer", "auto")} · {latest.get("timestamp", "")}'
     else:
         verdict_raw, verdict_cls = "Pending", "conditional"
-        pass_cnt = fail_cnt = rev_cnt = total_cnt = assert_pass = assert_fail = 0
-        duration_s = 0.0
+        pass_cnt = fail_cnt = rev_cnt = total_cnt = assert_pass = assert_fail = video_cnt = image_cnt = 0
+        video_dur_s = duration_s = 0.0
         host_info = "No rounds executed yet"
 
     auto_fixes = ledger.get("auto_fixes", [])
@@ -388,10 +391,10 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     </div>
     <dl class="kpis">
       <div class="kpi"><dt>套件通过 Suites</dt><dd style="color:var(--pass)">{pass_cnt} / {total_cnt}</dd></div>
-      <div class="kpi"><dt>总断言通过 Assertions</dt><dd style="color:var(--pass)">{assert_pass}</dd></div>
-      <div class="kpi"><dt>失败 Fail</dt><dd style="color:var(--fail)">{fail_cnt}</dd></div>
-      <div class="kpi"><dt>待关注 Review</dt><dd style="color:var(--warn)">{rev_cnt}</dd></div>
-      <div class="kpi"><dt>AI 自动修复</dt><dd style="color:var(--accent)">{len(auto_fixes)}</dd></div>
+      <div class="kpi"><dt>总断言 Assertions</dt><dd style="color:var(--pass)">{assert_pass}</dd></div>
+      <div class="kpi"><dt>实景视频 Videos</dt><dd style="color:var(--accent)">{video_cnt} ({_fmt_ts(video_dur_s)})</dd></div>
+      <div class="kpi"><dt>实景截图 Stills</dt><dd style="color:var(--accent)">{image_cnt}</dd></div>
+      <div class="kpi"><dt>失败 / 自动修复</dt><dd><span style="color:var(--fail)">{fail_cnt}</span> / <span style="color:var(--accent)">{len(auto_fixes)}</span></dd></div>
       <div class="kpi"><dt>本轮耗时</dt><dd>{duration_s:.1f}s</dd></div>
     </dl>
     <div class="round-tabs">{round_tabs}</div>
