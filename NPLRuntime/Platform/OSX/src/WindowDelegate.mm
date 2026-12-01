@@ -239,7 +239,8 @@ static WindowDelegate* sInstance = nil;
 
 - (void) startup
 {
-     _renderWindow = new RenderWindowOSX(1280, 720);
+    bool showWindow = ![[[NSProcessInfo processInfo] environment][@"PARACRAFT_QA_BACKGROUND"] isEqualToString:@"1"];
+    _renderWindow = new RenderWindowOSX(1280, 720, showWindow);
 
     _app = new CParaEngineAppOSX();
 

@@ -11,7 +11,7 @@ namespace ParaEngine
     class RenderWindowOSX : public CParaEngineRenderBase
     {
     public:
-        RenderWindowOSX(const int width,const int height);
+        RenderWindowOSX(const int width, const int height, bool showWindow = true);
         explicit RenderWindowOSX(NSWindow* existingWindow);
         virtual ~RenderWindowOSX() override;
     public:

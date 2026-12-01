@@ -15,7 +15,7 @@ description: >-
 ## 零打扰红线（Windows & macOS 必须遵守）
 
 1. **绝不抢占用户鼠标、键盘和前台焦点**：禁止调用 `BringToFront`、禁止使用全局键鼠注入（`SendInput` / `CGEvent` / `pyautogui`）、禁止弹窗覆盖桌面。
-2. **后台静默驱动**：通过 `tests/paracraft/release_qa/paracraft_driver.py` 启动后台无焦点实例（Windows `SW_SHOWNOACTIVATE` / macOS `open -g`），全部操作经由 `paracraft-cli` HTTP 接口执行，截图与视频从引擎帧缓冲直采并由 `ffmpeg` 合成。
+2. **后台静默驱动**：通过 `tests/paracraft/release_qa/paracraft_driver.py` 启动后台无焦点实例（Windows `SW_SHOWNOACTIVATE` / macOS 隐藏 Cocoa 窗口），全部操作经由 `paracraft-cli` HTTP 接口执行，截图与视频从引擎帧缓冲直采并由 `ffmpeg` 合成。
 3. **测试隔离**：只在离线临时区域或独立临时世界操作，绝不破坏用户现有正式世界。
 
 ## 每轮标准执行流程（RSI 闭环）

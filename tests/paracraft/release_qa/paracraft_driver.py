@@ -5,7 +5,7 @@ Guarantees:
 - Never hijacks OS mouse or keyboard (zero global SendInput / CGEvent).
 - Never calls BringToFront or steals foreground focus.
 - Launches an isolated background instance (SW_SHOWNOACTIVATE on Windows,
-  `open -g` on macOS) and drives everything via paracraft-cli HTTP API.
+  hidden native window on macOS) and drives everything via paracraft-cli HTTP API.
 - Captures screenshots silently from the engine's own framebuffer
   (`take_screenshot` / `capture_camera`) and synthesizes smooth H.264 MP4
   videos + combined chaptered montage via ffmpeg.
@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import shutil
 import socket
 import subprocess
@@ -26,6 +27,7 @@ from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
+from uuid import uuid4
 
 from PIL import Image
 
@@ -72,6 +74,7 @@ class ParacraftClient:
         self.port = port
         self.base_url = f"http://{host}:{port}/ajax/paracraft_cli"
         self._proc: subprocess.Popen[Any] | None = None
+        self.world_path: str | None = None
 
     def health(self, timeout: float = 4.0) -> dict[str, Any] | None:
         try:
@@ -97,6 +100,94 @@ class ParacraftClient:
         res = self.invoke("run_npl_code", {"code": code}, timeout=timeout)
         return res.get("result", res)
 
+    @classmethod
+    def launch_macos_qa(
+        cls, scripts_dir: Path, engine_dir: Path, round_dir: Path, port: int, locale: str, renderer: str = "auto",
+    ) -> "ParacraftClient":
+        """Start a hidden instance and verify its process and disposable world."""
+        client = cls(port)
+        with socket.socket() as sock:
+            if sock.connect_ex((client.host, client.port)) == 0:
+                raise RuntimeError(f"Port {port} is already in use; refusing to reuse another client")
+        source_app = engine_dir / "build/mac/bin/Paracraft.app"
+        app = round_dir / "Paracraft QA.app"
+        shutil.copytree(source_app, app, symlinks=True)
+        plist_path = app / "Contents/Info.plist"
+        with plist_path.open("rb") as plist_file:
+            plist = plistlib.load(plist_file)
+        plist["CFBundleIdentifier"] = f"io.paracraft.qa.{uuid4().hex}"
+        plist["LSUIElement"] = True
+        with plist_path.open("wb") as plist_file:
+            plistlib.dump(plist, plist_file)
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(app)], check=True, capture_output=True)
+        exe = app / "Contents/MacOS/Paracraft"
+        profile = round_dir / "profile"
+        profile.mkdir()
+        with (round_dir / "native-console.log").open("wb") as log:
+            client._proc = subprocess.Popen(
+                [str(exe), f"--renderer={renderer}", f"dev={scripts_dir}", f"writablepath={profile}/",
+                 "mc=true", "isDevEnv=true", f"paracraft_qa_port={port}", "noupdate=true", "noclientupdate=true",
+                 "bootstrapper=script/apps/Aries/main_loop.lua"],
+                cwd=round_dir,
+                env={**os.environ, "PARACRAFT_QA_BACKGROUND": "1", "ALSOFT_DRIVERS": "null"},
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            )
+        try:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if client._proc.poll() is not None:
+                    raise RuntimeError(f"QA process exited ({client._proc.returncode})")
+                health = client.health(timeout=1)
+                if health and health.get("pid") == client._proc.pid and health.get("worldEntered"):
+                    break
+                time.sleep(1)
+            else:
+                raise TimeoutError(f"QA process did not enter its initial world on CLI port {port}")
+            writable = client.run_npl("return ParaIO.GetWritablePath()")
+            if not isinstance(writable, str) or Path(writable).resolve() != profile.resolve():
+                raise RuntimeError(f"QA writable profile mismatch: {writable!r}")
+            language = "enUS" if locale == "en" else "zhCN"
+            client.run_npl(f"""
+NPL.load("(gl)script/apps/Aries/Creator/Game/Common/Translation.lua");
+commonlib.gettable("MyCompany.Aries.Game.Common.Translation").ChangeLanguage("{language}");
+local stage = commonlib.getfield("MyCompany.Aries.Creator.Game.Tasks.Community.Login.FrontPage3DWorld");
+if stage and stage.isActive then stage.Shutdown(); end
+""")
+            created = client.invoke("run_command", {"world": {"operation": "create", "name": "ReleaseQA"}})
+            world = created["worldPath"]
+            local_world = profile / world
+            if not local_world.resolve().is_relative_to(profile.resolve()) or not (local_world / "tag.xml").is_file():
+                raise RuntimeError(f"QA world is outside the verified profile or missing: {world!r}")
+            client.open_world(path=world)
+            client.wait_for_world(local_world)
+            client.world_path = str(local_world.resolve())
+            return client
+        except BaseException:
+            client.close()
+            raise
+
+    def wait_for_world(self, world: Path) -> None:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            health = self.health(timeout=1)
+            if health and health.get("worldEntered") and health.get("worldPath"):
+                if Path(health["worldPath"]).resolve() == world.resolve() and self.run_npl(
+                    "return GameLogic.is_started == true and not ParaScene.GetAttributeObject():GetField('BlockInput', true)"
+                ) is True:
+                    return
+            time.sleep(1)
+        raise TimeoutError("Disposable world did not finish loading")
+
+    def close(self) -> None:
+        if self._proc is None or self._proc.poll() is not None:
+            return
+        self._proc.terminate()
+        try:
+            self._proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait()
+
     def run_command(self, cmd: str, timeout: float = 30.0) -> dict[str, Any]:
         return self.invoke("run_command", {"command": cmd}, timeout=timeout)
 
@@ -109,7 +200,7 @@ class ParacraftClient:
         return self.invoke("open_world", params, timeout=60.0)
 
     def get_world_info(self) -> dict[str, Any]:
-        return self.invoke("get_world_info", {}, timeout=15.0)
+        return self.invoke("world_status", {}, timeout=15.0)
 
     def tail_log(self, lines: int = 30) -> str:
         res = self.invoke("tail_log", {"lines": lines}, timeout=15.0)
@@ -262,17 +353,6 @@ class ParacraftClient:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-        elif is_macos():
-            app_bundle = engine_dir / "build" / "mac" / "bin" / "Paracraft.app"
-            if not app_bundle.exists():
-                app_bundle = Path("/Applications/Paracraft.app")
-            # `open -g` launches in background without activating / stealing focus
-            subprocess.Popen(
-                ["open", "-g", "-n", str(app_bundle)],
-                cwd=str(scripts_dir),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
         else:
             raise RuntimeError(f"Unsupported OS for native launch: {platform.system()}")
 
@@ -290,6 +370,13 @@ class ParacraftClient:
 def probe_video_duration(mp4_path: Path) -> float:
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            proc = subprocess.run([ffmpeg, "-i", str(mp4_path)], capture_output=True, text=True)
+            duration = proc.stderr.partition("Duration: ")[2].partition(",")[0].split(":")
+            if len(duration) == 3:
+                hours, minutes, seconds = map(float, duration)
+                return hours * 3600 + minutes * 60 + seconds
         return 0.0
     proc = subprocess.run(
         [

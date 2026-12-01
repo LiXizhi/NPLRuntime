@@ -253,6 +253,14 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
         montage = r.get("montage") or {}
         montage_rel = _rel(montage.get("video_path", ""), report_dir) if montage.get("video_path") else ""
         montage_chapters = montage.get("chapters", {})
+        evidence_links = " · ".join(
+            f'<a href="{escape(_rel(path, report_dir), quote=True)}">{escape(label)}</a>'
+            for label, path in r.get("evidence", {}).items() if Path(path).is_file()
+        )
+        revisions = r.get("revisions", {})
+        revision_line = " · ".join(
+            f'{escape(repo)} <code>{escape(sha[:12])}</code>' for repo, sha in revisions.items()
+        )
 
         montage_html = ""
         if montage_rel:
@@ -331,6 +339,9 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
 
         round_sections.append(
             f'<div class="round-pane {hidden_cls}" data-round="{r["round"]}">'
+            f'<section class="panel"><h2>Round {r["round"]} evidence</h2>'
+            f'<p>{escape(r.get("timestamp", ""))} · {escape(r.get("os", ""))} · {escape(r.get("renderer", ""))} · {escape(r.get("verdict", ""))}</p>'
+            f'<p>{revision_line}</p><p>{evidence_links}</p></section>'
             f'{gate_html}'
             f'<section class="panel"><h2>🎲 第 {r["round"]} 轮变异探索档案（模拟测试人员多样化组合）</h2>'
             f'<div class="badges">{div_badges}</div>{montage_html}</section>'
@@ -366,6 +377,15 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
         fix_cards.append('<p class="muted">本周期尚无自动修复记录（若测试发现真实缺陷，AI 修复并提交后将自动展示修复前后对比与 Commit SHA）。</p>')
 
     trend_svg = _build_trend_svg(rounds)
+    historical_links = " · ".join(
+        f'<a href="../{name}">{label}</a>'
+        for name, label in (
+            ("report-smoke.html", "Offline smoke"),
+            ("report-zh-CN.html", "Simplified Chinese editor replay"),
+            ("report-en.html", "English editor replay"),
+        )
+        if (report_dir.parent / name).is_file()
+    )
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -381,7 +401,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     <div class="hero-top">
       <div>
         <h1>Paracraft 上线前 AI 迭代式 QA 报告</h1>
-        <p class="sub">零打扰自动化测试 · Git 热点动态收敛 (RSI) · Windows &amp; macOS 通用 · {escape(host_info)}</p>
+        <p class="sub">本轮实测环境 · {escape(host_info)}</p>
         <p class="sub" style="margin-top:4px">Engine <code>{escape(eng_sha)}</code> · ParaWorld <code>{escape(scr_sha)}</code> · 已迭代 <b>{len(rounds)}</b> 轮</p>
       </div>
       <div class="verdict {verdict_cls}">发版评估：{escape(verdict_raw)}</div>
@@ -431,15 +451,9 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
   {"".join(round_sections)}
 
   <section class="panel">
-    <h2>🌍 跨平台与外围发版门禁状态</h2>
-    <table>
-      <thead><tr><th>平台 / 门禁</th><th>状态</th><th>说明</th></tr></thead>
-      <tbody>
-        <tr><td>Windows 原生客户端 + CTest + WebParacraft</td><td><span class="pill pass">已自动闭环</span></td><td class="muted">本机零打扰后台执行，含图片与 MP4 视频证据</td></tr>
-        <tr><td>macOS 客户端 (Metal / OpenGL)</td><td><span class="pill pending">支持同脚本运行</span></td><td class="muted">在 Mac 宿主机执行同一条 <code>run_qa_round.py</code> 即可汇入本报告账本</td></tr>
-        <tr><td>Android / iOS 移动端与云端多人联机</td><td><span class="pill pending">待真机/账号验收</span></td><td class="muted">参考 <code>docs/mobile-emulator-testing.md</code> 与专用 QA 账号验收</td></tr>
-      </tbody>
-    </table>
+    <h2>Earlier interactive QA</h2>
+    <p>Historical evidence from separate candidates and profiles.</p>
+    <p>{historical_links}</p>
   </section>
 </main>
 

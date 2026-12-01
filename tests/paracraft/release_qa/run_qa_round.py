@@ -19,6 +19,7 @@ import argparse
 from datetime import datetime
 import gzip
 import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -26,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 from typing import Any
 import urllib.request
 
@@ -58,10 +60,26 @@ RELEASE_GATE_BATCHES: list[dict[str, Any]] = [
     {"batch": 8, "name": "8. Movie, animation & sound", "name_zh": "8. 电影多轨时间轴、骨骼与音频", "case_ids": ["M03_movie_editor_v2", "G00_ctest_all"]},
     {"batch": 9, "name": "9. Assets, BMax & world mgmt", "name_zh": "9. BMax 模型、资源搜索与世界管理", "case_ids": ["R06_bmax_assets_world_mgmt", "S01_vehicle_system_full"]},
     {"batch": 10, "name": "10. World simulation & physics", "name_zh": "10. 物理载具、机关、天气与自然生态", "case_ids": ["S01_vehicle_system_full", "S02_contraption_recipes_full", "S04_nature_ecology_sim", "R07_weather_shaders_distance"]},
-    {"batch": 11, "name": "11. Account, cloud & multiplayer", "name_zh": "11. 账号登录、云端发布与多人联机", "case_ids": [], "external_note": "需专用 QA 账号与双客户端联机环境人工/独立验收"},
+    {"batch": 11, "name": "11. Account, cloud & multiplayer", "name_zh": "11. 账号登录、云端发布与多人联机", "case_ids": []},
     {"batch": 12, "name": "12. Platforms, renderers & Web", "name_zh": "12. 跨平台、多渲染后端与 WebParacraft", "case_ids": ["G00_ctest_all", "R08_web_paracraft_smoke"]},
     {"batch": 13, "name": "13. Accessibility & localization", "name_zh": "13. 多语言翻译、字体 Emoji 与布局适配", "case_ids": ["M02_mcml2_h5_css", "M04_tailwind_utility", "R03_settings_skins_i18n_emoji", "S05_cli_and_i18n_gate"]},
 ]
+
+RELEASE_GATE_OPEN_CHECKS = {
+    1: "Fresh-profile welcome and blank sign-in interaction.",
+    2: "Terrain picker, blank-name feedback and minimap zoom in the UI.",
+    3: "Inventory navigation and hotbar selection by mouse or trackpad.",
+    4: "Settings tabs and environment panel through the UI.",
+    5: "Save and reopen via the local-world menu.",
+    6: "Physical mouse and trackpad, movement, flight and mode switching.",
+    7: "Visual block editing, actor motion, and stop/rerun behavior.",
+    8: "Recorded actor playback, audible cues and playable in-game video export.",
+    9: "BMAX transforms, texture/template import, and world management through the editor.",
+    10: "Manual simulation fixtures beyond the automated physics and weather cases.",
+    11: "Dedicated QA accounts and private two-client multiplayer fixture.",
+    12: "Windows, mobile, installer/update and physical input acceptance.",
+    13: "Physical CJK IME, keyboard focus and the complete shipping locale matrix.",
+}
 
 
 def _find_headless_browser() -> Path | None:
@@ -139,7 +157,8 @@ def _poll_async_npl(client: ParacraftClient, poll_expr: str, timeout_s: float = 
 
 def preflight_git_sync(repo_dir: Path, label: str) -> None:
     print(f"[Preflight/Git] Fetching and merging latest remote for {label} ({repo_dir.name})...")
-    subprocess.run(["git", "-C", str(repo_dir), "fetch", "origin"], check=False)
+    subprocess.run(["git", "-C", str(repo_dir), "fetch", "origin"], check=True,
+                   env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     proc = subprocess.run(
         ["git", "-C", str(repo_dir), "merge", "--no-edit", "@{u}"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
@@ -208,9 +227,12 @@ def preflight_ensure_built(engine_dir: Path, scripts_dir: Path) -> None:
         need_build = (not app_bin.is_file()) or (cpp_ts > 0 and app_bin.stat().st_mtime < cpp_ts)
         if need_build:
             print("[Preflight/Build] build/mac Release is missing or stale; running ./build_linux.sh client...")
-            proc = subprocess.run(["bash", "./build_linux.sh", "client"], cwd=str(engine_dir), check=False)
+            proc = subprocess.run(["bash", "./build_linux.sh", "client"], cwd=str(engine_dir), check=False,
+                                  env={**os.environ, "JOBS": "2"})
             if proc.returncode != 0:
                 raise RuntimeError(f"macOS client build failed (exit {proc.returncode})")
+        subprocess.run(["cmake", "--build", str(engine_dir / "build/mac"), "--config", "Release", "--parallel", "2"],
+                       check=True)
 
 
 # ---------------------------------------------------------------------------
@@ -223,10 +245,11 @@ def run_g00_ctest(engine_dir: Path, round_dir: Path) -> dict[str, Any]:
     if not build_dir.exists():
         return _case_result("G00_ctest_all", "G00 C++ 引擎全量 CTest 门禁", "Tier 0 · C++", "Review",
                             f"未找到构建目录 {build_dir}", time.time() - t0, tags=["P0", "C++"])
-    cmd = ["ctest", "--test-dir", str(build_dir), "--output-on-failure", "--timeout", "120", "--parallel", "4"]
+    cmd = ["ctest", "--test-dir", str(build_dir), "--output-on-failure", "--no-tests=error", "--timeout", "120", "--parallel", "2"]
     if is_windows():
         cmd.extend(["-C", "Release"])
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          env={**os.environ, "ALSOFT_DRIVERS": "null"}, check=False)
     out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     (round_dir / "ctest.log").write_text(out, encoding="utf-8")
     m = re.search(r"(\d+)% tests passed, (\d+) tests failed out of (\d+)", out)
@@ -272,12 +295,11 @@ def _run_npl_suite(client: ParacraftClient, cid: str, title: str, tier: str, lua
                             passed += 1
                         else:
                             failed += 1
-            if passed == 0 and failed == 0:
-                if res.get("ok") is False or res.get("allPassed") is False:
-                    failed = 1
-                else:
-                    passed = 1
-        elif res is False:
+            if failed == 0 and (res.get("ok") is False or res.get("allPassed") is False):
+                failed = 1
+            elif passed == 0 and failed == 0:
+                passed, failed = (1, 0) if res.get("ok") is True else (0, 1)
+        elif res is not True:
             failed = 1
         else:
             passed = 1
@@ -313,6 +335,10 @@ return System.Windows.mcml.Test.ParacraftUIV2.RunAll();
 """,
         ["P0", "MCML2", "Skins", "SVG"],
     ))
+    if client.world_path:
+        # The welcome-page showcase tests load a temporary stage world.
+        client.open_world(path=client.world_path)
+        client.wait_for_world(Path(client.world_path))
 
     print("[Tier 1] M02 test_mcml2_h5_css.lua (H5/CSS/Flex/Grid/SVG engine)...")
     cases.append(_run_npl_suite(
@@ -360,17 +386,18 @@ local ok1, r1 = pcall(function()
     local T = commonlib.gettable("System.Windows.mcml.Test.LegacyMacroTargets");
     return T and T.Run and T.Run();
 end);
-if ok1 and r1 ~= false then out.passed = out.passed + 1 else out.failed = out.failed + 1 end
+if ok1 and r1 == true then out.passed = out.passed + 1 else out.failed = out.failed + 1 end
 out.sub.legacy_macro_targets = { ok = ok1, res = r1 };
 
 local ok2, r2 = pcall(function()
     NPL.load("(gl)script/test/MCMLV2/test_legacy_layout_combinations.lua", true);
     local A = commonlib.gettable("System.Windows.mcml.Test.LegacyLayoutCombinations");
-    if A and A.Run then return A.Run({ limit = 20 }); end
-    return true;
+    return A.Run({scenario = "spacing", float = "left", position = "relative"}).summary;
 end);
-if ok2 and r2 ~= false then out.passed = out.passed + 1 else out.failed = out.failed + 1 end
-out.sub.legacy_layout_combinations = { ok = ok2, res = type(r2) == "table" and (r2.summary or r2.failed or "ok") or r2 };
+local layoutPass = ok2 and r2.fixtures > 0 and r2.errors == 0 and
+    r2.hitFailures == 0 and r2.clickFailures == 0 and r2.restoreFailures == 0;
+if layoutPass then out.passed = out.passed + 1 else out.failed = out.failed + 1 end
+out.sub.legacy_layout_combinations = { ok = layoutPass, res = r2 };
 return out;
 """,
         ["P0", "MCML2", "LegacyCompat"],
@@ -405,14 +432,9 @@ return VReg.Run({origin = {19200, 36, 19380}});
         try:
             client.run_npl("""
 local VReg = commonlib.gettable("MyCompany.Aries.Game.ParacraftCLI.VehicleSystemRegression");
-if VReg and VReg.RunSportsCarCollision then
-    VReg.lastCollisionResult = nil;
-    return VReg.RunSportsCarCollision({19200, 36, 19380});
-end
-return { skipped = true };
+return VReg.RunSportsCarCollision({19200, 36, 19380});
 """, timeout=60.0)
-            time.sleep(3.0)
-            col_res = client.run_npl('local VReg = commonlib.gettable("MyCompany.Aries.Game.ParacraftCLI.VehicleSystemRegression"); return VReg.lastResult or {};', timeout=20.0)
+            col_res = _poll_async_npl(client, 'return MyCompany.Aries.Game.ParacraftCLI.VehicleSystemRegression.lastResult;', timeout_s=45)
         except Exception as ce:
             col_res = {"collision_note": str(ce)}
 
@@ -424,16 +446,23 @@ return { skipped = true };
         st_str = str(res.get("status", "")).lower() if isinstance(res, dict) else ""
         passed = int(res.get("passed", 0)) if isinstance(res, dict) and isinstance(res.get("passed"), int) else (1 if st_str == "passed" else 0)
         failed = int(res.get("failed", 0)) if isinstance(res, dict) and isinstance(res.get("failed"), int) else (0 if st_str == "passed" else 1)
+        collision_ok = isinstance(col_res, dict) and col_res.get("status") == "passed"
+        passed += int(collision_ok)
+        failed += int(not collision_ok)
         ok = (st_str == "passed" and failed == 0)
         cases.append(_case_result(
             "S01_vehicle_system_full",
             "S01 载具全量真引擎回归 (15配方×3=45构建 + 60Hz六类物理 + 车壳烘焙)",
             "Tier 2 · Subsystems",
             "Pass" if ok else "Fail",
-            f"VehicleSystemRegression 状态: {st_str or 'unknown'}（通过 {passed}，失败 {failed}）。",
+            f"Vehicle system: {st_str or 'unknown'}. Sports-car collision: {col_res.get('status', 'error')}.",
             time.time() - t0,
             assertions_passed=passed, assertions_failed=failed,
-            details=json.dumps({"main": res, "collision": col_res}, ensure_ascii=False, indent=2)[:8000],
+            details=json.dumps({
+                "main_error": res.get("error"),
+                "collision": col_res,
+                "main": res,
+            }, ensure_ascii=False, indent=2)[:8000],
             images=[shot] if shot else [],
             tags=["P0", "HotFeature", "Vehicle", "Jolt"],
         ))
@@ -491,8 +520,8 @@ return Reg.Run({origin = {19200, 5, 19320}});
         """
 NPL.load("(gl)script/apps/Aries/Creator/Game/World/test/test_nature_v2_generator.lua", true);
 local T = commonlib.gettable("MyCompany.Aries.Game.World.Test.TestNatureV2");
-local res = T.RunAll();
-return { ok = true, passed = type(res) == "number" and res or 1, failed = 0, raw = res };
+local passed, hasCpp = T.RunAll();
+return { ok = passed > 0, passed = passed, failed = 0, cppGenerator = hasCpp };
 """,
         ["P0", "Terrain", "NatureV2"],
     ))
@@ -523,7 +552,7 @@ return true;
             "Pass" if ok else "Fail",
             f"NatureSim 生态回归{'通过' if ok else '失败'}：{res.get('msg', res) if isinstance(res, dict) else res}",
             time.time() - t0,
-            assertions_passed=19 if ok else 0, assertions_failed=0 if ok else 1,
+            assertions_passed=1 if ok else 0, assertions_failed=0 if ok else 1,
             details=json.dumps(res, ensure_ascii=False, indent=2)[:4000],
             tags=["P0", "HotFeature", "Nature", "Creatures"],
         ))
@@ -616,14 +645,14 @@ return { count = tonumber(r.total) or 0, ok = r.ok == true };
 # Tier 3: Live E2E Release Baseline Batches + Videos + Exploratory Mutations
 # ---------------------------------------------------------------------------
 
-def run_tier3_e2e_and_media(client: ParacraftClient, engine_dir: Path, scripts_dir: Path, media_dir: Path, diversity: dict[str, Any], skip_web: bool) -> list[dict[str, Any]]:
+def run_tier3_e2e_and_media(client: ParacraftClient, media_dir: Path, diversity: dict[str, Any]) -> list[dict[str, Any]]:
     cases = []
 
     # R02: Build, Break, Undo/Redo, Persist (Batches 2, 3, 5, 6)
     print("[Tier 3] R02 Build, Break, Undo/Redo & Persistence (+MP4)...")
     t0 = time.time()
     bp = diversity["block_pattern"]
-    bid, aid, shape = bp["block_id"], bp["accent_id"], bp["shape"]
+    bid, aid = bp["block_id"], bp["accent_id"]
     try:
         anchor = client.run_npl("""
 NPL.load("(gl)script/apps/Aries/Creator/Game/block_engine.lua");
@@ -632,7 +661,7 @@ local BlockEngine = commonlib.gettable("MyCompany.Aries.Game.BlockEngine");
 local EntityManager = commonlib.gettable("MyCompany.Aries.Game.EntityManager");
 local player = EntityManager.GetPlayer();
 local bx, by, bz = player:GetBlockPos();
-local tx, ty, tz = bx + 4, by, bz + 4;
+local tx, ty, tz = bx + 4, by + 1, bz + 4;
 for dx = -2, 2 do for dy = 0, 4 do for dz = -2, 2 do BlockEngine:SetBlock(tx+dx, ty+dy, tz+dz, 0); end end end
 return { tx = tx, ty = ty, tz = tz };
 """)
@@ -640,6 +669,10 @@ return { tx = tx, ty = ty, tz = tz };
         mp4 = media_dir / "R02_build_undo.mp4"
         cov = media_dir / "R02_build_undo_cover.webp"
 
+        def read_target() -> int:
+            return client.run_npl(f"return MyCompany.Aries.Game.BlockEngine:GetBlockId({tx}, {ty}+1, {tz});")
+
+        states = {}
         def step_build(idx: int) -> None:
             if idx == 1:
                 client.run_npl(f"""
@@ -649,25 +682,45 @@ BlockEngine:SetBlock({tx}+1, {ty}, {tz}, {aid});
 BlockEngine:SetBlock({tx}-1, {ty}, {tz}, {aid});
 return true;
 """)
+                states["placed"] = read_target()
+            elif idx == 3:
+                client.run_npl(f"""
+NPL.load("(gl)script/apps/Aries/Creator/Game/Tasks/DestroyBlockTask.lua");
+local task = MyCompany.Aries.Game.Tasks.DestroyBlock:new({{
+    blockX = {tx}, blockY = {ty}+1, blockZ = {tz}, add_to_history = true, donot_drop_item = true
+}});
+task:Run();
+""")
+                states["broken"] = read_target()
             elif idx == 5:
-                client.run_npl(f'local B = commonlib.gettable("MyCompany.Aries.Game.BlockEngine"); B:SetBlock({tx}, {ty}+1, {tz}, 0); return true;')
-            elif idx == 8:
+                client.run_npl("return MyCompany.Aries.Game.UndoManager.Undo();")
+                states["undone"] = read_target()
+            elif idx == 7:
+                client.run_npl("return MyCompany.Aries.Game.UndoManager.Redo();")
+                states["redone"] = read_target()
+            elif idx == 9:
                 client.run_npl(f'local B = commonlib.gettable("MyCompany.Aries.Game.BlockEngine"); B:SetBlock({tx}, {ty}+1, {tz}, {bid}); B:SetBlock({tx}, {ty}+3, {tz}, {aid}); return true;')
+                states["rebuilt"] = read_target()
 
         client.record_sequence_mp4(mp4, frames=12, fps=4, step_interval=0.16, step_fn=step_build, cover_webp=cov)
-        v = client.run_npl(f"""
-local B = commonlib.gettable("MyCompany.Aries.Game.BlockEngine");
-local r = {{ b0 = B:GetBlockId({tx},{ty},{tz}), b1 = B:GetBlockId({tx},{ty}+1,{tz}), b3 = B:GetBlockId({tx},{ty}+3,{tz}) }};
-for dx = -2, 2 do for dy = 0, 4 do for dz = -2, 2 do B:SetBlock({tx}+dx, {ty}+dy, {tz}+dz, 0); end end end
-return r;
-""")
-        ok = (v.get("b0") == bid and v.get("b1") == bid and v.get("b3") == aid)
+        expected = {"placed": bid, "broken": 0, "undone": bid, "redone": 0, "rebuilt": bid}
+        if client.world_path:
+            world = client.get_world_info()["worldPath"]
+            session = client.run_npl("return MyCompany.Aries.Game.BlockEngine:GetSessionId();")
+            client.invoke("run_command", {"world": {"operation": "save", "expectedWorldPath": world}})
+            client.open_world(path=world)
+            client.wait_for_world(Path(client.world_path))
+            states["reopened"] = read_target()
+            states["fresh_session"] = client.run_npl("return MyCompany.Aries.Game.BlockEngine:GetSessionId();") != session
+            expected.update(reopened=bid, fresh_session=True)
+        passed = sum(states.get(key) == value for key, value in expected.items())
+        ok = passed == len(expected)
         cases.append(_case_result(
-            "R02_build_undo_save_reopen", "R02 方块建造、拆除重放与场景状态校验 (Batch 2/3/5/6)",
+            "R02_build_undo_save_reopen", "R02 Block placement, break, undo and redo",
             "Tier 3 · E2E", "Pass" if ok else "Fail",
-            f"变异结构「{bp['label_zh']}」(ID {bid}/{aid}) 建造→拆除→重建校验{'通过' if ok else '失败'}。",
-            time.time() - t0, assertions_passed=3 if ok else 0, assertions_failed=0 if ok else 1,
-            details=f"Verified={v}", images=[cov], videos=[mp4], tags=["P0", "Batch3", f"Pattern:{shape}"],
+            f"Verified {passed}/{len(expected)} checkpoints" + (" including save and reopen." if client.world_path else "."),
+            time.time() - t0, assertions_passed=passed, assertions_failed=len(expected) - passed,
+            details=f"Expected: {expected}\nObserved: {states}", images=[cov], videos=[mp4], tags=["P0", "Batch3"],
         ))
     except Exception as exc:
         cases.append(_case_result("R02_build_undo_save_reopen", "R02 方块建造、拆除重放与场景状态校验", "Tier 3 · E2E", "Fail", str(exc), time.time() - t0, assertions_failed=1))
@@ -681,31 +734,27 @@ return r;
         mp4 = media_dir / "R03_skins_emoji.mp4"
         cov = media_dir / "R03_skins_emoji_cover.webp"
 
+        observed = []
         def step_skin(idx: int) -> None:
             if idx in (0, 4, 8):
                 skin = skins[(idx // 4) % len(skins)]
-                client.run_npl(f"""
+                observed.append(client.run_npl(f"""
 NPL.load("(gl)script/apps/Aries/Creator/Game/mcml2/UISkinManager.lua");
 local U = commonlib.gettable("MyCompany.Aries.Game.mcml2.UISkinManager");
-if U and U.SetSkin then U.SetSkin("{skin}", true); end
+U.SetSkin("{skin}", false);
 GameLogic.AddBBS("qa_emoji", {json.dumps(emoji_text, ensure_ascii=False)}, 5000, "0 255 180");
-return true;
-""")
+return U.GetCurrentSkin();
+"""))
 
         client.record_sequence_mp4(mp4, frames=12, fps=4, step_interval=0.18, step_fn=step_skin, cover_webp=cov)
-        chk = client.run_npl("""
-local U = commonlib.gettable("MyCompany.Aries.Game.mcml2.UISkinManager");
-local cur = U and U.GetCurrentSkin and U.GetCurrentSkin() or "";
-if U and U.SetSkin then U.SetSkin("dark", true); end
-return { last_skin = cur, ok = (cur ~= "") };
-""")
-        ok = bool(isinstance(chk, dict) and chk.get("ok"))
+        checked = sum(actual == expected for actual, expected in zip(observed, skins))
+        ok = checked == len(skins)
         cases.append(_case_result(
             "R03_settings_skins_i18n_emoji", "R03 MCML2 皮肤热切换、双语与 FreeType 彩色 Emoji (Batch 4/13)",
             "Tier 3 · E2E", "Pass" if ok else "Fail",
-            f"皮肤热切换 ({' → '.join(skins)}) 与彩色 Emoji 渲染探针校验通过。",
-            time.time() - t0, assertions_passed=len(skins), assertions_failed=0 if ok else 1,
-            details=f"Result={chk}, emoji={emoji_text}", images=[cov], videos=[mp4], tags=["P0", "Batch4", "Emoji"],
+            f"{checked}/{len(skins)} skin selections verified. Emoji appearance is available in the recording.",
+            time.time() - t0, assertions_passed=checked, assertions_failed=len(skins) - checked,
+            details=f"Expected: {skins}. Observed: {observed}. Emoji: {emoji_text}", images=[cov], videos=[mp4], tags=["P0", "Batch4", "Emoji"],
         ))
     except Exception as exc:
         cases.append(_case_result("R03_settings_skins_i18n_emoji", "R03 MCML2 皮肤热切换、双语与 FreeType 彩色 Emoji", "Tier 3 · E2E", "Fail", str(exc), time.time() - t0, assertions_failed=1))
@@ -721,20 +770,25 @@ return { invalid_caught = (fn == nil and type(err) == "string"), valid_ok = (vfn
 """)
         mp4 = media_dir / "R04_code_commands.mp4"
         cov = media_dir / "R04_code_commands_cover.webp"
+        time_errors = []
 
         def step_cmd(idx: int) -> None:
-            client.run_command(f"/time {0.2 + (idx / 9.0) * 0.6:.2f}")
+            target = round(0.2 + (idx / 9.0) * 0.6, 2)
+            client.run_command(f"/time {target:.2f}")
+            current = client.run_npl("return ParaScene.GetTimeOfDaySTD();")
+            time_errors.append(abs(current - target))
             if idx == 3:
                 client.run_command('/tip "QA CodeBlock & Command OK"')
 
         client.record_sequence_mp4(mp4, frames=10, fps=4, step_interval=0.18, step_fn=step_cmd, cover_webp=cov)
-        ok = bool(syn.get("invalid_caught") and syn.get("valid_ok"))
+        passed = sum((bool(syn.get("invalid_caught")), bool(syn.get("valid_ok")), max(time_errors) < 0.03))
+        ok = passed == 3
         cases.append(_case_result(
             "R04_codeblock_commands_errors", "R04 代码方块语法拦截与斜杠命令执行 (Batch 7)",
             "Tier 3 · E2E", "Pass" if ok else "Fail",
-            "有效脚本编译、非法语法拦截及 `/time` `/tip` 动态反馈校验通过。",
-            time.time() - t0, assertions_passed=3 if ok else 0, assertions_failed=0 if ok else 1,
-            details=str(syn), images=[cov], videos=[mp4], tags=["P0", "Batch7", "CodeBlock"],
+            f"Verified {passed}/3 checks for Lua compilation, syntax rejection and /time readback.",
+            time.time() - t0, assertions_passed=passed, assertions_failed=3 - passed,
+            details=f"{syn}\nMaximum /time deviation: {max(time_errors):.5f}", images=[cov], videos=[mp4], tags=["P0", "Batch7"],
         ))
     except Exception as exc:
         cases.append(_case_result("R04_codeblock_commands_errors", "R04 代码方块语法拦截与斜杠命令执行", "Tier 3 · E2E", "Fail", str(exc), time.time() - t0, assertions_failed=1))
@@ -775,30 +829,32 @@ return { code219 = bCode ~= nil, movie228 = bMovie ~= nil, bmax10074 = bLive ~= 
         mp4 = media_dir / "R07_weather_shaders.mp4"
         cov = media_dir / "R07_weather_shaders_cover.webp"
         times, rains = weather["times"], weather["rain"]
+        states = []
 
         def step_env(idx: int) -> None:
             phase = min(len(times) - 1, idx // 4)
             if idx % 4 == 0:
                 client.run_command(f"/time {times[phase]:.2f}")
-                client.run_command("/rain" if rains[phase] > 0.1 else "/rain 0")
+                rain = round(rains[phase] * 10)
+                client.run_command(f"/rain {rain}")
+                states.append(client.run_npl("""
+return {rain = GameLogic.GetSkyEntity():GetRainStrength(), time = ParaScene.GetTimeOfDaySTD()};
+"""))
 
         client.record_sequence_mp4(mp4, frames=12, fps=4, step_interval=0.18, step_fn=step_env, cover_webp=cov)
         client.run_command("/rain 0")
         client.run_command("/time 0.35")
+        passed = sum(s["rain"] == round(rain * 10) and abs(s["time"] - target) < 0.03
+                     for s, rain, target in zip(states, rains, times))
         cases.append(_case_result(
             "R07_weather_shaders_distance", "R07 天气雨雪、昼夜光影与环境渲染动态校验 (Batch 10)",
-            "Tier 3 · E2E", "Pass",
-            f"完成天气光影序列「{weather['label_zh']}」动态录制与恢复。",
-            time.time() - t0, assertions_passed=3, assertions_failed=0,
-            details=str(weather), images=[cov], videos=[mp4], tags=["P0", "Batch10", "Weather", "Shaders"],
+            "Tier 3 · E2E", "Pass" if passed == len(times) else "Fail",
+            f"Verified rain and time readback for {passed}/{len(times)} phases.",
+            time.time() - t0, assertions_passed=passed, assertions_failed=len(times) - passed,
+            details=f"Expected: {weather}\nObserved: {states}", images=[cov], videos=[mp4], tags=["P0", "Batch10", "Weather"],
         ))
     except Exception as exc:
         cases.append(_case_result("R07_weather_shaders_distance", "R07 天气雨雪与光影校验", "Tier 3 · E2E", "Fail", str(exc), time.time() - t0, assertions_failed=1))
-
-    # R08: WebParacraft Headless Smoke (Batch 12)
-    if not skip_web:
-        print("[Tier 4] R08 WebParacraft local server + /fs/manifest + Headless Chrome...")
-        cases.append(run_r08_web_smoke(engine_dir, scripts_dir, media_dir))
 
     return cases
 
@@ -810,7 +866,7 @@ def run_r08_web_smoke(engine_dir: Path, scripts_dir: Path, media_dir: Path) -> d
     port = find_free_port(18088, 18140)
     proc = subprocess.Popen(
         [sys.executable, "-u", str(serve_py), "--port", str(port), "--host", "127.0.0.1", "--searchroot", str(scripts_dir)],
-        cwd=str(engine_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        cwd=str(engine_dir), stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
     )
     images: list[Path] = []
     details: list[str] = []
@@ -837,31 +893,57 @@ def run_r08_web_smoke(engine_dir: Path, scripts_dir: Path, media_dir: Path) -> d
         file_count = int(mdata.get("count", 0)) if isinstance(mdata, dict) else 0
         details.append(f"/fs/manifest ok: {file_count} files indexed; WASM present={wasm_file.is_file()}")
 
+        if not file_count or not wasm_file.is_file():
+            raise RuntimeError("Empty local-disk manifest or missing WASM file")
         browser = _find_headless_browser()
-        if browser and wasm_file.is_file():
-            png_tmp = media_dir / ".web_smoke.png"
-            webp_out = media_dir / "R08_web_smoke.webp"
-            page_url = f"{base}/npl/webparacraft/keepwork/local.html?searchroot={scripts_dir.as_posix()}/&searchpath=script/&pid=530"
-            subprocess.run(
-                [str(browser), "--headless=new", "--disable-gpu-sandbox", "--no-first-run",
-                 "--disable-background-networking", "--window-size=1280,720", f"--screenshot={png_tmp}", page_url],
-                capture_output=True, text=True, timeout=35, check=False,
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            sync_playwright = None
+        if not browser or sync_playwright is None:
+            return _case_result(
+                "R08_web_paracraft_smoke", "R08 WebParacraft (WASM) headless smoke",
+                "Tier 4 · Web", "Review", "Chromium and Playwright are required for live WASM evidence.",
+                time.time() - t0, details="\n".join(details),
             )
-            if png_tmp.is_file() and png_tmp.stat().st_size > 0:
+        query = urllib.parse.urlencode({"searchroot": scripts_dir.as_posix() + "/", "searchpath": "script/"})
+        page_url = f"{base}/npl/webparacraft/keepwork/local.html?{query}"
+        with sync_playwright() as playwright:
+            chromium = playwright.chromium.launch(executable_path=str(browser), headless=True, args=["--mute-audio"])
+            try:
+                page = chromium.new_page(viewport={"width": 1280, "height": 720})
+                page.on("pageerror", lambda error: details.append(f"Browser error: {error}"))
+                page.on("console", lambda msg: details.append(msg.text) if "ParaRHI initialized backend:" in msg.text else None)
+                page.goto(page_url, wait_until="domcontentloaded")
+                page.wait_for_function("window.EmscriptenInstance?.IsLoaded()", timeout=120000)
+                reply = page.evaluate("""() => Promise.race([
+                    new Promise(resolve => EmscriptenInstance.ExecuteLuaCode(
+                        'return ParaEngine.GetStats(0)', {}, resolve)),
+                    new Promise((_, reject) => setTimeout(() => reject(new Error('Lua round-trip timed out')), 15000))
+                ])""")
+                if not reply.get("success") or not reply.get("result"):
+                    raise RuntimeError(f"Browser Lua round-trip failed: {reply!r}")
+                details.append(f"Lua round-trip succeeded: {reply['result']}")
+                webp_out = media_dir / "R08_web_smoke.webp"
+                from io import BytesIO
                 from PIL import Image
-                with Image.open(png_tmp) as img:
+                with Image.open(BytesIO(page.screenshot())) as img:
                     img.convert("RGB").save(webp_out, "WEBP", quality=85)
-                png_tmp.unlink(missing_ok=True)
                 images.append(webp_out)
-                details.append(f"Headless screenshot captured via {browser.name}")
-
-        ok = file_count > 0
+            finally:
+                chromium.close()
         return _case_result(
-            "R08_web_paracraft_smoke", "R08 WebParacraft (WASM) 本地服务与无头冒烟 (Batch 12)",
-            "Tier 4 · Web", "Pass" if ok else "Fail",
-            f"WebParacraft `/fs/manifest` 索引 {file_count} 文件，无头浏览器首帧截图已采集。",
-            time.time() - t0, assertions_passed=2 if ok else 0, assertions_failed=0 if ok else 1,
+            "R08_web_paracraft_smoke", "R08 WebParacraft (WASM) headless smoke",
+            "Tier 4 · Web", "Pass", f"WASM booted in headless Chromium and answered Lua. Manifest indexed {file_count} files.",
+            time.time() - t0, assertions_passed=3,
             details="\n".join(details), images=images, tags=["P0", "Batch12", "Web"],
+        )
+    except Exception as exc:
+        details.append(str(exc))
+        return _case_result(
+            "R08_web_paracraft_smoke", "R08 WebParacraft (WASM) headless smoke",
+            "Tier 4 · Web", "Fail", str(exc), time.time() - t0,
+            assertions_failed=1, details="\n".join(details), tags=["P0", "Batch12", "Web"],
         )
     finally:
         proc.terminate()
@@ -878,18 +960,17 @@ def compute_release_gates(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
         cids = g["case_ids"]
         if not cids:
             status = "Pending"
-            note = g.get("external_note", "需独立环境验收")
+            note = RELEASE_GATE_OPEN_CHECKS[g["batch"]]
         else:
             statuses = [by_id.get(cid, "Pending") for cid in cids]
             if any(s in ("Fail", "Error") for s in statuses):
                 status = "Fail"
-            elif any(s == "Review" for s in statuses):
+            elif any(s in ("Pass", "Review") for s in statuses):
                 status = "Review"
-            elif all(s == "Pass" for s in statuses):
-                status = "Pass"
             else:
                 status = "Pending"
-            note = ", ".join(f"{cid}={by_id.get(cid, 'N/A')}" for cid in cids)
+            mapped = ", ".join(f"{cid}={by_id.get(cid, 'Pending')}" for cid in cids)
+            note = f"{mapped}. Open checks: {RELEASE_GATE_OPEN_CHECKS[g['batch']]}"
         gates.append({
             "batch": g["batch"],
             "name": g["name"],
@@ -905,7 +986,8 @@ def main() -> None:
     parser.add_argument("--engine-dir", type=Path, default=Path(__file__).resolve().parents[3])
     parser.add_argument("--scripts-dir", type=Path, default=Path(__file__).resolve().parents[4] / "ParaEngine" / "ParaWorld")
     parser.add_argument("--out-root", type=Path, default=Path("build/paracraft-qa"))
-    parser.add_argument("--port", type=int, default=8099)
+    parser.add_argument("--port", type=int, help="Native CLI port. macOS uses a free QA port by default.")
+    parser.add_argument("--renderer", choices=("auto", "metal", "opengl"), default="auto", help="macOS renderer")
     parser.add_argument("--locale", choices=("zh-CN", "en"), default=None)
     parser.add_argument("--skip-ctest", action="store_true")
     parser.add_argument("--skip-web", action="store_true")
@@ -942,14 +1024,34 @@ def main() -> None:
         print("[Tier 0] Running all C++ CTest suites...")
         cases.append(run_g00_ctest(engine_dir, round_dir))
 
-    print(f"[Client] Ensuring background Paracraft instance on 127.0.0.1:{args.port} (zero-disruption)...")
-    client = ParacraftClient.ensure_running(scripts_dir, engine_dir, port=args.port)
-    health = client.health() or {}
-    renderer = str(health.get("renderer") or "D3D12")
-
-    cases.extend(run_tier1_mcml2_suites(client))
-    cases.extend(run_tier2_subsystems(client, scripts_dir, media_dir))
-    cases.extend(run_tier3_e2e_and_media(client, engine_dir, scripts_dir, media_dir, diversity, args.skip_web))
+    port = args.port if args.port is not None else (find_free_port() if is_macos() else 8099)
+    print(f"[Client] Starting background Paracraft on 127.0.0.1:{port}...")
+    client = None
+    renderer = "Unavailable"
+    try:
+        if is_macos():
+            client = ParacraftClient.launch_macos_qa(scripts_dir, engine_dir, round_dir, port, diversity["locale"], args.renderer)
+        else:
+            client = ParacraftClient.ensure_running(scripts_dir, engine_dir, port=port)
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+        cases.append(_case_result("native_startup", "Native QA startup", "Native", "Error", str(exc), 0))
+    if client is not None:
+        try:
+            health = client.health() or {}
+            renderer = str(health.get("renderer") or client.run_npl("return ParaEngine.GetStats(0)"))
+            cases.extend(run_tier1_mcml2_suites(client))
+            if client.world_path:
+                client.open_world(path=client.world_path)
+                client.wait_for_world(Path(client.world_path))
+            cases.extend(run_tier2_subsystems(client, scripts_dir, media_dir))
+            cases.extend(run_tier3_e2e_and_media(client, media_dir, diversity))
+        except (OSError, RuntimeError) as exc:
+            cases.append(_case_result("native_interrupted", "Native QA interrupted", "Native", "Error", str(exc), 0))
+        finally:
+            client.close()
+    if not args.skip_web:
+        print("[Tier 4] R08 WebParacraft headless boot and Lua round trip...")
+        cases.append(run_r08_web_smoke(engine_dir, scripts_dir, media_dir))
 
     clip_inputs = [(c["id"], Path(c["videos"][0]), Path(c["images"][0]) if c["images"] else None) for c in cases if c["videos"]]
     montage_mp4 = media_dir / f"paracraft-qa-r{round_num:03d}.mp4"
@@ -962,14 +1064,26 @@ def main() -> None:
     rev_cnt = sum(1 for c in cases if c["status"] not in ("Pass", "Fail", "Error"))
     total_assert_pass = sum(int(c.get("assertions_passed", 0)) for c in cases)
     total_assert_fail = sum(int(c.get("assertions_failed", 0)) for c in cases)
-    verdict = "No-Go" if fail_cnt > 0 else ("Conditional Go" if rev_cnt > 0 else "Go")
     release_gates = compute_release_gates(cases)
+    gates_open = any(gate["status"] != "Pass" for gate in release_gates)
+    verdict = "No-Go" if fail_cnt else ("Review Required" if rev_cnt or gates_open else "Go")
 
     round_record = {
         "round": round_num,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "os": f"{platform.system()} {platform.release()}",
         "renderer": renderer,
+        "evidence": {
+            name: str(path) for name, path in {
+                "CTest log": round_dir / "ctest.log",
+                "Native startup and engine log": round_dir / "native-console.log",
+                "Raw QA results": round_dir / "round.json",
+            }.items()
+        },
+        "revisions": {
+            name: subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            for name, repo in (("engine", engine_dir), ("paraworld", scripts_dir))
+        },
         "verdict": verdict,
         "diversity": diversity,
         "montage": montage_meta,

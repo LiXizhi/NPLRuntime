@@ -174,7 +174,7 @@ IRenderWindow* CreateParaRenderWindow(const int width, const int height)
 	return new RenderWindowOSX(width, height);
 }
 
-RenderWindowOSX::RenderWindowOSX(const int width, const int height)
+RenderWindowOSX::RenderWindowOSX(const int width, const int height, bool showWindow)
 :m_shouldClose(false)
 ,m_window(nullptr)
 ,currentBackingScaleFactor(1)
@@ -226,10 +226,13 @@ RenderWindowOSX::RenderWindowOSX(const int width, const int height)
 
     [m_window setTitle:@"Paracraft"];
     [m_window center];
-    [NSApp activateIgnoringOtherApps:YES];
-    [NSApp arrangeInFront:m_window];
-    [m_window orderFront:nil];
-    [m_window makeKeyWindow];
+    if (showWindow)
+    {
+        [NSApp activateIgnoringOtherApps:YES];
+        [NSApp arrangeInFront:m_window];
+        [m_window orderFront:nil];
+        [m_window makeKeyWindow];
+    }
     [m_window setAcceptsMouseMovedEvents:YES];
     [m_window makeFirstResponder:renderView];
     [renderView setIMEEnabled:NO];
