@@ -5,7 +5,7 @@ description: >-
   QA round for Paracraft on Windows or macOS. Uses Git history to prioritize newly
   developed features, rotates exploratory test variations, captures WebP screenshots
   and H.264 MP4 videos without hijacking mouse/keyboard, auto-fixes discovered bugs
-  and commits locally, evolves the living QA plan, and updates the dynamic H5 report.
+  and commits locally, evolves the living QA plan, and writes dated Markdown and HTML reports with portable or CDN-hosted media.
 ---
 
 # Paracraft RSI 自我迭代上线前 QA（Windows & macOS 通用 / 零打扰）
@@ -39,7 +39,9 @@ python tests/paracraft/release_qa/run_qa_round.py
 运行产出：
 - 动态账本：`build/paracraft-qa/qa_ledger.json`
 - 自我演进测试计划：`build/paracraft-qa/QA_PLAN_LIVING.md`
-- 图文+视频 H5 报告：`build/paracraft-qa/report/index.html`
+- 当轮交付物位于 `build/paracraft-qa/report/dated/YYYYMMDD/round-NNN/`。使用测试轮次的本地日期。交付 `paracraft_nplruntime_qa_YYYYMMDD.md`、同名 HTML 和 `assets/`。同日复测保留不同轮次。历史总览入口为 `build/paracraft-qa/report/index.html`。
+- 完整视觉基线至少包含 10 个不同流程的视频和 30–50 张标注画面。逐项确认可见状态，剔除遮挡、重复画面和纯封面。将审核清单的 `round` 绑定到实际测试轮次，再运行报告生成器；缺少当轮证据时记录待审。
+- 常规节奏、视觉基线和 CDN 发布流程见[项目 QA 指南](../../../docs/paracraft-release-qa.md#routine-cadence-and-dated-reports)。需要 CDN 版本时使用 `--cdn-root` 生成独立发布包。获准发布后，先上传清单中的全部资源并核验其公开 CDN URL，再发布 HTML 和 Markdown。最终回复给出当轮报告链接。
 
 ### 2. 主动问题诊断、修复、复测与提交
 

@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from dated_report import build_bundle
+
 
 def _rel(target: str | Path, report_dir: Path) -> str:
     if not target:
@@ -235,6 +237,10 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     report_dir = report_path.parent
     rounds = ledger.get("rounds", [])
     latest = rounds[-1] if rounds else None
+    dated_link = ""
+    if ledger.get("dated_report"):
+        url = escape(ledger["dated_report"])
+        dated_link = f'<p><a href="{url}">Dated report</a> · <a href="{url[:-5]}.md">Markdown</a></p>'
     heads = ledger.get("current_heads", {})
     eng_sha = heads.get("engine", {}).get("short_sha", "unknown")
     scr_sha = heads.get("scripts", {}).get("short_sha", "unknown")
@@ -461,6 +467,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
       <div class="kpi"><dt>AI 自动修复</dt><dd style="color:var(--accent)">{len(auto_fixes)}</dd></div>
       <div class="kpi"><dt>本轮耗时</dt><dd>{duration_s:.1f}s</dd></div>
     </dl>
+    {dated_link}
     <div class="round-tabs">{round_tabs}</div>
   </header>
   {visual_baseline_html(ledger.get("visual_baseline", {}), report_dir)}
@@ -516,11 +523,23 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
 """
 
 
-def render_report_file(ledger_path: Path, report_path: Path) -> Path:
+def render_report_file(ledger_path: Path, report_path: Path, cdn_root: str | None = None) -> Path:
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
     manifest = report_path.with_name("visual-baseline.json")
-    if manifest.is_file():
-        ledger["visual_baseline"] = json.loads(manifest.read_text(encoding="utf-8"))
+    rounds = ledger.get("rounds", [])
+    baseline = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
+    if rounds:
+        latest = rounds[-1]
+        if baseline.get("round") != latest["round"]:
+            baseline = {}
+        ledger["visual_baseline"] = baseline
+        root = report_path.parent
+        dated = build_bundle(latest, baseline, root, root / "dated")
+        ledger["dated_report"] = dated.relative_to(root).as_posix()
+        print(f"Dated QA report: {dated}")
+        if cdn_root:
+            staged = build_bundle(latest, baseline, root, root / "cdn-export", cdn_root)
+            print(f"CDN staging bundle: {staged}")
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(render_html(ledger, report_path), encoding="utf-8")
     return report_path
@@ -530,8 +549,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ledger", type=Path, default=Path("build/paracraft-qa/qa_ledger.json"))
     parser.add_argument("--output", type=Path, default=Path("build/paracraft-qa/report/index.html"))
+    parser.add_argument("--cdn-root", help="Stage a separate bundle using this public HTTPS prefix")
     args = parser.parse_args()
-    out = render_report_file(args.ledger.resolve(), args.output.resolve())
+    out = render_report_file(args.ledger.resolve(), args.output.resolve(), args.cdn_root)
     print(f"Rendered H5 QA report: {out}")
 
 

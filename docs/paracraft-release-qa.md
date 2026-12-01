@@ -12,7 +12,30 @@ python3 tests/paracraft/release_qa/visual_baseline.py --output build/paracraft-q
 
 Review at least 10 distinct workflow clips and 30–50 labeled stills. Check the visible subject at every checkpoint, including the selected category, model, camera position or scene change. A successful command can leave another window covering the scene. Reject occluded or ambiguous captures and record the coverage gap. Video posters and montage frames do not contribute to the count.
 
-The recorder writes candidate workflows to `capture.json`. After review, publish the accepted rows in `build/paracraft-qa/report/visual-baseline.json` under `workflows`, alongside `environment`, `scope`, `findings` and `method`. Store media paths relative to the report directory for portability. Regenerate the HTML with `python3 tests/paracraft/release_qa/render_h5_report.py`. Raw native suite captures stay in the run artifacts until reviewed.
+The recorder writes candidate workflows to `capture.json`. After review, publish the accepted rows in `build/paracraft-qa/report/visual-baseline.json` under `workflows`, with the matching integer ledger `round`, alongside `environment`, `scope`, `findings` and `method`. Store media paths relative to the report directory for portability. Regenerate the HTML with `python3 tests/paracraft/release_qa/render_h5_report.py`. Raw native suite captures stay in the run artifacts until reviewed.
+
+## Routine cadence and dated reports
+
+| When | Scope | Evidence to keep |
+| --- | --- | --- |
+| Each change | Run fast unit and integration tests for affected code and its permanent regressions. Exercise startup or save/reopen when the change touches those paths. | Exact engine and script revisions, failing fixture and command |
+| Nightly on active branches | Run the background native suites and headless Web smoke. Keep a fixed replay world and seed for comparisons, then vary one feature or locale in a separate exploratory pass. | Dated round report, first failure and independent retest |
+| Weekly and before a release candidate ships | Refresh the reviewed visual baseline, rotate renderers and supported platforms, and exercise the end-to-end editor journeys. | At least 10 distinct workflow clips and 30–50 labeled checkpoints bound to that round |
+| Each release candidate | Check installer/update, physical input and IME, offline recovery, multiplayer and movie export on their target platforms. | Each release gate has a result or an explicit open check and owner |
+
+Use the run timestamp for the date. Each round writes a portable pair under `build/paracraft-qa/report/dated/YYYYMMDD/round-NNN/`. For December 1 the filenames are `paracraft_nplruntime_qa_20261201.md` and `paracraft_nplruntime_qa_20261201.html`. Referenced media live under `assets/` with content-hashed names. The cumulative report links to the latest dated pair. Open a previous round's folder to compare. Record the first failing result even when a retry passes, and verify each fix against the original reproduction.
+
+### CDN publication
+
+1. Supply the actual HTTPS delivery prefix to stage the latest round locally.
+
+   ```bash
+   python3 tests/paracraft/release_qa/render_h5_report.py --cdn-root "$QA_CDN_ROOT"
+   ```
+
+2. Use the matching folder under `build/paracraft-qa/report/cdn-export/YYYYMMDD/round-NNN/`. Both documents contain absolute CDN media URLs. For an authorized deployment, upload **every path listed in `assets.json`** to the origin behind `$QA_CDN_ROOT/YYYYMMDD/round-NNN/`, preserving its `assets/` path. Use the correct content type for each extension, including GIF, WebP and MP4. Content-hashed assets can use immutable caching.
+3. Fetch each asset through the delivery URL and compare its SHA-256 to its filename. Check image decoding and video seeking through the CDN. If any check fails, correct the asset and retry before exposing the reports.
+4. Upload the dated Markdown and HTML last. Use revalidation for these documents, then reopen the public HTML and verify media requests use the delivery hostname. The publishable scope is the reviewed report bundle. The cumulative dashboard and local diagnostics stay in the workspace.
 
 ## Recurring editor QA
 
