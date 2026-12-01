@@ -201,6 +201,9 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     scr_sha = heads.get("scripts", {}).get("short_sha", "unknown")
 
     if latest:
+        revisions = latest.get("revisions", {})
+        eng_sha = revisions.get("engine", eng_sha)[:12]
+        scr_sha = revisions.get("paraworld", scr_sha)[:12]
         verdict_raw = latest.get("verdict", "Conditional Go")
         verdict_cls = "go" if verdict_raw == "Go" else ("nogo" if "No" in verdict_raw else "conditional")
         s = latest.get("summary", {})
@@ -282,8 +285,10 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
             f'<span class="badge">😀 Emoji 探针: <b>{escape(str(div.get("emoji_probe", "")))}</b></span>',
         ])
 
+        main_cases = r.get("cases", [])
+        supplemental_cases = r.get("supplemental_cases", [])
         case_cards = []
-        for c in r.get("cases", []):
+        for c in main_cases + supplemental_cases:
             st = c.get("status", "Pending")
             st_cls = st.lower()
             sec = c.get("duration_s", 0.0)
@@ -347,7 +352,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
             f'{gate_html}'
             f'<section class="panel"><h2>🎲 第 {r["round"]} 轮变异探索档案（模拟测试人员多样化组合）</h2>'
             f'<div class="badges">{div_badges}</div>{montage_html}</section>'
-            f'<section class="panel"><h2>✅ 第 {r["round"]} 轮全量分层测试明细 ({len(r.get("cases", []))} 大套件)</h2>'
+            f'<section class="panel"><h2>第 {r["round"]} 轮测试明细 ({len(main_cases)} suites · {len(supplemental_cases)} supplemental)</h2>'
             f'<div class="cards">{"".join(case_cards)}</div></section>'
             f'</div>'
         )
