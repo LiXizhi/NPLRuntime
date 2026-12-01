@@ -461,7 +461,8 @@ return VReg.RunSportsCarCollision({19200, 36, 19380});
             details=json.dumps({
                 "main_error": res.get("error"),
                 "collision": col_res,
-                "main": res,
+                "metrics": res.get("metrics"),
+                "main": {k: v for k, v in res.items() if k != "metrics"},
             }, ensure_ascii=False, indent=2)[:8000],
             images=[shot] if shot else [],
             tags=["P0", "HotFeature", "Vehicle", "Jolt"],
