@@ -1731,7 +1731,14 @@ void CPhysicsWorld::StepSimulation(double dTime)
 				
 				if (obj && !actor->IsStaticOrKinematicObject())
 				{
-					obj->GetAABB(&aabb);
+					// Stream terrain around the physics pose, including the chassis corners.
+					// The rendered object may still have the previous frame's bounds.
+					PARAVECTOR3 boundsMin, boundsMax;
+					if (actor->GetAabb(boundsMin, boundsMax))
+						aabb.SetMinMax(Vector3(boundsMin.x, boundsMin.y, boundsMin.z),
+							Vector3(boundsMax.x, boundsMax.y, boundsMax.z));
+					else
+						obj->GetAABB(&aabb);
 					PARAVECTOR3 lv = actor->GetLinearVelocity();
 					float speed = std::sqrt(lv.x * lv.x + lv.y * lv.y + lv.z * lv.z);
 					bool isVehicle = (GetVehicleByActor(actor) != nullptr);
