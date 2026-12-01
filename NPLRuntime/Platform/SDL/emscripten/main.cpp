@@ -272,9 +272,10 @@ int main(int argc, char* argv[])
     if (!token.empty()) sCmdLine = sCmdLine + " paracraft://usertoken=\"" + token + "\"";
     if (!worldcmd.empty()) sCmdLine = sCmdLine + " world/cmd(" + worldcmd + ")";
     sCmdLine = sCmdLine + " " + cmdline;
+    // HaqiPro pages set this flag only after installing the release manifest.
     if (haqi == 1 && EM_ASM_INT({ return Module.haqiproReleaseActive ? 1 : 0; }))
     {
-        sCmdLine += R"( HaqiProAssetManifest="assets_manifest.txt")";
+        sCmdLine += R"( projectType="haqipro-kids" version="kids" mc="false" HaqiProAssetManifest="assets_manifest.txt")";
         const int environment = EM_ASM_INT({
             return "local dev prod".split(" ").indexOf(Module.haqiproEnvironment);
         });
