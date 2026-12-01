@@ -2,6 +2,18 @@
 
 Use a clean application profile to validate the new-player journey, then run the existing native regression suite against the same release candidate. The offline macOS smoke batch exercises first launch, language selection, blank sign-in feedback, graphics controls, local terrain selection, blank-name feedback, world entry, minimap zoom, inventory categories, the hotbar, settings, local save and reopening. It attempts right-click block placement and records the visible outcome.
 
+## Background visual baseline on macOS
+
+Capture the Metal framebuffer from a separate client, unique CLI port and disposable profile. The capture requires the canonical macOS build, the sibling ParaWorld checkout, Python with Pillow and an H.264-capable FFmpeg. Choose a new output directory for each capture.
+
+```bash
+python3 tests/paracraft/release_qa/visual_baseline.py --output build/paracraft-qa/report/media/visual-candidate
+```
+
+Review at least 10 distinct workflow clips and 30–50 labeled stills. Check the visible subject at every checkpoint, including the selected category, model, camera position or scene change. A successful command can leave another window covering the scene. Reject occluded or ambiguous captures and record the coverage gap. Video posters and montage frames do not contribute to the count.
+
+The recorder writes candidate workflows to `capture.json`. After review, publish the accepted rows in `build/paracraft-qa/report/visual-baseline.json` under `workflows`, alongside `environment`, `scope`, `findings` and `method`. Store media paths relative to the report directory for portability. Regenerate the HTML with `python3 tests/paracraft/release_qa/render_h5_report.py`. Raw native suite captures stay in the run artifacts until reviewed.
+
 ## Recurring editor QA
 
 Run the four editor suites once per scheduled pass, whether QA runs daily or every few days. Alternate Simplified Chinese and English between passes on the same QA host. A Simplified Chinese pass runs all four suites in Simplified Chinese and generates a Chinese HTML report with one Chinese MP4. The next pass runs all four suites in English and generates an English HTML report with its own MP4. Use the same case order and acceptance criteria for both languages. Record the build and date so reviewers can see which language was tested on each candidate.

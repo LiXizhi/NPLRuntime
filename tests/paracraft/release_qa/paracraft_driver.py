@@ -152,6 +152,11 @@ NPL.load("(gl)script/apps/Aries/Creator/Game/Common/Translation.lua");
 commonlib.gettable("MyCompany.Aries.Game.Common.Translation").ChangeLanguage("{language}");
 local stage = commonlib.getfield("MyCompany.Aries.Creator.Game.Tasks.Community.Login.FrontPage3DWorld");
 if stage and stage.isActive then stage.Shutdown(); end
+-- Shutting down the stage early bypasses its OnBeforeLoadWorld dialog cleanup.
+local offline = NPL.load("(gl)script/apps/Aries/Creator/Game/Tasks/Community/Offline/CommunityOfflinePage.lua");
+if offline then offline.ClosePage(); end
+local login = NPL.load("(gl)Mod/WorldShare/cellar/MainLogin/MainLogin.lua");
+if login then login:Close(); end
 """)
             created = client.invoke("run_command", {"world": {"operation": "create", "name": "ReleaseQA"}})
             world = created["worldPath"]

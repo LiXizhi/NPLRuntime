@@ -125,6 +125,12 @@ article.card{background:var(--card);border:1px solid var(--line);border-radius:1
 .media-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
 .media-strip img{width:100%;height:auto;border-radius:8px;border:1px solid #334155;cursor:zoom-in;display:block;background:#020617}
 .media-strip video{width:100%;border-radius:8px;border:1px solid #334155;background:#000;display:block}
+.baseline-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px}
+.baseline-cards video{width:100%;aspect-ratio:16/9;background:#030712;border-radius:8px}
+.checkpoints{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.checkpoints figure{margin:0}
+.checkpoints img{display:block;width:100%;cursor:zoom-in}
+.checkpoints figcaption{color:#cbd5e1;font-size:.8rem}
 .trend-svg{width:100%;max-height:190px;background:#0f172a;border-radius:10px;border:1px solid #1e293b}
 table{width:100%;border-collapse:collapse;font-size:.88rem}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #1e293b;vertical-align:top}
@@ -192,6 +198,39 @@ document.querySelectorAll('.jump-chap').forEach(a => {
 """
 
 
+def visual_baseline_html(baseline: dict[str, Any], report_dir: Path) -> str:
+    workflows = baseline.get("workflows", [])
+    if not workflows:
+        return ""
+    cards = []
+    count = 0
+    for workflow in workflows:
+        title = escape(workflow["title"])
+        figures = []
+        for shot in workflow["images"]:
+            label = escape(shot["label"])
+            url = escape(_rel(shot["file"], report_dir))
+            figures.append(
+                f'<figure><img class="zoomable" loading="lazy" src="{url}" alt="{title} · {label}">'
+                f'<figcaption>{label}</figcaption></figure>'
+            )
+        count += len(figures)
+        clip = escape(_rel(workflow["video"], report_dir))
+        cards.append(
+            f'<article class="card"><h3>{title}</h3>'
+            f'<video controls playsinline preload="metadata" aria-label="{title}" src="{clip}"></video>'
+            f'<div class="checkpoints">{"".join(figures)}</div></article>'
+        )
+    return (
+        f'<section id="visual-baseline" class="panel"><h2>Visual baseline · 实机画面</h2>'
+        f'<p>{escape(baseline["environment"])} · {len(cards)} workflow videos · {count} checkpoints</p>'
+        f'<p>{escape(baseline["scope"])}</p><p>{escape(baseline["findings"])}</p>'
+        f'<details><summary>Capture details and evidence correction</summary>'
+        f'<p>{escape(baseline["method"])}</p></details><br>'
+        f'<div class="baseline-cards">{"".join(cards)}</div></section>'
+    )
+
+
 def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     report_dir = report_path.parent
     rounds = ledger.get("rounds", [])
@@ -253,7 +292,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     for idx, r in enumerate(rounds):
         hidden_cls = "" if idx == len(rounds) - 1 else "hidden"
         div = r.get("diversity", {})
-        montage = r.get("montage") or {}
+        montage = (r.get("montage") or {}) if r.get("montage_reviewed") else {}
         montage_rel = _rel(montage.get("video_path", ""), report_dir) if montage.get("video_path") else ""
         montage_chapters = montage.get("chapters", {})
         evidence_links = " · ".join(
@@ -293,11 +332,12 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
             st_cls = st.lower()
             sec = c.get("duration_s", 0.0)
             media_items = []
-            for img_p in c.get("images", []):
+            media = c if c.get("media_reviewed") or "Web" in c.get("tags", []) else {}
+            for img_p in media.get("images", []):
                 url = _rel(img_p, report_dir)
                 if url:
                     media_items.append(f'<img loading="lazy" class="zoomable" src="{url}" alt="{escape(c["title"])}">')
-            for vid_p in c.get("videos", []):
+            for vid_p in media.get("videos", []):
                 url = _rel(vid_p, report_dir)
                 if url:
                     media_items.append(f'<video controls loop muted playsinline preload="metadata" src="{url}"></video>')
@@ -363,7 +403,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
         before_u = _rel(fx.get("before_image", ""), report_dir)
         after_u = _rel(fx.get("after_image", ""), report_dir)
         imgs = ""
-        if before_u or after_u:
+        if fx.get("media_reviewed") and (before_u or after_u):
             imgs = '<div class="media-strip">'
             if before_u:
                 imgs += f'<div><div class="muted">修复前 Before</div><img class="zoomable" src="{before_u}" alt="Before"></div>'
@@ -423,6 +463,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     </dl>
     <div class="round-tabs">{round_tabs}</div>
   </header>
+  {visual_baseline_html(ledger.get("visual_baseline", {}), report_dir)}
 
   <section class="panel">
     <div class="grid-2">
@@ -477,6 +518,9 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
 
 def render_report_file(ledger_path: Path, report_path: Path) -> Path:
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    manifest = report_path.with_name("visual-baseline.json")
+    if manifest.is_file():
+        ledger["visual_baseline"] = json.loads(manifest.read_text(encoding="utf-8"))
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(render_html(ledger, report_path), encoding="utf-8")
     return report_path

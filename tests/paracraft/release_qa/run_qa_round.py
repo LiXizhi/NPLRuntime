@@ -753,7 +753,7 @@ return U.GetCurrentSkin();
         cases.append(_case_result(
             "R03_settings_skins_i18n_emoji", "R03 MCML2 皮肤热切换、双语与 FreeType 彩色 Emoji (Batch 4/13)",
             "Tier 3 · E2E", "Pass" if ok else "Fail",
-            f"{checked}/{len(skins)} skin selections verified. Emoji appearance is available in the recording.",
+            f"{checked}/{len(skins)} skin selections verified. Color emoji rendering requires separate visual review.",
             time.time() - t0, assertions_passed=checked, assertions_failed=len(skins) - checked,
             details=f"Expected: {skins}. Observed: {observed}. Emoji: {emoji_text}", images=[cov], videos=[mp4], tags=["P0", "Batch4", "Emoji"],
         ))
