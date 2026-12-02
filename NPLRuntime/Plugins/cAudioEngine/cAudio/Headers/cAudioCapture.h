@@ -97,6 +97,7 @@ namespace cAudio
 		bool Capturing;
 
 		cAudioString DeviceName;
+		cAudioString RequestedDeviceName;
 		ALCdevice* CaptureDevice;
 
 		bool checkError();

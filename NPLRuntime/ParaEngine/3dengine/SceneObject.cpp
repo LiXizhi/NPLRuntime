@@ -2409,9 +2409,6 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	CParaXModel::RenderQueuedGlass(sceneState);
 	m_pBlockWorldClient->DoPostRenderingProcessing(BlockRenderPass_AlphaBlended);
 
-	// draw the head on display GUI
-	RenderHeadOnDisplay(0);
-
 	if (CGlobals::WillGenReport())
 	{
 		// print the mesh report.
@@ -2470,6 +2467,10 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 			CGlobals::GetReport()->SetString("particles", sParticleReport);
 		}
 	}
+
+	// Draw non-solid head-on display GUI after ocean, transparent meshes, and particles
+	// so distant water/transparent geometry does not overwrite z-write-disabled head-on text.
+	RenderHeadOnDisplay(0);
 
 	//////////////////////////////////////////////////////////////////////////
 	// call the post processor if any. 

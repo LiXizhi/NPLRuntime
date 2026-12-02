@@ -17,9 +17,15 @@
 
 namespace cAudio
 {
-	cOpenALAudioDeviceList::cOpenALAudioDeviceList(IDeviceType deviceType)
+	cOpenALAudioDeviceList::cOpenALAudioDeviceList(IDeviceType deviceType) : DeviceType(deviceType)
 	{
-		DeviceType = deviceType;
+		refresh();
+	}
+
+	void cOpenALAudioDeviceList::refresh()
+	{
+		AvailableDevices.clear();
+		DefaultDevice.clear();
 		ALCenum specifier = 0;
 		ALCenum defaultDevice = 0;
 
@@ -56,7 +62,8 @@ namespace cAudio
 			}
 
 			// Get the name of the 'default' capture device
-			DefaultDevice = fromUTF8(alcGetString(NULL, defaultDevice));
+			if (const char* name = alcGetString(NULL, defaultDevice))
+				DefaultDevice = fromUTF8(name);
 		}
 	}
 
@@ -69,6 +76,8 @@ namespace cAudio
 
 	unsigned int cOpenALAudioDeviceList::getDeviceCount()
 	{
+		// A count followed by indexed reads enumerates one snapshot.
+		refresh();
 		return (unsigned int)AvailableDevices.size();
 	}
 

@@ -4,6 +4,7 @@
 // Date:	2005.8.3
 //----------------------------------------------------------------------
 #include "ParaEngine.h"
+#include "EffectManager.h"
 #include "PaintEngine/Painter.h"
 #include "GUIBase.h"
 #include "GUIState.h"
@@ -12,7 +13,7 @@ using namespace ParaEngine;
 
 
 ParaEngine::GUIState::GUIState()
-	: painter(NULL), bIsBatchRender(false), nBkbufWidth(0), nBkbufHeight(0), m_nDepthEnableCount(0)
+	: painter(NULL), bIsBatchRender(false), nBkbufWidth(0), nBkbufHeight(0), m_nDepthEnableCount(0), m_dwSavedZEnable(FALSE), m_dwSavedZWriteEnable(FALSE)
 {
 
 }
@@ -28,6 +29,8 @@ void ParaEngine::GUIState::CleanupGUIState()
 	bIsBatchRender = false;
 	painter = NULL;
 	m_nDepthEnableCount = 0;
+	m_dwSavedZEnable = FALSE;
+	m_dwSavedZWriteEnable = FALSE;
 }
 
 void ParaEngine::GUIState::BeginDepthTest(CGUIBase* pObject)
@@ -36,7 +39,14 @@ void ParaEngine::GUIState::BeginDepthTest(CGUIBase* pObject)
 	{
 		if (pObject)
 			pObject->GetPainter(this)->Flush();
-		pRenderDevice->SetRenderState(ERenderState::ZENABLE, TRUE);
+		m_dwSavedZEnable = FALSE;
+		m_dwSavedZWriteEnable = FALSE;
+		if (pRenderDevice)
+		{
+			m_dwSavedZEnable = pRenderDevice->GetRenderState(ERenderState::ZENABLE);
+			m_dwSavedZWriteEnable = pRenderDevice->GetRenderState(ERenderState::ZWRITEENABLE);
+		}
+		CGlobals::GetEffectManager()->EnableZTest(true, true);
 		pRenderDevice->SetRenderState(ERenderState::ZWRITEENABLE, FALSE);
 	}
 	m_nDepthEnableCount++;
@@ -50,7 +60,7 @@ void ParaEngine::GUIState::EndDepthTest(CGUIBase* pObject)
 	{
 		if (pObject)
 			pObject->GetPainter(this)->Flush();
-		pRenderDevice->SetRenderState(ERenderState::ZENABLE, FALSE);
-		pRenderDevice->SetRenderState(ERenderState::ZWRITEENABLE, FALSE);
+		CGlobals::GetEffectManager()->EnableZTest(m_dwSavedZEnable != FALSE, true);
+		pRenderDevice->SetRenderState(ERenderState::ZWRITEENABLE, m_dwSavedZWriteEnable);
 	}
 }

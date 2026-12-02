@@ -25,6 +25,7 @@
 #include "2dengine/GUIRoot.h"
 #include "SunLight.h"
 #include "ViewportManager.h"
+#include "SpriteRenderer.h"
 
 
 #include "memdebug.h"
@@ -479,46 +480,75 @@ void CMiniSceneGraph::Draw_Internal(float fDeltaTime)
 		}
 	}
 	auto pd3dDevice = CGlobals::GetRenderDevice();
-	if (pd3dDevice && m_pMask != 0 && pEffectManager->BeginEffect(TECH_GUI, &(m_sceneState.m_pCurrentEffect)))
+	if (pd3dDevice && m_pMask != 0 && m_pMask->GetTexture() != nullptr)
 	{
-		/** draw the mask square in front of the screen. */
-		CEffectFile* pEffectFile = CGlobals::GetEffectManager()->GetCurrentEffectFile();
-		if (pEffectFile != 0 && m_pMask->GetTexture() != nullptr && pEffectFile->begin())
+		const float sx = (float)m_nTextureWidth, sy = (float)m_nTextureHeight;
+		const float vTop = m_pMask->IsFlipY() ? 1.0f : 0.0f;
+		const float vBottom = m_pMask->IsFlipY() ? 0.0f : 1.0f;
+
+		CGlobals::GetWorldMatrixStack().push(Matrix4::IDENTITY);
+		CGlobals::GetViewMatrixStack().push(Matrix4::IDENTITY);
+		Matrix4 matProj;
+		ParaMatrixOrthoOffCenterLH(&matProj, 0.f, sx, sy, 0.f, 0.f, 1.f);
+		CGlobals::GetProjectionMatrixStack().push(matProj);
+		pEffectManager->UpdateD3DPipelineTransform(true, true, true);
+
+		if (pEffectManager->BeginEffect(TECH_GUI, &(m_sceneState.m_pCurrentEffect)))
 		{
-			if (pEffectFile->BeginPass(0))
+			/** draw the mask square in front of the screen. */
+			CEffectFile* pEffectFile = CGlobals::GetEffectManager()->GetCurrentEffectFile();
+			if (pEffectFile != 0 && pEffectFile->begin())
 			{
-				float sx = (float)m_nTextureWidth, sy = (float)m_nTextureHeight;
-
-				DXUT_SCREEN_VERTEX v[4];
-				v[0].x = 0;  v[0].y = sy; v[0].tu = 0;   v[0].tv = 1.0f;
-				v[1].x = 0;  v[1].y = 0;  v[1].tu = 0;   v[1].tv = 0;
-				v[2].x = sx; v[2].y = sy; v[2].tu = 1.f; v[2].tv = 1.f;
-				v[3].x = sx; v[3].y = 0;  v[3].tu = 1.f; v[3].tv = 0;
-
-				DWORD dwColor = LinearColor(1.f, 1.f, 1.f, 1.f);
-				for (int i = 0; i < 4; i++)
+				if (pEffectFile->BeginPass(0))
 				{
-					v[i].color = dwColor;
-					v[i].z = 0;
-					v[i].h = 1.0f;
+					DWORD dwColor = LinearColor(1.f, 1.f, 1.f, 1.f);
+					sprite_vertex v[4];
+					v[0].pos = Vector3(0.f, sy, 0.f);  v[0].col = dwColor; v[0].tex = Vector2(0.f, vBottom);
+					v[1].pos = Vector3(0.f, 0.f, 0.f); v[1].col = dwColor; v[1].tex = Vector2(0.f, vTop);
+					v[2].pos = Vector3(sx, sy, 0.f);   v[2].col = dwColor; v[2].tex = Vector2(1.f, vBottom);
+					v[3].pos = Vector3(sx, 0.f, 0.f);  v[3].col = dwColor; v[3].tex = Vector2(1.f, vTop);
+
+					DWORD oldColorWrite = pd3dDevice->GetRenderState(ERenderState::COLORWRITEENABLE);
+					DWORD oldAlphaBlend = pd3dDevice->GetRenderState(ERenderState::ALPHABLENDENABLE);
+					DWORD oldSepAlphaBlend = pd3dDevice->GetRenderState(ERenderState::SEPARATEALPHABLENDENABLE);
+					DWORD oldBlendOp = pd3dDevice->GetRenderState(ERenderState::BLENDOP);
+					DWORD oldSrcBlend = pd3dDevice->GetRenderState(ERenderState::SRCBLEND);
+					DWORD oldDestBlend = pd3dDevice->GetRenderState(ERenderState::DESTBLEND);
+					DWORD oldZWrite = pd3dDevice->GetRenderState(ERenderState::ZWRITEENABLE);
+					DWORD oldCullMode = pd3dDevice->GetRenderState(ERenderState::CULLMODE);
+
+					pd3dDevice->SetRenderState(ERenderState::ZWRITEENABLE, FALSE);
+					pd3dDevice->SetRenderState(ERenderState::CULLMODE, RSV_CULL_NONE);
+					pd3dDevice->SetRenderState(ERenderState::COLORWRITEENABLE, 0x00000008);
+					pd3dDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
+					pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, FALSE);
+					pd3dDevice->SetRenderState(ERenderState::BLENDOP, D3DBLENDOP_ADD);
+					pd3dDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ZERO);
+					pd3dDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_SRCALPHA);
+
+					pEffectFile->SetBool("k_bBoolean0", TRUE);
+					pEffectFile->setTexture(0, m_pMask->GetTexture());
+					pEffectFile->CommitChanges();
+					pd3dDevice->DrawPrimitiveUP(EPrimitiveType::TRIANGLESTRIP, 2, v, sizeof(sprite_vertex));
+
+					pd3dDevice->SetRenderState(ERenderState::SRCBLEND, oldSrcBlend);
+					pd3dDevice->SetRenderState(ERenderState::DESTBLEND, oldDestBlend);
+					pd3dDevice->SetRenderState(ERenderState::BLENDOP, oldBlendOp);
+					pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, oldSepAlphaBlend);
+					pd3dDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, oldAlphaBlend);
+					pd3dDevice->SetRenderState(ERenderState::COLORWRITEENABLE, oldColorWrite);
+					pd3dDevice->SetRenderState(ERenderState::ZWRITEENABLE, oldZWrite);
+					pd3dDevice->SetRenderState(ERenderState::CULLMODE, oldCullMode);
+					pEffectFile->EndPass();
 				}
-
-				pd3dDevice->SetRenderState(ERenderState::COLORWRITEENABLE, 0x00000008);
-				pd3dDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
-				pd3dDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ZERO);
-				pd3dDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_SRCALPHA);
-
-				pEffectFile->setTexture(0, m_pMask->GetTexture());
-				pEffectFile->CommitChanges();
-				pd3dDevice->DrawPrimitiveUP(EPrimitiveType::TRIANGLESTRIP, 2, v, sizeof(DXUT_SCREEN_VERTEX));
-
-				pd3dDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
-				pd3dDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
-				pd3dDevice->SetRenderState(ERenderState::COLORWRITEENABLE, 0x0000000F);
-				pEffectFile->EndPass();
+				pEffectFile->end();
 			}
-			pEffectFile->end();
 		}
+
+		CGlobals::GetWorldMatrixStack().pop();
+		CGlobals::GetViewMatrixStack().pop();
+		CGlobals::GetProjectionMatrixStack().pop();
+		pEffectManager->UpdateD3DPipelineTransform(true, true, true);
 	}
 
 	// draw the head on display GUI

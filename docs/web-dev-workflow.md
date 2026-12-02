@@ -9,8 +9,10 @@
 
 ### Windows（WSL 编译 + 本机浏览器测试）
 
+从新机器开始，请按 [Windows 本地编译 WASM 并预览项目 530](web-wasm-windows-preview.md) 安装固定版本的工具链、构建引擎并核对浏览器实际加载的产物。
+
 ```powershell
-# 1. 在 WSL 中用最新 Emscripten 构建 ParaCraftSingleThread.{js,wasm}
+# 1. 在 WSL 中构建 ParaCraftSingleThread.{js,wasm}
 .\scripts\dev_web.ps1 build
 
 # 2. 启动（或复用已运行的）本地 Web + 磁盘直读服务并在浏览器打开 530 项目

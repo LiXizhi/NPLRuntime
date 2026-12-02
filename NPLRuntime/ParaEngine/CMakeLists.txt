@@ -140,6 +140,9 @@ else ()
     embed_resources_abs(Resource ${CMAKE_CURRENT_SOURCE_DIR}/res/paraworld.ico)
     list(APPEND EmbeddedResource_Files_RHI ${Resource})
 
+    embed_resources_abs(Resource ${CMAKE_CURRENT_SOURCE_DIR}/res/haqi.ico)
+    list(APPEND EmbeddedResource_Files_RHI ${Resource})
+
     embed_resources_abs(Resource ${CMAKE_CURRENT_SOURCE_DIR}/res/db_create_npc_table.sql)
     list(APPEND EmbeddedResource_Files_RHI ${Resource})
 
