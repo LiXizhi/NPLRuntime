@@ -22,6 +22,7 @@ namespace cAudio
 		virtual bool isSupported();
 
 	private:
+		void refresh();
 		cAudioVector<cAudioString>::Type AvailableDevices;
 		cAudioString DefaultDevice;
 		IDeviceType DeviceType;

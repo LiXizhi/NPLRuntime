@@ -19,6 +19,7 @@ namespace ParaEngine
 	public:
 		CParaAudioCapture();
 		virtual ~CParaAudioCapture();
+		void initializeDefaultDevice();
 
 		virtual void Release();
 
@@ -108,5 +109,6 @@ namespace ParaEngine
 		IAudioCapture* m_pAudioCapture;
 		IAudioDeviceList* m_deviceList;
 		bool m_bIsCapturing;
+		bool m_configured = false;
 	};
 }

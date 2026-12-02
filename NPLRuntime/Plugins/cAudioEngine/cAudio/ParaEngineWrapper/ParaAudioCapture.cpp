@@ -20,7 +20,11 @@ CParaAudioCapture::CParaAudioCapture() : m_pAudioCapture(NULL), m_bIsCapturing(f
 {
 	m_pAudioCapture = cAudio::createAudioCapture(false);
 	m_deviceList = cAudio::createAudioDeviceList(DT_RECORDING);
-	bool bSuccess = false;
+}
+
+void CParaAudioCapture::initializeDefaultDevice()
+{
+	if (m_configured) return;
 
 	// some (android) devices does not support default frequency, and stereo types, so we will iterate over all possible combinations, starting from the default one. 
 	unsigned int frequencies[] = { 16000, 22050, 48000, 44100, 32000, 8000 };
@@ -35,6 +39,11 @@ CParaAudioCapture::CParaAudioCapture() : m_pAudioCapture(NULL), m_bIsCapturing(f
 			{
 				return;
 			}
+#ifdef CAUDIO_PLATFORM_WIN
+			// Keep the preferred format for a microphone attached after launch.
+			if (i == 0 && j == 0 && m_deviceList->getDeviceCount() == 0)
+				return;
+#endif
 		}
 	}
 }
@@ -56,6 +65,7 @@ bool CParaAudioCapture::initialize(const char* deviceName /*= 0x0*/, unsigned in
 {
 	if (m_pAudioCapture)
 	{
+		m_configured = true;
 		if (deviceName == 0)
 			deviceName = "";
 		return m_pAudioCapture->initialize(deviceName, frequency, (AudioFormats)format, internalBufferSize);
@@ -158,8 +168,8 @@ bool CParaAudioCapture::beginCapture()
 	{
 		if (m_bIsCapturing)
 			stopCapture();
-		m_bIsCapturing = true;
-		return m_pAudioCapture->beginCapture();
+		m_bIsCapturing = m_pAudioCapture->beginCapture();
+		return m_bIsCapturing;
 	}
 	return false;
 }

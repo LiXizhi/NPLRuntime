@@ -127,16 +127,15 @@ Interpolants vertexShader(	float2	Pos		: POSITION,
 	// transform and output
 	o.positionSS = 	mul(positionWS, mViewProj);
 	
-	// Output the world space normal
-	nXY = lerp(Norm0, Norm1, posOffset.x);
-	normalWS = normalize(float3(nXY, 8.0f)).xzy;// LXZ: why 8.0f, 24.0f are all OK values
-	normalWS.xyz *= g_oceanParams1.x; // Flip the normal if we're under water
-	o.normalWS = normalWS;
-	
 	// Output the eye vector in world space
 	o.eyeVectorWS = vCameraPos - positionWS;
 	o.bumpCoord0.z = length(o.eyeVectorWS); //save the fog distance
-	o.eyeVectorWS = o.eyeVectorWS / o.bumpCoord0.z; // i.e. normalize(vCameraPos - positionWS);
+	o.eyeVectorWS /= max(o.bumpCoord0.z, 0.0001);
+	// Convert the per-tile FFT slope to world units at grazing angles.
+	float normalScale = lerp(vWorldPos.z, 8.0f, smoothstep(0.06f, 0.25f, abs(o.eyeVectorWS.y)));
+	nXY = lerp(Norm0, Norm1, posOffset.x);
+	normalWS = normalize(float3(nXY.x, normalScale, nXY.y)) * g_oceanParams1.x;
+	o.normalWS = normalWS;
 	#ifdef WATER_FOG_ENALBED
 	o.bumpCoord0.z = saturate( (o.bumpCoord0.z - g_fogParam.x)/g_fogParam.y);
 	#endif
@@ -228,7 +227,8 @@ half4 pixelShader(Interpolants i) : COLOR
 	
 	// Normalize direction vectors
 	#ifdef WATER_USEBUMPMAP
-		i.normalWS += (tex2D(normalSampler, i.bumpCoord0.xy)*2.0-1.0).xzy*g_oceanParams1.x; // bump mapping the high frequency ripples.
+		float rippleMipBias = g_oceanParams1.x < 0.0f ? 2.0f : 0.0f;
+		i.normalWS += (tex2Dbias(normalSampler, float4(i.bumpCoord0.xy, 0, rippleMipBias))*2.0-1.0).xzy*g_oceanParams1.x;
 	#endif
 	i.normalWS = normalize(i.normalWS);
 	i.halfVectorWS = normalize(i.halfVectorWS);

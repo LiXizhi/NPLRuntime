@@ -1744,19 +1744,7 @@ void ParaEngine::ParaEngineSettings::ResetAudioDevice(const char* deviceName)
 
 const char* ParaEngine::ParaEngineSettings::GetAudioDeviceName()
 {
-	static std::string g_audioDeviceName;
-	g_audioDeviceName.clear();
-	unsigned int count = CAudioEngine2::GetInstance()->GetDeviceCount();
-	for (unsigned int i = 0; i < count; i++)
-	{
-		std::string name = CAudioEngine2::GetInstance()->GetDeviceName(i);
-		if (!name.empty())
-		{
-			g_audioDeviceName.append(name);
-			g_audioDeviceName.append(";");
-		}
-	}
-	return g_audioDeviceName.c_str();
+	return CAudioEngine2::GetInstance()->GetAudioDeviceNames();
 }
 
 void ParaEngineSettings::SetRefreshTimer(float fTimerInterval)

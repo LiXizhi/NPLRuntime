@@ -579,121 +579,38 @@ namespace ParaEngine
 	class D3D12Buffer : public IRHIBuffer
 	{
 	public:
-		D3D12Buffer(
-			RenderDeviceD3D12* owner,
-			uint32_t byteSize,
-			bool isIndexBuffer,
-			ERHIBufferUsage usage,
-			const void* initialData)
-			: m_owner(owner)
-			, m_byteSize(byteSize)
-			, m_allocSize((std::max)(byteSize, 16u))
-			, m_isIndexBuffer(isIndexBuffer)
-			, m_isDynamic(HasFlag(usage, ERHIBufferUsage::Dynamic) || HasFlag(usage, ERHIBufferUsage::Stream))
-			, m_gpuVA(0)
-			, m_state(D3D12_RESOURCE_STATE_COMMON)
-			, m_mappedDirect(false)
-			, m_mappedShadow(false)
-			, m_mapOffset(0)
-			, m_mapSize(0)
-			, m_mapMode(ERHIMapMode::Write)
+		D3D12Buffer(RenderDeviceD3D12* owner, uint32_t byteSize, bool isIndexBuffer,
+			ERHIBufferUsage usage, const void* initialData)
+			: m_owner(owner), m_byteSize(byteSize), m_isIndexBuffer(isIndexBuffer),
+			  m_keepCpuCopy(!HasFlag(usage, ERHIBufferUsage::WriteOnly) ||
+				  HasFlag(usage, ERHIBufferUsage::Dynamic) || HasFlag(usage, ERHIBufferUsage::Stream))
 		{
-			ID3D12Device* dev = owner ? owner->GetD3D12Device() : nullptr;
-			if (!dev)
+			// Vertex and index data may be drawn again long after the upload frame retires.
+			// Keep a buffer-owned destination; only the source of each copy is frame-local.
+			D3D12_HEAP_PROPERTIES hp = {};
+			hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+			D3D12_RESOURCE_DESC rd = {};
+			rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			rd.Width = (std::max)(byteSize, 16u);
+			rd.Height = 1;
+			rd.DepthOrArraySize = 1;
+			rd.MipLevels = 1;
+			rd.SampleDesc.Count = 1;
+			rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+			if (FAILED(owner->GetD3D12Device()->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE,
+				&rd, m_state, nullptr, IID_PPV_ARGS(&m_resource))))
 				return;
-
-			if (m_isDynamic)
-			{
-				// Persistent upload buffer for WriteNoOverwrite / initial data, plus per-discard ring slices for WriteDiscard
-				D3D12_HEAP_PROPERTIES hp = {};
-				hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-				D3D12_RESOURCE_DESC rd = {};
-				rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-				rd.Width = m_allocSize;
-				rd.Height = 1;
-				rd.DepthOrArraySize = 1;
-				rd.MipLevels = 1;
-				rd.Format = DXGI_FORMAT_UNKNOWN;
-				rd.SampleDesc.Count = 1;
-				rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-				if (SUCCEEDED(dev->CreateCommittedResource(
-					&hp,
-					D3D12_HEAP_FLAG_NONE,
-					&rd,
-					D3D12_RESOURCE_STATE_GENERIC_READ,
-					nullptr,
-					IID_PPV_ARGS(&m_resource))) && m_resource)
-				{
-					m_state = D3D12_RESOURCE_STATE_GENERIC_READ;
-					D3D12_RANGE readRange = { 0, 0 };
-					void* ptr = nullptr;
-					if (SUCCEEDED(m_resource->Map(0, &readRange, &ptr)) && ptr)
-					{
-						m_persistentCpuPtr = static_cast<uint8_t*>(ptr);
-						if (initialData && byteSize > 0)
-						{
-							std::memcpy(m_persistentCpuPtr, initialData, byteSize);
-						}
-					}
-					m_gpuVA = m_resource->GetGPUVirtualAddress();
-				}
-			}
-			else
-			{
-				D3D12_HEAP_PROPERTIES hp = {};
-				hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-				D3D12_RESOURCE_DESC rd = {};
-				rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-				rd.Width = m_allocSize;
-				rd.Height = 1;
-				rd.DepthOrArraySize = 1;
-				rd.MipLevels = 1;
-				rd.Format = DXGI_FORMAT_UNKNOWN;
-				rd.SampleDesc.Count = 1;
-				rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-				if (SUCCEEDED(dev->CreateCommittedResource(
-					&hp,
-					D3D12_HEAP_FLAG_NONE,
-					&rd,
-					D3D12_RESOURCE_STATE_COMMON,
-					nullptr,
-					IID_PPV_ARGS(&m_resource))) && m_resource)
-				{
-					m_gpuVA = m_resource->GetGPUVirtualAddress();
-					m_state = D3D12_RESOURCE_STATE_COMMON;
-					if (initialData && byteSize > 0)
-					{
-						if (!HasFlag(usage, ERHIBufferUsage::WriteOnly))
-						{
-							m_cpuShadow.resize(byteSize);
-							std::memcpy(m_cpuShadow.data(), initialData, byteSize);
-						}
-						UploadRegionToDefaultBuffer(0, byteSize, initialData);
-					}
-				}
-			}
+			if (initialData && !UpdateData(0, byteSize, initialData))
+				return;
+			m_gpuVA = m_resource->GetGPUVirtualAddress();
 		}
 
 		virtual ~D3D12Buffer() override
 		{
-			if (m_owner)
-			{
-				m_owner->NotifyBufferDestroyed(this);
-			}
+			m_owner->NotifyBufferDestroyed(this);
 			if (m_resource)
-			{
-				if (m_persistentCpuPtr)
-				{
-					m_resource->Unmap(0, nullptr);
-					m_persistentCpuPtr = nullptr;
-				}
-				if (m_owner)
-				{
-					m_owner->DeferRelease(m_resource.Get());
-				}
-			}
+				m_owner->DeferRelease(m_resource.Get());
 		}
 
 		virtual uint32_t GetSize() const override { return m_byteSize; }
@@ -703,112 +620,40 @@ namespace ParaEngine
 
 		virtual void* Map(uint32_t offset, uint32_t size, ERHIMapMode mode) override
 		{
-			if (!m_owner || offset >= m_byteSize)
+			if (m_mapSize != 0 || offset >= m_byteSize)
 				return nullptr;
-
-			uint32_t actualSize = (size == 0 || offset + size > m_byteSize) ? (m_byteSize - offset) : size;
+			const uint32_t available = m_byteSize - offset;
+			m_mapSize = size == 0 ? available : (std::min)(size, available);
 			m_mapOffset = offset;
-			m_mapSize = actualSize;
 			m_mapMode = mode;
-
-			if (m_isDynamic && mode == ERHIMapMode::WriteDiscard && offset == 0)
-			{
-				// Allocate a fresh ring-buffer upload slice so prior draws in the same command list are never overwritten!
-				void* sliceCpu = nullptr;
-				D3D12_GPU_VIRTUAL_ADDRESS sliceGpu = 0;
-				ID3D12Resource* sliceRes = nullptr;
-				uint64_t sliceOff = 0;
-				if (m_owner->AllocateUpload(m_allocSize, 16, sliceCpu, sliceGpu, sliceRes, sliceOff) && sliceCpu)
-				{
-					m_gpuVA = sliceGpu;
-					m_activeDynamicCpuBase = static_cast<uint8_t*>(sliceCpu);
-					m_mappedDirect = true;
-					return m_activeDynamicCpuBase;
-				}
-			}
-
-			if (m_isDynamic && mode == ERHIMapMode::WriteNoOverwrite)
-			{
-				if (m_activeDynamicCpuBase)
-				{
-					m_mappedDirect = true;
-					return m_activeDynamicCpuBase + offset;
-				}
-				if (m_persistentCpuPtr)
-				{
-					m_gpuVA = m_resource->GetGPUVirtualAddress();
-					m_mappedDirect = true;
-					return m_persistentCpuPtr + offset;
-				}
-			}
-
-			if (m_cpuShadow.size() < m_byteSize)
-				m_cpuShadow.resize(m_byteSize, 0);
-			m_mappedShadow = true;
+			m_cpuShadow.resize(m_byteSize);
 			return m_cpuShadow.data() + offset;
 		}
 
 		virtual void Unmap() override
 		{
-			if (m_mappedDirect)
-			{
-				m_mappedDirect = false;
+			if (!m_mapSize)
 				return;
-			}
-			if (!m_mappedShadow)
-				return;
-			m_mappedShadow = false;
-			if (m_mapMode == ERHIMapMode::Read || m_mapSize == 0)
-				return;
-
-			if (m_isDynamic)
+			if (m_mapMode != ERHIMapMode::Read)
 			{
-				void* sliceCpu = nullptr;
-				D3D12_GPU_VIRTUAL_ADDRESS sliceGpu = 0;
-				ID3D12Resource* sliceRes = nullptr;
-				uint64_t sliceOff = 0;
-				if (m_owner->AllocateUpload(m_allocSize, 16, sliceCpu, sliceGpu, sliceRes, sliceOff) && sliceCpu)
-				{
-					std::memcpy(sliceCpu, m_cpuShadow.data(), m_byteSize);
-					m_gpuVA = sliceGpu;
-					m_activeDynamicCpuBase = static_cast<uint8_t*>(sliceCpu);
-				}
+				const uint8_t* src = m_cpuShadow.data() + m_mapOffset;
+				if (!UploadRegionToDefaultBuffer(m_mapOffset, m_mapSize, src))
+					OUTPUT_LOG("D3D12: failed to upload %u mapped buffer bytes\n", m_mapSize);
 			}
-			else
-			{
-				UploadRegionToDefaultBuffer(m_mapOffset, m_mapSize, m_cpuShadow.data() + m_mapOffset);
-			}
+			m_mapSize = 0;
 		}
 
 		virtual bool UpdateData(uint32_t offset, uint32_t size, const void* data) override
 		{
-			if (!data || size == 0 || offset + size > m_byteSize)
+			if (!data || m_mapSize || !size || offset >= m_byteSize || size > m_byteSize - offset)
 				return false;
-
-			if (m_isDynamic && offset == 0 && size == m_byteSize)
-			{
-				void* dst = Map(0, size, ERHIMapMode::WriteDiscard);
-				if (!dst)
-					return false;
-				std::memcpy(dst, data, size);
-				Unmap();
-				return true;
-			}
-
-			if (!m_isDynamic)
-			{
-				if (!m_cpuShadow.empty() && m_cpuShadow.size() >= offset + size)
-				{
-					std::memcpy(m_cpuShadow.data() + offset, data, size);
-				}
-				return UploadRegionToDefaultBuffer(offset, size, data);
-			}
-
-			void* dst = Map(offset, size, ERHIMapMode::Write);
-			if (!dst)
+			if (!UploadRegionToDefaultBuffer(offset, size, data))
 				return false;
-			std::memcpy(dst, data, size);
-			Unmap();
+			if (m_keepCpuCopy || !m_cpuShadow.empty())
+			{
+				m_cpuShadow.resize(m_byteSize);
+				std::memcpy(m_cpuShadow.data() + offset, data, size);
+			}
 			return true;
 		}
 
@@ -842,20 +687,15 @@ namespace ParaEngine
 	private:
 		RenderDeviceD3D12* m_owner;
 		ComPtr<ID3D12Resource> m_resource;
-		uint8_t* m_persistentCpuPtr = nullptr;
-		uint8_t* m_activeDynamicCpuBase = nullptr;
 		std::vector<uint8_t> m_cpuShadow;
 		uint32_t m_byteSize;
-		uint32_t m_allocSize;
 		bool m_isIndexBuffer;
-		bool m_isDynamic;
-		D3D12_GPU_VIRTUAL_ADDRESS m_gpuVA;
-		D3D12_RESOURCE_STATES m_state;
-		bool m_mappedDirect;
-		bool m_mappedShadow;
-		uint32_t m_mapOffset;
-		uint32_t m_mapSize;
-		ERHIMapMode m_mapMode;
+		bool m_keepCpuCopy;
+		D3D12_GPU_VIRTUAL_ADDRESS m_gpuVA = 0;
+		D3D12_RESOURCE_STATES m_state = D3D12_RESOURCE_STATE_COMMON;
+		uint32_t m_mapOffset = 0;
+		uint32_t m_mapSize = 0;
+		ERHIMapMode m_mapMode = ERHIMapMode::Write;
 	};
 
 	class D3D12RenderTarget : public IRHIRenderTarget
@@ -2590,7 +2430,13 @@ namespace ParaEngine
 	{
 		if (!m_device || byteSize == 0)
 			return nullptr;
-		return new D3D12Buffer(this, byteSize, isIndexBuffer, usage, initialData);
+		auto* buffer = new D3D12Buffer(this, byteSize, isIndexBuffer, usage, initialData);
+		if (!buffer->GetGpuVA())
+		{
+			delete buffer;
+			return nullptr;
+		}
+		return buffer;
 	}
 
 	IRHIRenderTarget* RenderDeviceD3D12::CreateRenderTarget(
@@ -4327,7 +4173,9 @@ namespace ParaEngine
 	{
 		if (streamNumber >= 4)
 			return false;
-		m_streams[streamNumber].frequencyDivider = divider;
+		// The scene renderer resets D3D stream frequency to 1 after instancing.
+		// Store it as the default per-vertex binding; 0x80000001 is per-instance.
+		m_streams[streamNumber].frequencyDivider = divider == 1 ? 0 : divider;
 		return true;
 	}
 

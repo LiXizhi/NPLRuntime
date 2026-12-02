@@ -348,8 +348,8 @@ namespace ParaEngine
 		/** increasing this value will smooth the waves */
 		static const float m_fDefaultSuppressSmallWavesFactor;
 
-		/** current animation time of the wave */
-		float m_fTime;
+		/** Elapsed simulation time in seconds for the FFT wave phase. */
+		double m_fTime;
 		/** seconds elapsed, but always in the 0,8 range.  */
 		float m_fBumpTime;
 

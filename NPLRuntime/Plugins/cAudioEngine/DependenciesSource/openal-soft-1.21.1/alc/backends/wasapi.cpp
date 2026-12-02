@@ -31,6 +31,10 @@
 
 #include <wtypes.h>
 #include <mmdeviceapi.h>
+#if defined(_MSC_VER) && defined(__IActivateAudioInterfaceCompletionHandler_INTERFACE_DEFINED__)
+#include <wrl/implements.h>
+#define HAVE_DEFAULT_AUDIO_INTERFACE
+#endif
 #include <audioclient.h>
 #include <cguid.h>
 #include <devpropdef.h>
@@ -191,6 +195,53 @@ public:
     void swap(ComPtr&& rhs) noexcept { std::swap(mPtr, rhs.mPtr); }
 };
 
+
+#ifdef HAVE_DEFAULT_AUDIO_INTERFACE
+class ActivationHandler final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+    IActivateAudioInterfaceCompletionHandler, Microsoft::WRL::FtmBase> {
+public:
+    std::promise<void> completed;
+
+    STDMETHODIMP ActivateCompleted(IActivateAudioInterfaceAsyncOperation*) override
+    {
+        completed.set_value();
+        return S_OK;
+    }
+};
+#endif
+
+/* Activate the virtual default interface on the WASAPI MTA worker. Windows
+ * can then reroute the live stream without tearing down OpenAL sources. */
+HRESULT activate_audio_client(IMMDevice *endpoint, bool useDefault, EDataFlow flow, void **client)
+{
+#ifdef HAVE_DEFAULT_AUDIO_INTERFACE
+    if(useDefault)
+    {
+        auto module = GetModuleHandleW(L"Mmdevapi.dll");
+        auto activate = module ? reinterpret_cast<decltype(&ActivateAudioInterfaceAsync)>(
+            GetProcAddress(module, "ActivateAudioInterfaceAsync")) : nullptr;
+        wchar_t path[40];
+        if(activate && StringFromGUID2(flow == eRender ? DEVINTERFACE_AUDIO_RENDER :
+            DEVINTERFACE_AUDIO_CAPTURE, path, 40))
+        {
+            auto handler = Microsoft::WRL::Make<ActivationHandler>();
+            ComPtr<IActivateAudioInterfaceAsyncOperation> operation;
+            if(handler && SUCCEEDED(activate(path, IID_IAudioClient, nullptr, handler.Get(),
+                operation.getPtr())))
+            {
+                handler->completed.get_future().wait();
+                ComPtr<IUnknown> result;
+                HRESULT status;
+                if(SUCCEEDED(operation->GetActivateResult(&status, result.getPtr())) &&
+                    SUCCEEDED(status) && result && SUCCEEDED(result->QueryInterface(IID_IAudioClient, client)))
+                    return S_OK;
+            }
+        }
+    }
+#endif
+    return endpoint->Activate(IID_IAudioClient, CLSCTX_INPROC_SERVER, nullptr, client);
+}
 
 class GuidPrinter {
     char mMsg[64];
@@ -897,7 +948,7 @@ HRESULT WasapiPlayback::resetProxy()
     mClient = nullptr;
 
     void *ptr;
-    HRESULT hr{mMMDev->Activate(IID_IAudioClient, CLSCTX_INPROC_SERVER, nullptr, &ptr)};
+    HRESULT hr{activate_audio_client(mMMDev.get(), mDevId.empty(), eRender, &ptr)};
     if(FAILED(hr))
     {
         ERR("Failed to reactivate audio client: 0x%08lx\n", hr);
@@ -1464,7 +1515,7 @@ HRESULT WasapiCapture::resetProxy()
     mClient = nullptr;
 
     void *ptr;
-    HRESULT hr{mMMDev->Activate(IID_IAudioClient, CLSCTX_INPROC_SERVER, nullptr, &ptr)};
+    HRESULT hr{activate_audio_client(mMMDev.get(), mDevId.empty(), eCapture, &ptr)};
     if(FAILED(hr))
     {
         ERR("Failed to reactivate audio client: 0x%08lx\n", hr);

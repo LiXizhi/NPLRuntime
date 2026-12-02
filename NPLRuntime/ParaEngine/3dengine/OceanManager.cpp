@@ -915,9 +915,9 @@ namespace ParaEngine
 				i< m_half_grid_size; 
 				++i )
 			{
-				float fAngularFreq=	m_colAngularFreq[ getIndex(i,j) ]* m_fTime;
-				float fCos=cos(fAngularFreq);
-				float fSin=sin(fAngularFreq);
+				double phase = m_colAngularFreq[getIndex(i,j)] * m_fTime;
+				float fCos = static_cast<float>(cos(phase));
+				float fSin = static_cast<float>(sin(phase));
 
 				int indexFFT = getIndexFFT(i,j);
 				int indexHO = getIndexH0(i,j);
@@ -1034,10 +1034,11 @@ namespace ParaEngine
 			if(!IsAnimateFFT())
 				return;
 
+			// The FFT is spread across render frames. Advance its clock in seconds.
+			m_fTime += fTimeDelta;
 			switch(m_tickCounter)
 			{
 			case k_animateHeight:
-				m_fTime += 0.033f; 
 				animateHeightTable();
 				break;
 			case k_animateNormal:
@@ -1450,6 +1451,7 @@ namespace ParaEngine
 				Vector4 vWorldPos(0,0,0,1.f);
 				vWorldPos.x = m_fGlobalWaterLevel;
 				vWorldPos.y = m_fGlobalWaterLevel-vRenderOrig.y;
+				vWorldPos.z = m_ocean_tile_size;
 				pEffectFile->setParameter(CEffectFile::k_worldPos, &vWorldPos);
 			}
 
@@ -2067,12 +2069,8 @@ namespace ParaEngine
 
 	inline float COceanManager::getAngularFrequency(float fKLength)
 	{
-		// special version for deep water
-		return( sqrtf( GRAVITY_CONSTANT * fKLength ) );
-
-		// Note: If we wanted to take the water depth into account, we could
-		// use the slower equation:
-		// sqrtf( GRAVITY_CONSTANT * fKLength * tanhf( fKLength * depth ) )
+		// Deep-water dispersion uses radians per metre. The FFT covers one tile.
+		return sqrtf(GRAVITY_CONSTANT * (fKLength / m_ocean_tile_size));
 	}
 
 	inline int COceanManager::getIndexH0( int x, int y )

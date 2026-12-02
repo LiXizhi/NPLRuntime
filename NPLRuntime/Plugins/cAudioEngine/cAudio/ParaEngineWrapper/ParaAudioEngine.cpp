@@ -261,6 +261,8 @@ ParaEngine::IParaAudioCapture* ParaEngine::CParaAudioEngine::CreateGetAudioCaptu
 	{
 		m_pAudioCapture = new CParaAudioCapture();
 	}
+	if (initializeDefault)
+		m_pAudioCapture->initializeDefaultDevice();
 	return m_pAudioCapture;
 }
 

@@ -69,6 +69,14 @@ void ParaEngine::CAudioEngine2::Update()
 {
 	if (IsAudioEngineEnabled())
 	{
+#ifdef WIN32
+		if (m_retryDefaultDevice && GetTickCount() - m_lastDeviceCheck >= 2000)
+		{
+			m_lastDeviceCheck = GetTickCount();
+			if (GetDeviceCount() > 0)
+				InitAudioEngine();
+		}
+#endif
 		if (GetAutoMoveListener())
 		{
 			CBaseCamera* pCamera = CGlobals::GetScene()->GetCurrentCamera();
@@ -136,17 +144,17 @@ HRESULT ParaEngine::CAudioEngine2::InitAudioEngine(IParaAudioEngine* pInteface)
 		}
 
 		//Initialize the manager with the user settings
-		unsigned int deviceSelection = 0;
-
 #ifdef WIN32
-		if (!m_pAudioEngine->initialize("DirectSound3D"))
+		// An unnamed endpoint follows the Windows default when headphones are plugged in.
+		m_retryDefaultDevice = !m_pAudioEngine->initialize(nullptr);
+		if (m_retryDefaultDevice)
 		{
-			if (!m_pAudioEngine->initialize(m_pAudioEngine->getAvailableDeviceName(deviceSelection)))
-				return E_FAIL;
+			m_lastDeviceCheck = GetTickCount();
+			return E_FAIL;
 		}
 #else
 
-		if (!m_pAudioEngine->initialize(m_pAudioEngine->getAvailableDeviceName(deviceSelection)))
+		if (!m_pAudioEngine->initialize(m_pAudioEngine->getAvailableDeviceName(0)))
 		{
 			return E_FAIL;
 		}
@@ -172,10 +180,10 @@ const char* ParaEngine::CAudioEngine2::GetAudioDeviceNames()
 {
 	static std::string g_audioDeviceName;
 	g_audioDeviceName.clear();
-	unsigned int count = CAudioEngine2::GetInstance()->GetDeviceCount();
+	unsigned int count = GetDeviceCount();
 	for (unsigned int i = 0; i < count; i++)
 	{
-		std::string name = CAudioEngine2::GetInstance()->GetDeviceName(i);
+		std::string name = m_pAudioEngine->getAvailableDeviceName(i);
 		if (!name.empty())
 		{
 			g_audioDeviceName.append(name);
@@ -189,7 +197,8 @@ const char* ParaEngine::CAudioEngine2::GetAudioRecordDeviceNames()
 {
 	static std::string g_audioRecordDeviceName;
 	g_audioRecordDeviceName.clear();
-	auto pAutoCapture = CreateGetAudioCapture();
+	// Listing microphones must not open a capture stream in the settings panel.
+	auto pAutoCapture = m_pAudioEngine ? m_pAudioEngine->CreateGetAudioCapture(false) : nullptr;
 	if (pAutoCapture)
 	{
 		unsigned int count = pAutoCapture->getAvailableDeviceCount();
@@ -216,17 +225,16 @@ void ParaEngine::CAudioEngine2::ResetAudioDevice(const char* deviceName)
 
 	m_pAudioEngine->shutDown();
 
+#ifdef WIN32
+	m_retryDefaultDevice = false;
+#endif
 	if (deviceName == NULL || deviceName[0] == '\0')
 	{
-		unsigned int deviceSelection = 0;
 #ifdef WIN32
-		if (!m_pAudioEngine->initialize("DirectSound3D"))
-		{
-			if (!m_pAudioEngine->initialize(m_pAudioEngine->getAvailableDeviceName(deviceSelection)))
-				OUTPUT_LOG("error: failed initialize audio device %s\n", m_pAudioEngine->getAvailableDeviceName(deviceSelection));
-		}
+		m_retryDefaultDevice = !m_pAudioEngine->initialize(nullptr);
+		m_lastDeviceCheck = GetTickCount();
 #else
-
+		unsigned int deviceSelection = 0;
 		if (!m_pAudioEngine->initialize(m_pAudioEngine->getAvailableDeviceName(deviceSelection)))
 		{
 			OUTPUT_LOG("error: failed initialize audio device %s\n", m_pAudioEngine->getAvailableDeviceName(deviceSelection));
@@ -244,13 +252,10 @@ void ParaEngine::CAudioEngine2::ResetAudioDevice(const char* deviceName)
 
 void ParaEngine::CAudioEngine2::ResetAudioRecordDevice(const char* deviceName)
 {
-	if (deviceName != NULL && deviceName[0] != '\0')
+	auto pAutoCapture = CreateGetAudioCapture();
+	if (pAutoCapture)
 	{
-		auto pAutoCapture = CreateGetAudioCapture();
-		if (pAutoCapture)
-		{
-			pAutoCapture->setDevice(deviceName);
-		}
+		pAutoCapture->setDevice(deviceName ? deviceName : "");
 	}
 }
 
