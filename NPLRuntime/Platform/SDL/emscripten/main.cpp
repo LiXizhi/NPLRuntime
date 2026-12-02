@@ -281,7 +281,12 @@ int main(int argc, char* argv[])
         });
         static const char* environments[] = {"local", "dev", "prod"};
         if (environment >= 0 && environment < 3)
-            sCmdLine += std::string(" HaqiProEnvironment=\"") + environments[environment] + "\"";
+            sCmdLine += std::string(" haqipro-env=\"") + environments[environment] + "\"";
+        const auto platform = JS::GetQueryStringArg("haqipro-platform");
+        if (platform == "desktop" || platform == "mobile")
+            sCmdLine += " haqipro-platform=\"" + platform + "\"";
+        else
+            sCmdLine += R"( haqipro-platform="web")";
     }
 #ifdef USE_MUJOCO
     char* robotCommandLine = (char*)EM_ASM_PTR({ return stringToNewUTF8(Module.robotCommandLine || ""); });
