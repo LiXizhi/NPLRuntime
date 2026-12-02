@@ -42,6 +42,8 @@ namespace ParaEngine
 		CPainter*		painter;
 
 		int m_nDepthEnableCount;
+		DWORD m_dwSavedZEnable;
+		DWORD m_dwSavedZWriteEnable;
 	public:
 		/**
 		listPostRenderingObjects: this is the general post rendering list. Objects in this list are

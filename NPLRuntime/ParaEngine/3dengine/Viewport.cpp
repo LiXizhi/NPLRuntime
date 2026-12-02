@@ -9,6 +9,7 @@
 #include "ParaEngine.h"
 #include "AutoCamera.h"
 #include "SceneObject.h"
+#include "BlockEngine/BlockWorldClient.h"
 #include "2dengine/GUIRoot.h"
 #include "ParaWorldAsset.h"
 #include "MoviePlatform.h"
@@ -275,16 +276,17 @@ HRESULT ParaEngine::CViewport::Render(double dTimeDelta, int nPipelineOrder)
 			if (m_pRenderTarget)
 			{
 				auto* pDev = CGlobals::GetRenderDevice();
-				if (pDev && pDev->GetBackBufferWidth() > 0 && pDev->GetBackBufferHeight() > 0)
+				int width = pDev && pDev->GetBackBufferWidth() ? (int)pDev->GetBackBufferWidth() : GetWidth();
+				int height = pDev && pDev->GetBackBufferHeight() ? (int)pDev->GetBackBufferHeight() : GetHeight();
+				auto* blockWorld = BlockWorldClient::GetInstance();
+				// Fancy shares screen-sized MRT attachments. Other passes can grow
+				// the backing texture to include an offscreen viewport's full rect.
+				if (!blockWorld || blockWorld->GetBlockRenderMethod() != BLOCK_RENDER_FANCY_SHADER)
 				{
-					// for multiple render targets (/shader 2 of fancy block rendering) and sub-rect viewport quads to work, size to back buffer.
-					m_pRenderTarget->SetRenderTargetSize(Vector2((float)pDev->GetBackBufferWidth(), (float)pDev->GetBackBufferHeight()));
+					width = (std::max)(width, (int)m_rect.right);
+					height = (std::max)(height, (int)m_rect.bottom);
 				}
-				else
-				{
-					m_pRenderTarget->SetRenderTargetSize(Vector2((float)GetWidth(), (float)GetHeight()));
-				}
-
+				m_pRenderTarget->SetRenderTargetSize(width, height);
 				m_pRenderTarget->GetPrimaryAsset(); // touch asset
 			}
 

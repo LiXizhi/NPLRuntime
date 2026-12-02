@@ -98,14 +98,15 @@ Interpolants vertexShader(	float2	Pos		: POSITION,
 	o.positionSS = 	mul(positionWS, mViewProj);
 	o.positionWS = positionWS.xyz;
 	
-	// Output the world space normal
-	nXY = lerp(Norm0, Norm1, posOffset.x);
-	o.normalWS = normalize(float3(nXY, 8.0f)).xzy;// LXZ: why 8.0f, 24.0f are all OK values
-	
 	// Output the eye vector in world space
 	o.eyeVectorWS = vCameraPos - positionWS;
 	o.bumpCoord0.z = length(o.eyeVectorWS); //save the fog distance
-	o.eyeVectorWS = o.eyeVectorWS / o.bumpCoord0.z; // i.e. normalize(vCameraPos - positionWS);
+	o.eyeVectorWS /= max(o.bumpCoord0.z, 0.0001);
+	// FFT slopes are measured per tile. Use the tile width at grazing angles
+	// so the Fresnel term stays stable; retain the stronger waves when looking down.
+	float normalScale = lerp(vWorldPos.z, 8.0f, smoothstep(0.06f, 0.25f, abs(o.eyeVectorWS.y)));
+	nXY = lerp(Norm0, Norm1, posOffset.x);
+	o.normalWS = normalize(float3(nXY.x, normalScale, nXY.y));
 	#ifdef WATER_FOG_ENALBED
 	o.bumpCoord0.z = saturate( (o.bumpCoord0.z - g_fogParam.x)/g_fogParam.y);
 	#endif
@@ -183,8 +184,10 @@ half4 pixelShader(Interpolants i) : COLOR
 	half4 o;
 	
 	// Normalize direction vectors
-	half3 bump1 = tex2D(normalSampler, i.bumpCoord0).xyz;
-	half3 bump2 = tex2D(normalSampler, i.bumpCoord1).xyz;
+	// Filter fine ripples on the underside where they produce flickering highlights.
+	float rippleMipBias = g_oceanParams1.x < 0.0f ? 2.0f : 0.0f;
+	half3 bump1 = tex2Dbias(normalSampler, float4(i.bumpCoord0.xy, 0, rippleMipBias)).xyz;
+	half3 bump2 = tex2Dbias(normalSampler, float4(i.bumpCoord1, 0, rippleMipBias)).xyz;
 	i.normalWS += bump1 + bump2 - 1; // bump mapping the high frequency ripples.
 	i.normalWS *= g_oceanParams1.xxx; // flip the normal if we're under water
 	i.normalWS = normalize(i.normalWS);

@@ -572,25 +572,11 @@ namespace ParaEngine
 				if (key != EVirtualKey::KEY_UNKNOWN)
 					m_KeyState[(uint32_t)key] = state;
 				OnKey(key, state, sdl_event.key.keysym.scancode);
-				char c = GetKeyChar(msgKey);
-#ifdef __EMSCRIPTEN__
-				if (JS::GetOperatingSystem() == "mac")
-				{
-					SDL_version version;
-					SDL_GetVersion(&version);
-
-					if (version.major >= 2 && version.minor >= 28)
-					{
-						if (c >= 0) OnChar(c);
-					}
-				}
-				else
-				{
-					if (c >= 0) OnChar(c);
-				}
-#else
+				// The browser also delivers printable keypad keys through SDL_TEXTINPUT.
+#ifndef __EMSCRIPTEN__
 				if (bShouldAcceptText && !bShouldEnableIME && (sdl_event.key.keysym.mod & (KMOD_CTRL | KMOD_GUI | KMOD_ALT)) == 0)
 				{
+					char c = GetKeyChar(msgKey);
 					if (c >= 0)
 					{
 						OnChar(c);
