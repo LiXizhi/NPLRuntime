@@ -175,11 +175,11 @@ Guard Boost.Thread includes:
 
 NPL messages are **serialized tables**, not shared memory — design accordingly.
 
-## NPL / Lua Bindings
+## NPL Bindings
 
-### Lua version
+Call the project’s scripting language **NPL (Neural Parallel Language)** in all documentation and generated reports. Use **NPL script** and **NPL API** in reader-facing text.
 
-Strict **Lua 5.1** compatibility:
+### NPL syntax
 
 - Use `getfenv`/`setfenv`, not `_ENV`
 - No `goto`
@@ -225,7 +225,7 @@ virtual int InstallFields(CAttributeClass* pClass, bool bOverride) {
 
 - Code should be mostly self-explanatory
 - Comment non-obvious business logic, network protocol details, GPU state assumptions
-- Doxygen on public API and all Lua-exported functions
+- Doxygen on public API and all functions exported to NPL
 - Avoid commented-out code blocks in commits
 
 ## CMake Conventions

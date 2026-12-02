@@ -11,7 +11,7 @@ ParaEngine/
 ├── Core/              App lifecycle, assets, events, service
 ├── Framework/         Public interfaces and abstractions
 ├── NPL/               Script runtime (see npl-runtime.md)
-├── ParaScriptBindings/ Lua API surface
+├── ParaScriptBindings/ NPL API surface
 ├── 3dengine/          Scene graph, characters, viewports
 ├── 2dengine/          GUI widgets and layout
 ├── PaintEngine/       2D vector/raster painter
@@ -29,7 +29,7 @@ ParaEngine/
 ├── dirmonitor/        Directory change monitoring
 ├── math/              Math utilities
 ├── util/              Logging, mutex, timers, memory pools
-├── curllua/           curl Lua bindings (non-Emscripten)
+├── curllua/           curl NPL bindings (non-Emscripten)
 ├── OpenGLWrapper/     OpenGL-specific helpers
 ├── shaders/           .fx shader sources (embedded at build)
 └── Engine/            DirectX-only extended systems
@@ -342,7 +342,7 @@ Extended systems available only with DirectX renderer:
 
 **Path:** `ParaEngine/ParaScriptBindings/`
 
-Luabind-based C++ → Lua API. Each file covers a subsystem:
+Luabind-based C++ → NPL API. Each file covers a subsystem:
 
 | File | API domain |
 |------|------------|

@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include <unordered_map>
 #include "UrlLoaders.h"
 #include "IAttributeFields.h"
 
@@ -330,7 +331,7 @@ namespace ParaEngine
 	private:
 		bool ParseAssetEntryStr(const string &sFilename, string &fileKey, string &md5, string& filesize);
 	private:
-		typedef std::map<string, AssetFileEntry*>  Asset_Manifest_Map_Type;
+		typedef std::unordered_map<string, AssetFileEntry*> Asset_Manifest_Map_Type;
 
 		/** a mapping from asset key string to their manifest attributes
 		* such as "model/building/tree.x"  to {"3799134715,22032"}

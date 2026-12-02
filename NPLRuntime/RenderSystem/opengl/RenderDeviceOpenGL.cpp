@@ -19,6 +19,7 @@ using namespace ParaEngine;
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/html5_webgl.h>
+#include "WebGLVertexAttribCache.h"
 #define USE_USER_POINTER_VBO
 #elif defined(__APPLE__) && !defined(PARAENGINE_MOBILE)
 #define USE_USER_POINTER_VBO
@@ -75,9 +76,16 @@ namespace ParaEngine
 
 		Stream streams[CVertexDeclaration::MAX_STREAMS];
 		IRHIBuffer* indexBuffer = nullptr;
+#ifdef __EMSCRIPTEN__
+		WebGLVertexAttribCache attribPointers;
+		bool sceneActive = false;
+#endif
 
 		void Forget(const IRHIBuffer* buffer)
 		{
+#ifdef __EMSCRIPTEN__
+			attribPointers.ForgetBuffer(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(buffer->GetNativeHandle())));
+#endif
 			for (auto& stream : streams)
 			{
 				if (stream.buffer == buffer)
@@ -1753,6 +1761,10 @@ namespace ParaEngine
 							m_AttribDivisors[GLProgram::VERTEX_ATTRIB_TEX_COORD] = 0;
 						}
 					}
+#ifdef __EMSCRIPTEN__
+					// This blit writes the same VAO without applying a declaration.
+					m_BufferBindings->attribPointers.Invalidate();
+#endif
 					glVertexAttribPointer(GLProgram::VERTEX_ATTRIB_POSITION, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void*>(0));
 					glVertexAttribPointer(GLProgram::VERTEX_ATTRIB_TEX_COORD, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void*>(2 * sizeof(float)));
 					glDrawArrays(GL_TRIANGLE_STRIP, vertOffset, 4);
@@ -2190,7 +2202,7 @@ namespace ParaEngine
 		return true;
 	}
 
-	void RenderDeviceOpenGL::ApplyGLVertexDeclaration(CVertexDeclaration* pDecl, const void* streamZeroUserPtr, uint32_t streamZeroStrideOverride)
+	void RenderDeviceOpenGL::ApplyGLVertexDeclaration(CVertexDeclaration* pDecl, const void* streamZeroUserPtr, uint32_t streamZeroStrideOverride, uint32_t lastBoundVbo)
 	{
 		if (!pDecl)
 			return;
@@ -2199,7 +2211,6 @@ namespace ParaEngine
 
 		int nTextureIndex = 0;
 		int nColorIndex = 0;
-		GLuint lastBoundVbo = 0xFFFFFFFFu;
 
 		for (const auto& elem : pDecl->GetElements())
 		{
@@ -2250,7 +2261,19 @@ namespace ParaEngine
 				lastBoundVbo = targetVbo;
 			}
 
-			glVertexAttribPointer(slot, comps, glType, normalized, static_cast<GLsizei>(stride), pointer);
+#ifdef __EMSCRIPTEN__
+			// Keep the ARRAY_BUFFER bind above even on a hit. Callers can use the
+			// last stream binding after the declaration has been applied.
+			const uintptr_t offset = reinterpret_cast<uintptr_t>(pointer);
+			const uint32_t alignment = glType == GL_FLOAT ? 4u : glType == GL_UNSIGNED_BYTE ? 1u : 2u;
+			const bool validLayout = stride <= 255u && ((stride | offset) & (alignment - 1u)) == 0;
+			const WebGLVertexAttribKey key = { validLayout ? targetVbo : 0u,
+				static_cast<uint32_t>(comps), glType, normalized, stride, offset };
+			if (!m_BufferBindings->sceneActive || m_BufferBindings->attribPointers.NeedsSubmission(slot, key))
+#endif
+			{
+				glVertexAttribPointer(slot, comps, glType, normalized, static_cast<GLsizei>(stride), pointer);
+			}
 
 			if (HasGLInstancing(GetCaps().featureLevel) && m_AttribDivisors[slot] != divisor)
 			{
@@ -2412,7 +2435,8 @@ namespace ParaEngine
 			glBindBuffer(GL_ARRAY_BUFFER, vbo);
 			if (m_CurrentVertexDeclaration && vbo != 0)
 			{
-				ApplyGLVertexDeclaration(m_CurrentVertexDeclaration, nullptr);
+				// The declaration can reuse the array buffer bound just above.
+				ApplyGLVertexDeclaration(m_CurrentVertexDeclaration, nullptr, 0, vbo);
 			}
 			PE_CHECK_GL_ERROR_DEBUG();
 		}
@@ -2440,6 +2464,12 @@ namespace ParaEngine
 
 	bool RenderDeviceOpenGL::BeginScene()
 	{
+#ifdef __EMSCRIPTEN__
+		// The browser owns the context between frames, including WebXR and
+		// context-restoration callbacks. Only reuse pointers within a scene.
+		m_BufferBindings->attribPointers.Invalidate();
+		m_BufferBindings->sceneActive = true;
+#endif
 		if (!m_CapsInitialized)
 			InitCaps();
 
@@ -2471,6 +2501,9 @@ namespace ParaEngine
 
 	bool RenderDeviceOpenGL::EndScene()
 	{
+#ifdef __EMSCRIPTEN__
+		m_BufferBindings->sceneActive = false;
+#endif
 		return true;
 	}
 

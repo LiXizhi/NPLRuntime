@@ -6,7 +6,7 @@ This document describes the high-level architecture of NPLRuntime and ParaEngine
 
 NPLRuntime combines three concerns in one codebase:
 
-1. **NPL runtime** — A message-driven, multi-threaded Lua 5.1 scripting environment with distributed activation (local threads and remote TCP/UDP peers).
+1. **NPL runtime** — A message-driven, multi-threaded NPL scripting environment with distributed activation (local threads and remote TCP/UDP peers).
 2. **ParaEngine** — A full game engine: 3D scene graph, 2D GUI, terrain, voxel blocks, asset pipeline, audio/physics hooks.
 3. **Platform shells** — OS-specific entry points that wire windowing, input, and GPU context into the shared engine core.
 
@@ -137,7 +137,7 @@ Caller thread
             └── Remote? → CNPLDispatcher → CNPLNetServer (TCP) / UDP server
                     ↓
 Target CNPLRuntimeState
-    └── Process message queue → invoke this(msg) handler in Lua
+    └── Process message queue → invoke this(msg) handler in NPL
 ```
 
 Neuron file naming convention:
@@ -201,7 +201,7 @@ Emscripten builds can use `EMSCRIPTEN_SINGLE_THREAD` to replace Boost.Thread wit
 
 ## Legacy Server Tree
 
-`Server/trunk/` at the repository root is an **older standalone server** with its own vendored Lua, curl, and sqlite. Modern development should use:
+`Server/trunk/` at the repository root is an **older standalone server** with its own vendored interpreter, curl, and SQLite. Modern development should use:
 
 ```bash
 cmake -S NPLRuntime -B build -DNPLRUNTIME_SERVER=ON
@@ -239,7 +239,7 @@ All GPU resources follow the DirectX-style four-phase lifecycle called from `CPa
 | `ParaEngine/NPL/` | Script runtime, networking, dispatcher |
 | `ParaEngine/Core/` | App lifecycle, assets, events, service loop |
 | `ParaEngine/Framework/` | Public interfaces (`IParaEngineApp`, `IRenderDevice`, …) |
-| `ParaEngine/ParaScriptBindings/` | Lua/NPL C++ API surface |
+| `ParaEngine/ParaScriptBindings/` | NPL C++ API surface |
 | `ParaEngine/3dengine/` | Scene graph, characters, viewports |
 | `ParaEngine/2dengine/` | GUI system |
 | `ParaEngine/PaintEngine/` | 2D painter |

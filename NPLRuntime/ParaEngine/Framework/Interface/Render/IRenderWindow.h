@@ -15,5 +15,6 @@ namespace ParaEngine
 		virtual intptr_t GetNativeHandle() const = 0;
 
 		virtual void DeleteInterface() { delete this; };
+		virtual bool GetMonitorSize(int& width, int& height) const { return false; }
 	};
 }

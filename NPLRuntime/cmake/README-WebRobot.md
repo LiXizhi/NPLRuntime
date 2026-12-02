@@ -18,7 +18,7 @@
 python NPLRuntime/tests/WebRobotBuildCompatibility.py --protoc <已有宿主protoc-3.21.12>
 ```
 
-发布配套的 JS/WASM 与最新 Lua 脚本包，并更新站点摘要。Release 优化本身不等于机器人能力完整；启动检查至少确认 `ParaMuJoCo.LoadModel` 和 `ParaONNXPolicy.CreateModel` 都是 function。
+发布配套的 JS/WASM 与最新 NPL 脚本包，并更新站点摘要。Release 优化本身不等于机器人能力完整；启动检查至少确认 `ParaMuJoCo.LoadModel` 和 `ParaONNXPolicy.CreateModel` 都是 function。
 
 默认值及旧缓存合同检查：
 

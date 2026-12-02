@@ -2,17 +2,20 @@
 
 import re
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 
 
-def verify(url, output, channel):
+def verify(url, output, channel, record_video=False):
     output.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=channel)
         context = browser.new_context(
-            viewport={"width": 1100, "height": 720}, service_workers="block"
+            viewport={"width": 1100, "height": 720}, service_workers="block",
+            record_video_dir=output if record_video else None,
+            record_video_size={"width": 1100, "height": 720} if record_video else None,
         )
         page = context.new_page()
         external, errors, previous_logs = [], [], []
@@ -122,4 +125,7 @@ def verify(url, output, channel):
             (output / "engine.log").write_text(
                 "\n".join(previous_logs + [read_log()]), encoding="utf-8"
             )
+            context.close()
+            if record_video:
+                Path(page.video.path()).replace(output / "walkthrough.webm")
             browser.close()

@@ -1333,8 +1333,8 @@ The cp-old version may have been modified for cross-platform support.
 | `curllua/Lua-cURL-share.h` | 9 | 9 | +0 | -0 | identical-content |
 | `curllua/Lua-cURL.c` | 344 | 344 | +0 | -0 | identical-content |
 | `curllua/Lua-cURL.h` | 125 | 125 | +0 | -0 | identical-content |
-| `curllua/Lua-utility.c` | 71 | 71 | +0 | -0 | identical-content |
-| `curllua/Lua-utility.h` | 38 | 38 | +0 | -0 | identical-content |
+| `curllua/NPL-utility.c` | 71 | 71 | +0 | -0 | identical-content |
+| `curllua/NPL-utility.h` | 38 | 38 | +0 | -0 | identical-content |
 | `curllua/curl_error.cpp` | 31 | 31 | +0 | -0 | identical-content |
 | `curllua/curl_error.h` | 14 | 14 | +0 | -0 | identical-content |
 

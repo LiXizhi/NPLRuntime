@@ -7,6 +7,9 @@
 // Desc: 
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include <array>
+#include <climits>
+#include <stdexcept>
 
 #include "NPLParser.h"
 #include "NPLHelper.h"
@@ -837,64 +840,61 @@ void NPL::NPLHelper::EncodeJsonStringInQuotation(StringType& buff, int nOutputOf
 template <typename StringType>
 void NPL::NPLHelper::EncodeStringInQuotation(StringType& buff, int nOutputOffset, const char* str, int nSize)
 {
-	// this is something like string.format("%q") in NPL.
-	// estimate the size. 
 	if (nSize < 0)
 		nSize = (int)strlen(str);
-	int nFinalSize = nOutputOffset + nSize + 2;
-	buff.resize(nFinalSize);
 
-	// replace quotation mark in string. 
-	int nPos = nOutputOffset;
-	buff[nPos++] = '"';
+	// Size the destination once, including the three extra bytes for each NUL.
+	unsigned int simpleEscapes = 0;
+	unsigned int nullEscapes = 0;
 	for (int i = 0; i < nSize; ++i)
 	{
-		char c = str[i];
-		switch (c)
+		const char c = str[i];
+		simpleEscapes += (c == '"') | (c == '\\') | (c == '\n') | (c == '\r');
+		nullEscapes += (c == '\0');
+	}
+
+	const uint64_t escapeBytes = simpleEscapes + static_cast<uint64_t>(nullEscapes) * 3;
+	const uint64_t outputSize = static_cast<uint64_t>(nOutputOffset) + nSize + escapeBytes + 2;
+	if (nOutputOffset < 0 || nSize < 0 || outputSize > INT_MAX)
+		throw std::length_error("NPL quoted string exceeds the supported offset range");
+
+	buff.resize(static_cast<size_t>(outputSize));
+	char* out = &buff[nOutputOffset];
+	*out++ = '"';
+	if (escapeBytes == 0)
+	{
+		if (nSize > 0)
+			memcpy(out, str, nSize);
+		out += nSize;
+	}
+	else
+	{
+		static const auto escapes = [] {
+			std::array<char, 256> table{};
+			table[0] = '0';
+			table['\n'] = 'n';
+			table['\r'] = 'r';
+			table['"'] = '"';
+			table['\\'] = '\\';
+			return table;
+		}();
+		for (int i = 0; i < nSize; ++i)
 		{
-		case '"': case '\\': {
-			nFinalSize += 1;
-			buff.resize(nFinalSize);
-
-			buff[nPos++] = '\\';
-			buff[nPos++] = c;
-
-			break;
-		}
-		case '\n': {
-			nFinalSize += 1;
-			buff.resize(nFinalSize);
-
-			buff[nPos++] = '\\';
-			buff[nPos++] = 'n';
-			break;
-		}
-		case '\r': {
-			nFinalSize += 1;
-			buff.resize(nFinalSize);
-
-			buff[nPos++] = '\\';
-			buff[nPos++] = 'r';
-			break;
-		}
-		case '\0': {
-			nFinalSize += 3;
-			buff.resize(nFinalSize);
-
-			buff[nPos++] = '\\';
-			buff[nPos++] = '0';
-			buff[nPos++] = '0';
-			buff[nPos++] = '0';
-			break;
-		}
-		default: {
-			buff[nPos++] = c;
-			break;
-		}
+			const char c = str[i];
+			const char escape = escapes[static_cast<unsigned char>(c)];
+			*out++ = escape ? '\\' : c;
+			if (escape)
+			{
+				*out++ = escape;
+				if (escape == '0')
+				{
+					*out++ = '0';
+					*out++ = '0';
+				}
+			}
 		}
 	}
-	buff[nPos++] = '"';
-	PE_ASSERT(nPos == nFinalSize && (int)(buff.size()) == nFinalSize);
+	*out = '"';
 }
 
 bool NPL::NPLHelper::CanEncodeStringInDoubleBrackets(const char* buffer, int nLength)

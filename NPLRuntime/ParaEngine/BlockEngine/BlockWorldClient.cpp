@@ -190,6 +190,7 @@ namespace ParaEngine
 				pEffectMgr->EndEffect();
 				pEffectMgr->MapHandleToEffect(TECH_TERRAIN, nullptr);
 				pEffectMgr->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL, nullptr);
+				pEffectMgr->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL_SHADOW, nullptr);
 				pEffectMgr->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL_INSTANCED, nullptr);
 				pEffectMgr->MapHandleToEffect(TECH_CHARACTER, nullptr);
 				pEffectMgr->MapHandleToEffect(TECH_CHARACTER_SKINNED, nullptr);
@@ -557,19 +558,32 @@ namespace ParaEngine
 
 	void BlockWorldClient::Render(BlockRenderPass nRenderPass, std::vector<BlockRenderTask*>* pCurRenderQueue, int nRenderMethod)
 	{
-		if (!m_isInWorld)
-			return;
-
 		BlockRenderMethod dwRenderMethod = (nRenderMethod < 0) ? GetBlockRenderMethod() : (BlockRenderMethod)nRenderMethod;
-
-		// no need to lock
-		if (pCurRenderQueue == 0)
+		if (!pCurRenderQueue)
 			pCurRenderQueue = GetRenderQueueByPass(nRenderPass);
-
 		auto pDevice = CGlobals::GetRenderDevice();
 
 		if (nRenderPass == BlockRenderPass_ReflectedWater)
+		{
 			m_hasWaterSceneDepth = false;
+			auto* ocean = CGlobals::GetOceanManager();
+			if (dwRenderMethod == BLOCK_RENDER_FANCY_SHADER && m_waterDepthEnabled && m_render_target_depth_tex &&
+				(!pCurRenderQueue->empty() || (ocean && ocean->OceanEnabled())))
+			{
+				// Preserve opaque depth once, before block water and global ocean replace it.
+				if (!m_waterSceneDepth)
+					m_waterSceneDepth = CGlobals::GetAssetManager()->LoadTexture("_WaterSceneDepth_R32F", "_WaterSceneDepth_R32F", TextureEntity::RenderTarget);
+				if (m_waterSceneDepth && pDevice)
+				{
+					m_waterSceneDepth->LoadAsset();
+					auto* dst = m_waterSceneDepth->GetRHIRenderTarget();
+					auto* src = m_render_target_depth_tex->GetRHIRenderTarget();
+					m_hasWaterSceneDepth = src && dst && pDevice->BlitRenderTarget(src, dst, nullptr, nullptr, false);
+				}
+			}
+		}
+		if (!m_isInWorld)
+			return;
 
 		if (pCurRenderQueue->size() > 0)
 		{
@@ -599,20 +613,6 @@ namespace ParaEngine
 						return;
 					}
 
-					// Water overwrites linear view depth in the G-buffer. Retain the opaque
-					// intersection so the composite can measure the submerged part of each ray.
-					if (nRenderPass == BlockRenderPass_ReflectedWater && m_waterDepthEnabled)
-					{
-						if (!m_waterSceneDepth)
-							m_waterSceneDepth = CGlobals::GetAssetManager()->LoadTexture("_WaterSceneDepth_R32F", "_WaterSceneDepth_R32F", TextureEntity::RenderTarget);
-						if (m_waterSceneDepth)
-						{
-							m_waterSceneDepth->LoadAsset();
-							auto* dst = m_waterSceneDepth->GetRHIRenderTarget();
-							auto* src = m_render_target_depth_tex->GetRHIRenderTarget();
-							m_hasWaterSceneDepth = src && dst && pDevice->BlitRenderTarget(src, dst, nullptr, nullptr, false);
-						}
-					}
 					pEffectManager->BeginEffect(TECH_BLOCK_FANCY, &pEffect);
 					if (pEffect == 0)
 					{
@@ -2155,6 +2155,7 @@ namespace ParaEngine
 				if (m_normal_mesh_effect_fancy)
 				{
 					CGlobals::GetEffectManager()->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL, m_normal_mesh_effect_fancy.get());
+					CGlobals::GetEffectManager()->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL_SHADOW, m_normal_mesh_effect_fancy.get());
 					CGlobals::GetEffectManager()->MapHandleToEffect(TECH_CHARACTER, m_normal_mesh_effect_fancy.get());
 				}
 				if (m_mesh_instanced_fancy && bCanInstanceFancy)
@@ -2298,13 +2299,20 @@ namespace ParaEngine
 		// restore effect to old one.
 		EffectManager* pEffectManager = CGlobals::GetEffectManager();
 		pEffectManager->EndEffect();
-		auto* pEffect = pEffectManager->GetEffectByName("simple_mesh_normal");
+		// The next reflection pass draws global terrain before the G-buffer is bound.
+		auto* pEffect = pEffectManager->GetEffectByName("terrain_normal");
+		if (pEffect)
+			pEffectManager->MapHandleToEffect(TECH_TERRAIN, pEffect);
+		pEffect = pEffectManager->GetEffectByName("simple_mesh_normal");
 		if (pEffect)
 		{
 			pEffect->LoadAsset();
 			pEffectManager->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL, pEffect);
 			pEffectManager->MapHandleToEffect(TECH_CHARACTER, pEffect);
 		}
+		pEffect = pEffectManager->GetEffectByName("simple_mesh_normal_shadow");
+		if (pEffect)
+			pEffectManager->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL_SHADOW, pEffect);
 		pEffect = pEffectManager->GetEffectByName("BMaxModel");
 		if (pEffect)
 		{
@@ -2345,7 +2353,7 @@ namespace ParaEngine
 
 	void BlockWorldClient::DoPostRenderingProcessing(BlockRenderPass nRenderPass)
 	{
-		if (IsInBlockWorld() && GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER)
+		if (GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER)
 		{
 			if (nRenderPass == BlockRenderPass_Opaque)
 			{
@@ -2359,7 +2367,8 @@ namespace ParaEngine
 
 				if (!m_sPostProcessorCallbackScript.empty())
 					CGlobals::GetNPLRuntime()->GetMainRuntimeState()->DoString(m_sPostProcessorCallbackScript.c_str(), (int)m_sPostProcessorCallbackScript.size());
-				RenderDynamicBlocks();
+				if (IsInBlockWorld())
+					RenderDynamicBlocks();
 				RestoreNormalShader();
 			}
 			else if (nRenderPass == BlockRenderPass_AlphaBlended)
@@ -2378,6 +2387,10 @@ namespace ParaEngine
 			RenderDevicePtr pDevice = CGlobals::GetRenderDevice();
 			if (!pDevice || !CanUseAdvancedShading())
 				return false;
+			auto* ocean = CGlobals::GetOceanManager();
+			if (ocean && ocean->OceanEnabled() && ocean->GetRenderTechnique() != COceanManager::OCEAN_TECH_CLOUD &&
+				!CGlobals::GetEffectManager()->CheckLoadEffect(TECH_OCEAN_DEFERRED))
+				return false;
 
 			if (m_block_effect_fancy == 0)
 			{
@@ -2390,12 +2403,6 @@ namespace ParaEngine
 			}
 			else if (!m_block_effect_fancy->IsValid())
 			{
-				return false;
-			}
-
-			if (!IsInBlockWorld())
-			{
-				RestoreNormalShader();
 				return false;
 			}
 
@@ -2428,6 +2435,7 @@ namespace ParaEngine
 				}
 			}
 			CGlobals::GetEffectManager()->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL, m_normal_mesh_effect_fancy.get());
+			CGlobals::GetEffectManager()->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL_SHADOW, m_normal_mesh_effect_fancy.get());
 			CGlobals::GetEffectManager()->MapHandleToEffect(TECH_CHARACTER, m_normal_mesh_effect_fancy.get());
 
 			if (pDevice->GetCaps().supportsInstancing && !CGlobals::GetSettings().IsLowEndRenderDevice())
@@ -2599,9 +2607,16 @@ namespace ParaEngine
 	Vector4 BlockWorldClient::UpdateWaterView()
 	{
 		auto* camera = CGlobals::GetScene()->GetCurrentCamera();
-		if (!m_waterDepthEnabled || !camera || !IsInBlockWorld())
+		if (!camera)
 			return Vector4(0, 0, 0, 0);
 		const Vector3 eye = camera->GetRenderEyePosition();
+		auto* ocean = CGlobals::GetOceanManager();
+		const float oceanDepth = ocean && ocean->OceanEnabled() ? (std::max)(0.f, ocean->GetWaterLevel() - eye.y) : 0.f;
+		if (!IsInBlockWorld())
+		{
+			m_deferredUnderwaterFog = oceanDepth > 0.f;
+			return Vector4(oceanDepth, static_cast<float>(CGlobals::GetGameTime()), eye.x, eye.z);
+		}
 		uint16_t x, z;
 		int16_t y;
 		BlockCommon::ConvertToBlockIndex(eye.x, eye.y, eye.z, x, y, z);
@@ -2619,7 +2634,8 @@ namespace ParaEngine
 		m_deferredUnderwaterFog = top > y;
 		const float depth = !m_deferredUnderwaterFog ? 0.f : (std::max)(0.f,
 			BlockCommon::ConvertToRealPosition(x, top - 1, z, 4).y - BlockConfig::g_blockSize * 0.2f - eye.y);
-		return Vector4(depth, static_cast<float>(CGlobals::GetGameTime()), eye.x, eye.z);
+		m_deferredUnderwaterFog = m_deferredUnderwaterFog || oceanDepth > 0.f;
+		return Vector4((std::max)(depth, oceanDepth), static_cast<float>(CGlobals::GetGameTime()), eye.x, eye.z);
 	}
 
 	bool BlockWorldClient::CanTraceBlockSky()

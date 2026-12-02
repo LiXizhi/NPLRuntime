@@ -218,25 +218,35 @@ bool Bone::calcMatrix(Bone* allbones, const AnimIndex& CurrentAnim, const AnimIn
 				// use pivot point
 				m.makeTrans(pivot * -1.0f);
 
-				if (GetExternalScaling(pAnimInstance, sc) ||
-					(scale.used && (sc = scale.getValue(nCurrentAnim, currentFrame/*, nBlendingAnim, blendingFrame, blendingFactor*/)) != Vector3::UNIT_SCALE))
+				const bool hasScale = GetExternalScaling(pAnimInstance, sc) ||
+					(scale.used && (sc = scale.getValue(nCurrentAnim, currentFrame)) != Vector3::UNIT_SCALE);
+				if (hasScale)
 				{
-					m.m[0][0] = sc.x;
-					m.m[1][1] = sc.y;
-					m.m[2][2] = sc.z;
-					m.m[3][0] *= sc.x;
-					m.m[3][1] *= sc.y;
-					m.m[3][2] *= sc.z;
+					m.setScale(sc);
+					m.setTrans(m.getTrans() * sc);
 				}
-				if (GetExternalRot(pAnimInstance, q))
+				bool hasRotation = GetExternalRot(pAnimInstance, q);
+				if (!hasRotation && rot.used)
 				{
-					mLocalRot = Matrix4(q);
-					m = m.Multiply4x3(mLocalRot);
-				}
-				else if (rot.used) {
 					q = rot.getValue(nCurrentAnim, currentFrame, nBlendingAnim, blendingFrame, current_blending_factor);
-					mLocalRot = Matrix4(q.invertWinding());
-					m = m.Multiply4x3(mLocalRot);
+					q.invertWinding();
+					hasRotation = true;
+				}
+				if (hasRotation)
+				{
+					// The left matrix contains only diagonal scale and a translated pivot.
+					const Vector3 scaledPivotOffset = m.getTrans();
+					q.ToRotationMatrix(m, Vector3::ZERO);
+					m.setTrans(scaledPivotOffset.TransformNormal(m));
+					if (hasScale)
+					{
+						for (int column = 0; column < 3; ++column)
+						{
+							m.m[0][column] *= sc.x;
+							m.m[1][column] *= sc.y;
+							m.m[2][column] *= sc.z;
+						}
+					}
 				}
 
 				if (GetExternalTranslation(pAnimInstance, tr))

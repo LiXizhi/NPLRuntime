@@ -121,7 +121,7 @@ flowchart TB
 
     subgraph Script["Scripting"]
         PSB["ParaScriptBindings (luabind)"]
-        Lua["LuaJIT 2.1 VM"]
+        VM["Script execution backend"]
     end
 
     WinMain --> WinApp
@@ -134,8 +134,8 @@ flowchart TB
     Scene --> Block
     Scene --> Viewport
     Viewport --> RenderCore --> RS
-    PSB --> Lua
-    NPL --> Lua
+    PSB --> VM
+    NPL --> VM
 ```
 
 ---
@@ -167,7 +167,7 @@ From `CParaEngineAppBase::InitApp()` through first rendered frame:
    - CSceneObject — 3D scene root
    - CGUIRoot — 2D GUI root
    - Plugin init (physics, audio if linked)
-   - ParaScriptBindings — register all Lua APIs
+   - ParaScriptBindings — register all NPL APIs
 
 5. InitRenderEnvironment()
    - Create IRenderDevice (WGL or D3D9 context)
@@ -394,13 +394,13 @@ Qt-like 2D drawing API (`CPainter`, `PaintEngineGPU`, `PaintEngineRaster`).
 
 Used by custom UI and `ParaScriptingPainter.cpp`.
 
-### ParaScriptBindings/ — Lua API Surface
+### ParaScriptBindings/ — NPL API Surface
 
 28 binding files exposing C++ to NPL. Entry: `ParaScripting.cpp` → `LoadHAPI_*()` per module.
 
 | File | Exposed domain |
 |------|----------------|
-| `ParaScriptingGlobal.cpp` | Assembles global Lua table |
+| `ParaScriptingGlobal.cpp` | Assembles global NPL table |
 | `ParaScriptingNPL.cpp` | `NPL.activate`, timers, networking |
 | `ParaScriptingScene.cpp` | Scene objects, cameras, lights |
 | `ParaScriptingGUI.cpp` | Widget creation and events |
@@ -464,7 +464,7 @@ Compiled only when `NPLRUNTIME_RENDERER=DIRECTX`:
 | `util/` | Log, mutex, timers, mem pools, `intrusive_ptr` |
 | `InfoCenter/` | SQLite-backed in-game database |
 | `WebSocket/` | WebSocket framing (incl. Emscripten) |
-| `curllua/` | libcurl Lua bindings |
+| `curllua/` | libcurl NPL bindings |
 | `OpenGLWrapper/` | GL font/program helpers (OPENGL builds) |
 | `debugtools/` | Profiler |
 | `dirmonitor/` | Cross-platform directory watch |

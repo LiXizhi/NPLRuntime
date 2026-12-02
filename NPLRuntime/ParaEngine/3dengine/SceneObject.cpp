@@ -23,6 +23,7 @@
 #include "LightManager.h"
 #include "BlockEngine/BlockWorldClient.h"
 #include "OceanManager.h"
+#include "MoviePlatform.h"
 #include "BipedStateManager.h"
 #include "EnvironmentSim.h"
 #include "BipedObject.h"
@@ -2287,7 +2288,7 @@ int ClipZone(SceneState& sceneState, PostRenderObject& zone, CPortalFrustum& por
 
 void CSceneObject::UpdateOcean()
 {
-	CGlobals::GetOceanManager()->ForceUpdateOcean();
+	// Water reflections read the current frame during deferred composition.
 }
 
 //-----------------------------------------------------------------------------
@@ -2437,10 +2438,11 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	//////////////////////////////////////////////////////////////////////////
 	// render ocean reflection image to texture
 	COceanManager* pOcean = CGlobals::GetOceanManager();
-	bool bSimulateOcean = pOcean->UpdateReflectionTexture(sceneState);
+	const bool bSimulateOcean = (!sceneState.m_bSkipOcean && pOcean->OceanEnabled()) || m_pBlockWorldClient->IsInBlockWorld();
+	const bool legacyWaterFog = m_pBlockWorldClient->GetBlockRenderMethod() != BLOCK_RENDER_FANCY_SHADER && !pOcean->IsScreenSpaceFog();
 
 	//replace ambient params for under water scene;
-	if (bSimulateOcean && pOcean->IsUnderWater() && !pOcean->IsScreenSpaceFog())
+	if (bSimulateOcean && pOcean->IsUnderWater() && legacyWaterFog)
 	{
 		ApplyWaterFogParam();
 	}
@@ -2481,8 +2483,10 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	//////////////////////////////////////////////////////////////////////////
 
 	BlockWorldClient::GetInstance()->DrawMultiFrameBlockWorld();
-	// prepare render target first for deferred shading if fancy graphics is enabled in block world.
-	BlockWorldClient::GetInstance()->PrepareAllRenderTargets();
+	// Bind the scene G-buffer before drawing global terrain or blocks.
+	if (!m_pBlockWorldClient->PrepareAllRenderTargets() &&
+		m_pBlockWorldClient->GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER)
+		m_pBlockWorldClient->SetBlockRenderMethod(BLOCK_RENDER_FAST_SHADER);
 
 	//////////////////////////////////////////////////////////////////////////
 	/// draw the terrain
@@ -2621,7 +2625,11 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 
 	//////////////////////////////////////////////////////////////////////////
 	// deferred shading so far. 
+	const bool deferredOcean = sceneState.IsDeferredShading() && bSimulateOcean && !sceneState.m_bSkipOcean &&
+		pOcean->OceanEnabled() && pOcean->GetRenderTechnique() != COceanManager::OCEAN_TECH_CLOUD;
 	m_pBlockWorldClient->Render(BlockRenderPass_ReflectedWater);
+	if (deferredOcean)
+		pOcean->Render(&sceneState);
 	m_pBlockWorldClient->DoPostRenderingProcessing(BlockRenderPass_Opaque);
 
 	// draw overlays solid
@@ -2656,10 +2664,12 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 
 	//////////////////////////////////////////////////////////////////////////
 	/// draw ocean if any
-	if (bSimulateOcean) {
+	if (deferredOcean)
+		pOcean->RenderSurfaceEffects(&sceneState);
+	else if (bSimulateOcean && (!sceneState.m_bSkipOcean || !pOcean->OceanEnabled())) {
 		pOcean->Render(&sceneState);
 	}
-	else {
+	else if (!bSimulateOcean) {
 		if (CGlobals::WillGenReport())
 			CGlobals::GetReport()->SetValue("ocean tile", 0);
 	}
@@ -2730,12 +2740,12 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		}
 	}
 
-	if (bSimulateOcean && IsUsingScreenWaveEffect() && pOcean->IsUnderWater())
+	if (bSimulateOcean && m_pBlockWorldClient->GetBlockRenderMethod() != BLOCK_RENDER_FANCY_SHADER && IsUsingScreenWaveEffect() && pOcean->IsUnderWater())
 	{
 		RenderScreenWaveEffect();
 	}
 
-	if (bSimulateOcean && !pOcean->IsScreenSpaceFog())
+	if (bSimulateOcean && legacyWaterFog)
 	{
 		GetSunLight().SetSunAmbient(defaultAmbColor);
 		SetFogColor(defaultFogColor);
@@ -4297,30 +4307,13 @@ void CSceneObject::RestoreSceneFogParam()
 
 bool CSceneObject::ScreenShotReflection()
 {
-	auto* pRenderDevice = CGlobals::GetRenderDevice();
-	IRHITexture* pReflTex = CGlobals::GetOceanManager() ? CGlobals::GetOceanManager()->GetReflectionTexture() : nullptr;
-	if (!pRenderDevice || !pReflTex)
+	// The reflection now lives in scene color. Capture it without another scene draw.
+	if (m_pBlockWorldClient->GetBlockRenderMethod() != BLOCK_RENDER_FANCY_SHADER)
 		return false;
-
-	uint32_t w = pReflTex->GetWidth();
-	uint32_t h = pReflTex->GetHeight();
-	if (w == 0 || h == 0)
-		return false;
-
-	static unsigned short i = 0;
+	static unsigned int index = 0;
 	string filename = "Screen Shots\\reflectionmap0.jpg";
-	filename[filename.size() - 5] = '0' + (char)((++i) % 10);
-	if (!CParaFile::CreateDirectory(filename.c_str()))
-		return false;
-
-	std::vector<uint32_t> pixels(static_cast<size_t>(w) * static_cast<size_t>(h), 0u);
-	if (!pRenderDevice->ReadTexturePixels(pReflTex, pixels.data()))
-		return false;
-
-	ParaImage img;
-	if (!img.initWithRawData(reinterpret_cast<const unsigned char*>(pixels.data()), pixels.size() * sizeof(uint32_t), static_cast<int>(w), static_cast<int>(h), 32))
-		return false;
-	return img.saveToFile(filename);
+	filename[filename.size() - 5] = static_cast<char>('0' + (++index % 10));
+	return CGlobals::GetMoviePlatform()->TakeScreenShot(filename);
 }
 
 bool CSceneObject::ScreenShotShadowMap()
@@ -4889,7 +4882,15 @@ void CSceneObject::UpdateFogColor()
 		LinearColor fogColor = GetFogColor(fSunAngle);
 		Vector3 vLookat = GetCurrentCamera()->GetWorldAhead();
 		Vector3 vSunPos = -GetSunLight().GetSunDirection();
-		float fDotAngle = vLookat.dotProduct(vSunPos);
+		// The advanced dome and distance fog tint each view ray in the shader.
+		const bool advanced = m_pBlockWorldClient && m_pBlockWorldClient->IsInBlockWorld() && m_pBlockWorldClient->GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER;
+		if (advanced)
+		{
+			fogColor.r *= GetFogColorFactor().r;
+			fogColor.g *= GetFogColorFactor().g;
+			fogColor.b *= GetFogColorFactor().b;
+		}
+		float fDotAngle = advanced ? 0.f : vLookat.dotProduct(vSunPos);
 		if (fDotAngle < 0.f)
 			fDotAngle = 0.f;
 		if (fDotAngle > 0.f)

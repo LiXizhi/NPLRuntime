@@ -39,9 +39,6 @@
 #define FILE_SIMPLE_BUMP "Texture/ripple/WaterBumpMap.dds"
 #define FILE_SIMPLE_REFLECTION "Texture/ripple/waterReflectMap.dds"
 
-/** interval in seconds between two water reflection maps are rendered */
-#define MAX_WATER_REFLECTION_INTERVAL	0.01f
-
 /** it ensures there are maximum of (MAX_OCEAN_BLOCK_COUNT+1)^2 ocean blocks. a value of 4 is common.*/
 #define MAX_OCEAN_BLOCK_COUNT	7
 
@@ -74,25 +71,8 @@
 * 32 is for production, with 32*32*2 triangles per ocean tile*/
 #define FFT_GRID_SIZE	16
 
-/** @def reflection map width in pixels */
-#define MAX_REFLECTION_MAP_WIDTH	512
-/** @def reflection map height in pixels */
-#define MAX_REFLECTION_MAP_HEIGHT	512
-/** @def refraction map width in pixels */
-#define MAX_REFRACTION_MAP_WIDTH	512
-/** @def reflection map height in pixels */
-#define MAX_REFRACTION_MAP_HEIGHT	512
-
 /** view angle overdraw for reflection map. 1.0 means the same as the current camera view angle. */
 #define REFLECTION_MAP_OVERDRAW		1.25f
-/** view angle overdraw for refraction map. 1.0 means the same as the current camera view angle. */
-#define REFRACTION_MAP_OVERDRAW		1.25f
-
-/**@def the clip plane is shifted by the specified meters. 0 means the water surface level */
-#define OVERDRAW_DISTANCE_ABOVE	0.2f
-/**@def the clip plane is shifted by the specified meters. 0 means the water surface level */
-#define OVERDRAW_DISTANCE_BELOW	0.1f
-
 /**@def wave texture speed.  */
 #define WAVE_TEXTURE_SPEED	0.05f
 /**
@@ -251,16 +231,11 @@ namespace ParaEngine
 		m_ocean_tile_height = 0.3f;
 		m_activeBuffer=0;
 		m_num_triangle = 0;
-		m_bRenderOceanReflection = false;
+		m_hasVisibleOceanTiles = false;
 		m_pBaseBuffer = nullptr;
 		m_pIndexBuffer = nullptr;
-		m_waveReflectionRT = nullptr;
-		m_waveRefractionRT = nullptr;
-		m_waveReflectionNearRT = nullptr;
-		m_waveRefractionNearRT = nullptr;
 		memset(m_pAnimBuffer, 0, sizeof(m_pAnimBuffer));
 		memset(m_pTerrainHeightmapBuffer, 0, sizeof(m_pTerrainHeightmapBuffer));
-		m_fLastReflectionTime = MAX_WATER_REFLECTION_INTERVAL;
 
 		m_colH = NULL;
 		m_colN = NULL;
@@ -279,23 +254,6 @@ namespace ParaEngine
 
 		SetGlobalWater(false, 0.0f);
 
-		m_refractionMapOverdraw             = REFRACTION_MAP_OVERDRAW;
-		m_reflectionMapOverdraw             = REFLECTION_MAP_OVERDRAW;
-		m_reflectionTextureWidth            = MAX_REFLECTION_MAP_WIDTH;
-		m_reflectionTextureHeight           = MAX_REFLECTION_MAP_HEIGHT;
-		m_refractionTextureWidth            = MAX_REFRACTION_MAP_WIDTH;
-		m_refractionTextureHeight           = MAX_REFRACTION_MAP_HEIGHT;
-
-		// Initialize clip planes
-		m_refractionClipPlaneAboveWater = Plane(0.0f, -1.0f, 0.0f, OVERDRAW_DISTANCE_ABOVE); 
-		m_reflectionClipPlaneAboveWater = Plane(0.0f,  1.0f, 0.0f, OVERDRAW_DISTANCE_ABOVE);
-		// D3DXPlaneFromPointNormal(&m_reflectionClipPlaneAboveWater, &Vector3(0,-OVERDRAW_DISTANCE_ABOVE,0), &Vector3(0,-1,0));
-
-		m_refractionClipPlaneBelowWater = Plane(0.0f,  1.0f, 0.0f, OVERDRAW_DISTANCE_BELOW);
-		m_reflectionClipPlaneBelowWater = Plane(0.0f, -1.0f, 0.0f, OVERDRAW_DISTANCE_BELOW);
-		//m_lpVBRipples = NULL;
-
-		m_reflectViewMatrix = false;
 		m_underwater = false;
 		m_dwTechnique = OCEAN_TECH_FULL;
 		m_colorOcean = LinearColor(0.2f,0.3f,0.3f,1.f);
@@ -336,7 +294,7 @@ namespace ParaEngine
 
 	bool COceanManager::IsOceanVisible()
 	{
-		return !m_bRenderOceanReflection;
+		return m_hasVisibleOceanTiles;
 	}
 
 	void COceanManager::SetRenderTechnique(DWORD dwTechnique)
@@ -373,10 +331,7 @@ namespace ParaEngine
 		return m_dwTechnique;
 	}
 
-	IRHITexture* COceanManager::GetReflectionTexture() const
-	{
-		return m_waveReflectionRT ? m_waveReflectionRT->GetColorTexture(0) : nullptr;
-	}
+
 
 	void COceanManager::SetFFTGrid(int nSize)
 	{
@@ -534,7 +489,6 @@ namespace ParaEngine
 	void COceanManager::SetWaterLevel(float fLevel)
 	{
 		m_fGlobalWaterLevel = fLevel; 
-		m_fLastReflectionTime = MAX_WATER_REFLECTION_INTERVAL;
 	}
 	bool COceanManager::IsUnderWater()
 	{
@@ -734,23 +688,7 @@ namespace ParaEngine
 			}
 		}
 
-		if(GetRenderTechnique() >= OCEAN_TECH_REFLECTION && m_waveReflectionRT == nullptr)
-		{
-			int deviceWidth = (int)pD3dDevice->GetBackBufferWidth();
-			int deviceHeight = (int)pD3dDevice->GetBackBufferHeight();
-			int nWidth = (deviceWidth > 0) ? min(deviceWidth, m_reflectionTextureWidth) : m_reflectionTextureWidth;
-			int nHeight = (deviceHeight > 0) ? min(deviceHeight, m_reflectionTextureHeight) : m_reflectionTextureHeight;
 
-			m_waveReflectionRT = pD3dDevice->CreateRenderTarget(
-				(uint32_t)nWidth,
-				(uint32_t)nHeight,
-				PixelFormat::X8R8G8B8,
-				PixelFormat::D24S8);
-			if (!m_waveReflectionRT)
-			{
-				OUTPUT_LOG("warn: COceanManager failed creating m_waveReflectionRT\n");
-			}
-		}
 	}
 
 	void COceanManager::InvalidateDeviceObjects()
@@ -771,26 +709,7 @@ namespace ParaEngine
 				m_pTerrainHeightmapBuffer[i] = nullptr;
 			}
 		}
-		if (m_waveReflectionRT)
-		{
-			m_waveReflectionRT->ReleaseRHIResource();
-			m_waveReflectionRT = nullptr;
-		}
-		if (m_waveRefractionRT)
-		{
-			m_waveRefractionRT->ReleaseRHIResource();
-			m_waveRefractionRT = nullptr;
-		}
-		if (m_waveReflectionNearRT)
-		{
-			m_waveReflectionNearRT->ReleaseRHIResource();
-			m_waveReflectionNearRT = nullptr;
-		}
-		if (m_waveRefractionNearRT)
-		{
-			m_waveRefractionNearRT->ReleaseRHIResource();
-			m_waveRefractionNearRT = nullptr;
-		}
+
 	}
 
 	void COceanManager::DeleteDeviceObjects()
@@ -1299,7 +1218,7 @@ namespace ParaEngine
 
 	int COceanManager::RenderTechnique_Simple(SceneState* pSceneState, float x0, float y0, float x1, float y1)
 	{
-		if(!m_bRenderOceanReflection)
+		if(!m_hasVisibleOceanTiles)
 			return 0;
 
 		CBaseCamera * pCamera = CGlobals::GetScene()->GetCurrentCamera();
@@ -1345,10 +1264,10 @@ namespace ParaEngine
 
 		pEffectFile->setFloat(CEffectFile::k_time, m_fBumpTime);
 		
-		Vector4 uvScaleOffset((1.0f / m_reflectionMapOverdraw),
-			(1.0f / m_reflectionMapOverdraw),
-			.5f * (1.0f - (1.0f / m_reflectionMapOverdraw)),
-			.5f * (1.0f - (1.0f / m_reflectionMapOverdraw)));
+		Vector4 uvScaleOffset((1.0f / REFLECTION_MAP_OVERDRAW),
+			(1.0f / REFLECTION_MAP_OVERDRAW),
+			.5f * (1.0f - (1.0f / REFLECTION_MAP_OVERDRAW)),
+			.5f * (1.0f - (1.0f / REFLECTION_MAP_OVERDRAW)));
 		pEffectFile->setParameter(CEffectFile::k_uvScaleOffset, (const float*)&uvScaleOffset);
 		
 		if(m_underwater)
@@ -1452,7 +1371,7 @@ namespace ParaEngine
 
 	int COceanManager::RenderTechnique_FFT_HIGH(SceneState* pSceneState, float x0, float y0, float x1, float y1)
 	{
-		if(!m_bRenderOceanReflection)
+		if(!m_hasVisibleOceanTiles)
 			return 0;
 
 		auto pd3dDevice = CGlobals::GetRenderDevice();
@@ -1477,7 +1396,7 @@ namespace ParaEngine
 		int nOceanTileRendered = 0;
 		bool bUseBumpMap = true;
 		CheckLoadOceanTextures(TECH_OCEAN);
-		CGlobals::GetEffectManager()->BeginEffect(TECH_OCEAN);
+		CGlobals::GetEffectManager()->BeginEffect(pSceneState->IsDeferredShading() ? TECH_OCEAN_DEFERRED : TECH_OCEAN);
 		pEffectFile = CGlobals::GetEffectManager()->GetCurrentEffectFile();
 		if(pEffectFile==0)
 			return 0;
@@ -1488,6 +1407,8 @@ namespace ParaEngine
 		OceanColor.r*=m_colorOcean.r;
 		OceanColor.g*=m_colorOcean.g;
 		OceanColor.b*=m_colorOcean.b;
+		if (pSceneState->IsDeferredShading())
+			OceanColor = m_colorOcean;
 		OceanColor.a = 1.0f;
 		pEffectFile->setParameter(CEffectFile::k_ConstVector2, (const float*)OceanColor);
 		{
@@ -1497,11 +1418,6 @@ namespace ParaEngine
 			pEffectFile->setParameter(CEffectFile::k_ConstVector3, vBumpSpeed.ptr());
 		}
 
-		Vector4 uvScaleOffset((1.0f / m_reflectionMapOverdraw),
-			(1.0f / m_reflectionMapOverdraw),
-			.5f * (1.0f - (1.0f / m_reflectionMapOverdraw)),
-			.5f * (1.0f - (1.0f / m_reflectionMapOverdraw)));
-		pEffectFile->setParameter(CEffectFile::k_uvScaleOffset, (const float*)&uvScaleOffset);
 		if(m_underwater)
 		{
 			Vector4 cv1(-1.0f, m_fBumpTime, 0.0f, 0.0f);
@@ -1514,7 +1430,7 @@ namespace ParaEngine
 		else
 		{
 			Vector4 cv1(1.0f, m_fBumpTime, 0.0f, 0.0f);
-			Vector4 fr0(0.0977f, 0.0f, 0.0f, 0.0f);
+			Vector4 fr0(0.0204f, 0.0f, 0.0f, 0.0f);
 			Vector4 cv0(1.0f, 0.0f, 1.0f, 0.0f);
 			pEffectFile->setParameter(CEffectFile::k_ConstVector1, (const float*)&cv1);
 			pEffectFile->setParameter(CEffectFile::k_fresnelR0, (const float*)&fr0);
@@ -1555,7 +1471,6 @@ namespace ParaEngine
 			{
 				if(pEffectFile->BeginPass(i))
 				{
-					pEffectFile->setTexture(0, GetReflectionTexture());
 					if(bUseBumpMap)
 					{
 						pEffectFile->setTexture(1, m_pRippleBumpMappingTexture.get());
@@ -1580,7 +1495,8 @@ namespace ParaEngine
 							{
 								float fWaterLevel = m_fGlobalWaterLevel;
 								int nTileID = (int)(x*1000+y);
-								if(ocean_tile_occlusion_result.find(nTileID) == ocean_tile_occlusion_result.end() || ocean_tile_occlusion_result[nTileID]>0)
+								const auto occlusion = ocean_tile_occlusion_result.find(nTileID);
+								if(occlusion == ocean_tile_occlusion_result.end() || occlusion->second > 0)
 								{
 #define PT_COUNT	8
 									const static Vector3 cubePT[PT_COUNT] = {
@@ -1630,7 +1546,7 @@ namespace ParaEngine
 							}
 							Vector4 scaleOffset(
 								m_fInterpolation,
-								1.0f/8000.0f,
+								m_bDrawShoreline ? 1.f : 0.f,
 								x * m_ocean_tile_size-vRenderOrig.x,
 								y * m_ocean_tile_size-vRenderOrig.z);
 
@@ -1668,7 +1584,7 @@ namespace ParaEngine
 
 	int COceanManager::RenderTechnique_Cloud( SceneState* pSceneState, float x0, float y0, float x1, float y1 )
 	{
-		if(!m_bRenderOceanReflection)
+		if(!m_hasVisibleOceanTiles)
 			return 0;
 
 		CBaseCamera * pCamera = CGlobals::GetScene()->GetCurrentCamera();
@@ -1888,8 +1804,7 @@ namespace ParaEngine
 				}
 
 				// Consume newly issued queries on the next visit. Unknown tiles stay visible.
-				bool bRenderOceanReflection_lastframe = m_bRenderOceanReflection;
-				m_bRenderOceanReflection = false;
+				m_hasVisibleOceanTiles = false;
 				for (float y=y0; y<y1; y=y+1.0f)
 				{
 					for (float x=x0; x<x1; x=x+1.0f)
@@ -1897,24 +1812,22 @@ namespace ParaEngine
 						int nTileID = (int)(x*1000+y);
 						if(ocean_tile_occlusion_result.find(nTileID) == ocean_tile_occlusion_result.end() || ocean_tile_occlusion_result[nTileID]>0)
 						{
-							m_bRenderOceanReflection = true;
+							m_hasVisibleOceanTiles = true;
 							break;
 						}
 					}
 				}
-				if(!bRenderOceanReflection_lastframe && m_bRenderOceanReflection)
-					ForceUpdateOcean();
 			}
 			else
 			{
 				ocean_tile_occlusion_result.clear();
-				m_bRenderOceanReflection = true;
+				m_hasVisibleOceanTiles = true;
 			}
 		}
 		else
 		{
 			ocean_tile_occlusion_result.clear();
-			m_bRenderOceanReflection = true;
+			m_hasVisibleOceanTiles = true;
 		}
 		return S_OK;
 	}
@@ -2057,7 +1970,9 @@ namespace ParaEngine
 		CEffectFile* pEffectFile = NULL;
 		if(OceanEnabled())
 		{
-			if(m_dwTechnique == OCEAN_TECH_SIMPLE)
+			if (pSceneState->IsDeferredShading())
+				pEffectFile = CGlobals::GetEffectManager()->CheckLoadEffect(TECH_OCEAN_DEFERRED);
+			else if(m_dwTechnique == OCEAN_TECH_SIMPLE)
 				pEffectFile = CGlobals::GetEffectManager()->CheckLoadEffect(TECH_OCEAN_SIMPLE);
 			else if(m_dwTechnique == OCEAN_TECH_CLOUD)
 				pEffectFile = CGlobals::GetEffectManager()->CheckLoadEffect(TECH_OCEAN_CLOUD);
@@ -2081,14 +1996,23 @@ namespace ParaEngine
 				// get tiles to render
 				CalculateTileToRender(pSceneState, x0, y0, x1, y1);
 
-				// occlusion testing first
-				RenderTechnique_OccusionTest(pSceneState, x0, y0, x1, y1);
+				// The deferred pass already has opaque depth. Frustum-cull tiles and
+				// let the surface draw depth-test once without issuing proxy draws.
+				if (pSceneState->IsDeferredShading())
+				{
+					m_hasVisibleOceanTiles = true;
+					ocean_tile_occlusion_result.clear();
+				}
+				else
+					RenderTechnique_OccusionTest(pSceneState, x0, y0, x1, y1);
 
 				// Render FFT ocean here 
 				int nOceanTileRendered = 0;
 
 				// render with FFT high shader
-				if(m_dwTechnique == OCEAN_TECH_SIMPLE)
+				if(pSceneState->IsDeferredShading())
+					nOceanTileRendered = RenderTechnique_FFT_HIGH(pSceneState, x0, y0, x1, y1);
+				else if(m_dwTechnique == OCEAN_TECH_SIMPLE)
 					nOceanTileRendered = RenderTechnique_Simple(pSceneState, x0, y0, x1, y1);
 				else if(m_dwTechnique == OCEAN_TECH_CLOUD)
 					nOceanTileRendered = RenderTechnique_Cloud(pSceneState, x0, y0, x1, y1);
@@ -2096,28 +2020,21 @@ namespace ParaEngine
 					nOceanTileRendered = RenderTechnique_FFT_HIGH(pSceneState, x0, y0, x1, y1);
 
 				if(CGlobals::WillGenReport())
-					CGlobals::GetReport()->SetValue("ocean tile", (m_bRenderOceanReflection)?nOceanTileRendered:-nOceanTileRendered);// if negative value, it means that occlusion testing is not passed.
+					CGlobals::GetReport()->SetValue("ocean tile", (m_hasVisibleOceanTiles)?nOceanTileRendered:-nOceanTileRendered);// if negative value, it means that occlusion testing is not passed.
 			}
 
-			// render ripples if any
-			if(m_dwTechnique != OCEAN_TECH_CLOUD)
-			{
-				RenderRipples((float)pSceneState->dTimeDelta);
-
-				// render under water effect if camera is under water
-				if(m_useScreenSpaceFog)
-					RenderUnderwaterEffect(pSceneState);
-			}
 		}
-		else if(pBlockWorldClient->IsInBlockWorld())
-		{
-			RenderRipples((float)pSceneState->dTimeDelta);
+		if (!pSceneState->IsDeferredShading())
+			RenderSurfaceEffects(pSceneState);
+	}
 
-			// render under water effect if camera is under water
-			if(m_useScreenSpaceFog)
-				RenderUnderwaterEffect(pSceneState);
-		}
-//#endif
+	void COceanManager::RenderSurfaceEffects(SceneState* pSceneState)
+	{
+		if (!m_bIsCreated || (OceanEnabled() ? m_dwTechnique == OCEAN_TECH_CLOUD : !BlockWorldClient::GetInstance()->IsInBlockWorld()))
+			return;
+		RenderRipples((float)pSceneState->dTimeDelta);
+		if (m_useScreenSpaceFog)
+			RenderUnderwaterEffect(pSceneState);
 	}
 
 	inline float COceanManager::getOceanHeight( int x, int y )
@@ -2183,210 +2100,6 @@ namespace ParaEngine
 	inline int COceanManager::getOffsetWrap( int x, int y )
 	{
 		return( getOffset( x & ( m_grid_size - 1 ), y & ( m_grid_size - 1 ) ) );
-	}
-
-	//-----------------------------------------------------------------------------
-	// 
-	// Render the scene into the reflection texture
-	//
-	//-----------------------------------------------------------------------------
-	bool  COceanManager::RenderReflectionTexture(void)
-	{
-		if(!m_bRenderOceanReflection)
-			return false;
-
-		if( GetRenderTechnique() != OCEAN_TECH_FULL)
-			return false;
-
-		auto pd3dDevice = CGlobals::GetRenderDevice();
-		if (!pd3dDevice)
-			return false;
-
-		if (!m_waveReflectionRT)
-		{
-			RestoreDeviceObjects();
-			if (!m_waveReflectionRT)
-				return false;
-		}
-
-		m_fLastReflectionTime = 0.f;
-		PERF1("render_reflection");
-
-		EffectManager* pEffectManager = CGlobals::GetEffectManager();
-		CSceneObject* pScene = CGlobals::GetScene();
-
-		Plane clipPlane;
-		Plane transformedClipPlane;
-		float reflectionMapFieldOfView;
-
-		ParaViewport oldViewport = pd3dDevice->GetViewport();
-		if (!pd3dDevice->PushRenderTarget(m_waveReflectionRT))
-			return false;
-
-		ParaViewport rtViewport;
-		rtViewport.X = 0;
-		rtViewport.Y = 0;
-		rtViewport.Width = m_waveReflectionRT->GetWidth();
-		rtViewport.Height = m_waveReflectionRT->GetHeight();
-		rtViewport.MinZ = 0.0f;
-		rtViewport.MaxZ = 1.0f;
-		pd3dDevice->SetViewport(rtViewport);
-
-		// Compute the field of view and use it
-		CBaseCamera* pCamera = pScene->GetCurrentCamera();
-		reflectionMapFieldOfView = 2.0f * atan((tan(pCamera->GetFieldOfView() / 2.0f)) * m_reflectionMapOverdraw);
-		ParaMatrixPerspectiveFovLH(&m_reflectionProjectionMatrix, reflectionMapFieldOfView, pCamera->GetAspectRatio(), pCamera->GetNearPlane(), pCamera->GetFarPlane());
-
-		CGlobals::GetProjectionMatrixStack().push(m_reflectionProjectionMatrix);
-		m_reflectViewMatrix = true;
-		SetMatrices(true, false);
-		if(m_bDisableFogInReflection)
-			pEffectManager->EnableFog(false);
-
-		pCamera->UpdateFrustum();
-
-		// Set up the clip plane to draw the correct geometry
-		if(m_underwater)
-		{
-			clipPlane = m_reflectionClipPlaneBelowWater;
-			Vector3 vRenderOrig = pScene->GetRenderOrigin();
-			clipPlane.d += (m_fGlobalWaterLevel - vRenderOrig.y);
-
-			if(!m_useScreenSpaceFog)
-			{
-				pScene->ApplyWaterFogParam();
-			}
-		}
-		else
-		{
-			clipPlane = m_reflectionClipPlaneAboveWater;
-			Vector3 vRenderOrig = pScene->GetRenderOrigin();
-			clipPlane.d -= (m_fGlobalWaterLevel - vRenderOrig.y);
-		}
-
-		Matrix4 tempMatrix = CGlobals::GetViewMatrixStack().SafeGetTop();
-		tempMatrix *= CGlobals::GetProjectionMatrixStack().SafeGetTop();
-		tempMatrix = tempMatrix.inverse();
-		tempMatrix = tempMatrix.transpose();
-		transformedClipPlane = clipPlane.PlaneTransform(tempMatrix);
-
-		pEffectManager->SetClipPlane(0, (const float*)&clipPlane, false);
-		pEffectManager->SetClipPlane(0, (const float*)&transformedClipPlane, true);
-		pEffectManager->EnableClipPlane(true);
-
-		LinearColor clearCol = pScene->IsSceneEnabled() ? pScene->GetFogColor() : pScene->GetBackGroundColor();
-		pd3dDevice->SetClearColor(Color4f(clearCol.r, clearCol.g, clearCol.b, 0.0f));
-		pd3dDevice->SetClearDepth(1.0f);
-		pd3dDevice->Clear(true, true, false);
-
-		if(m_ReflectionItems[R_SKY_BOX])
-			pScene->RenderSelection(RENDER_SKY_BOX);
-		pEffectManager->EnableClipPlane(true);
-		if(m_ReflectionItems[R_GLOBAL_TERRAIN])
-		{
-			if(CGlobals::GetGlobalTerrain()->TerrainRenderingEnabled())
-			{
-				CGlobals::GetGlobalTerrain()->Update();
-				if(pScene->IsShadowMapEnabled())
-				{
-					pScene->SetShadow(false);
-					pScene->RenderSelection(RENDER_GLOBAL_TERRAIN);
-					pScene->SetShadow(true);
-				}
-				else
-				{
-					pScene->RenderSelection(RENDER_GLOBAL_TERRAIN);
-				}
-			}
-		}
-		
-		if(m_ReflectionItems[R_CHARACTERS])
-		{
-			pScene->RenderSelection(RENDER_CHARACTERS);
-		}
-		else if(m_ReflectionItems[R_CURRENT_PLAYER])
-		{
-			pScene->RenderSelection(RENDER_PLAYER);
-		}
-		
-		if(m_ReflectionItems[R_MESH_FRONT_TO_BACK])
-		{
-			pScene->RenderSelection(RENDER_MESH_FRONT_TO_BACK);
-		}
-
-		if(m_ReflectionItems[R_MESH_BACK_TO_FRONT])
-		{
-			pScene->RenderSelection(RENDER_MESH_BACK_TO_FRONT);
-		}
-
-		if(m_ReflectionItems[R_MESH_TRANSPARENT])
-		{
-			pScene->RenderSelection(RENDER_MESH_TRANSPARENT);
-		}
-		
-		if(!CGlobals::GetSceneState()->GetFaceGroups()->IsEmpty())
-		{
-			if(m_ReflectionItems[R_MESH_TRANSPARENT])
-			{
-				pScene->RenderSelection(RENDER_TRANSLUCENT_FACE_GROUPS);
-			}
-			CGlobals::GetSceneState()->GetFaceGroups()->Clear();
-		}
-
-		//////////////////////////////////////////////////////////////////////////
-		// Restore state for the normal pipeline
-		pEffectManager->EnableClipPlane(false);
-		if(m_bDisableFogInReflection)
-			pEffectManager->EnableFog(pScene->IsFogEnabled());
-		CGlobals::GetProjectionMatrixStack().pop();
-		m_reflectViewMatrix = false;
-
-		SetMatrices(false, true);
-		pCamera->UpdateFrustum();
-
-		pd3dDevice->PopRenderTarget();
-		pd3dDevice->SetViewport(oldViewport);
-		return true;
-	}
-	//-----------------------------------------------------------------------------
-	// 
-	// Setup up the transforms for fixed function.
-	// Setup constants for vertex shaders.        
-	//
-	//-----------------------------------------------------------------------------
-	void COceanManager::SetMatrices(bool bPostPushMatrices, bool bPrePopMatrices)
-	{
-		if(bPrePopMatrices)
-		{
-			CGlobals::GetViewMatrixStack().pop();
-		}
-
-		Matrix4 viewMatrix;
-
-		// Reflect the view matrix if asked
-		if(m_reflectViewMatrix)
-		{
-			CAutoCamera* pCamera = (CAutoCamera*)(CGlobals::GetScene()->GetCurrentCamera());
-			Vector3 vUp(0,-1,0);
-			DVector3 vEye = pCamera->GetEyePosition();
-			vEye.y = m_fGlobalWaterLevel*2-vEye.y;
-			DVector3 vLookAt = pCamera->GetLookAtPosition();
-			vLookAt.y = m_fGlobalWaterLevel*2-vLookAt.y;
-			
-			pCamera->ComputeViewMatrix( &viewMatrix, &vEye, &vLookAt, &vUp );
-		}
-		else
-		{
-			viewMatrix = CGlobals::GetViewMatrixStack().SafeGetTop();
-		}
-
-		// push matrices
-		if(bPostPushMatrices)
-		{
-			CGlobals::GetViewMatrixStack().push(viewMatrix);
-		}
-
-		CGlobals::GetEffectManager()->UpdateD3DPipelineTransform(true, true, true);
 	}
 
 	int COceanManager::GetTileIDFromXY(int x, int y)
@@ -2630,36 +2343,6 @@ namespace ParaEngine
 	bool COceanManager::IsRedrawStillReflection()
 	{
 		return m_ReflectionItems[R_CHARACTERS] || m_ReflectionItems[R_CURRENT_PLAYER];
-	}
-
-	void COceanManager::ForceUpdateOcean()
-	{
-		m_fLastReflectionTime = MAX_WATER_REFLECTION_INTERVAL;
-	}
-
-	bool COceanManager::UpdateReflectionTexture(SceneState & sceneState)
-	{
-		bool bSimulateOcean = !(sceneState.m_bSkipOcean) && OceanEnabled() && 
-			(IsPointUnderWater(sceneState.vEye) /* draw if underwater*/ ||  
-			!CGlobals::GetGlobalTerrain()->TerrainRenderingEnabled() || /* draw ocean if terrain is not rendered. */
-			GetMaxWaterLevel()>CGlobals::GetGlobalTerrain()->GetLowestVisibleHeight() /* draw if water is above lowest land*/ ||
-			CGlobals::GetGlobalTerrain()->GetLowestVisibleHeight() == CGlobals::GetGlobalTerrain()->g_fTerrainInvisibleHeight /* draw if land is completely invisible */);
-
-		if(bSimulateOcean && GetRenderTechnique() >= COceanManager::OCEAN_TECH_REFLECTION)
-		{
-			if(sceneState.m_bCameraMoved || IsRedrawStillReflection())
-			{
-				RenderReflectionTexture();
-			}
-			else
-			{
-				if(m_fLastReflectionTime!=0)
-				{
-					RenderReflectionTexture();
-				}
-			}
-		}
-		return true;
 	}
 
 	bool COceanManager::IsAnimateFFT()

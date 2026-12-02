@@ -30,7 +30,9 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_SHADER_INC_SIMPLE_MESH_NORMAL_VEGETATION", simple_mesh_normal_vegetation_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_COMMON_DEFINE", CommonDefine_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_COMMON_FUNCTION", CommonFunction_h);
+	ADD_RESOURCE(":IDR_SHADER_INC_WATER_TRANSMISSION", water_transmission_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_SCREEN_SPACE_REFLECTION", screen_space_reflection_h);
+	ADD_RESOURCE(":IDR_SHADER_INC_ATMOSPHERE", atmosphere_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_FXAA", FXAA_h);
 
 	// Unified ParaRHI .fx shaders (core, GPU-skinned, instanced, Fancy MRT & post-processing)
@@ -71,6 +73,7 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_FX_OCCLUSION_TEST", occlusion_test_fx);
 	ADD_RESOURCE(":IDR_FX_OCEANWATER", ocean_water_fx);
 	ADD_RESOURCE(":IDR_FX_OCEANWATER_CLOUD", ocean_water_cloud_fx);
+	ADD_RESOURCE(":IDR_FX_MRT_OCEAN_WATER", mrt_ocean_water_fx);
 	ADD_RESOURCE(":IDR_FX_OCEANWATER_HIGH", ocean_water_high_fx);
 	ADD_RESOURCE(":IDR_FX_OCEANWATER_QUAD", ocean_water_quad_fx);
 	ADD_RESOURCE(":IDR_FX_SCREENWAVE", screenWave_fx);

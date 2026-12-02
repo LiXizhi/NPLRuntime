@@ -1,11 +1,11 @@
 # ParaEngine/NPLRuntime Development Guide
 
 ## Project Overview
-**ParaEngine** is a cross-platform 3D game engine with integrated **NPLRuntime** (Neural Parallel Language Runtime) - a high-performance Lua-based scripting environment. The engine supports Windows/Linux/macOS/iOS/Android/Emscripten/HarmonyOS and can build as both client (3D/2D GUI) and headless server applications.
+**ParaEngine** is a cross-platform 3D game engine with integrated **NPLRuntime** (Neural Parallel Language Runtime) - a high-performance NPL scripting environment. The engine supports Windows/Linux/macOS/iOS/Android/Emscripten/HarmonyOS and can build as both client (3D/2D GUI) and headless server applications.
 
 **Key Facts:**
 - C++11/17/20 codebase (~2005-present, mature production engine)
-- Lua 5.1 compatible scripting (LuaJIT 2.0/2.1 or vanilla Lua 5.1)
+- NPL scripting with selectable execution backends
 - Multi-threaded NPL runtime with message-passing concurrency
 - DirectX9 or OpenGL rendering backends (or null renderer for server)
 
@@ -22,7 +22,7 @@
 - **BMaxModel/** - Block max model format (voxel models)
 - **ParaXModel/** - Proprietary ParaX animated model format (.x-inspired)
 - **terrain/** - Tile-based terrain with LOD (quad-tree, geo-mipmapping)
-- **ParaScriptBindings/** - Lua API bindings (luabind-based)
+- **ParaScriptBindings/** - NPL API bindings (luabind-based)
 - **Engine/** - Platform-agnostic app lifecycle (`CParaEngineApp` base class)
 - **Core/** - Asset management (`CParaWorldAsset` singleton), globals
 
@@ -92,7 +92,7 @@ this(msg) {
 
 See [ParaEngine/ParaScriptBindings/ParaScriptingNPL.h](NPLRuntime/ParaEngine/ParaScriptBindings/ParaScriptingNPL.h#L182) for full API.
 
-### Adding Lua Bindings
+### Adding NPL Bindings
 1. Implement C++ function in `ParaEngine/ParaScriptBindings/ParaScripting*.{h,cpp}`
 2. Bind using luabind in appropriate `LoadHAPI_*()` function:
    ```cpp
@@ -165,8 +165,8 @@ All vendored in [externals/](NPLRuntime/externals/), configured in [externals/CM
 **Core Libraries:**
 - **Boost** (1.55-1.85) - Required: `thread`, `filesystem`, `system`, `chrono`, `serialization`, `iostreams`, `locale`
   - ⚠️ Emscripten builds need Boost compiled with `toolset=emscripten` (see [README](README.md#Emscripten))
-- **Lua/LuaJIT** - Three options: LuaJIT 2.0.4, LuaJIT 2.1, or Lua 5.1.5 (build-time selection)
-- **luabind** - C++/Lua binding generator (modified for NPL)
+- **Script execution backends** - Choose a JIT backend (2.0.4 or 2.1) or the reference 5.1.5 interpreter at build time
+- **luabind** - C++/NPL binding generator (with project-specific changes)
 
 **Networking:**
 - **cURL** - HTTP/HTTPS requests
@@ -198,10 +198,10 @@ Emscripten builds **require** Boost libraries compiled with Emscripten's `emcc`:
 ```
 Then convert `.bc` files to `.a`: `emar -q libname.a libname.bc`
 
-### Lua 5.1 Compatibility
-- NPL strictly targets Lua 5.1 semantics (even with LuaJIT)
+### NPL Syntax
+- NPL scripts use the same syntax across execution backends
 - No `goto`, no `__gc` metamethod differences
-- `_ENV` not available (Lua 5.2+ feature)
+- `_ENV` is unavailable
 - Use `getfenv`/`setfenv` for environment manipulation
 
 ### C++ Standard Variations
@@ -227,14 +227,14 @@ Then convert `.bc` files to `.a`: `emar -q libname.a libname.bc`
 - [NPLRuntime/ParaEngine/Core/ParaWorldAsset.h](NPLRuntime/ParaEngine/Core/ParaWorldAsset.h) - Asset manager singleton
 - [NPLRuntime/ParaEngine/Engine/ParaEngineApp.h](NPLRuntime/ParaEngine/Engine/ParaEngineApp.h) - Main application loop
 - [NPLRuntime/Platform/Windows/src/ParaEngineApp.cpp](NPLRuntime/Platform/Windows/src/ParaEngineApp.cpp) - Windows entry point
-- [NPLRuntime/ParaEngine/ParaScriptBindings/ParaScriptingGlobal.cpp](NPLRuntime/ParaEngine/ParaScriptBindings/ParaScriptingGlobal.cpp) - Lua global exports
+- [NPLRuntime/ParaEngine/ParaScriptBindings/ParaScriptingGlobal.cpp](NPLRuntime/ParaEngine/ParaScriptBindings/ParaScriptingGlobal.cpp) - NPL global exports
 - [README.md](README.md) - Build instructions, examples
 
 ## Anti-Patterns
 
 ❌ **Avoid:**
 - Adding `using namespace std;` in headers
-- Breaking Lua 5.1 compatibility (no `goto`, careful with metatables)
+- Breaking compatibility with the supported NPL syntax (no `goto`, careful with metatables)
 - Hard-coded file paths (use `CFileUtils` abstraction)
 - Direct D3D/OpenGL calls outside RenderSystem (use `CGlobals::GetRenderDevice()`)
 - Introducing C++14+ without platform checks
@@ -246,7 +246,7 @@ Then convert `.bc` files to `.a`: `emar -q libname.a libname.bc`
 - Call device lifecycle methods: `InitDeviceObjects()`, `RestoreDeviceObjects()`, `InvalidateDeviceObjects()`, `DeleteDeviceObjects()`
 - Check `CGlobals::GetAssetManager()` for existing asset before creating new
 - Prefer composition over inheritance for game objects
-- Document Lua APIs with Doxygen comments
+- Document NPL APIs with Doxygen comments
 - Test on multiple platforms (Windows, Linux minimum)
 
 ## Additional Resources

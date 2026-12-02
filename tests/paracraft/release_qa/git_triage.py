@@ -422,8 +422,8 @@ def write_living_qa_plan(
             f"## 上轮（Round {last_round['round']}）复盘与下轮优化建议",
             "",
             f"- 结论：**{last_round.get('verdict')}**（Pass `{last_round['summary']['pass']}` / Fail `{last_round['summary']['fail']}` / Review `{last_round['summary']['review']}`）",
-            f"- 上轮语言：`{last_round.get('diversity', {}).get('locale')}` → 下轮自动切换为交替语言以覆盖双语未翻译文案。",
-            f"- 上轮载具/天气/皮肤：`{last_round.get('diversity', {}).get('vehicle_recipe')}` / `{last_round.get('diversity', {}).get('weather_cycle')}` / `{last_round.get('diversity', {}).get('primary_skin')}` → 下轮自动轮换其他组合。",
+            f"- 上轮平台 × 语言：`{last_round.get('diversity', {}).get('platform_target', 'desktop-native')}` × `{last_round.get('diversity', {}).get('locale')}` → 下轮自动正交切换目标端与语言以覆盖跨平台/i18n 体验差异。",
+            f"- 上轮舞台/机位/皮肤：`{last_round.get('diversity', {}).get('scenic_stage', '—')}` / `{last_round.get('diversity', {}).get('camera_style', '—')}` / `{last_round.get('diversity', {}).get('primary_skin')}`（载具 `{last_round.get('diversity', {}).get('vehicle_recipe')}` · 天气 `{last_round.get('diversity', {}).get('weather_cycle')}`） → 下轮自动错开，保持「QA 朋友圈」每日画面新鲜度。",
         ])
 
     output_md.parent.mkdir(parents=True, exist_ok=True)

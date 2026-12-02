@@ -42,7 +42,7 @@ Each selected mesh lands under `blocktemplates/catalog/` with a `source.json` re
 ## Fit the layout and place instances
 
 1. Probe the imported bounds. For example, with `asset` set to the returned filename, run `python3 scripts/place.py "$identity" "$asset"`. To fit an object to a width in blocks, use `scale = desiredBlockWidth * blockSize / (max_x - min_x)` at zero yaw. Inspect the vertical minimum and footprint as well. Model origins and import units differ between assets.
-2. Build the architecture with `run_code`, passing the captured `expectedIdentity`, a unique `requestId`, and Lua source. Poll `code_job` for completion. Return absolute carrier coordinates from the same scene that built the supports. This example yields a seven-block platform and a planter position centered above it.
+2. Build the architecture with `run_code`, passing the captured `expectedIdentity`, a unique `requestId`, and NPL source. Poll `code_job` for completion. Return absolute carrier coordinates from the same scene that built the supports. This example yields a seven-block platform and a planter position centered above it.
 
    ```lua
    local s = createScene({name="planter_platform", dimensions={9,5,7}})

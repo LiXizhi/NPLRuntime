@@ -16,7 +16,7 @@
 ### 核心功能类
 | Android 文件 | HarmonyOS 文件 | 功能描述 |
 |-------------|---------------|----------|
-| `ParaEngineLuaJavaBridge.java` | `ParaEngineLuaJavaBridge.ets` | Lua-Java桥接 |
+| `ParaEngineLuaJavaBridge.java` | `ParaEngineLuaJavaBridge.ets` | NPL-Java桥接 |
 | `PlatformBridge.java` | `PlatformBridge.ets` | 平台功能桥接 |
 | `ParaEngineWebView.java` | `ParaEngineWebView.ets` | WebView组件 |
 | `ParaEngineHelper.java` | `ParaEngineHelper.ets` | 工具方法集合 |
@@ -172,7 +172,7 @@ const imageSource = image.createImageSource(bytes.buffer);
 - 屏幕录制服务
 - 蓝牙管理功能
 - 平台桥接功能
-- Lua-Java桥接框架
+- NPL-Java桥接框架
 
 🔄 **需要进一步完善**：
 - Native C++代码适配

@@ -89,12 +89,12 @@ namespace ParaEngine
 		void SetMaterialId(int32_t materialId) { m_materialId = materialId; }
 	private:
 		static std::vector<BlockRenderTask*> g_renderTaskPool;
-		static std::map<int, bool> g_emptySlotIndices;
+		static std::vector<BlockRenderTask*> g_freeRenderTasks;
 		static std::mutex g_renderTaskMutex;
 		uint32_t m_renderOrder;
 		uint32_t m_nVertexOffset;
 		uint16_t m_nRectFaceCount;
-		int16_t m_internalIndex;
+		bool m_isAvailable;
 
 		Uint16x3 m_minBlockId_ws;
 
@@ -112,15 +112,5 @@ namespace ParaEngine
 		BlockRenderTask();
 
 		void Reset();
-
-		inline void SetInternalIndex(int32_t index)
-		{
-			m_internalIndex = index;
-		}
-
-		int32_t GetInternalIndex()
-		{
-			return m_internalIndex;
-		}
 	};
 }

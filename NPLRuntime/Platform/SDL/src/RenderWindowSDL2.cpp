@@ -701,6 +701,17 @@ namespace ParaEngine
 		}
 	}
 
+	bool RenderWindowSDL2::GetMonitorSize(int& width, int& height) const
+	{
+		if (!m_sdl2_window) return false;
+		SDL_DisplayMode mode;
+		int index = SDL_GetWindowDisplayIndex(m_sdl2_window);
+		if (index < 0 || SDL_GetCurrentDisplayMode(index, &mode) != 0) return false;
+		width = mode.w;
+		height = mode.h;
+		return width > 0 && height > 0;
+	}
+
 	intptr_t RenderWindowSDL2::GetNativeHandle() const
 	{
 		return (intptr_t)m_sdl2_window;

@@ -18,6 +18,7 @@ namespace ParaEngine
         virtual unsigned int GetWidth() const override;
         virtual unsigned int GetHeight() const override;
         virtual intptr_t GetNativeHandle() const override;
+        bool GetMonitorSize(int& width, int& height) const override;
         void PollEvents();
         bool ShouldClose() const;
 

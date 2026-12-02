@@ -8,7 +8,7 @@ This document captures wiki-derived context for understanding how the C++ engine
 
 ## What is NPL?
 
-**NPL (Neural Parallel Language)** is a general-purpose scripting language with **100% Lua 5.1 syntax compatibility**, extended with:
+**NPL (Neural Parallel Language)** is a general-purpose scripting language with these features.
 
 - Message-passing **activation** between neuron files (local threads and remote peers)
 - User-mode **preemptive** and **non-preemptive** code mixing
@@ -21,16 +21,6 @@ Design goals (from [WhatIsNPL wiki](https://github.com/LiXizhi/NPLRuntime/wiki/W
 - Single language for client GUI, 3D graphics, web server, database, distributed frameworks
 - Cross-platform deployment smaller than Java/C#/Electron
 - Near C/C++ performance via LuaJIT + zero-cost C++ binding
-
-### Compared to plain Lua
-
-| Aspect | Lua | NPL |
-|--------|-----|-----|
-| Syntax | Baseline | 100% compatible |
-| Standalone runtime | Embedding-focused | Full general-purpose runtime |
-| Concurrency | Coroutines only | Multi-thread + network activation |
-| 3D engine | None built-in | ParaEngine included |
-| Libraries | External | 1M+ lines open-source NPL libs |
 
 ---
 

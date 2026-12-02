@@ -20,6 +20,7 @@ from daily_planner import (  # noqa: E402
     infer_branch_locale,
     weighted_sample_without_replacement,
 )
+from diversity import PLATFORM_TARGETS, SKINS, build_diversity_profile  # noqa: E402
 from feature_catalog import (  # noqa: E402
     is_excluded_product_path,
     load_feature_catalog,
@@ -161,6 +162,40 @@ class TestFeatureCatalogAndPlanner(unittest.TestCase):
             self.assertGreaterEqual(plan_en["ui_surface_coverage"]["total_v2_pages"], 115)
             self.assertEqual(len(plan_en["ui_exploration_targets"]), 3)
             self.assertTrue(plan_en["ui_exploration_targets"][0]["target_doc_file"].startswith("docs/user-guide/en/"))
+
+    def test_cross_platform_locale_rotation_and_visual_anti_repetition(self) -> None:
+        self.assertEqual(len(SKINS), 18)
+        self.assertEqual(len(PLATFORM_TARGETS), 5)
+
+        history: list[dict] = []
+        platform_locale_pairs: set[tuple[str, str]] = set()
+        locale_vehicle_pairs: set[tuple[str, str]] = set()
+        for r in range(1, 11):
+            prof = build_diversity_profile(r, recent_history=history)
+            if history:
+                prev = history[-1]
+                self.assertNotEqual(prof["platform_target"], prev["platform_target"])
+                self.assertNotEqual(prof["locale"], prev["locale"])
+                self.assertNotEqual(prof["primary_skin"], prev["primary_skin"])
+                self.assertNotEqual(prof["scenic_stage"], prev["scenic_stage"])
+                self.assertNotEqual(prof["camera_style"], prev["camera_style"])
+                self.assertNotEqual(prof["user_persona"], prev["user_persona"])
+            platform_locale_pairs.add((prof["platform_target"], prof["locale"]))
+            locale_vehicle_pairs.add((prof["locale"], prof["vehicle_recipe"]))
+            history.append(prof)
+
+        # 10 rounds must cover all 5 platforms x 2 locales = 10 combinations (e.g. zh Android -> en Web -> zh Windows)
+        self.assertEqual(len(platform_locale_pairs), 10)
+        # Parity-decoupled vehicle rotation must cross all 2 locales x 4 vehicles = 8 combinations
+        self.assertEqual(len(locale_vehicle_pairs), 8)
+
+        # Even if the previous round manually forced the exact target that round N would naturally pick,
+        # recent_history shifts the selection so consecutive "QA Moments" feeds do not repeat it.
+        natural_r2 = build_diversity_profile(2)
+        shifted_r2 = build_diversity_profile(2, recent_history=[natural_r2])
+        self.assertNotEqual(shifted_r2["platform_target"], natural_r2["platform_target"])
+        self.assertNotEqual(shifted_r2["primary_skin"], natural_r2["primary_skin"])
+        self.assertNotEqual(shifted_r2["scenic_stage"], natural_r2["scenic_stage"])
 
 
 class TestAutoFixGuard(unittest.TestCase):

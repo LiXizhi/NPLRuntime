@@ -392,7 +392,7 @@
     {
       "id": "code-syntax-runtime-error-feedback",
       "domain": "3. CodeBlock & Commands",
-      "title_en": "Invalid Lua syntax & runtime exception feedback in CodeBlock",
+      "title_en": "Invalid NPL syntax & runtime exception feedback in CodeBlock",
       "title_zh": "代码方块语法错误拦截与运行时异常友好提示",
       "repo": "scripts",
       "core": false,
@@ -410,7 +410,7 @@
         "nplc",
         "syntax error"
       ],
-      "human_play_steps": "Enter malformed Lua (`moveForward(1, 0.5`) into CodeBlock, click Run, verify error message surfaces without crashing game loop, then fix and rerun.",
+      "human_play_steps": "Enter malformed NPL (`moveForward(1, 0.5`) into CodeBlock, click Run, verify error message surfaces without crashing game loop, then fix and rerun.",
       "visual_expectations": "Error message/indicator is shown clearly; subsequent valid run executes normally.",
       "user_guide_chapter": "03-codeblock-and-commands/codeblock-editor-and-blockly.md"
     },
@@ -626,7 +626,7 @@
         "sound"
       ],
       "human_play_steps": "Run AudioPlaybackTest / MidiPlaybackTest and trigger in-world `/sound` & Audio settings volume slider under null/safe audio driver.",
-      "visual_expectations": "Audio settings UI sliders move smoothly and C++/Lua audio state transitions without errors.",
+      "visual_expectations": "Audio settings UI sliders move smoothly and C++/NPL audio state transitions without errors.",
       "user_guide_chapter": "04-movie-and-animation/index.md"
     },
     {
@@ -1247,7 +1247,7 @@
         "wasm",
         "serve_webparacraft"
       ],
-      "human_play_steps": "Start `serve_webparacraft.py`, open `keepwork/local.html` in browser, wait for WASM boot, execute mouse/Lua round-trip and inspect canvas frame.",
+      "human_play_steps": "Start `serve_webparacraft.py`, open `keepwork/local.html` in browser, wait for WASM boot, execute a mouse interaction and an NPL round trip and inspect canvas frame.",
       "visual_expectations": "Browser boots WASM cleanly with zero uncaught JS/WebGL errors and renders live Paracraft UI/scene on canvas.",
       "user_guide_chapter": "engine:README.md"
     },

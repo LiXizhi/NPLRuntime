@@ -277,7 +277,7 @@ namespace ParaEngine
 		LinearColor m_colorOcean;
 
 		// whether to render ocean reflection texture according to occlusion result. 
-		bool m_bRenderOceanReflection;
+		bool m_hasVisibleOceanTiles;
 
 		int m_grid_size;
 		int m_half_grid_size;
@@ -362,43 +362,9 @@ namespace ParaEngine
 		//////////////////////////////////////////////////////////////////////////
 		/// water rendering
 		//////////////////////////////////////////////////////////////////////////
-		Plane                m_refractionClipPlaneAboveWater;
-		Plane                m_reflectionClipPlaneAboveWater;
-		Plane                m_refractionClipPlaneBelowWater;
-		Plane                m_reflectionClipPlaneBelowWater;
-
-		float                    m_refractionMapOverdraw;
-		float                    m_reflectionMapOverdraw;
-
-		int                      m_reflectionTextureWidth;
-		int                      m_reflectionTextureHeight;
-		int                      m_refractionTextureWidth;
-		int                      m_refractionTextureHeight;
-		IRHIRenderTarget*        m_waveReflectionRT;
-		IRHIRenderTarget*        m_waveRefractionRT;
-		IRHIRenderTarget*        m_waveReflectionNearRT;
-		IRHIRenderTarget*        m_waveRefractionNearRT;
-		// procedure ripples on the surface. 
-		//LPDIRECT3DVERTEXBUFFER9	 m_lpVBRipples; 
-
-		Matrix4               m_projectionMatrix;
-		Matrix4               m_reflectionProjectionMatrix;
-		Matrix4               m_refractionProjectionMatrix;
-		Matrix4               m_worldViewProjectionInverseTransposeMatrix;
-
-		bool                     m_reflectViewMatrix;
 		bool					 m_underwater;
 		DWORD					 m_dwTechnique;
 
-		/** how many seconds have passed since last water reflection map is rendered. */
-		float m_fLastReflectionTime;
-
-		/**
-		* set up the rendering matrices for ocean rendering.
-		* @param bPostPushMatrices:When matrices are set, push them to the global matrix stack.
-		* @param bPrePopMatrices: Before setting matrices, first pop matrix on the global matrix stack.
-		*/
-		void SetMatrices(bool bPostPushMatrices=false, bool bPrePopMatrices=false);
 		
 	private:
 		bool m_ReflectionItems[R_LAST_ITEM];
@@ -551,20 +517,9 @@ namespace ParaEngine
 		* currently a fixed time delta is used.*/
 		void update(float fTimeDelta);
 
-		/** redraw reflection texture only necessary. Call this function at the start of each rendering frame
-		* @return whether ocean should be drawn. 
-		*/
-		bool UpdateReflectionTexture(SceneState & sceneState);
-
-		/** force updating reflection texture in the next render frame. */
-		void ForceUpdateOcean();
-
 		/** render the ocean */
 		void Render(SceneState* pSceneState);
-		/** whether we have reflection texture drawn.  */
-		bool RenderReflectionTexture();
-		IRHITexture* GetReflectionTexture() const;
-		
+		void RenderSurfaceEffects(SceneState* pSceneState);
 		enum OCEAN_RENDER_TECHNIQUE{
 			OCEAN_TECH_QUAD=0,		// requires just software processing
 			OCEAN_TECH_FFT,			// requires just vertex shader 1.1 and no pixel shader

@@ -191,14 +191,14 @@ python tests/haqi/launch_haqi.py --test-missing-region
 ```
 
 This opens a disposable WebGL world on port 8092 and runs the check at startup.
-The Haqi shell reads the fixture's Lua and terrain files through its
+The Haqi shell reads the fixture's NPL and terrain files through its
 `searchroot` and `searchpath` overlay. The launcher's own loopback server
 handles those file requests. The interactive game on port 8091 can stay open.
 
 Open the browser console and look for `TERRAIN_REGION_CHECK_PASS`. The test
 registers the missing `move_37_37.png`, queries it through
 `ParaTerrain.GetRegionValue`, and checks an unreadable image, an unregistered
-layer, and known colors on two terrain tiles. A Lua assertion prints
+layer, and known colors on two terrain tiles. A NPL assertion prints
 `TERRAIN_REGION_CHECK_FAIL`. The affected engine traps on the missing movement
 region before it can print a result. To compare builds, pass `--engine-dir`.
 
@@ -319,7 +319,7 @@ renderer supports it. The setting carries across world loads. To check the
 default, enter the plaza after a fresh launch and use **Capture scene draws**
 before touching either switch. Eligible repeated meshes use
 `drawElementsInstanced`. For an in-place comparison, use **Toggle scene
-instancing** or set the scene's `UseInstancing` field from Lua.
+instancing** or set the scene's `UseInstancing` field from an NPL script.
 
 On a fresh 1680 × 1225 plaza launch, the first unmodified capture contained
 281 draws, including three instanced scenery draws for 12, 13 and 13 objects.
@@ -377,7 +377,7 @@ evidence that the crowd now fits.
 
 For the missing avatar body and face, enter a Paracraft world from Haqi with
 a customized character. Paste [test_avatar_texture_reload.lua](test_avatar_texture_reload.lua)
-into the client's Lua console and run it. It unloads the player's body and face
+into the client's NPL console and run it. It unloads the player's body and face
 textures as world entry does, then checks that both reload with their original
 asset keys and dimensions.
 Expect `HAQI_AVATAR_RELOAD_PASS` in the browser console.

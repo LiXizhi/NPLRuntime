@@ -1904,52 +1904,24 @@ void ParaVoxelModel::Draw(SceneState* pSceneState)
 	float fScaling = scaleX.length();
 	int nMaxDrawDepth = GetLodDepth(pSceneState->GetCameraToCurObjectDistance(), fScaling);
 
-	// if there are many chunks, we will test compute the three sides are facing towards the camera
-	// and we will disable back facing surface rendering for all nodes in the octree.
+	const Vector3 rootOrigin(-0.5f, 0.f, -0.5f);
+	const float rootSize = 1.f;
 	uint8_t exShapeMask = 0x3f;
-	if (m_chunks.size() > 1 && nMaxDrawDepth > 2)
+	if (m_chunks.size() > 1 && nMaxDrawDepth > 2 && CGlobals::GetProjectionMatrixStack().SafeGetTop()._44 == 0.f)
 	{
-		// world view matrix. 	
-		mat *= CGlobals::GetViewMatrixStack().SafeGetTop();
-		Vector3 vNormalX(-1, 0, 0);
-		Vector3 vNormalY(0, -1, 0);
-		Vector3 vNormalZ(0, 0, -1);
-		Matrix4 matRot = mat;
-		matRot.RemoveScaling();
-		auto quatRot = matRot.extractQuaternion();
-		vNormalX = quatRot * vNormalX;
-		vNormalY = quatRot * vNormalY;
-		vNormalZ = quatRot * vNormalZ;
-
-		// min, max point in camera space
-		Vector3 vMin(-0.5, 0, -0.5);
-		Vector3 vMax(0.5, 0, 0.5);
-		vMin = vMin * mat;
-		vMax = vMax * mat;
-		bool sides[6];
-		// check if the camera(0,0,0) is on the positve side of the 6 planes
-		sides[0] = vNormalX.dotProduct(vMin) < 0;
-		sides[1] = vNormalX.dotProduct(vMax) > 0;
-		sides[2] = vNormalY.dotProduct(vMin) < 0;
-		sides[3] = vNormalY.dotProduct(vMax) > 0;
-		sides[4] = vNormalZ.dotProduct(vMin) < 0;
-		sides[5] = vNormalZ.dotProduct(vMax) > 0;
-		exShapeMask = 0;
-		if (sides[0] != sides[1])
-			exShapeMask |= sides[0] ? 1 : 2;
-		else
-			exShapeMask |= 0x3;
-		if (sides[2] != sides[3])
-			exShapeMask |= sides[2] ? 4 : 8;
-		else
-			exShapeMask |= 0xc;
-		if (sides[4] != sides[5])
-			exShapeMask |= sides[4] ? 0x10 : 0x20;
-		else
-			exShapeMask |= 0x30;
-		// TODO: for special case like 0x3, 0xc, 0x30, we need to check if the camera is inside the child node of the octree 
-		// until parallel sides belongs to the same side of the camera.
-		// however, since voxel model is usually small, we can ignore this case for now.
+		const Matrix4 worldView = mat * CGlobals::GetViewMatrixStack().SafeGetTop();
+		if (worldView.determinant() != 0.f)
+		{
+			const Vector3 eye = Vector3(0.f, 0.f, 0.f) * worldView.inverse();
+			// Inside an axis interval, faces in either direction can be visible.
+			for (int axis = 0; axis < 3; ++axis)
+			{
+				if (eye[axis] < rootOrigin[axis])
+					exShapeMask &= ~(2 << (axis * 2));
+				else if (eye[axis] > rootOrigin[axis] + rootSize)
+					exShapeMask &= ~(1 << (axis * 2));
+			}
+		}
 	}
 
 	DynamicVertexBufferEntity* pBufEntity = CGlobals::GetAssetManager()->GetDynamicBuffer(DVB_XYZ_NORM_DIF);
@@ -2068,6 +2040,6 @@ void ParaVoxelModel::Draw(SceneState* pSceneState)
 				drawVoxelShape(pNode->childVoxelShape[7], x + size, y + size, z + size, size, color);
 		}
 	};
-	drawNode(GetRootNode(), -0.5f, 0, -0.5f, 1.f, 0);
+	drawNode(GetRootNode(), rootOrigin.x, rootOrigin.y, rootOrigin.z, rootSize, 0);
 	drawBatched();
 }

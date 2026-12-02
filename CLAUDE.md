@@ -33,12 +33,12 @@ Section 3 = identical, Section 4 = cp-old-only new code).
 
 ## What This Project Is
 
-**NPLRuntime** is the C++ runtime for **NPL (Neural Parallel Language)** — a high-performance scripting language with **100% Lua 5.1 syntax compatibility**. It powers **ParaEngine**, a cross-platform 3D/2D game engine used by [Paracraft](http://www.paracraft.cn) and related applications.
+**NPLRuntime** is the C++ runtime for **NPL (Neural Parallel Language)** — a high-performance scripting language. It powers **ParaEngine**, a cross-platform 3D/2D game engine used by [Paracraft](http://www.paracraft.cn) and related applications.
 
 | Aspect | Detail |
 |--------|--------|
 | Language | C++11–20 (platform-dependent) |
-| Scripting | Lua 5.1 / LuaJIT 2.0 / LuaJIT 2.1 |
+| Scripting | NPL |
 | Platforms | Windows, Linux, macOS, iOS, Android, Emscripten, HarmonyOS |
 | Build | CMake 3.15+, Boost required |
 | Outputs | Client (`ParaEngineClient`, `ParaCraftSDL2`, mobile apps) or Server (`ParaEngineServer`, `npls`) |
@@ -84,12 +84,12 @@ Platform entry (WinMain / main / JNI)
 
 | File | Purpose |
 |------|---------|
-| `NPLRuntime/CMakeLists.txt` | Root build config, renderer/Lua/platform options |
+| `NPLRuntime/CMakeLists.txt` | Root build config, renderer, scripting, and platform options |
 | `NPLRuntime/ParaEngine/NPL/NPLRuntime.h` | NPL runtime singleton API |
-| `NPLRuntime/ParaEngine/NPL/NPLRuntimeState.h` | Per-thread message-driven Lua state |
+| `NPLRuntime/ParaEngine/NPL/NPLRuntimeState.h` | Per-thread message-driven NPL state |
 | `NPLRuntime/ParaEngine/Core/ParaEngineAppBase.h` | Shared app base (Init, FrameMove, device lifecycle) |
 | `NPLRuntime/ParaEngine/Core/ParaWorldAsset.h` | Central asset manager |
-| `NPLRuntime/ParaEngine/ParaScriptBindings/ParaScriptingGlobal.cpp` | Lua global API exports |
+| `NPLRuntime/ParaEngine/ParaScriptBindings/ParaScriptingGlobal.cpp` | NPL global API exports |
 | `NPLRuntime/Platform/CMakeLists.txt` | Platform target selection |
 | `NPLRuntime/ParaEngine/CMakeLists.txt` | ParaEngine library composition |
 
@@ -164,7 +164,7 @@ this(msg) {
 
 Activation prefixes: `(gl)` main thread, `(worker1)` named worker, `(ip:port)` remote process.
 
-C++ bindings live in `NPLRuntime/ParaEngine/ParaScriptBindings/` (luabind-based). **Strict Lua 5.1 semantics** — no `goto`, no `_ENV`.
+C++ bindings live in `NPLRuntime/ParaEngine/ParaScriptBindings/` (luabind-based). **NPL syntax** uses `getfenv` and `setfenv` for environments. Avoid `goto` and `_ENV`.
 
 ## Coding Conventions
 
@@ -193,7 +193,7 @@ C++ bindings live in `NPLRuntime/ParaEngine/ParaScriptBindings/` (luabind-based)
 ## What to Avoid
 
 - Editing `externals/` unless upgrading a dependency intentionally
-- Breaking Lua 5.1 compatibility
+- Breaking compatibility with the supported NPL syntax
 - `using namespace std;` in headers
 - Blocking I/O in NPL message handlers (blocks worker threads)
 - `new`/`delete` in hot paths (use pools — see `util/ParaMemPool.h`)
@@ -208,7 +208,7 @@ C++ bindings live in `NPLRuntime/ParaEngine/ParaScriptBindings/` (luabind-based)
 ## When Making Changes
 
 1. Match surrounding code style and naming in the target subsystem folder.
-2. For new Lua APIs: add C++ in `ParaScriptBindings/`, bind with luabind, export in `ParaScriptingGlobal.cpp`.
+2. For new NPL APIs: add C++ in `ParaScriptBindings/`, bind with luabind, export in `ParaScriptingGlobal.cpp`.
 3. For platform-specific code: use macros (`USE_OPENGL_RENDERER`, `PARAENGINE_MOBILE`, `__EMSCRIPTEN__`, etc.).
 4. Test at minimum on Windows (client) or Linux (server) before submitting.
 5. Keep diffs focused — this is a large mature codebase (~2005–present).

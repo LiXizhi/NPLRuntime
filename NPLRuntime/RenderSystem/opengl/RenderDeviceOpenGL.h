@@ -90,7 +90,7 @@ namespace ParaEngine
 		void ApplyBlendingModeChange();
 		void ApplyStencilStateChange();
 		void ApplyDrawBuffersForCurrentProgram();
-		void ApplyGLVertexDeclaration(CVertexDeclaration* pDecl, const void* streamZeroUserPtr, uint32_t streamZeroStrideOverride = 0);
+		void ApplyGLVertexDeclaration(CVertexDeclaration* pDecl, const void* streamZeroUserPtr, uint32_t streamZeroStrideOverride = 0, uint32_t lastBoundVbo = 0xFFFFFFFFu);
 
 	private:
 		mutable RHIDeviceCaps m_Caps;

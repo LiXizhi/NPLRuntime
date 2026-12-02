@@ -187,10 +187,19 @@ namespace ParaEngine
 				if (slash != std::string::npos)
 					incLower = incLower.substr(slash + 1);
 
+				if (incLower == "atmosphere.h" && TryReadParaFile(":IDR_SHADER_INC_ATMOSPHERE", outContent))
+					return true;
+
+				if (incLower == "water_transmission.h" && TryReadParaFile(":IDR_SHADER_INC_WATER_TRANSMISSION", outContent))
+					return true;
+
 				if (incLower == "screen_space_reflection.h" && TryReadParaFile(":IDR_SHADER_INC_SCREEN_SPACE_REFLECTION", outContent))
 					return true;
 
 				if (incLower == "composite.fx" && TryReadParaFile(":IDR_FX_COMPOSITE", outContent))
+					return true;
+
+				if (incLower == "ocean_water_high.fx" && TryReadParaFile(":IDR_FX_OCEANWATER_HIGH", outContent))
 					return true;
 
 				if (incLower == "simple_mesh_normal_low.fx" && TryReadParaFile(":IDR_FX_SIMPLE_MESH_NORMAL_LOW", outContent))

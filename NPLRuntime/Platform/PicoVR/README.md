@@ -41,7 +41,7 @@ GLSurfaceView GL thread (ES3 context)
 ```
 
 - **Render target:** the render window is `2 * eyeWidth x eyeHeight`. The engine uses its existing `VIEW_LAYOUT_STEREO_WEBXR` layout to draw the left eye in the left half and the right eye in the right half.
-- **Engine interface:** the engine sees the same `IParaWebXR` attribute fields as the WebXR build (`isXR`, `webXRLeftView`, `webXRLeftPosition`, ..., `leftHandKey0..6`, `webXRLeftAxes`). The Lua VR code therefore stays unchanged.
+- **Engine interface:** the engine sees the same `IParaWebXR` attribute fields as the WebXR build (`isXR`, `webXRLeftView`, `webXRLeftPosition`, ..., `leftHandKey0..6`, `webXRLeftAxes`). The NPL VR code therefore stays unchanged.
   - The PICO build also adds `webXRLeftFov` and `webXRRightFov`: `(angleLeft, angleRight, angleUp, angleDown)` in radians.
 - **Reference space:** `LOCAL` (same as WebXR `local`): right-handed, y up.
 - **Controller buttons:** follow the xr-standard order, `0 trigger, 1 squeeze, 2 touchpad (none), 3 thumbstick click, 4 A/X, 5 B/Y, 6 menu`.
@@ -51,7 +51,7 @@ GLSurfaceView GL thread (ES3 context)
 ## Known limitations of this first version
 
 - **Projection:** the projection matrix still comes from the scene camera fov. The headset's asymmetric per-eye fov is exposed (`webXR*Fov`) but not applied yet, so scale and stereo may feel slightly off.
-- **Head tracking:** the Lua side must apply head tracking to the camera, as in the WebXR build. Check that the VR camera code runs when `isXR` is already true at startup.
+- **Head tracking:** the NPL side must apply head tracking to the camera, as in the WebXR build. Check that the VR camera code runs when `isXR` is already true at startup.
 - **UI before a world is loaded:** WebXRCamera only starts in a world. Until then the 2D GUI (login, world list) is shown on a quad layer fixed 1.5 m in front of the start pose. The controller ray drives the mouse with a square cursor, and the trigger is the left button. Inside a world WebXRCamera draws a 3D GUI and handles the controllers.
 - **Lifecycle:** when the GL surface is destroyed, the OpenXR session is destroyed and created again on the next surface.
 - **Performance:** there is no multiview or foveation yet. Turn off shadows and post processing for a stable 72/90 Hz.

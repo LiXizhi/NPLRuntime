@@ -37,6 +37,7 @@ namespace ParaEngine
 		CVector2 GetMousePos();
 
 		virtual intptr_t GetNativeHandle() const override;
+        bool GetMonitorSize(int& width, int& height) const override;
 
 		bool Create(HINSTANCE hInstance, int defaultWdith, int defaultHeight, HWND hParentWnd = nullptr);
 		bool AttachExternalWindow(HWND hExternalWnd);

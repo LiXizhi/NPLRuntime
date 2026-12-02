@@ -151,12 +151,12 @@ namespace ParaEngine
 		{ 0, 0, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
 
 		// anim data (stream 1)
-		{ 1, 0, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 1 },
+		{ 1, 0, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
 		{ 1, 4, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL,   0 },
 
 		// anim data (stream 2)
-		{ 2, 0, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 2 },
-		{ 2, 4, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL,   1 },
+		{ 2, 0, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1 },
+		{ 2, 4, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 2 },
 		D3DDECL_END()
 	};
 	// with height field;
@@ -166,15 +166,15 @@ namespace ParaEngine
 		{ 0, 0, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
 
 		// anim data (stream 1)
-		{ 1, 0, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 1 },
+		{ 1, 0, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
 		{ 1, 4, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL,   0 },
 
 		// anim data (stream 2)
-		{ 2, 0, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 2 },
-		{ 2, 4, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL,   1 },
+		{ 2, 0, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1 },
+		{ 2, 4, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 2 },
 
 		// terrain height field (stream 3)
-		{ 3, 0, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+		{ 3, 0, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 3 },
 		D3DDECL_END()
 	};
 	// with height field;
@@ -1440,6 +1440,7 @@ bool EffectManager::BeginEffectShader(int nHandle, CEffectFile** pOutEffect)
 		}
 		else if(nHandle == TECH_SIMPLE_MESH_NORMAL_TRANSPARENT)
 		{
+			applyFogParameters();
 			EnableGlobalLighting(bEnableSunLight && bEnableLight);
 			EnableLocalLighting(false);
 			pEffect->applyLocalLightingData(NULL, 0);
@@ -1563,6 +1564,7 @@ bool EffectManager::BeginEffectShader(int nHandle, CEffectFile** pOutEffect)
 		pd3dDevice->SetVertexDeclaration(pDecl);
 		break;
 	}
+	case TECH_OCEAN_DEFERRED:
 	case TECH_OCEAN:
 	{
 		if(CGlobals::GetOceanManager()->IsDrawShoreLine())
@@ -1602,10 +1604,6 @@ bool EffectManager::BeginEffectShader(int nHandle, CEffectFile** pOutEffect)
 			float fLightness = max(1.f - fabs(CGlobals::GetScene()->GetSunLight().GetTimeOfDaySTD()), 0.25f);
 			matTerrain.Ambient = LinearColor(fLightness*0.7f, fLightness*0.7f, fLightness*0.7f, 1.f);
 			matTerrain.Diffuse = LinearColor(fLightness*0.4f, fLightness*0.4f, fLightness*0.4f, 1.f);
-		}
-		else
-		{
-			matTerrain.Diffuse = LinearColor(1.f, 1.f, 1.f, 1.f);
 		}
 		pEffect->applySurfaceMaterial(&matTerrain);
 
@@ -1905,6 +1903,7 @@ void EffectManager::EndEffect()
 			break;
 		case TECH_OCEAN_CLOUD:
 		case TECH_OCEAN_SIMPLE:
+		case TECH_OCEAN_DEFERRED:
 		case TECH_OCEAN:
 			SetCullingMode(true);
 			break;
@@ -2081,6 +2080,7 @@ void EffectManager::SetDefaultEffectMapping(int nLevel)
 		pEffect = GetEffectByName("ocean_fft_high");
 #endif
 		MapHandleToEffect(TECH_OCEAN, pEffect);
+		MapHandleToEffect(TECH_OCEAN_DEFERRED, CGlobals::GetAssetManager()->LoadEffectFile("ocean_fft_deferred", ":IDR_FX_MRT_OCEAN_WATER"));
 
 		pEffect = GetEffectByName("ocean_simple");
 		MapHandleToEffect(TECH_OCEAN_SIMPLE, pEffect);
@@ -2179,6 +2179,7 @@ void EffectManager::SetDefaultEffectMapping(int nLevel)
 		pEffect = GetEffectByName("ocean_fft_high");
 #endif
 		MapHandleToEffect(TECH_OCEAN, pEffect);
+		MapHandleToEffect(TECH_OCEAN_DEFERRED, CGlobals::GetAssetManager()->LoadEffectFile("ocean_fft_deferred", ":IDR_FX_MRT_OCEAN_WATER"));
 
 		pEffect = GetEffectByName("ocean_simple");
 		MapHandleToEffect(TECH_OCEAN_SIMPLE, pEffect);

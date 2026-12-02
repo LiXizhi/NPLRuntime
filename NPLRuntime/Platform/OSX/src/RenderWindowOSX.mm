@@ -264,6 +264,16 @@ RenderWindowOSX::~RenderWindowOSX()
     [m_window release];
 }
 
+bool RenderWindowOSX::GetMonitorSize(int& width, int& height) const
+{
+    NSScreen* screen = m_window.screen;
+    if (!screen) return false;
+    NSRect pixels = [screen convertRectToBacking:screen.frame];
+    width = (int)pixels.size.width;
+    height = (int)pixels.size.height;
+    return width > 0 && height > 0;
+}
+
 intptr_t RenderWindowOSX::GetNativeHandle() const
 {
     return (intptr_t)m_window;

@@ -15,7 +15,7 @@
 ### 桥接通信文件
 | Android 文件 | HarmonyOS 文件 | 功能描述 |
 |-------------|---------------|----------|
-| `LuaJavaBridge.h/cpp` | `LuaNapiBridge.h/cpp` | Lua与平台语言桥接 |
+| `LuaJavaBridge.h/cpp` | `LuaNapiBridge.h/cpp` | NPL与平台语言桥接 |
 | `JniHelper.h/cpp` | `NAPIHelper.h/cpp` | 平台API辅助工具 |
 | `ParaEngineHelper.h/cpp` | `ParaEngineHelper.h/cpp` | ParaEngine平台接口 |
 
@@ -100,7 +100,7 @@ NativeResourceManager* rawFileManager;
 
 ### 1. NAPI桥接系统
 - **NAPIHelper**: 提供NAPI常用操作的封装
-- **LuaNapiBridge**: Lua与ArkTS的桥接通信
+- **LuaNapiBridge**: NPL与ArkTS的桥接通信
 - **ParaEngineHelper**: ParaEngine功能的NAPI接口
 
 ### 2. 平台功能适配
@@ -161,7 +161,7 @@ entry/src/main/cpp/
 │   ├── NAPIHelper.h/cpp                # NAPI辅助工具
 │   └── ParaEngineHelper.h/cpp          # ParaEngine接口
 ├── Framework/Common/Bridge/
-│   └── LuaNapiBridge.h/cpp             # Lua桥接
+│   └── LuaNapiBridge.h/cpp             # NPL桥接
 ├── util/
 │   ├── SerialPortHarmony.h/cpp         # 串口通信
 │   └── NetworkAdapter.cpp              # 网络适配
@@ -173,7 +173,7 @@ entry/src/main/cpp/
 ### 1. 具体实现文件
 - [ ] `ParaAppHarmony.cpp` - 应用主类实现
 - [ ] `NAPIHelper.cpp` - NAPI辅助方法实现
-- [ ] `LuaNapiBridge.cpp` - Lua桥接实现
+- [ ] `LuaNapiBridge.cpp` - NPL桥接实现
 - [ ] `ParaEngineHelper.cpp` - 平台接口实现
 
 ### 2. 渲染系统文件
@@ -189,7 +189,7 @@ entry/src/main/cpp/
 
 ### 4. 测试验证
 - [ ] NAPI接口测试
-- [ ] Lua脚本调用测试
+- [ ] NPL脚本调用测试
 - [ ] 渲染功能测试
 - [ ] 设备功能测试
 

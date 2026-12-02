@@ -13,6 +13,7 @@
 #include "SceneObject.h"
 #include "AutoCamera.h"
 #include "SkyMesh.h"
+#include "BlockEngine/BlockWorldClient.h"
 #include "SunLight.h"
 #include "memdebug.h"
 using namespace ParaEngine;
@@ -588,13 +589,24 @@ void ParaEngine::CSkyMesh::DrawSimulatedSky(EffectManager* pEffectManager, Scene
 				m_texSimsky_sunsetGlowTexture = CGlobals::GetAssetManager()->LoadTexture("", DEFAULT_SUNSET_TEXTURE, TextureEntity::StaticTexture);
 			if (m_texSimsky_cloudTexture == 0)
 				m_texSimsky_cloudTexture = CGlobals::GetAssetManager()->LoadTexture("", DEFAULT_CLOUD_TEXTURE, TextureEntity::StaticTexture);
-			int nRenderPass = m_bSimsky_isDaytime ? 0 : 1;
+			auto* blockWorld = BlockWorldClient::GetInstance();
+			const bool advanced = blockWorld && blockWorld->IsInBlockWorld() && blockWorld->GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER;
+			int nRenderPass = advanced ? 2 : (m_bSimsky_isDaytime ? 0 : 1);
 
 			if (pEffectFile->BeginPass(nRenderPass))
 			{
 				// manually apply camera matrices mostly for opengl, since secondary pass does not share uniform with first one. 
 				pEffectFile->applyGlobalLightingData(sunlight);
 				pEffectFile->applyCameraMatrices();
+				if (advanced)
+				{
+					const float height = m_bSimsky_isDaytime ? -vSunVector.y : vSunVector.y;
+					pEffectFile->SetFloat("solarHeight", height);
+					const LinearColor tint = GetSkyColorFactor();
+					vCloudColor = Vector3(tint.r, tint.g, tint.b);
+					const LinearColor fog = CGlobals::GetScene()->GetFogColor();
+					pEffectFile->SetVector3("horizonFog", Vector3(fog.r, fog.g, fog.b));
+				}
 				pEffectFile->SetVector3("lightSkyColor", m_vSimsky_lightSkyColor);
 				pEffectFile->SetVector3("darkSkyColor", m_vSimsky_darkSkyColor);
 				pEffectFile->SetVector2("sunIntensity", m_vSimsky_sunIntensity);

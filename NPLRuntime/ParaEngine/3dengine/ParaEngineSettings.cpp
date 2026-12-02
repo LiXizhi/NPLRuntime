@@ -57,6 +57,7 @@
 #include <time.h>
 #include "Globals.h"
 #include "IParaEngineApp.h"
+#include "Framework/Interface/Render/IRenderWindow.h"
 //#include "OSWindows.h"
 
 #ifdef __EMSCRIPTEN__
@@ -215,6 +216,11 @@ const std::string& ParaEngineSettings::GetDispalyMode()
 
 Vector2 ParaEngineSettings::GetMonitorResolution()
 {
+	auto* app = CGlobals::GetApp();
+	auto* window = app ? app->GetRenderWindow() : nullptr;
+	int width, height;
+	if (window && window->GetMonitorSize(width, height))
+		return Vector2((float)width, (float)height);
 #ifdef WIN32
 	return Vector2((float)GetSystemMetrics(SM_CXSCREEN), (float)GetSystemMetrics(SM_CYSCREEN));
 #else

@@ -105,11 +105,11 @@ struct Interpolants
 float2 computeTextureCoord(float4 positionWS, float3 directionWS, float distance, float2 scale, float2 offset);
 
 Interpolants vertexShader(	float2	Pos		: POSITION,
-							float	ZPos0	: POSITION1,
+							float	ZPos0	: TEXCOORD0,
 							float2	Norm0	: NORMAL0,
-							float	ZPos1	: POSITION2,
-							float2	Norm1	: NORMAL1,
-							float	terrainHeight : TEXCOORD0)
+							float	ZPos1	: TEXCOORD1,
+							float2	Norm1	: TEXCOORD2,
+							float	terrainHeight : TEXCOORD3)
 {
 	Interpolants o = (Interpolants)0;
 	float4	positionWS;
@@ -245,7 +245,7 @@ half4 pixelShader(Interpolants i) : COLOR
 	specular.w = 0;
 	
 	// Do the texture lookup for the reflection
-	reflection = tex2D(reflectionSampler, i.reflectionTexCoord.xy);
+	reflection = g_fogColor;
 	
 	// TODO:
 	// Do the texture lookup for the refraction

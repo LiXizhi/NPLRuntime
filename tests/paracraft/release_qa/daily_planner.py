@@ -21,7 +21,7 @@ import re
 import subprocess
 from typing import Any
 
-from diversity import build_diversity_profile
+from diversity import PLATFORM_TARGETS, build_diversity_profile
 from feature_catalog import (
     is_excluded_product_path,
     load_feature_catalog,
@@ -254,6 +254,7 @@ def build_daily_mission_plan(
     revisit_ratio: float = 0.50,
     seed_override: str | None = None,
     force_locale: str | None = None,
+    force_platform: str | None = None,
     bootstrap_days: int = 3,
 ) -> dict[str, Any]:
     catalog = load_feature_catalog()
@@ -271,7 +272,17 @@ def build_daily_mission_plan(
 
     branch_locale = infer_branch_locale(engine_head.get("branch", ""), scripts_head.get("branch", ""))
     effective_force_locale = force_locale or branch_locale
-    diversity = build_diversity_profile(round_num, force_locale=effective_force_locale)
+    recent_diversities = [
+        r["diversity"]
+        for r in rounds[-3:]
+        if isinstance(r, dict) and isinstance(r.get("diversity"), dict)
+    ]
+    diversity = build_diversity_profile(
+        round_num,
+        force_locale=effective_force_locale,
+        force_platform=force_platform,
+        recent_history=recent_diversities,
+    )
     doc_lang = "en" if diversity.get("locale") == "en" else "zh"
     locale_source = (
         "explicit_flag" if force_locale else ("git_branch" if branch_locale else "round_rotation")
@@ -528,6 +539,16 @@ def build_daily_mission_plan(
             },
         },
         "diversity": diversity,
+        "visual_freshness_guard": {
+            "avoid_recent_platforms": [d.get("platform_target") for d in recent_diversities if d.get("platform_target")],
+            "avoid_recent_skins": [d.get("primary_skin") for d in recent_diversities if d.get("primary_skin")],
+            "avoid_recent_stages": [d.get("scenic_stage") for d in recent_diversities if d.get("scenic_stage")],
+            "creative_e2e_note": (
+                "Keep white-box CTest assertions deterministic, but vary E2E scenes, camera angles, "
+                "and user journeys per today's platform_target × locale & user_persona so consecutive "
+                "QA feed reports never repeat yesterday's screenshots."
+            ),
+        },
         "recommended_renderer": recommended_renderer,
         "new_commits_total": len(all_new_commits),
         "new_commits": [
@@ -572,6 +593,12 @@ def main() -> None:
     parser.add_argument("--revisit-ratio", type=float, default=0.50)
     parser.add_argument("--seed", type=str, default=None)
     parser.add_argument("--locale", choices=("zh-CN", "en"), default=None)
+    parser.add_argument(
+        "--platform",
+        choices=tuple(p["id"] for p in PLATFORM_TARGETS),
+        default=None,
+        help="Override target QA surface (defaults to cross-platform rotation across rounds).",
+    )
     args = parser.parse_args()
 
     ledger: dict[str, Any] = {}
@@ -586,6 +613,7 @@ def main() -> None:
         revisit_ratio=args.revisit_ratio,
         seed_override=args.seed,
         force_locale=args.locale,
+        force_platform=args.platform,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

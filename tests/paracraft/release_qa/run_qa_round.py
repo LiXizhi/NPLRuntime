@@ -3,7 +3,7 @@
 
 Covers the full Minimal Full Pre-Launch QA Matrix aligned with docs/paracraft-release-qa.md:
 - Preflight: Mandatory remote Git fetch/merge + incremental Release build & bin64 deploy
-- Tier 0 (C++ Native): All 19 CTest suites (RHI 37 shaders, Jolt/Bullet physics, vehicles, audio, LuaBind)
+- Tier 0 (C++ Native): All 19 CTest suites (RHI 37 shaders, Jolt/Bullet physics, vehicles, audio, NPL bindings)
 - Tier 1 (MCML2 UI Engine): All 6 in-engine MCML2 suites (test_paracraft_ui_v2, test_mcml2_h5_css,
   test_movie_editor_v2, test_tailwind, test_legacy_layout_combinations, test_legacy_macro_targets)
 - Tier 2 (Heavyweight Subsystems): VehicleSystemRegression (45 builds + 60Hz live physics + sports car collision),
@@ -48,6 +48,7 @@ from paracraft_driver import (
     is_windows,
 )
 from render_h5_report import render_report_file
+from publish_round_report import prepare_reader_report
 
 
 # 1-to-1 mapping of all 13 Release Gate Batches from docs/paracraft-release-qa.md
@@ -297,7 +298,7 @@ def run_g00_ctest(engine_dir: Path, round_dir: Path) -> dict[str, Any]:
         passed, failed, summary_line = (1, 0, "passed") if proc.returncode == 0 else (0, 1, f"exit={proc.returncode}")
     return _case_result(
         "G00_ctest_all",
-        "G00 C++ 引擎全量 CTest 门禁 (RHI/Jolt/Vehicle/LuaBind/Audio)",
+        "G00 C++ 引擎全量 CTest 门禁 (RHI/Jolt/Vehicle/NPL bindings/Audio)",
         "Tier 0 · C++",
         "Pass" if proc.returncode == 0 else "Fail",
         f"CTest ({build_dir.name}): {summary_line}",
@@ -569,7 +570,7 @@ return Reg.Run({origin = {19200, 5, 19320}});
     if want("S03_nature_v2_terrain"):
         print("[Tier 2] S03 test_nature_v2_generator.lua...")
         cases.append(_run_npl_suite(
-            client, "S03_nature_v2_terrain", "S03 Nature V2 地形生成器回归 (C++/Lua双路径 + 4预设 + ChunkV2)",
+            client, "S03_nature_v2_terrain", "S03 Nature V2 地形生成器回归 (C++/NPL 双路径 + 4预设 + ChunkV2)",
             "Tier 2 · Subsystems",
             """
 NPL.load("(gl)script/apps/Aries/Creator/Game/World/test/test_nature_v2_generator.lua", true);
@@ -842,7 +843,7 @@ return { invalid_caught = (fn == nil and type(err) == "string"), valid_ok = (vfn
         cases.append(_case_result(
             "R04_codeblock_commands_errors", "R04 代码方块语法拦截与斜杠命令执行 (Batch 7)",
             "Tier 3 · E2E", "Pass" if ok else "Fail",
-            f"Verified {passed}/3 checks for Lua compilation, syntax rejection and /time readback.",
+            f"Verified {passed}/3 checks for NPL compilation, syntax rejection and /time readback.",
             time.time() - t0, assertions_passed=passed, assertions_failed=3 - passed,
             details=f"{syn}\nMaximum /time deviation: {max(time_errors):.5f}", images=[cov], videos=[mp4], tags=["P0", "Batch7"],
         ))
@@ -986,11 +987,11 @@ def run_r08_web_smoke(engine_dir: Path, scripts_dir: Path, media_dir: Path) -> d
                          local ctc = commonlib.getfield("MyCompany.Aries.Desktop.GUIHelper.ClickToContinue");
                          if ctc and ctc.Stop then ctc.Stop(); end
                          return ParaEngine.GetStats(0)`, {}, resolve)),
-                    new Promise((_, reject) => setTimeout(() => reject(new Error('Lua round-trip timed out')), 15000))
+                    new Promise((_, reject) => setTimeout(() => reject(new Error('NPL round-trip timed out')), 15000))
                 ])""")
                 if not reply.get("success") or not reply.get("result"):
-                    raise RuntimeError(f"Browser Lua round-trip failed: {reply!r}")
-                details.append(f"Lua round-trip succeeded: {reply['result']}")
+                    raise RuntimeError(f"Browser NPL round-trip failed: {reply!r}")
+                details.append(f"NPL round-trip succeeded: {reply['result']}")
                 for _ in range(20):
                     wready = page.evaluate("""() => new Promise(resolve => EmscriptenInstance.ExecuteLuaCode(
                         `local GL = commonlib.getfield("MyCompany.Aries.Game.GameLogic");
@@ -1012,7 +1013,7 @@ def run_r08_web_smoke(engine_dir: Path, scripts_dir: Path, media_dir: Path) -> d
                 chromium.close()
         return _case_result(
             "R08_web_paracraft_smoke", "R08 WebParacraft (WASM) headless smoke",
-            "Tier 4 · Web", "Pass", f"WASM booted in headless Chromium and answered Lua. Manifest indexed {file_count} files.",
+            "Tier 4 · Web", "Pass", f"WASM booted in headless Chromium and executed an NPL script. Manifest indexed {file_count} files.",
             time.time() - t0, assertions_passed=3,
             details="\n".join(details), images=images, tags=["P0", "Batch12", "Web"],
         )
@@ -1200,7 +1201,7 @@ def main() -> None:
         or args.cua_mode == "hybrid-unattended"
     )
     if run_web:
-        print("[Tier 4] R08 WebParacraft headless boot and Lua round trip...")
+        print("[Tier 4] R08 WebParacraft headless boot and NPL round trip...")
         web_case = run_r08_web_smoke(engine_dir, scripts_dir, media_dir)
         cases.append(web_case)
         for img_p in web_case.get("images", []):
@@ -1290,6 +1291,8 @@ def main() -> None:
     print(f"Vision Queue: {round_dir / 'vision_review_queue.json'} ({len(vision_queue)} screenshots queued)")
     print(f"H5 Report   : {report_html}")
     print(f"Living Plan : {plan_md}")
+    reader_spec = prepare_reader_report(round_record, round_dir)
+    print(f"After visual review, publish both reports and notify DingTalk: publish_round_report.py {reader_spec}")
     if fail_cnt > 0:
         sys.exit(2)
 

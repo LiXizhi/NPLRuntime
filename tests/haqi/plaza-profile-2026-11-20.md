@@ -34,15 +34,15 @@ Apple sample, two 12-second windows per build, requested interval 1 ms. 18,157 b
 
 ## NPL main-state profile
 
-LuaJIT statistical profiler at a requested 1 ms interval. For source attribution, a separate 35-second window per build collected VM states and up to eleven stack frames, with no simultaneous native sampling. Lua VM C-state includes time spent in native calls and time outside active script. Named script callers can appear even in C-state.
+LuaJIT statistical profiler at a requested 1 ms interval. For source attribution, a separate 35-second window per build collected VM states and up to eleven stack frames, with no simultaneous native sampling. NPL VM C-state includes time spent in native calls and time outside active script. Named script callers can appear even in C-state.
 
 | Measurement | Before | After |
 |---|---:|---:|
 | All samples | 17,262 | 22,674 |
 | C state | 17,116 | 22,587 |
-| Compiled Lua | 75 | 52 |
+| Compiled NPL | 75 | 52 |
 | JIT compiler | 63 | 31 |
-| Interpreted Lua | 8 | 4 |
+| Interpreted NPL | 8 | 4 |
 | Samples with a named script | 162 | 110 |
 | WriteToLogFile, innermost named frame | 33 | 21 |
 | timer.lua in stack | 92 | 62 |
@@ -55,7 +55,7 @@ The separate 104-location mask regression returned identical region keys on all 
 1. Trace OpenGL HUD batch breaks by texture set, clipping and custom font shader. The optimized sprite flush still costs about 0.38 ms/frame. An additional live HUD visibility test on the ported build measured 211.5 FPS visible, 238.5 FPS hidden, 209.5 FPS visible again. Hiding the entire HUD affects more than the sprite renderer. Use the same mixed-script HUD screenshot as the correctness check.
 2. Count CPU fallback draws by mesh, material, and rejection reason. Time pose evaluation separately from vertex skinning. calcBones marks the whole rig dirty before evaluation. Count constant tracks and parent traversals on the expensive rigs before changing interpolation or caching poses. Preserve identity, billboard and script-driven transforms.
 3. Capture one GPU frame and tag static-mesh material passes. Present is the largest measured wait. Compare repeated sampler and texture changes at CMeshObject::DrawInner, with a counter for draws actually merged. Main-thread sampling alone cannot distinguish GPU execution, driver submission and window-server waits.
-4. On the NPL side, count repeated verbose network logging per call site and check log levels before building strings. WriteToLogFile is the most frequent named leaf in this capture. Retain error logs and verify on a longer network-active run. Music-region polling is the next script candidate for a stationary-player test. The small number of named Lua samples limits precision.
+4. On the NPL side, count repeated verbose network logging per call site and check log levels before building strings. WriteToLogFile is the most frequent named leaf in this capture. Retain error logs and verify on a longer network-active run. Music-region polling is the next script candidate for a stationary-player test. The small number of named NPL samples limits precision.
 
 ## Frame-rate switch verification
 

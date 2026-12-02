@@ -149,13 +149,18 @@ def stage_media(lang: str, slug: str, src_path: Path, local_media_root: Path, qu
             shutil.copy2(src_path, stable_local)
         width, height = 0, 0
     else:
-        media_kind = "image"
         out_ext = ".webp"
         stable_local = lang_dir / f"{slug}{out_ext}"
         with Image.open(src_path) as img:
-            rgb = img.convert("RGB")
-            width, height = rgb.size
-            rgb.save(stable_local, "WEBP", quality=quality, method=4)
+            width, height = img.size
+            is_anim = bool(getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1)
+            media_kind = "anim_webp" if is_anim else "image"
+            if is_anim and ext == ".webp":
+                if src_path.resolve() != stable_local.resolve():
+                    shutil.copy2(src_path, stable_local)
+            else:
+                rgb = img.convert("RGB")
+                rgb.save(stable_local, "WEBP", quality=quality, method=4)
 
     raw_bytes = stable_local.read_bytes()
     sha1 = hashlib.sha1(raw_bytes).hexdigest()

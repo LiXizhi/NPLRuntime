@@ -1,6 +1,6 @@
 # NPLRuntime (Unified Cross-Platform ParaEngine)
 
-**NPLRuntime** is the open-source C++17/20 runtime for **NPL (Neural Parallel Language)** — a high-performance, actor-style concurrent scripting language with **100% Lua 5.1 syntax compatibility** (powered by LuaJIT 2.0/2.1 or Lua 5.1). Together with **ParaEngine**, it powers [Paracraft](https://www.paracraft.cn), 3D/2D simulations, WebXR/OpenXR experiences, robotics (MuJoCo + ONNX Runtime), and distributed application servers across desktop, web, server, mobile, and VR platforms.
+**NPLRuntime** is the open-source C++17/20 runtime for **NPL (Neural Parallel Language)** — a high-performance, actor-style concurrent scripting language. Together with **ParaEngine**, it powers [Paracraft](https://www.paracraft.cn), 3D/2D simulations, WebXR/OpenXR experiences, robotics (MuJoCo + ONNX Runtime), and distributed application servers across desktop, web, server, mobile, and VR platforms.
 
 > **For AI Agents & Contributors:** Start with the **Quick Build & Run Matrix** below, or see [`AGENTS.md`](AGENTS.md), [`docs/build-system.md`](docs/build-system.md), and [`docs/web-dev-workflow.md`](docs/web-dev-workflow.md) for architecture and subsystem rules.
 
@@ -101,7 +101,7 @@ Setting `-DNPLRUNTIME_SERVER=ON` forces `-DNPLRUNTIME_RENDERER=NULL` and builds 
 # Optionally symlink /usr/local/bin/npl -> ParaEngineServer
 sudo ./build_linux.sh server --install
 
-# Run an NPL/Lua script in headless server mode
+# Run an NPL script in headless server mode
 ./build_linux.sh run-server NPLRuntime/tests/helloworld.lua
 ```
 
@@ -242,7 +242,7 @@ Press **`F5`** in VS Code with **`win64-debug: Launch ParaEngineClient`**, **`wi
 | `NPLRUNTIME_ENABLE_VULKAN` | `ON` (Win32) | Enable Vulkan ParaRHI backend |
 | `NPLRUNTIME_ENABLE_METAL` | `ON` (Apple) | Enable Metal ParaRHI backend |
 | `NPLRUNTIME_ENABLE_WEBGPU` | `ON` (Win32/Web) | Enable WebGPU ParaRHI backend |
-| `NPLRUNTIME_LUAJIT21` / `LUAJIT20` / `LUA51` | Platform-specific | Select Lua VM implementation (only enable one) |
+| `NPLRUNTIME_LUAJIT21` / `LUAJIT20` / `LUA51` | Platform-specific | Select the script execution backend (enable one) |
 | `NPLRUNTIME_PHYSICS` | `ON` (client) | Build Bullet Physics (`PhysicsBT`) plugin |
 | `NPLRUNTIME_AUDIO` | `ON` (client) | Build the OpenAL (`cAudioEngine`) audio plugin and MIDI playback |
 | `NPLRUNTIME_WEB_ROBOT` | `ON` (Web) | Include MuJoCo + ONNX Runtime robotics support in WASM builds |
@@ -254,7 +254,7 @@ Press **`F5`** in VS Code with **`win64-debug: Launch ParaEngineClient`**, **`wi
 ## Minimal NPL Example
 
 ```lua
--- helloworld.lua: asynchronous actor activation in NPL (100% Lua 5.1 syntax compatible)
+-- helloworld.lua: asynchronous actor activation in NPL
 NPL.activate("(gl)helloworld.lua", { data = "Hello from NPLRuntime!" })
 
 NPL.this(function()
@@ -291,7 +291,7 @@ Short messages use the low byte for status, the next two bytes for MIDI data and
 ```text
 NPLRuntimeUnified/
 ├── NPLRuntime/                  # Main CMake project root
-│   ├── ParaEngine/              # Core 3D/2D engine, BlockEngine, NPL runtime, Lua bindings
+│   ├── ParaEngine/              # Core 3D/2D engine, BlockEngine, NPL runtime, NPL bindings
 │   ├── RenderSystem/            # ParaRHI backends (OpenGL, D3D11, D3D12, Vulkan, Metal, WebGPU, Null)
 │   ├── Platform/                # OS hosts (Windows, SDL, Linux, OSX, AndroidStudio, PicoVR, iOS, HarmonyOS)
 │   ├── Plugins/                 # PhysicsBT, cAudioEngine, ParaSqlite, NPLMono2, NplOce

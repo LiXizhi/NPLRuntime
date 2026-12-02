@@ -29,7 +29,7 @@
 - `napi/NAPI_Functions.cpp` - 所有NAPI函数实现
 
 ### 桥接文件
-- `Framework/Common/Bridge/LuaNapiBridge.h/.cpp` - Lua与ArkTS桥接
+- `Framework/Common/Bridge/LuaNapiBridge.h/.cpp` - NPL与ArkTS桥接
 - `Framework/Common/ParaEngineHelper.h/.cpp` - ParaEngine平台接口
 
 ## 主要技术变更
@@ -111,16 +111,16 @@ napi_value callArkTSMethod(const std::string& methodName, napi_value* args, size
 ### 启动数据和隐私方法
 - getLauncherData, onAgreeUserPrivacy, getUsbMode
 
-## Lua绑定系统
+## NPL绑定系统
 
 ### C函数绑定（25个）
-所有平台功能都提供了对应的Lua C函数绑定：
+所有平台功能都提供了对应的NPL C函数绑定：
 - lua_getPlatformBridge, lua_saveImageToGallery, lua_openEditBox...
 
 ### 桥接机制
-- LuaNapiBridge类负责Lua与ArkTS的双向通信
-- 支持从Lua调用ArkTS方法
-- 支持从ArkTS调用Lua函数
+- LuaNapiBridge类负责NPL与ArkTS的双向通信
+- 支持从NPL调用ArkTS方法
+- 支持从ArkTS调用NPL函数
 
 ## 构建配置更新
 
@@ -148,7 +148,7 @@ target_link_libraries(paracraft
 ### 1. ParaEngine核心集成
 - [ ] 初始化ParaEngine引擎
 - [ ] 渲染管线集成
-- [ ] Lua脚本引擎集成
+- [ ] NPL脚本引擎集成
 
 ### 2. OpenGL ES渲染
 - [ ] EGL上下文创建
@@ -172,7 +172,7 @@ target_link_libraries(paracraft
 ### 功能验证
 - [ ] NAPI模块注册成功
 - [ ] ArkTS与C++通信正常
-- [ ] Lua脚本执行正常
+- [ ] NPL脚本执行正常
 
 ## 注意事项
 
@@ -184,7 +184,7 @@ target_link_libraries(paracraft
 ## 下一步工作
 1. 实现ParaEngine核心引擎初始化
 2. 集成OpenGL ES渲染系统  
-3. 完善Lua脚本引擎集成
+3. 完善NPL脚本引擎集成
 4. 实现具体的平台功能
 5. 进行完整的功能测试
 
