@@ -99,6 +99,10 @@ typedef struct _ttfConfig
 	bool underline;
 	bool strikethrough;
 
+	uint8_t bakedShadowQuality = 0; // 0 = none, 1 = (+1,+1) drop shadow, 4 = 4-way border, 8 = 8-way border
+	uint8_t bakedShadowAlpha = 0;   // 0..255 intrinsic black shadow opacity
+	uint8_t bakedShadowStep = 1;    // >= 1 texel offset step
+
 	_ttfConfig(const std::string& filePath = "", float size = 12, const GlyphCollection& glyphCollection = GlyphCollection::DYNAMIC,
 		const char *customGlyphCollection = nullptr, bool useDistanceField = false, int outline = 0,
 		bool useItalics = false, bool useBold = false, bool useUnderline = false, bool useStrikethrough = false)
@@ -132,6 +136,7 @@ struct FontLetterDefinition
 	int textureID;
 	bool validDefinition;
 	bool isColor = false;
+	bool isBakedShadow = false;
 	int xAdvance;
 
 	int clipBottom;

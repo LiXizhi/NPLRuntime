@@ -79,6 +79,7 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_FX_SIMPLE_CAD_MODEL", simple_cad_model_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH", simple_mesh_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL", simple_mesh_normal_fx);
+	ADD_RESOURCE(":IDR_FX_SELECTION_OUTLINE", selection_outline_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL_BORDER", simple_mesh_normal_border_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL_INSTANCED", simple_mesh_normal_instanced_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL_LOW", simple_mesh_normal_low_fx);

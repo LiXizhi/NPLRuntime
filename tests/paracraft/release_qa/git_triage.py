@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Git-driven dynamic feature triage and RSI lifecycle ledger for Paracraft QA.
 
-Cross-platform (Windows & macOS). Scans both NPLRuntimeUnified (engine) and
-ParaWorld (scripts) Git histories to discover recently developed features,
-updates qa_ledger.json with RSI lifecycle transitions:
+Cross-platform (Windows & macOS). Connects all 48+ features from `feature_catalog.json`
+with `qa_ledger.json`, tracks `last_qa_sha` watermarks, and manages RSI lifecycle transitions:
 
     NEW_HOT -> STABILIZING (2 consecutive passes, no new commits)
             -> ROUTINE_BASELINE (4 consecutive passes, core=True)
-            -> COOLING (4 consecutive passes, core=False; spot-checked every 5 rounds)
-    Any Fail -> REGRESSED (streak reset to 0, escalated back to NEW_HOT)
+            -> COOLING (4 consecutive passes, core=False; Revisited via 50% weighted-random pool)
+    Any Fail -> REGRESSED (streak reset to 0, escalated back to NEW_HOT & 3x revisit weight)
     Any new Git commit touching mapped paths -> re-awakens to NEW_HOT
 """
 from __future__ import annotations
@@ -21,176 +20,45 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
+from feature_catalog import is_excluded_product_path, load_feature_catalog
+
 
 @dataclass(frozen=True)
 class FeatureRule:
     id: str
+    domain: str
     title_zh: str
     title_en: str
     repo: str  # "engine" | "scripts" | "both"
     core: bool
+    playbook_id: str
     case_ids: tuple[str, ...]
     path_prefixes: tuple[str, ...]
     keywords: tuple[str, ...] = field(default_factory=tuple)
 
 
-FEATURE_RULES: tuple[FeatureRule, ...] = (
-    FeatureRule(
-        id="mcml2-ui-rollout",
-        title_zh="MCML2 全量 UI 迁移、皮肤热切换与旧宏兼容",
-        title_en="MCML2 UI rollout, skin hot-swap, and legacy macro replay",
-        repo="scripts",
-        core=True,
-        case_ids=("M01_paracraft_ui_v2", "M02_mcml2_h5_css", "M04_tailwind_utility", "M05_legacy_compat_macros", "R03_settings_skins_i18n_emoji"),
-        path_prefixes=(
-            "script/apps/Aries/Creator/Game/mcml2/",
-            "script/ide/System/Windows/mcml/",
-            "script/test/MCMLV2/",
-            "script/apps/Aries/Creator/Game/Areas/",
-            "Mod/WorldShare/",
-        ),
-        keywords=("mcml2", "skin", "v2.html", "macro"),
-    ),
-    FeatureRule(
-        id="jolt-physics-default",
-        title_zh="Jolt 默认物理引擎与 PhysicsMinY 坠落卸载",
-        title_en="Jolt default physics backend and PhysicsMinY unloading",
-        repo="engine",
-        core=True,
-        case_ids=("G00_ctest_all", "S01_vehicle_system_full", "S02_contraption_recipes_full"),
-        path_prefixes=(
-            "NPLRuntime/ParaEngine/3dengine/PhysicsWorld",
-            "NPLRuntime/Plugins/PhysicsBT/",
-            "NPLRuntime/Plugins/PhysicsJolt/",
-            "NPLRuntime/tests/Physics",
-        ),
-        keywords=("jolt", "physicsminy", "physics"),
-    ),
-    FeatureRule(
-        id="vehicle-physics-hud",
-        title_zh="载具物理、机关工具与载具 HUD 控制",
-        title_en="Vehicle physics, contraption tools, and vehicle HUD",
-        repo="both",
-        core=True,
-        case_ids=("G00_ctest_all", "S01_vehicle_system_full", "S02_contraption_recipes_full"),
-        path_prefixes=(
-            "script/apps/Aries/Creator/Game/Tasks/Vehicle/",
-            "script/apps/Aries/Creator/Game/Physics/Vehicle",
-            "script/apps/Aries/Creator/Game/Tasks/PhysicsContraption/",
-            "NPLRuntime/tests/VehiclePhysicsTest",
-        ),
-        keywords=("vehicle", "contraption", "parkour"),
-    ),
-    FeatureRule(
-        id="bmax-surface-lighting",
-        title_zh="BMax 表面渲染模式与方块光照优化",
-        title_en="BMax surface render modes and block lighting",
-        repo="engine",
-        core=True,
-        case_ids=("G00_ctest_all", "R06_bmax_assets_world_mgmt", "S01_vehicle_system_full"),
-        path_prefixes=(
-            "NPLRuntime/ParaEngine/BMaxModel/",
-            "NPLRuntime/ParaEngine/BlockEngine/BlockLightGrid",
-            "NPLRuntime/ParaEngine/VoxelMesh/",
-            "NPLRuntime/ParaEngine/shaders/fx/BMaxModel",
-        ),
-        keywords=("bmax", "block lighting", "marchingcubes"),
-    ),
-    FeatureRule(
-        id="weather-wet-ssr-shaders",
-        title_zh="天气雨雪、湿润表面、SSR 反射与实时 Shader 调色",
-        title_en="Weather impacts, wet surfaces, SSR, and live shader grading",
-        repo="both",
-        core=True,
-        case_ids=("G00_ctest_all", "R07_weather_shaders_distance"),
-        path_prefixes=(
-            "NPLRuntime/ParaEngine/shaders/",
-            "NPLRuntime/RenderSystem/",
-            "script/apps/Aries/Creator/Game/Shaders/",
-        ),
-        keywords=("weather", "wet", "puddle", "ripple", "ssr", "shader", "grading"),
-    ),
-    FeatureRule(
-        id="distant-terrain-2048",
-        title_zh="远景方块地形与 2048 格全细节视距流式加载",
-        title_en="Distant block terrain and 2048-block full-detail streaming",
-        repo="both",
-        core=False,
-        case_ids=("S03_nature_v2_terrain", "R07_weather_shaders_distance"),
-        path_prefixes=(
-            "NPLRuntime/ParaEngine/BlockEngine/",
-            "script/apps/Aries/Creator/Game/World/",
-        ),
-        keywords=("distant", "2048", "render distance", "chunk"),
-    ),
-    FeatureRule(
-        id="freetype-color-emoji-gui",
-        title_zh="FreeType 2.14.1 彩色 Emoji 渲染与高分屏 GUI 缓存缩放",
-        title_en="FreeType 2.14.1 color emoji and scaled GUI surface caching",
-        repo="both",
-        core=True,
-        case_ids=("M02_mcml2_h5_css", "R03_settings_skins_i18n_emoji"),
-        path_prefixes=(
-            "NPLRuntime/ParaEngine/2dengine/",
-            "NPLRuntime/ParaEngine/OpenGLWrapper/GLFont",
-            "script/apps/Aries/Creator/Game/Areas/ChatSystem/",
-        ),
-        keywords=("emoji", "freetype", "caret", "font", "gui"),
-    ),
-    FeatureRule(
-        id="ambient-nature-creatures",
-        title_zh="Nature V2 自然生态、可放置生物与主题手部模型",
-        title_en="Ambient nature simulation, placeable creatures, and themed hands",
-        repo="scripts",
-        core=False,
-        case_ids=("S03_nature_v2_terrain", "S04_nature_ecology_sim"),
-        path_prefixes=(
-            "script/apps/Aries/Creator/Game/Tasks/Nature/",
-            "script/apps/Aries/Creator/Game/Entity/BlockInEntityHand",
-        ),
-        keywords=("nature", "creature", "ambient", "hand mesh"),
-    ),
-    FeatureRule(
-        id="cli-command-catalog",
-        title_zh="ParacraftCLI 实时命令目录与资源索引",
-        title_en="ParacraftCLI live command catalog and source inventory",
-        repo="scripts",
-        core=True,
-        case_ids=("S05_cli_and_i18n_gate", "R04_codeblock_commands_errors"),
-        path_prefixes=(
-            "script/apps/Aries/Creator/Game/ParacraftCLI/",
-        ),
-        keywords=("command catalog", "paracraftcli", "paracraft-cli"),
-    ),
-    FeatureRule(
-        id="web-boot-cache-fallback",
-        title_zh="WebParacraft 启动缓存重验证与 WebGL 回退",
-        title_en="WebParacraft boot cache revalidation and WebGL fallback",
-        repo="engine",
-        core=True,
-        case_ids=("R08_web_paracraft_smoke",),
-        path_prefixes=(
-            "web/",
-            "scripts/serve_webparacraft.py",
-            "NPLRuntime/Platform/SDL/emscripten/",
-            "tests/web/",
-        ),
-        keywords=("webparacraft", "webgl", "webgpu", "emscripten", "boot cache", "wasm"),
-    ),
-    FeatureRule(
-        id="movie-code-editor-core",
-        title_zh="电影多轨时间轴与代码方块编辑器",
-        title_en="Movie multitrack timeline and CodeBlock editor",
-        repo="scripts",
-        core=True,
-        case_ids=("M03_movie_editor_v2", "R04_codeblock_commands_errors"),
-        path_prefixes=(
-            "script/apps/Aries/Creator/Game/Movie/",
-            "script/apps/Aries/Creator/Game/Code/",
-        ),
-        keywords=("movie", "timeline", "codeblock", "code block"),
-    ),
-)
+def load_feature_rules() -> tuple[FeatureRule, ...]:
+    catalog = load_feature_catalog()
+    rules: list[FeatureRule] = []
+    for item in catalog.get("features", []):
+        rules.append(
+            FeatureRule(
+                id=item["id"],
+                domain=item.get("domain", "General"),
+                title_zh=item["title_zh"],
+                title_en=item["title_en"],
+                repo=item.get("repo", "both"),
+                core=bool(item.get("core", False)),
+                playbook_id=item.get("playbook_id", ""),
+                case_ids=tuple(item.get("case_ids", ())),
+                path_prefixes=tuple(item.get("path_prefixes", ())),
+                keywords=tuple(item.get("keywords", ())),
+            )
+        )
+    return tuple(rules)
+
+
+FEATURE_RULES: tuple[FeatureRule, ...] = load_feature_rules()
 
 
 def _run_git(repo_dir: Path, *args: str) -> str:
@@ -215,9 +83,15 @@ def get_repo_head(repo_dir: Path) -> dict[str, str]:
     return {"sha": sha, "short_sha": sha[:10], "branch": branch, "subject": subject, "date": date}
 
 
+def _sha_exists(repo_dir: Path, sha: str | None) -> bool:
+    return bool(sha) and _run_git(repo_dir, "cat-file", "-t", str(sha)) == "commit"
+
+
 def scan_commits(repo_dir: Path, since_sha: str | None = None, days: int = 10, limit: int = 60) -> list[dict[str, Any]]:
     fmt = "%H%x1f%ad%x1f%an%x1f%s"
-    if since_sha:
+    if since_sha and _sha_exists(repo_dir, since_sha):
+        if since_sha == _run_git(repo_dir, "rev-parse", "HEAD"):
+            return []
         rev_range = f"{since_sha}..HEAD"
         out = _run_git(repo_dir, "log", rev_range, f"-n{limit}", "--date=short", "--name-only", f"--pretty=format:__COMMIT__%n{fmt}")
     else:
@@ -236,7 +110,9 @@ def scan_commits(repo_dir: Path, since_sha: str | None = None, days: int = 10, l
         if len(parts) < 4:
             continue
         sha, date, author, subject = parts[:4]
-        files = [f.replace("\\", "/") for f in lines[1:]]
+        files = [f.replace("\\", "/").lstrip("/") for f in lines[1:] if not is_excluded_product_path(f)]
+        if not files:
+            continue
         commits.append({
             "sha": sha,
             "short_sha": sha[:9],
@@ -253,10 +129,10 @@ def _commit_matches_rule(commit: dict[str, Any], repo_kind: str, rule: FeatureRu
         return False
     subj_lower = commit["subject"].lower()
     for prefix in rule.path_prefixes:
-        p_low = prefix.lower()
-        if any(f.lower().startswith(p_low) for f in commit["files"]):
+        p_low = prefix.replace("\\", "/").lstrip("/").lower().strip()
+        if p_low and any(f.lower().startswith(p_low) for f in commit["files"]):
             return True
-    if rule.keywords and any(kw in subj_lower for kw in rule.keywords):
+    if rule.keywords and any(kw.lower() in subj_lower for kw in rule.keywords):
         return True
     return False
 
@@ -265,13 +141,15 @@ def load_ledger(ledger_path: Path) -> dict[str, Any]:
     if ledger_path.exists():
         return json.loads(ledger_path.read_text(encoding="utf-8"))
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "rounds": [],
         "features": {},
         "auto_fixes": [],
+        "escalated_issues": [],
         "permanent_regressions": [],
         "last_triaged_commits": {},
+        "last_qa_sha": {},
     }
 
 
@@ -282,19 +160,29 @@ def triage_and_update_ledger(
     lookback_days: int = 10,
 ) -> dict[str, Any]:
     ledger = load_ledger(ledger_path)
+    ledger.setdefault("schema_version", 3)
+    ledger.setdefault("escalated_issues", [])
     engine_head = get_repo_head(engine_dir)
     scripts_head = get_repo_head(scripts_dir)
 
     prev_engine = ledger.get("last_triaged_commits", {}).get("engine")
     prev_scripts = ledger.get("last_triaged_commits", {}).get("scripts")
 
+    # Preserve last_qa_sha watermark until round completion advances it
+    if not ledger.get("last_qa_sha"):
+        ledger["last_qa_sha"] = {
+            "engine": prev_engine,
+            "scripts": prev_scripts,
+        }
+
     engine_commits = scan_commits(engine_dir, since_sha=prev_engine, days=lookback_days)
     scripts_commits = scan_commits(scripts_dir, since_sha=prev_scripts, days=lookback_days)
 
     features: dict[str, dict[str, Any]] = ledger.setdefault("features", {})
     next_round_num = len(ledger.get("rounds", [])) + 1
+    rules = load_feature_rules()
 
-    for rule in FEATURE_RULES:
+    for rule in rules:
         matched: list[dict[str, Any]] = []
         for c in engine_commits:
             if _commit_matches_rule(c, "engine", rule):
@@ -308,26 +196,30 @@ def triage_and_update_ledger(
             state = "NEW_HOT" if matched else ("ROUTINE_BASELINE" if rule.core else "COOLING")
             features[rule.id] = {
                 "id": rule.id,
+                "domain": rule.domain,
                 "title_zh": rule.title_zh,
                 "title_en": rule.title_en,
                 "repo": rule.repo,
                 "core": rule.core,
+                "playbook_id": rule.playbook_id,
                 "case_ids": list(rule.case_ids),
                 "state": state,
                 "pass_streak": 0,
                 "fail_count": 0,
                 "last_tested_round": 0,
+                "last_tested_date": None,
                 "recent_commits": matched[:8],
-                "reason_zh": f"近期 Git 命中 {len(matched)} 个提交，列为高优重点测试" if matched else "核心基线默认纳管",
-                "reason_en": f"Matched {len(matched)} recent Git commits; prioritized as hot feature" if matched else "Tracked in baseline pool",
+                "reason_zh": f"近期 Git 命中 {len(matched)} 个提交，列为高优重点测试" if matched else "纳入 48 项全量特性目录（每日 50% 加权随机重访）",
+                "reason_en": f"Matched {len(matched)} recent Git commits; prioritized as hot feature" if matched else "Tracked in 48-feature catalog (daily 50% weighted-random revisit)",
             }
         else:
+            existing["domain"] = rule.domain
             existing["title_zh"] = rule.title_zh
             existing["title_en"] = rule.title_en
             existing["core"] = rule.core
+            existing["playbook_id"] = rule.playbook_id
             existing["case_ids"] = list(rule.case_ids)
             if matched:
-                # Re-awaken any cooled/stabilized feature touched by new commits
                 seen_shas = {c["sha"] for c in existing.get("recent_commits", [])}
                 new_only = [c for c in matched if c["sha"] not in seen_shas]
                 if new_only:
@@ -338,21 +230,20 @@ def triage_and_update_ledger(
                     existing["reason_zh"] = f"新提交 ({new_only[0]['sha']}) 触及本模块，自动重唤醒为重点测试"
                     existing["reason_en"] = f"Re-awakened by new commit ({new_only[0]['sha']})"
 
-        # Decide whether this feature should run in next_round_num
         f = features[rule.id]
         st = f["state"]
         if st in ("NEW_HOT", "REGRESSED"):
-            f["planned_depth"] = "DEEP_VIDEO"
+            f["planned_depth"] = "THOROUGH_HUMAN_PLAY"
             f["planned_run"] = True
         elif st == "STABILIZING":
-            f["planned_depth"] = "STANDARD_STILLS"
+            f["planned_depth"] = "HUMAN_SMOKE_STILLS"
             f["planned_run"] = True
         elif st == "ROUTINE_BASELINE":
-            f["planned_depth"] = "BASELINE_SMOKE"
-            f["planned_run"] = True
-        else:  # COOLING
-            spot_due = (next_round_num - int(f.get("last_tested_round", 0))) >= 5
-            f["planned_depth"] = "SPOT_CHECK" if spot_due else "SKIP_COOLED"
+            f["planned_depth"] = "50PCT_WEIGHTED_REVISIT"
+            f["planned_run"] = (next_round_num - int(f.get("last_tested_round", 0))) >= 2
+        else:
+            spot_due = (next_round_num - int(f.get("last_tested_round", 0))) >= 4
+            f["planned_depth"] = "50PCT_WEIGHTED_REVISIT"
             f["planned_run"] = spot_due
 
     ledger["current_heads"] = {"engine": engine_head, "scripts": scripts_head}
@@ -364,47 +255,87 @@ def triage_and_update_ledger(
     return ledger
 
 
-def apply_round_outcomes(ledger: dict[str, Any], round_record: dict[str, Any]) -> None:
-    """Advance RSI lifecycle state machine based on round case results."""
+def apply_round_outcomes(
+    ledger: dict[str, Any],
+    round_record: dict[str, Any],
+    mission_plan: dict[str, Any] | None = None,
+) -> None:
+    """Advance RSI lifecycle state machine and update `last_qa_sha` watermarks."""
     round_num = round_record["round"]
+    now_iso = datetime.now(timezone.utc).isoformat()
     case_status = {c["id"]: c["status"] for c in round_record.get("cases", [])}
+    playbook_status = {
+        c.get("playbook_id"): c["status"]
+        for c in round_record.get("cases", [])
+        if c.get("playbook_id")
+    }
+    planned_fids: set[str] = set()
+    deep_dive_fids: set[str] = set()
+    if mission_plan:
+        for item in mission_plan.get("pool_a_new_feature_missions", []):
+            planned_fids.add(item["id"])
+        for item in mission_plan.get("pool_b_random_revisit_missions", []):
+            planned_fids.add(item["id"])
+        for item in mission_plan.get("rsi_deep_dive_targets", []):
+            deep_dive_fids.add(item["id"])
 
     for fid, feat in ledger.get("features", {}).items():
         linked = [case_status[cid] for cid in feat.get("case_ids", []) if cid in case_status]
+        pb_id = feat.get("playbook_id")
+        if pb_id and pb_id in playbook_status:
+            linked.append(playbook_status[pb_id])
+        if not linked and fid not in planned_fids:
+            continue
         if not linked:
             continue
+
         feat["last_tested_round"] = round_num
+        feat["last_tested_date"] = now_iso
+        if fid in deep_dive_fids and all(s == "Pass" for s in linked):
+            feat["deep_dive_level"] = int(feat.get("deep_dive_level", 0)) + 1
+            feat["last_deep_dive_round"] = round_num
         if any(s in ("Fail", "Error") for s in linked):
             feat["pass_streak"] = 0
             feat["fail_count"] = int(feat.get("fail_count", 0)) + 1
             feat["state"] = "REGRESSED"
-            feat["reason_zh"] = f"第 {round_num} 轮检测到失败，升级为 REGRESSED 重点回归"
-            feat["reason_en"] = f"Failed in Round {round_num}; escalated to REGRESSED"
+            feat["reason_zh"] = f"第 {round_num} 轮检测到失败，升级为 REGRESSED 重点回归 (3x 重访权重)"
+            feat["reason_en"] = f"Failed in Round {round_num}; escalated to REGRESSED (3x revisit weight)"
         elif all(s == "Pass" for s in linked):
             streak = int(feat.get("pass_streak", 0)) + 1
             feat["pass_streak"] = streak
             if streak >= 4:
                 if feat.get("core"):
                     feat["state"] = "ROUTINE_BASELINE"
-                    feat["reason_zh"] = f"连续 {streak} 轮零缺陷，自动沉降为常规最小全量基线"
-                    feat["reason_en"] = f"Passed {streak} consecutive rounds; graduated to ROUTINE_BASELINE"
+                    feat["reason_zh"] = f"连续 {streak} 轮零缺陷，沉降入常规 50% 随机重访池"
+                    feat["reason_en"] = f"Passed {streak} consecutive rounds; in 50% random revisit pool"
                 else:
                     feat["state"] = "COOLING"
-                    feat["reason_zh"] = f"连续 {streak} 轮零缺陷，自动降频为低频抽检（新提交自动唤醒）"
-                    feat["reason_en"] = f"Passed {streak} consecutive rounds; cooled to periodic spot-check"
+                    feat["reason_zh"] = f"连续 {streak} 轮零缺陷，按时间衰减权重随机重访（新提交自动唤醒）"
+                    feat["reason_en"] = f"Passed {streak} consecutive rounds; time-decayed random revisit"
             elif streak >= 2:
                 feat["state"] = "STABILIZING"
-                feat["reason_zh"] = f"连续 {streak} 轮通过，进入收敛观察期（减负为关键截图）"
-                feat["reason_en"] = f"Passed {streak} consecutive rounds; stabilizing with lighter checks"
+                feat["reason_zh"] = f"连续 {streak} 轮通过，进入收敛观察期"
+                feat["reason_en"] = f"Passed {streak} consecutive rounds; stabilizing"
             else:
                 if feat["state"] == "REGRESSED":
                     feat["state"] = "NEW_HOT"
                     feat["reason_zh"] = f"第 {round_num} 轮修复后通过，保持高优观察 1 轮"
                     feat["reason_en"] = f"Passed after fix in Round {round_num}; keeping hot watch"
 
+    revs = round_record.get("revisions", {})
+    if revs.get("engine") and revs.get("paraworld"):
+        ledger["last_qa_sha"] = {
+            "engine": revs["engine"],
+            "scripts": revs["paraworld"],
+        }
 
-def write_living_qa_plan(ledger: dict[str, Any], output_md: Path) -> None:
-    """Generate the RSI self-iterating QA plan markdown for next round."""
+
+def write_living_qa_plan(
+    ledger: dict[str, Any],
+    output_md: Path,
+    mission_plan: dict[str, Any] | None = None,
+) -> None:
+    """Generate the RSI self-iterating QA plan markdown with 50/50 pool breakdown."""
     rounds = ledger.get("rounds", [])
     last_round = rounds[-1] if rounds else None
     next_round = len(rounds) + 1
@@ -413,21 +344,64 @@ def write_living_qa_plan(ledger: dict[str, Any], output_md: Path) -> None:
     scr = heads.get("scripts", {}).get("short_sha", "?")
 
     lines = [
-        f"# Paracraft RSI 自我迭代测试计划（面向第 {next_round} 轮）",
+        f"# Paracraft & NPLRuntime 每日 50/50 真人级自主 QA 计划（面向第 {next_round} 轮）",
         "",
-        f"> 自动生成时间：`{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}` · Engine `{eng}` · ParaWorld `{scr}` · 已完成轮次：`{len(rounds)}`",
+        f"> 自动生成时间：`{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}` · Engine `{eng}` · ParaWorld `{scr}` · 已完成轮次：`{len(rounds)}` · 目录特性总数：`{len(ledger.get('features', {}))}`",
         "",
-        "## 本轮测试重点与收敛状态（Git 历史 + RSI 状态机）",
-        "",
-        "| 特性 ID | 模块 | 当前状态 | 连续通过 | 下轮测试深度 | 关联近期提交 | 说明 |",
-        "| --- | --- | --- | ---: | --- | --- | --- |",
     ]
+
+    if mission_plan:
+        b = mission_plan.get("budget", {})
+        cov = mission_plan.get("catalog_coverage", {})
+        ug = mission_plan.get("user_guide_track", {})
+        lines.extend([
+            "## 当轮 50% 新提交深度测试 + 50% 全量目录随机重访分配",
+            "",
+            f"- **总预算**：`{b.get('total_minutes')} min`（快速基线门禁 `{b.get('fast_floor_minutes')} min` · 新提交池 `{b.get('pool_a_new_commits_minutes')} min` · 随机重访池 `{b.get('pool_b_random_revisit_minutes')} min`）",
+            f"- **新提交全覆盖（Pool A）**：检测到 `{mission_plan.get('new_commits_total', 0)}` 个新提交 → `{len(mission_plan.get('pool_a_new_feature_missions', []))}` 项目录特性 + `{len(mission_plan.get('pool_a_dynamic_diff_missions', []))}` 项动态新文件 Diff 任务",
+            f"- **时间衰减随机重访（Pool B）**：从 `{cov.get('catalog_total', 49)}` 项特性中加权随机抽取 `{len(mission_plan.get('pool_b_random_revisit_missions', []))}` 项（累计已覆盖 `{cov.get('cumulative_touched_or_planned', 0)}/{cov.get('catalog_total', 49)}`）",
+            f"- **三位一体用户手册轨道（Code ↔ User Guide ↔ QA）**：当前语言 `{ug.get('locale', 'zh-CN')}` → 同步维护 `{ug.get('paraworld_guide_dir', 'docs/user-guide/zh')}`（CDN 前缀：`{ug.get('cdn_prefix', 'paracraft/docs/user-guide/zh/')}`）",
+            "",
+        ])
+        if mission_plan.get("rsi_deep_dive_targets"):
+            lines.extend([
+                "### 本轮 RSI 源码深挖与图文用户手册同步目标",
+                "",
+                "| 特性 ID | 模块 | 深挖等级 | 对应用户手册章节 | 核心源码目录 |",
+                "| --- | --- | ---: | --- | --- |",
+            ])
+            for t in mission_plan["rsi_deep_dive_targets"]:
+                cpaths = ", ".join(f"`{p}`" for p in t.get("code_paths", [])[:2])
+                lines.append(
+                    f"| `{t['id']}` | {t['title_zh']} | `Lv.{t.get('current_deep_dive_level', 0)}` | `{t['user_guide_doc']}` | {cpaths} |"
+                )
+            lines.append("")
+        if mission_plan.get("pool_b_random_revisit_missions"):
+            lines.extend([
+                "### 今日随机重访抽样明细（Pool B）",
+                "",
+                "| 特性 ID | 领域 | 标题 | 抽样权重 | 上次测试轮次 |",
+                "| --- | --- | --- | ---: | ---: |",
+            ])
+            for m in mission_plan["pool_b_random_revisit_missions"]:
+                lines.append(
+                    f"| `{m['id']}` | {m['domain']} | {m['title_zh']} | `{m['sample_weight']}` | {m.get('last_tested_round') or '首次'} |"
+                )
+            lines.append("")
+
+    lines.extend([
+        "## 全目录特性收敛状态（Git 提交唤醒 + 50% 随机重访状态机）",
+        "",
+        "| 特性 ID | 领域 | 模块 | 当前状态 | 连续通过 | 上次测试 | 关联近期提交 |",
+        "| --- | --- | --- | --- | ---: | ---: | --- |",
+    ])
     order = {"REGRESSED": 0, "NEW_HOT": 1, "STABILIZING": 2, "ROUTINE_BASELINE": 3, "COOLING": 4}
-    feats = sorted(ledger.get("features", {}).values(), key=lambda x: (order.get(x["state"], 9), x["id"]))
+    feats = sorted(ledger.get("features", {}).values(), key=lambda x: (order.get(x["state"], 9), x.get("domain", ""), x["id"]))
     for f in feats:
-        commits = ", ".join(f"`{c['sha']}`" for c in f.get("recent_commits", [])[:3]) or "—"
+        commits = ", ".join(f"`{c['sha']}`" for c in f.get("recent_commits", [])[:2]) or "—"
+        last_r = f.get("last_tested_round") or "—"
         lines.append(
-            f"| `{f['id']}` | {f['title_zh']} | **{f['state']}** | {f.get('pass_streak', 0)} | `{f.get('planned_depth', '')}` | {commits} | {f.get('reason_zh', '')} |"
+            f"| `{f['id']}` | {f.get('domain', '')} | {f['title_zh']} | **{f['state']}** | {f.get('pass_streak', 0)} | {last_r} | {commits} |"
         )
 
     lines.extend([
@@ -447,7 +421,7 @@ def write_living_qa_plan(ledger: dict[str, Any], output_md: Path) -> None:
             "",
             f"## 上轮（Round {last_round['round']}）复盘与下轮优化建议",
             "",
-            f"- 结论：**{last_round.get('verdict')}**（Pass `{last_round['summary']['pass']}` / Fail `{last_round['summary']['fail']}` / Warning `{last_round['summary']['review']}`）",
+            f"- 结论：**{last_round.get('verdict')}**（Pass `{last_round['summary']['pass']}` / Fail `{last_round['summary']['fail']}` / Review `{last_round['summary']['review']}`）",
             f"- 上轮语言：`{last_round.get('diversity', {}).get('locale')}` → 下轮自动切换为交替语言以覆盖双语未翻译文案。",
             f"- 上轮载具/天气/皮肤：`{last_round.get('diversity', {}).get('vehicle_recipe')}` / `{last_round.get('diversity', {}).get('weather_cycle')}` / `{last_round.get('diversity', {}).get('primary_skin')}` → 下轮自动轮换其他组合。",
         ])
@@ -467,7 +441,7 @@ def main() -> None:
     ledger = triage_and_update_ledger(args.engine_dir.resolve(), args.scripts_dir.resolve(), args.ledger.resolve(), args.days)
     write_living_qa_plan(ledger, args.plan_md.resolve())
     hot = [f["id"] for f in ledger["features"].values() if f["state"] in ("NEW_HOT", "REGRESSED")]
-    print(f"Triaged {len(ledger['features'])} features ({len(hot)} hot/regressed): {', '.join(hot)}")
+    print(f"Triaged {len(ledger['features'])} catalog features ({len(hot)} hot/regressed): {', '.join(hot[:12])}")
 
 
 if __name__ == "__main__":

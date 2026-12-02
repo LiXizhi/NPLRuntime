@@ -19,6 +19,7 @@ namespace ParaEngine
 	public:
 		bool DrawTextA(CSpriteRenderer* pSprite, const char* strText, RECT& rect, DWORD dwTextFormat, DWORD textColor);
 		bool DrawTextW(CSpriteRenderer* pSprite, const char16_t* strText, RECT& rect, DWORD dwTextFormat, DWORD textColor);
+		bool DrawTextShadowedW(CSpriteRenderer* pSprite, const char16_t* strText, RECT& rect, DWORD dwTextFormat, DWORD textColor, int shadowQuality, DWORD shadowColor, uint8_t unscaledShadowAlpha, bool canUseBakedShadow);
 
 		void SetUTF16Text(const char16_t* strText);
 
@@ -50,7 +51,22 @@ namespace ParaEngine
 			bool clipEnabled = true;
 		};
 
+		struct ShadowAtlasKey
+		{
+			int realFontSize = 0;
+			uint8_t quality = 0;
+			uint8_t alpha = 0;
+			uint8_t step = 1;
+			bool operator==(const ShadowAtlasKey& o) const
+			{
+				return realFontSize == o.realFontSize && quality == o.quality && alpha == o.alpha && step == o.step;
+			}
+		};
+
+		bool PrepareTextLayout(const char16_t* strText, RECT& rect, DWORD dwTextFormat, bool& outHandledCalcRect);
 		GLFontAtlas* GetScaledFontAtlas(int nRealFontSize, CSpriteRenderer* pSprite);
+		GLFontAtlas* GetShadowFontAtlas(int nRealFontSize, uint8_t quality, uint8_t alpha, uint8_t step, CSpriteRenderer* pSprite);
+		void DoRenderShadowAtlas(CSpriteRenderer* pSprite, GLFontAtlas* shadowAtlas, int targetRealFontSize, DWORD color);
 		void ReleaseScaledFontAtlases();
 		static int SelectRenderFontSize(float screenFontSize);
 
@@ -65,6 +81,7 @@ namespace ParaEngine
 		// Most recently used first. Keep glyphs across alternating label scales,
 		// but bound the number of retained sizes when the camera keeps zooming.
 		std::list<std::pair<int, GLFontAtlas*>> m_scaledFontAtlases;
+		std::list<std::pair<ShadowAtlasKey, GLFontAtlas*>> m_shadowFontAtlases;
 		std::list<CachedTextLayout> m_layoutCache;
 		std::unordered_multimap<uint64_t, std::list<CachedTextLayout>::iterator> m_layoutCacheIndex;
 	};

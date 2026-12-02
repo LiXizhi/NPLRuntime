@@ -10,6 +10,7 @@
 #include "IObjectDrag.h"
 #include "util/ParaMemPool.h"
 #include "util/unordered_array.hpp"
+#include <functional>
 #include <list>
 #include <map>
 #include <queue>
@@ -754,6 +755,7 @@ namespace ParaEngine
 		virtual HRESULT InitDeviceObjects();
 		virtual HRESULT DeleteDeviceObjects();
 		virtual HRESULT RestoreDeviceObjects();
+		void DrawSelectionOutline(CBaseObject* object, CEffectFile* border, const std::function<void()>& drawMask);
 		virtual HRESULT InvalidateDeviceObjects();
 		virtual HRESULT RendererRecreated();
 		virtual void Cleanup();
@@ -1318,6 +1320,8 @@ namespace ParaEngine
 
 
 		//
+		bool DrawSelectionMask(CBaseObject* object, CEffectFile* border, const std::function<void()>& drawMask);
+		IRHIRenderTarget* m_selectionMask = nullptr;
 		ref_ptr<BlockWorldClient> m_pBlockWorldClient;
 
 	protected:

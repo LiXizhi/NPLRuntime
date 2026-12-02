@@ -548,8 +548,8 @@ bool ParaEngine::IHeadOn3D::DrawHeadOnUI(CBaseObject* pObj, int& nObjCount, Scen
 						}
 						if(fAlphaFade<1.f)
 						{
-							DWORD dwAlphaMask = ((DWORD)((int)((dwOldColorMask>>6)*fAlphaFade)));
-							pObjUIText->SetColorMask((dwOldColorMask&0x00ffffff)| (dwAlphaMask<<6));
+							DWORD dwAlphaMask = (DWORD)((int)(((dwOldColorMask >> 24) & 0xff) * fAlphaFade));
+							pObjUIText->SetColorMask((dwOldColorMask & 0x00ffffff) | (dwAlphaMask << 24));
 						}
 						pObjUIText->SetScaling(vOldScaling*fUIScaling);
 					}

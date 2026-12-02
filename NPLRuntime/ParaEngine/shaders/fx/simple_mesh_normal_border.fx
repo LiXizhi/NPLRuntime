@@ -13,6 +13,10 @@ float4    g_fogColor : fogColor;
 
 // border offsets in unit space. 
 float3    g_offsets;
+// 1 for [0,1] clip depth, 2 for OpenGL [-1,1], 0 for the shifted fallback.
+float g_selectionMask;
+float4 g_maskTransform;
+bool g_alphaBlending : alphablending;
 
 // static branch boolean constants
 bool g_bAlphaTesting	:alphatesting;
@@ -27,7 +31,7 @@ sampler tex0Sampler : register(s0) = sampler_state
 struct Interpolants
 {
   float4 positionSS			: POSITION;         // Screen space position
-  float3 tex				: TEXCOORD0;        // texture coordinates
+  float4 tex				: TEXCOORD0;        // texture coordinates
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -44,6 +48,9 @@ Interpolants vertexShader(	float4	Pos			: POSITION,
 	// screen space position
 	o.positionSS = 	mul(Pos, mWorldViewProj);
 	o.tex.xy = Tex;
+	o.tex.zw = o.positionSS.zw;
+	if (g_selectionMask > 0.5)
+		o.positionSS.xy = o.positionSS.xy * g_maskTransform.xy + o.positionSS.w * g_maskTransform.zw;
 	o.positionSS.xyz = o.positionSS.xyz+g_offsets;
 	return o;
 }
@@ -55,7 +62,7 @@ Interpolants vertexShader(	float4	Pos			: POSITION,
 ////////////////////////////////////////////////////////////////////////////////
 
 
-half4 pixelShader(Interpolants i) : COLOR
+float4 pixelShader(Interpolants i) : COLOR
 {
 	half4 normalColor = tex2D(tex0Sampler, i.tex.xy);
 	
@@ -63,6 +70,16 @@ half4 pixelShader(Interpolants i) : COLOR
 	{
 		// alpha testing and blending
 		clip(normalColor.w-ALPHA_TESTING_REF);
+	}
+	if (g_selectionMask > 0.5)
+	{
+		if (g_alphaBlending)
+			clip(normalColor.a - 0.004);
+		float depth = saturate(g_selectionMask > 1.5 ? 0.5 + 0.5 * i.tex.z / i.tex.w : i.tex.z / i.tex.w);
+		// Store the upper 24 bits of normalized depth in an RGBA8 target.
+		float3 bytes = floor(max(1-depth, 1.0/16711680.0) * float3(255.0, 65280.0, 16711680.0));
+		bytes.yz -= bytes.xy * 256.0;
+		return float4(bytes / 255.0, 1);
 	}
 	normalColor.rgb = half3(1,1,0);
 	return normalColor;

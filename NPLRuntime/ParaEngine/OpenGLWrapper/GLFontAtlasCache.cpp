@@ -48,6 +48,12 @@ namespace ParaEngine
 		atlasName.append("_outline_");
 		std::stringstream ss;
 		ss << config.outlineSize;
+		if (config.bakedShadowQuality > 0 && config.bakedShadowAlpha > 0)
+		{
+			ss << "_bsh_" << static_cast<int>(config.bakedShadowQuality)
+			   << "_" << static_cast<int>(config.bakedShadowAlpha)
+			   << "_" << static_cast<int>(config.bakedShadowStep > 0 ? config.bakedShadowStep : 1);
+		}
 		atlasName.append(ss.str());
 
 		auto it = _atlasMap.find(atlasName);
@@ -58,6 +64,10 @@ namespace ParaEngine
 				config.customGlyphs, useDistanceField, config.outlineSize, config.fallbackFontFilePath, config.bold);
 			if (font)
 			{
+				if (config.bakedShadowQuality > 0 && config.bakedShadowAlpha > 0)
+				{
+					font->setBakedShadow(config.bakedShadowQuality, config.bakedShadowAlpha, config.bakedShadowStep);
+				}
 				auto tempAtlas = font->createFontAtlas();
 				if (tempAtlas)
 				{

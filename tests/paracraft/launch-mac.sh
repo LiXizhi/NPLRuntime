@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage the canonical app under a unique bundle ID to keep CUA off existing sessions.
+# Stage the canonical app under a stable QA bundle ID separate from the desktop client.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd -P)"
 world="$(cd "${PARAWORLD_ROOT:-$repo/../ParaEngine/paraworld}" && pwd -P)"
@@ -11,9 +11,9 @@ mkdir "$run/profile" "$run/screens"
 /usr/bin/codesign --verify "$source_app"
 /usr/bin/ditto "$source_app" "$app"
 plist="$app/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier io.paracraft.qa.${run##*.}" "$plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier io.paracraft.qa.interactive" "$plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleName Paracraft QA' "$plist"
-/usr/bin/codesign --force --sign - "$app"
+/usr/bin/codesign --force --sign "${PARACRAFT_QA_SIGN_IDENTITY:--}" "$app"
 cd "$world"
 /usr/bin/open -n -F -a "$app" --stdout "$run/console.log" --stderr "$run/stderr.log" \
     --env "LLVM_PROFILE_FILE=${LLVM_PROFILE_FILE:-$run/coverage-%m-%p.profraw}" \

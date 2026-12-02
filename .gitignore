@@ -107,3 +107,12 @@ NPLRuntime.code-workspace
 build_ios_framework/
 web/auto_generate_files/
 cAudioEngineLog.html
+
+# User guide local media cache (WebP images & MP4/WebM videos live on Keepwork CDN, never in Git)
+/docs/user-guide/_local_media/
+/docs/user-guide/**/*.webp
+/docs/user-guide/**/*.png
+/docs/user-guide/**/*.jpg
+/docs/user-guide/**/*.jpeg
+/docs/user-guide/**/*.mp4
+/docs/user-guide/**/*.webm

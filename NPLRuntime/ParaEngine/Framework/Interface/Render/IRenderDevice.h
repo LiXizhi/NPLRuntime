@@ -203,6 +203,11 @@ namespace ParaEngine
 		// Only called on profiling transitions. Backends with fixed presentation modes keep them.
 		virtual void SetProfilingPresentation(bool enabled) {}
 
+		// Copy the active depth rectangle to the top-left corner of a compatible target.
+		// Coordinates are framebuffer pixels. False selects the caller's fallback.
+		virtual bool CopyActiveDepth(IRHIRenderTarget* target, const RECT& bounds) { return false; }
+
+
 
 		/** check render error and print to log. only call this in debug mode, since it breaks parallelism between gpu and cpu. */
 		static bool CheckRenderError(const char* filename = NULL, const char* func = NULL, int nLine = 0);

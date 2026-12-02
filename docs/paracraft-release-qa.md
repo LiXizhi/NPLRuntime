@@ -53,7 +53,7 @@ Use the ordered [editor case list](../tests/paracraft/editor-cases.tsv) for indi
 ## Reproduce the macOS smoke run
 
 1. Build the candidate in the canonical `build/mac` directory with `./build_linux.sh client`. Keep the candidate's ParaWorld assets in the sibling checkout, or set `PARAWORLD_ROOT`.
-2. Run `tests/paracraft/launch-mac.sh`. It stages the canonical app, launches it under a unique macOS bundle ID and prints a new run directory with its own writable profile. Set `QA_RENDERER=opengl` for the separate OpenGL variant. The harness uses the local developer asset tree and skips the updater. Inspect the run log for the packaged asset fallback path.
+2. Run `tests/paracraft/launch-mac.sh`. It stages the canonical app, launches it under a stable, dedicated macOS bundle ID and prints a new run directory with its own writable profile. Set `PARACRAFT_QA_SIGN_IDENTITY` to an installed Apple Development signing identity to keep the local network permission across engine rebuilds. Set `QA_RENDERER=opengl` for the separate OpenGL variant. The harness uses the local developer asset tree and skips the updater. Inspect the run log for the packaged asset fallback path.
 3. In the first call to the Codex Computer Use REPL, bind the full app path. Keep the window in the foreground at its default 1280 × 720 content resolution. The tested setup captures a 2560 × 1504 window including the title bar. The smoke replay starts at a fresh Simplified Chinese welcome screen and switches to English as one of its checks. The recurring editor pass follows the locale assigned to its own run.
 
    ```javascript
@@ -193,21 +193,29 @@ The montage follows case order and includes each referenced clip once. An altern
 
 The current Simplified Chinese MP4 covers 23 clips in 5:29. The current English MP4 covers 15 clips in 2:10. Each starts at 00:00. The result notes in each report identify the editor checks that still need evidence.
 
-## Cross-platform autonomous RSI QA (Windows & macOS, zero-disruption)
+## Cross-platform autonomous RSI QA (Windows & macOS, hybrid human-play & 50/50 daily smoke)
 
-For iterative pre-launch QA that runs identically on **Windows** and **macOS** without hijacking mouse, keyboard, or foreground focus, use the Python + `ffmpeg` harness under `tests/paracraft/release_qa/`:
+For daily autonomous QA across **Paracraft Creator**, **NPLRuntime C++**, and **WebParacraft (WASM)**, use the harness under `tests/paracraft/release_qa/`:
 
 ```bash
-python tests/paracraft/release_qa/run_qa_round.py
+# Daily 30-minute smoke (~50% thorough new-commit playtest + ~50% weighted-random revisit across 48 features)
+python3 tests/paracraft/release_qa/run_qa_round.py --plan-mode 50-50 --budget-minutes 30 --cua-mode background
+
+# Full pre-release matrix across all suites
+python3 tests/paracraft/release_qa/run_qa_round.py --plan-mode full-release
 ```
 
 Key capabilities:
 - **Mandatory pre-test sync & smart build**: before every round, automatically fetches and merges the latest remote commits in both `NPLRuntimeUnified` and `ParaWorld`, checks whether the canonical Release binary (`build-win64` on Windows, `build/mac` on macOS) is missing or older than the latest C++ commit, runs an incremental build (and deploys updated Windows Release runtime files to `ParaWorld/bin64/`), and then starts testing.
-- **Background execution on macOS**. The runner copies the canonical app under a unique bundle ID and starts it with a hidden Cocoa window, a separate writable profile and a disposable superflat world. The QA CLI binds to loopback and verifies the process ID before executing tests. The runner closes its own process at the end. It picks an unused local port by default. Use `--port` to specify one or `--renderer opengl` to test the alternate renderer.
-- **Evidence**. The runner captures WebP stills from the engine framebuffer, encodes H.264 clips with `ffmpeg` and links them to the round. Headless Chromium with Python Playwright exercises WebAssembly startup and a browser-to-Lua round trip.
-- **Git-driven RSI feature lifecycle**: `git_triage.py` scans both `NPLRuntimeUnified` and `ParaWorld` commits into `build/paracraft-qa/qa_ledger.json` and graduates stable features (`NEW_HOT → STABILIZING → ROUTINE_BASELINE / COOLING`), automatically re-awakening them when future commits touch their paths.
-- **Baseline + exploratory diversity**: `diversity.py` keeps the minimal full pre-launch P0 baseline consistent while rotating locale (`zh-CN` / `en`), UI skin sequence, block build patterns, vehicle recipes, weather cycles, emoji probes, and negative boundary checks each round.
-- **Dynamic H5 report & living plan**: every round updates `build/paracraft-qa/report/index.html` (multi-round trends, WebP lightbox, inline MP4 videos, montage chapter jumps, and AI auto-fix changelog) and `build/paracraft-qa/QA_PLAN_LIVING.md`.
+- **50% New-Commit + 50% Weighted-Random Revisit Planner (`daily_planner.py` + `feature_catalog.json`)**: tracks `last_qa_sha` watermarks per repository, converts 100% of newly submitted commits (including brand-new unmapped files/functions) into thorough playtest missions, and fills the remaining 50% daily budget via time-decayed weighted-random sampling across 48 product playbooks so no subsystem goes stale.
+- **In-engine Human Input & UI Accessibility Bridge (`HumanInputBridge.lua` + `human_playbooks.py`)**: inspects live MCML2/ParaUI bounding boxes (`ui_inspect`, flagging offscreen clipping and untranslated CJK strings) and drives real mouse clicks, drags, wheel scrolls, `WASD`/`Space` movement, and UTF-8/Emoji IME input via `CGUIRoot` without hijacking the host OS cursor in background mode (plus optional `--cua-mode foreground-cua` / `hybrid-unattended` for overnight OS/browser checks). Automatically runs `/clicktocontinue off` (`ClickToContinue.Stop()` + `Enable3DRendering=true`) across desktop and WebParacraft QA sessions so unfocused/background windows always run at full FPS.
+- **Zero-dependency macOS MP4 fallback (`encode-mp4-mac.swift`)**: captures WebP stills from the engine framebuffer and encodes H.264 MP4 clips + montages with `ffmpeg` when installed or native macOS `AVFoundation` (`swiftc`) when `ffmpeg` is absent.
+- **Guarded Auto-Fix & Push (`autofix_guard.py`)**: commits, rebases, and pushes verified surgical fixes (`<= 4` files, `<= 150` lines, outside protected build/IO/core paths, and strictly blocking binary media extensions `.webp`/`.png`/`.mp4`/`.webm`) directly to `origin/dev` and `origin/unified-crossplatform`, while automatically holding larger or riskier fixes on local `qa/hold-YYYYMMDD-*` branches and surfacing them at the top of the dated H5/Markdown report.
+- **Code ↔ Bilingual User Guide ↔ QA Trinity RSI Loop (`publish_user_guide_cdn.py` + `docs/user-guide/{zh,en}/`)**:
+  - Product documentation and QA evolve together in lockstep with full source-code visibility. Every daily `mission_plan.json` selects 1–2 `rsi_deep_dive_targets` (prioritizing newly modified branch features, then lowest `deep_dive_level` features) and resolves the active documentation language track (`zh` vs `en`) from the current Git branch or QA locale.
+  - Verified unoccluded WebP screenshots and H.264 MP4 clips are published to Keepwork CDN (`https://cdn.keepwork.com/paracraft/docs/user-guide/{zh,en}/<slug>.<sha1[:10]>.{webp,mp4}`) via `python3 tests/paracraft/release_qa/publish_user_guide_cdn.py --lang <zh|en> --stage <slug>=<file> --sync-markdown`.
+  - Local reference copies remain in gitignored `docs/user-guide/_local_media/{zh,en}/` for offline comparison in subsequent QA rounds, ensuring **zero binary media bloat in Git**.
+- **Dynamic H5 report & living plan**: every round updates `build/paracraft-qa/report/dated/YYYYMMDD/round-NNN/paracraft_nplruntime_qa_YYYYMMDD.{md,html}`, `build/paracraft-qa/report/index.html`, and `build/paracraft-qa/QA_PLAN_LIVING.md`.
 
 The macOS run uses Metal by default. It requires CMake and CTest on `PATH` and Python with Pillow. Install FFmpeg and Python Playwright with Chrome or Chromium for video and browser evidence. The report tracks automated suite results and the open checks for all 13 release gates, including physical input, accounts, multiplayer, and other shipping platforms. Earlier interactive smoke and editor captures remain available as historical evidence.
 

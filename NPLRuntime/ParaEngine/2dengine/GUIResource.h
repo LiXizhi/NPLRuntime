@@ -299,8 +299,8 @@ namespace ParaEngine
 		void SetCurrentState(const char* statename=NULL);
 		void SetCurrentState(GUIResourceState state);
 		GUIResourceState GetCurrentState() {return m_CurrentState;};
-		size_t TextureSize(){return m_pActiveLayer->eCurrent->TextureSize();}
-		size_t FontSize(){return m_pActiveLayer->eCurrent->FontSize();}
+		size_t TextureSize(){return (m_pActiveLayer && m_pActiveLayer->eCurrent) ? m_pActiveLayer->eCurrent->TextureSize() : 0;}
+		size_t FontSize(){return (m_pActiveLayer && m_pActiveLayer->eCurrent) ? m_pActiveLayer->eCurrent->FontSize() : 0;}
 		
 		void Clear();
 		string ToScript(int option=0);

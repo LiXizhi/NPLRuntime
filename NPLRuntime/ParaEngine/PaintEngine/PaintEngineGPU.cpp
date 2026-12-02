@@ -216,7 +216,18 @@ void ParaEngine::CPaintEngineGPU::ApplyStateChanges()
 
 void ParaEngine::CPaintEngineGPU::ApplyCompositionMode(CPainter::CompositionMode mode)
 {
+	Flush();
 	auto pd3dDevice = CGlobals::GetRenderDevice();
+	if (mode == CPainter::CompositionMode_SourceBlendPremul)
+	{
+		pd3dDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
+		pd3dDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
+		pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, TRUE);
+		pd3dDevice->SetRenderState(ERenderState::SRCBLENDALPHA, D3DBLEND_ONE);
+		pd3dDevice->SetRenderState(ERenderState::DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+		return;
+	}
+	pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, FALSE);
 	switch (mode)
 	{
 	case CPainter::CompositionMode_SourceBlend:
@@ -352,6 +363,15 @@ HRESULT ParaEngine::CPaintEngineGPU::drawText(SpriteFontEntity* pFont, const cha
 	if (pFont){
 		ApplyStateChanges();
 		return pFont->DrawTextW(GetSprite(), strText, nCount, rect, dwTextFormat, textColor);
+	}
+	return S_OK;
+}
+
+HRESULT ParaEngine::CPaintEngineGPU::drawTextShadowed(SpriteFontEntity* pFont, const char16_t* strText, int nCount, RECT* rect, DWORD dwTextFormat, DWORD textColor, int shadowQuality, DWORD shadowColor, uint8_t unscaledShadowAlpha, bool canUseBakedShadow)
+{
+	if (pFont){
+		ApplyStateChanges();
+		return pFont->DrawTextShadowedW(GetSprite(), strText, nCount, rect, dwTextFormat, textColor, shadowQuality, shadowColor, unscaledShadowAlpha, canUseBakedShadow);
 	}
 	return S_OK;
 }

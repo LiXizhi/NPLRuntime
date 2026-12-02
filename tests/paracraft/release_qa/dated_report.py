@@ -18,7 +18,7 @@ def write_text(path, text):
     Path(tmp.name).replace(path)
 
 
-def build_bundle(run, baseline, source, archive, cdn_root=None):
+def build_bundle(run, baseline, source, archive, cdn_root=None, auto_fixes=None, escalated_issues=None):
     date = datetime.fromisoformat(run["timestamp"]).strftime("%Y%m%d")
     key = f"{date}/round-{run['round']:03d}"
     folder = archive / key
@@ -112,6 +112,87 @@ def build_bundle(run, baseline, source, archive, cdn_root=None):
     paragraph(" · ".join(f"{k} {v}" for k, v in run.get("revisions", {}).items()))
     for finding in run.get("findings", []):
         paragraph(finding)
+
+    mission = run.get("mission_summary")
+    if mission:
+        heading("Daily 50/50 QA allocation")
+        cov = mission.get("catalog_coverage", {})
+        bud = mission.get("budget", {})
+        paragraph(
+            f"New commits triaged: {mission.get('new_commits_total', 0)} "
+            f"({len(mission.get('pool_a_mapped', []))} mapped + {len(mission.get('pool_a_dynamic', []))} dynamic diff missions, "
+            f"{bud.get('pool_a_new_commits_minutes', 0)}m) · "
+            f"50% Weighted-random revisit: {len(mission.get('pool_b_revisits', []))} features "
+            f"({bud.get('pool_b_random_revisit_minutes', 0)}m) · "
+            f"Catalog reach: {cov.get('cumulative_touched_or_planned', 0)}/{cov.get('catalog_total', 48)}"
+        )
+        if mission.get("pool_b_revisits"):
+            paragraph("Revisited today: " + ", ".join(mission["pool_b_revisits"]))
+
+    round_num = run.get("round")
+    round_escalated = [e for e in (escalated_issues or []) if e.get("round") == round_num]
+    if round_escalated:
+        heading("Escalated issues requiring human review")
+        table(
+            ["Title", "Repo / Hold Branch", "Reason"],
+            [
+                (
+                    e.get("title", ""),
+                    f"{e.get('repo', '')} · {e.get('hold_branch', '')} ({e.get('sha', '')})",
+                    "; ".join(e.get("reasons", [])),
+                )
+                for e in round_escalated
+            ],
+        )
+
+    round_fixes = [f for f in (auto_fixes or []) if f.get("round") == round_num]
+    if round_fixes:
+        heading("Auto-fixed & pushed changes")
+        table(
+            ["Fix", "Repo / Commit", "Root Cause & Summary"],
+            [
+                (
+                    f.get("title", ""),
+                    f"{f.get('repo', '')}@{f.get('branch', '')} {f.get('commit', '')} ({f.get('status', '')})",
+                    f"{f.get('root_cause', '')} — {f.get('fix_summary', '')}",
+                )
+                for f in round_fixes
+            ],
+        )
+
+    reviewed_cua_cases = [
+        c for c in run.get("cases", [])
+        if (c.get("media_reviewed") or "HumanPlay" in c.get("tags", []) or "Web" in c.get("tags", []))
+        and (c.get("images") or c.get("videos"))
+    ]
+    if reviewed_cua_cases:
+        heading("Human-play (Computer Use) & Web evidence")
+        for c in reviewed_cua_cases:
+            html.append(f'<article><h3>{escape(c["title"])}</h3><p>{escape(c.get("summary", ""))}</p>')
+            md.append(f"### {c['title']}\n\n{c.get('summary', '')}")
+            for vid in c.get("videos", []):
+                try:
+                    rel_v = Path(vid).resolve().relative_to(source.resolve()).as_posix()
+                    v_url = media_url(rel_v)
+                    md.append(f"[Play recording]({v_url})")
+                    html.append(f'<video controls preload="metadata" src="{escape(v_url)}"></video>')
+                except ValueError:
+                    pass
+            if c.get("images"):
+                html.append('<div class="shots">')
+                for img in c["images"]:
+                    try:
+                        rel_i = Path(img).resolve().relative_to(source.resolve()).as_posix()
+                        i_url = media_url(rel_i)
+                        md.append(f"![{c['title']}]({i_url})")
+                        html.append(
+                            f'<figure><a href="{escape(i_url)}"><img loading="lazy" src="{escape(i_url)}" alt="{escape(c["title"])}"></a>'
+                            f"<figcaption>{escape(c['id'])}</figcaption></figure>"
+                        )
+                    except ValueError:
+                        pass
+                html.append("</div>")
+            html.append("</article>")
 
     heading("Visual baseline")
     workflows = baseline.get("workflows", [])

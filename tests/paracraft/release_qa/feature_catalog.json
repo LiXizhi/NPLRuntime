@@ -1,0 +1,1366 @@
+{
+  "schema_version": 2,
+  "scope": [
+    "paracraft_creator",
+    "nplruntime_cpp",
+    "webparacraft_wasm"
+  ],
+  "excluded_products": [
+    "haqi"
+  ],
+  "features": [
+    {
+      "id": "onboard-welcome-lang-toggle",
+      "domain": "1. Onboarding & Worlds",
+      "title_en": "Welcome stage, language switcher & blank login feedback",
+      "title_zh": "3D 欢迎舞台、中英切换与空账号登录提示",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.5,
+      "playbook_id": "pb_welcome_and_lang",
+      "case_ids": [
+        "M01_paracraft_ui_v2",
+        "H01_human_ui_settings_bag"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Tasks/Community/Login/",
+        "Mod/WorldShare/cellar/MainLogin/"
+      ],
+      "keywords": [
+        "frontpage",
+        "mainlogin",
+        "welcome",
+        "offline login"
+      ],
+      "human_play_steps": "Open welcome screen, toggle language selector between Simplified Chinese and English, click Sign In with blank credentials, verify inline validation without freeze.",
+      "visual_expectations": "3D background stage renders without black screen; language labels switch cleanly; error toast/feedback is legible and unclipped.",
+      "user_guide_chapter": "01-interface-and-settings/welcome-and-offline-world.md"
+    },
+    {
+      "id": "onboard-graphics-presets",
+      "domain": "1. Onboarding & Worlds",
+      "title_en": "Startup graphics presets & stage lighting toggle",
+      "title_zh": "启动页画质预设与舞台光照切换",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.2,
+      "playbook_id": "pb_settings_and_skins",
+      "case_ids": [
+        "M01_paracraft_ui_v2"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Shaders/",
+        "script/apps/Aries/Creator/Game/Areas/SystemSettingsPage"
+      ],
+      "keywords": [
+        "live stage lighting",
+        "graphics preset",
+        "render quality"
+      ],
+      "human_play_steps": "Open graphics options panel, switch between Standard and higher lighting presets, close panel and inspect scene brightness.",
+      "visual_expectations": "Preset dropdown/cards highlight active selection; no shader compile artifacts or black viewport.",
+      "user_guide_chapter": "01-interface-and-settings/system-settings-and-skins.md"
+    },
+    {
+      "id": "world-create-terrain-templates",
+      "domain": "1. Onboarding & Worlds",
+      "title_en": "Offline world creation, terrain presets & blank-name guard",
+      "title_zh": "离线新建世界、地形模板选择与空名称校验",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.8,
+      "playbook_id": "pb_world_save_reopen",
+      "case_ids": [
+        "S03_nature_v2_terrain",
+        "R02_build_undo_save_reopen"
+      ],
+      "path_prefixes": [
+        "Mod/WorldShare/cellar/CreateWorld/",
+        "script/apps/Aries/Creator/Game/Tasks/Community/Offline/",
+        "script/apps/Aries/Creator/Game/World/"
+      ],
+      "keywords": [
+        "createworld",
+        "local world",
+        "small flat",
+        "floating islands"
+      ],
+      "human_play_steps": "Click Create Offline -> New Local World, pick Small Flat or NatureV2 preset, submit blank name to verify feedback, type world name via IME, enter world.",
+      "visual_expectations": "Terrain cards show icons/titles; world loads with visible avatar, hotbar, and minimap.",
+      "user_guide_chapter": "01-interface-and-settings/welcome-and-offline-world.md"
+    },
+    {
+      "id": "world-minimap-compass-zoom",
+      "domain": "1. Onboarding & Worlds",
+      "title_en": "HUD minimap zoom controls & player heading indicator",
+      "title_zh": "右上角小地图缩放按钮与朝向指针",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.0,
+      "playbook_id": "pb_hud_minimap_hotbar",
+      "case_ids": [
+        "M01_paracraft_ui_v2"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Areas/MiniMap",
+        "script/apps/Aries/Creator/Game/Areas/DesktopMenu",
+        "script/apps/Aries/Creator/Game/Areas/NewDesktopPage"
+      ],
+      "keywords": [
+        "minimap",
+        "zoom",
+        "compass"
+      ],
+      "human_play_steps": "Click minimap zoom + / - buttons on HUD, walk forward and rotate camera, observe minimap marker update.",
+      "visual_expectations": "Minimap zoom badge updates (e.g. 1x / 2x) and terrain preview stays inside frame.",
+      "user_guide_chapter": "01-interface-and-settings/index.md"
+    },
+    {
+      "id": "world-save-backup-reopen",
+      "domain": "1. Onboarding & Worlds",
+      "title_en": "Esc World Menu local save, revision bump & reopen persistence",
+      "title_zh": "Esc 世界菜单本地保存、版本号递增与重进持久化",
+      "repo": "both",
+      "core": true,
+      "estimated_minutes": 2.0,
+      "playbook_id": "pb_world_save_reopen",
+      "case_ids": [
+        "R02_build_undo_save_reopen"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/WorldCommon.lua",
+        "script/apps/Aries/Creator/Game/World/SaveWorldHandler",
+        "Mod/WorldShare/cellar/Sync/"
+      ],
+      "keywords": [
+        "saveworld",
+        "revision.xml",
+        "tag.xml",
+        "autosave"
+      ],
+      "human_play_steps": "Press Escape, click Save World -> Save Locally, confirm toast, reopen world in fresh session and verify placed blocks/entities persist.",
+      "visual_expectations": "Save dialog displays cleanly; success toast appears; reopened world shows identical block structure at target coordinates.",
+      "user_guide_chapter": "08-community-mall-and-multiplayer/index.md"
+    },
+    {
+      "id": "world-import-export-archive",
+      "domain": "1. Onboarding & Worlds",
+      "title_en": "World zip export, Save-As copy & archive integrity",
+      "title_zh": "世界打包导出、另存为副本与归档完整性",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_world_save_reopen",
+      "case_ids": [
+        "R06_bmax_assets_world_mgmt"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Commands/CommandWorlds.lua",
+        "NPLRuntime/ParaEngine/IO/ZipWriter"
+      ],
+      "keywords": [
+        "saveas",
+        "exportworld",
+        "zip archive",
+        "world backup"
+      ],
+      "human_play_steps": "Trigger world package/copy operation in disposable profile, inspect generated files and reload copied world.",
+      "visual_expectations": "Exported/copied world directory contains valid tag.xml and block region data and loads without error.",
+      "user_guide_chapter": "08-community-mall-and-multiplayer/index.md"
+    },
+    {
+      "id": "build-inventory-tabs-search",
+      "domain": "2. Voxel Building & Tools",
+      "title_en": "Builder inventory category tabs, search box & hotbar equip",
+      "title_zh": "建造面板分类标签切换、搜索框输入与快捷栏装配",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_human_inventory_search",
+      "case_ids": [
+        "H01_human_ui_settings_bag",
+        "M01_paracraft_ui_v2"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Areas/BuilderFramePage",
+        "script/apps/Aries/Creator/Game/Areas/QuickSelectBar"
+      ],
+      "keywords": [
+        "builderframe",
+        "quickselectbar",
+        "hotbar",
+        "block search"
+      ],
+      "human_play_steps": "Press E or click Builder button, click Build/Movie/Code/Decor/Tools tabs, click search input, type '219' or block name, click slot to equip hotbar, verify clicking outside releases key focus for WASD.",
+      "visual_expectations": "Selected tab highlights; search filters block icons without blank slots; hotbar slot updates icon; WASD works after closing.",
+      "user_guide_chapter": "02-world-building-and-bmax/builder-inventory-and-search.md"
+    },
+    {
+      "id": "build-raycast-place-break-undo",
+      "domain": "2. Voxel Building & Tools",
+      "title_en": "3D crosshair block placement, left-click break, Ctrl+Z undo/redo",
+      "title_zh": "3D 准星右键放块、左键拆块与 Ctrl+Z 撤销重做",
+      "repo": "both",
+      "core": true,
+      "estimated_minutes": 1.8,
+      "playbook_id": "pb_human_3d_build_undo",
+      "case_ids": [
+        "H02_human_3d_walk_build",
+        "R02_build_undo_save_reopen"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Tasks/CreateBlockTask",
+        "script/apps/Aries/Creator/Game/Tasks/DestroyBlockTask",
+        "script/apps/Aries/Creator/Game/Tasks/UndoManager",
+        "NPLRuntime/ParaEngine/3dengine/BufferPicking"
+      ],
+      "keywords": [
+        "undo",
+        "redo",
+        "createblock",
+        "destroyblock",
+        "picking"
+      ],
+      "human_play_steps": "Select colored block on hotbar, aim camera at bare ground, right-click to place, left-click to break, press Ctrl+Z to undo and Ctrl+Y to redo.",
+      "visual_expectations": "Block visibly appears at target cell, disappears on break, reappears on undo, with crisp lighting.",
+      "user_guide_chapter": "02-world-building-and-bmax/builder-inventory-and-search.md"
+    },
+    {
+      "id": "build-wasd-jump-fly-camera",
+      "domain": "2. Voxel Building & Tools",
+      "title_en": "Player WASD locomotion, Space jump, double-Space flight & right-drag camera",
+      "title_zh": "角色 WASD 行走、空格跳跃、双击飞行与右键拖拽镜头",
+      "repo": "both",
+      "core": true,
+      "estimated_minutes": 1.5,
+      "playbook_id": "pb_human_3d_build_undo",
+      "case_ids": [
+        "H02_human_3d_walk_build"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Entity/EntityPlayer",
+        "script/ide/System/Scene/Cameras/",
+        "NPLRuntime/ParaEngine/3dengine/AutoCamera"
+      ],
+      "keywords": [
+        "entityplayer",
+        "camera orbit",
+        "jump",
+        "fly mode",
+        "wasd"
+      ],
+      "human_play_steps": "Hold W/D keys to walk across terrain, tap Space to jump, double-tap F/Space to toggle fly, right-drag mouse horizontally to orbit camera.",
+      "visual_expectations": "Avatar walks smoothly with leg animation, camera rotates cleanly around player without NaN jitter.",
+      "user_guide_chapter": "02-world-building-and-bmax/builder-inventory-and-search.md"
+    },
+    {
+      "id": "build-colored-blocks-halfslabs",
+      "domain": "2. Voxel Building & Tools",
+      "title_en": "Colored blocks, half-grid slabs/stairs &Creation cottages/doors",
+      "title_zh": "彩色方块、半格台阶楼梯与双格门组装建造",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_creation_shapes_doors",
+      "case_ids": [
+        "R02_build_undo_save_reopen"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Code/Creation/",
+        "script/apps/Aries/Creator/Game/ParacraftCLI/Actions.lua"
+      ],
+      "keywords": [
+        "halfblocks",
+        "colored blocks",
+        "doorassemblies",
+        "stair",
+        "slab"
+      ],
+      "human_play_steps": "Place colored blocks (`#d98e24` / `#3b82f6`), half-blocks, and a two-cell wooden door; right-click door to swing open/shut and undo.",
+      "visual_expectations": "Custom RGB hex colors render accurately; upper/lower door halves align and swing together.",
+      "user_guide_chapter": "02-world-building-and-bmax/builder-inventory-and-search.md"
+    },
+    {
+      "id": "build-selection-gizmo-manipulators",
+      "domain": "2. Voxel Building & Tools",
+      "title_en": "Block selection box, 3-axis translate/scale/rotate gizmo & mirror/clone",
+      "title_zh": "方块框选、三轴平移缩放旋转操作轴与镜像克隆",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.8,
+      "playbook_id": "pb_selection_and_templates",
+      "case_ids": [
+        "M05_legacy_compat_macros"
+      ],
+      "path_prefixes": [
+        "script/ide/System/Scene/Manipulators/",
+        "script/apps/Aries/Creator/Game/Tasks/SelectBlocksTask",
+        "script/apps/Aries/Creator/Game/Commands/CommandBlocks.lua"
+      ],
+      "keywords": [
+        "selectblocks",
+        "translatemanip",
+        "scalemanip",
+        "rotatemanip",
+        "clone",
+        "mirror"
+      ],
+      "human_play_steps": "Select a 3x3x3 block structure, open SelectBlocks toolbar, drag 3-axis manipulator handle or trigger clone/mirror, verify moved geometry.",
+      "visual_expectations": "Selection wireframe and RGB axis arrows render over structure; cloned/moved blocks match original.",
+      "user_guide_chapter": "02-world-building-and-bmax/bmax-and-scene-manipulators.md"
+    },
+    {
+      "id": "build-bmax-template-save-load",
+      "domain": "2. Voxel Building & Tools",
+      "title_en": "Local .bmax template export & Templates tab placement",
+      "title_zh": "选中结构保存为本地 .bmax 模板并从模板栏复用放置",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_selection_and_templates",
+      "case_ids": [
+        "R06_bmax_assets_world_mgmt"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Commands/CommandTemplate.lua",
+        "script/apps/Aries/Creator/Game/Areas/TemplatePage"
+      ],
+      "keywords": [
+        "blocktemplates",
+        "save template",
+        "bmax export"
+      ],
+      "human_play_steps": "Save a multi-block structure to world blocktemplates/*.bmax, open Builder -> Templates tab, select saved template and place a second copy.",
+      "visual_expectations": "Template appears in Local templates list and places an identical structure in scene.",
+      "user_guide_chapter": "02-world-building-and-bmax/bmax-and-scene-manipulators.md"
+    },
+    {
+      "id": "code-editor-open-blockly-sync",
+      "domain": "3. CodeBlock & Commands",
+      "title_en": "CodeBlock (219) placement, UI editor open & CLI live sync",
+      "title_zh": "代码方块 (219) 放置、右键打开编辑器与 CLI 实时同步",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.8,
+      "playbook_id": "pb_human_codeblock_editor",
+      "case_ids": [
+        "H03_human_codeblock_ui",
+        "R04_codeblock_commands_errors"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Code/CodeBlockWindow",
+        "script/apps/Aries/Creator/Game/ParacraftCLI/CodeBlocks.lua",
+        "script/ide/System/UI/Blockly/"
+      ],
+      "keywords": [
+        "codeblockwindow",
+        "blockly",
+        "codeblocks.lua",
+        "code editor"
+      ],
+      "human_play_steps": "Place CodeBlock 219 in world, right-click or open CodeBlock editor UI, inspect Blockly canvas and code text pane, click Run and Stop buttons, verify live code update sync.",
+      "visual_expectations": "Docked CodeBlock editor renders cleanly without overlapping 3D viewport; Run/Stop buttons respond visibly.",
+      "user_guide_chapter": "03-codeblock-and-commands/codeblock-editor-and-blockly.md"
+    },
+    {
+      "id": "code-actor-coroutines-motion",
+      "domain": "3. CodeBlock & Commands",
+      "title_en": "CodeAPI actor coroutines: moveForward, turn, say, scale & stop",
+      "title_zh": "CodeAPI 演员协程：前进转向、说话气泡、缩放与停止重置",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_human_codeblock_editor",
+      "case_ids": [
+        "R04_codeblock_commands_errors"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Code/CodeAPI",
+        "script/apps/Aries/Creator/Game/Code/CodeActor"
+      ],
+      "keywords": [
+        "moveforward",
+        "codeactor",
+        "codeapi",
+        "say(",
+        "checkyield"
+      ],
+      "human_play_steps": "Attach NPC actor to CodeBlock, execute coroutine with say(), moveForward(), turnTo(), click Stop mid-run and verify clean termination.",
+      "visual_expectations": "Code actor spawns in scene, displays overhead speech bubble, moves along expected vector, and halts when stopped.",
+      "user_guide_chapter": "03-codeblock-and-commands/codeblock-editor-and-blockly.md"
+    },
+    {
+      "id": "code-syntax-runtime-error-feedback",
+      "domain": "3. CodeBlock & Commands",
+      "title_en": "Invalid Lua syntax & runtime exception feedback in CodeBlock",
+      "title_zh": "代码方块语法错误拦截与运行时异常友好提示",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.2,
+      "playbook_id": "pb_human_codeblock_editor",
+      "case_ids": [
+        "R04_codeblock_commands_errors"
+      ],
+      "path_prefixes": [
+        "script/ide/System/Compiler/",
+        "script/apps/Aries/Creator/Game/Code/CodeBlock.lua"
+      ],
+      "keywords": [
+        "compile error",
+        "nplc",
+        "syntax error"
+      ],
+      "human_play_steps": "Enter malformed Lua (`moveForward(1, 0.5`) into CodeBlock, click Run, verify error message surfaces without crashing game loop, then fix and rerun.",
+      "visual_expectations": "Error message/indicator is shown clearly; subsequent valid run executes normally.",
+      "user_guide_chapter": "03-codeblock-and-commands/codeblock-editor-and-blockly.md"
+    },
+    {
+      "id": "code-broadcast-events-clones",
+      "domain": "3. CodeBlock & Commands",
+      "title_en": "CodeBlock broadcast messaging, click events & actor cloning",
+      "title_zh": "代码方块广播通信、点击事件与角色克隆生命周期",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.5,
+      "playbook_id": "pb_code_events_broadcast",
+      "case_ids": [
+        "R04_codeblock_commands_errors"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Code/CodeEvent",
+        "script/apps/Aries/Creator/Game/Code/CodeCoroutine"
+      ],
+      "keywords": [
+        "registerbroadcastevent",
+        "broadcast",
+        "registercloneevent",
+        "clone("
+      ],
+      "human_play_steps": "Run two cooperating CodeBlocks using registerBroadcastEvent and clone(), trigger broadcast, verify clones spawn and clean up on stop.",
+      "visual_expectations": "Cloned actors appear during execution and disappear cleanly when CodeBlock stops.",
+      "user_guide_chapter": "03-codeblock-and-commands/index.md"
+    },
+    {
+      "id": "slash-commands-shape-env-catalog",
+      "domain": "3. CodeBlock & Commands",
+      "title_en": "Chatbar slash commands (/time, /rain, /box, /tip) & CommandCatalog",
+      "title_zh": "聊天框斜杠命令执行 (/time, /rain, /box, /tip) 与实时命令目录",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.4,
+      "playbook_id": "pb_chat_slash_commands",
+      "case_ids": [
+        "S05_cli_and_i18n_gate",
+        "R04_codeblock_commands_errors"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Commands/",
+        "script/apps/Aries/SlashCommand/",
+        "script/apps/Aries/Creator/Game/ParacraftCLI/CommandCatalog.lua"
+      ],
+      "keywords": [
+        "slashcommand",
+        "commandcatalog",
+        "/box",
+        "/time",
+        "commandhelp"
+      ],
+      "human_play_steps": "Press Enter to open Chat input, type `/tip Hello QA` and `/time 0.25` via IME, submit with Enter, verify tip banner and CommandCatalog count.",
+      "visual_expectations": "Chat input accepts text and closes focus on Enter; tip message renders centered on HUD.",
+      "user_guide_chapter": "03-codeblock-and-commands/slash-commands-reference.md"
+    },
+    {
+      "id": "cli-capabilities-api-catalog",
+      "domain": "3. CodeBlock & Commands",
+      "title_en": "ParacraftCLI ApiCatalog, Capabilities schema & scene query pagination",
+      "title_zh": "ParacraftCLI ApiCatalog 检索、Capabilities 契约与场景区块分页查询",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.3,
+      "playbook_id": "pb_cli_capabilities_probe",
+      "case_ids": [
+        "S05_cli_and_i18n_gate"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/ParacraftCLI/ApiCatalog.lua",
+        "script/apps/Aries/Creator/Game/ParacraftCLI/Capabilities.lua",
+        "script/apps/Aries/Creator/Game/ParacraftCLI/Scene.lua"
+      ],
+      "keywords": [
+        "apicatalog",
+        "capability_catalog",
+        "query_scene",
+        "capability_call"
+      ],
+      "human_play_steps": "Invoke api_catalog search, capability_catalog schema check, and scene.query_blocks around player chunk.",
+      "visual_expectations": "All catalog endpoints return valid schemas and live chunk block receipts match placed blocks.",
+      "user_guide_chapter": "03-codeblock-and-commands/slash-commands-reference.md"
+    },
+    {
+      "id": "movie-timeline-open-simple-pro",
+      "domain": "4. Movie, Animation & Audio",
+      "title_en": "MovieBlock (228) timeline UI, Simple/Pro mode switch & scrub",
+      "title_zh": "电影方块 (228) 打开时间轴、简洁/专业模式切换与播放头拖拽",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.8,
+      "playbook_id": "pb_human_movie_timeline",
+      "case_ids": [
+        "M03_movie_editor_v2"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Movie/",
+        "script/test/MCMLV2/test_movie_editor_v2.lua"
+      ],
+      "keywords": [
+        "movieclip",
+        "movieblock",
+        "timeline",
+        "movie_editor_v2"
+      ],
+      "human_play_steps": "Place MovieBlock 228, open Movie Editor v2 UI, toggle Simple and Pro views, drag playhead across timeline ruler, click Play and Pause.",
+      "visual_expectations": "Timeline tracks, ruler ticks, and playhead cursor render crisply; dragging playhead updates timecode readout.",
+      "user_guide_chapter": "04-movie-and-animation/timeline-modes-and-keyframes.md"
+    },
+    {
+      "id": "movie-actor-keyframes-playback",
+      "domain": "4. Movie, Animation & Audio",
+      "title_en": "Movie actor track recording, motion keyframes & SixSixSix clip playback",
+      "title_zh": "电影演员轨关键帧录制、动作回放与预置片段播放",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.8,
+      "playbook_id": "pb_human_movie_timeline",
+      "case_ids": [
+        "M03_movie_editor_v2"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Movie/Actor",
+        "script/apps/Aries/Creator/Game/Items/ItemTimeSeries.lua"
+      ],
+      "keywords": [
+        "actor track",
+        "keyframe",
+        "sixsixsix",
+        "itemtimeseries"
+      ],
+      "human_play_steps": "Add actor to MovieBlock, key distinct positions/animations at t=0s and t=2s, scrub to midpoint and play clip from start.",
+      "visual_expectations": "Actor interpolates smoothly between keyed positions and poses at midpoint frame.",
+      "user_guide_chapter": "04-movie-and-animation/timeline-modes-and-keyframes.md"
+    },
+    {
+      "id": "movie-camera-pip-subtitles",
+      "domain": "4. Movie, Animation & Audio",
+      "title_en": "Movie camera keyframes, PiP viewport preview & subtitle overlay",
+      "title_zh": "电影镜头轨关键帧、画中画预览视口与字幕轨叠加",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_human_movie_timeline",
+      "case_ids": [
+        "M03_movie_editor_v2"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Movie/MovieClipController",
+        "script/ide/System/Scene/Viewports/"
+      ],
+      "keywords": [
+        "pip",
+        "camera track",
+        "subtitle",
+        "temporary viewport"
+      ],
+      "human_play_steps": "Add camera track with two viewpoints and a subtitle keyframe, toggle PiP preview window, play through subtitle cue.",
+      "visual_expectations": "PiP sub-viewport renders live 3D view without corrupting main framebuffer; subtitle text appears at keyed time.",
+      "user_guide_chapter": "04-movie-and-animation/timeline-modes-and-keyframes.md"
+    },
+    {
+      "id": "movie-bone-posing-articulation",
+      "domain": "4. Movie, Animation & Audio",
+      "title_en": "Actor skeletal bone selection, rotation gizmo & bone track keys",
+      "title_zh": "电影演员骨骼选中、关节旋转姿态关键帧与显式绑骨",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_bone_and_followers",
+      "case_ids": [
+        "M03_movie_editor_v2"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Tasks/BoneBlock/",
+        "script/apps/Aries/Creator/Game/Entity/EntityBlockBone.lua",
+        "NPLRuntime/ParaEngine/ParaXModel/"
+      ],
+      "keywords": [
+        "boneblock",
+        "entityblockbone",
+        "bone track",
+        "bindbone"
+      ],
+      "human_play_steps": "Inspect skeletal bone bindings or articulated BMax rig, apply bone rotation keyframe, scrub before/after key to verify limb angle.",
+      "visual_expectations": "Character/model limb rotates cleanly without mesh tearing or detached vertices.",
+      "user_guide_chapter": "04-movie-and-animation/timeline-modes-and-keyframes.md"
+    },
+    {
+      "id": "audio-midi-sound-engine",
+      "domain": "4. Movie, Animation & Audio",
+      "title_en": "cAudioEngine playback, `/sound` `/midi` & note block synthesis",
+      "title_zh": "音频引擎播放、`/sound` `/midi` 与音符盒合成检测",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.2,
+      "playbook_id": "pb_audio_midi_check",
+      "case_ids": [
+        "G00_ctest_all"
+      ],
+      "path_prefixes": [
+        "NPLRuntime/Plugins/cAudioEngine/",
+        "NPLRuntime/ParaEngine/Core/MidiMsg",
+        "script/apps/Aries/Creator/Game/Commands/CommandAudio.lua"
+      ],
+      "keywords": [
+        "caudio",
+        "midi",
+        "audioplaybacktest",
+        "midiplaybacktest",
+        "sound"
+      ],
+      "human_play_steps": "Run AudioPlaybackTest / MidiPlaybackTest and trigger in-world `/sound` & Audio settings volume slider under null/safe audio driver.",
+      "visual_expectations": "Audio settings UI sliders move smoothly and C++/Lua audio state transitions without errors.",
+      "user_guide_chapter": "04-movie-and-animation/index.md"
+    },
+    {
+      "id": "movie-particle-parax-ribbons",
+      "domain": "4. Movie, Animation & Audio",
+      "title_en": "3D particle effects, fireworks, ribbons & ParaX/GLB VFX models",
+      "title_zh": "3D 粒子特效、烟花飘带与 ParaX/GLB 特效模型渲染",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.5,
+      "playbook_id": "pb_particles_and_vfx",
+      "case_ids": [
+        "G00_ctest_all"
+      ],
+      "path_prefixes": [
+        "NPLRuntime/ParaEngine/ParaXModel/ParticleSystem",
+        "script/apps/Aries/Creator/Game/Effects/",
+        "script/apps/Aries/Creator/Game/Code/CodeAPI_Particles.lua"
+      ],
+      "keywords": [
+        "particle",
+        "ribbon",
+        "firework",
+        "parax",
+        "playparticle"
+      ],
+      "human_play_steps": "Spawn particle effect / firework in front of camera, capture multi-frame sequence to verify live particle emission and cleanup.",
+      "visual_expectations": "Particles emit visibly in 3D space without black quad alpha bugs.",
+      "user_guide_chapter": "04-movie-and-animation/index.md"
+    },
+    {
+      "id": "model-bmax-surface-render-modes",
+      "domain": "5. Models, BMax & Capes",
+      "title_en": "BMax (10074) placement & voxel/smooth/beveled surface render modes",
+      "title_zh": "BMax 模型 (10074) 放置与体素/平滑/倒角表面渲染模式切换",
+      "repo": "both",
+      "core": true,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_bmax_and_followers",
+      "case_ids": [
+        "R06_bmax_assets_world_mgmt",
+        "G00_ctest_all"
+      ],
+      "path_prefixes": [
+        "NPLRuntime/ParaEngine/BMaxModel/",
+        "NPLRuntime/ParaEngine/VoxelMesh/",
+        "NPLRuntime/ParaEngine/shaders/fx/BMaxModel"
+      ],
+      "keywords": [
+        "bmax",
+        "marchingcubes",
+        "smooth_surface",
+        "beveled_voxel",
+        "blocklightgrid"
+      ],
+      "human_play_steps": "Place a local .bmax LiveModel in scene, cycle surface render modes (voxel, smooth, beveled), orbit camera to inspect shading.",
+      "visual_expectations": "BMax mesh renders with proper ambient/sun lighting and distinct surface geometry per mode.",
+      "user_guide_chapter": "02-world-building-and-bmax/bmax-and-scene-manipulators.md"
+    },
+    {
+      "id": "model-livemodel-follower-ai",
+      "domain": "5. Models, BMax & Capes",
+      "title_en": "LiveModel properties, transform & player-following pet motion",
+      "title_zh": "活动模型属性缩放旋转与跟随主角运动采样",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_bmax_and_followers",
+      "case_ids": [
+        "R06_bmax_assets_world_mgmt"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/ParacraftCLI/WorldModels.lua",
+        "script/apps/Aries/Creator/Game/Entity/EntityLiveModel.lua"
+      ],
+      "keywords": [
+        "worldmodels",
+        "spawn_follower",
+        "sample_follower",
+        "livemodel"
+      ],
+      "human_play_steps": "Spawn a LiveModel follower near player, hold W to walk player forward 8 blocks, sample follower trajectory and capture video.",
+      "visual_expectations": "Follower model visibly tracks toward player and closes horizontal distance smoothly.",
+      "user_guide_chapter": "02-world-building-and-bmax/bmax-and-scene-manipulators.md"
+    },
+    {
+      "id": "model-voxel-sculpt-1-64",
+      "domain": "5. Models, BMax & Capes",
+      "title_en": "VoxelModelTool (1/64 miniature sculpting) & 1/2 native shapes",
+      "title_zh": "微缩体素建模工具 (1/64 雕刻) 与 1/2 原生斜坡楼梯形态",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.5,
+      "playbook_id": "pb_voxel_model_tool",
+      "case_ids": [
+        "R06_bmax_assets_world_mgmt"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Tasks/VoxelModel/",
+        "script/apps/Aries/Creator/Game/Items/ItemVoxelModel.lua",
+        "script/apps/Aries/Creator/Game/Entity/EntityVoxelModel.lua"
+      ],
+      "keywords": [
+        "voxelmodel",
+        "nativeshapes",
+        "miniature voxel"
+      ],
+      "human_play_steps": "Create an EntityVoxelModel in disposable world, edit sub-voxels, close editor and verify 3D miniature mesh renders in world.",
+      "visual_expectations": "Miniature sculpted voxel block renders cleanly at block scale without missing faces.",
+      "user_guide_chapter": "02-world-building-and-bmax/index.md"
+    },
+    {
+      "id": "model-glb-gltf-prop-import",
+      "domain": "5. Models, BMax & Capes",
+      "title_en": "GLB/glTF & ParaX static/animated prop loading & bounds framing",
+      "title_zh": "GLB/glTF 与 ParaX 外部 3D 模型加载及包围盒取景",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.4,
+      "playbook_id": "pb_bmax_and_followers",
+      "case_ids": [
+        "G00_ctest_all"
+      ],
+      "path_prefixes": [
+        "NPLRuntime/ParaEngine/ParaXModel/GLTFModelExporter",
+        "NPLRuntime/ParaEngine/ParaXModel/",
+        "script/apps/Aries/Creator/Game/Code/Creation/Framing.lua"
+      ],
+      "keywords": [
+        "glb",
+        "gltf",
+        "paraxmodel",
+        "framing.lua"
+      ],
+      "human_play_steps": "Spawn a ParaX/GLB character or prop entity, verify asset readiness, bounding box, and camera framing.",
+      "visual_expectations": "Model textures and materials render properly with right-side-up orientation.",
+      "user_guide_chapter": "02-world-building-and-bmax/bmax-and-scene-manipulators.md"
+    },
+    {
+      "id": "model-custom-char-cape-physics",
+      "domain": "5. Models, BMax & Capes",
+      "title_en": "Physics-driven character capes (`/cape`) & cloth simulation",
+      "title_zh": "角色物理披风 (`/cape`) 与行走时布料摆动模拟",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.4,
+      "playbook_id": "pb_cape_physics_walk",
+      "case_ids": [
+        "G00_ctest_all"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Entity/CustomCharCape.lua",
+        "script/apps/Aries/Creator/Game/Tasks/EditCape/",
+        "script/apps/Aries/Creator/Game/Commands/CommandCape.lua"
+      ],
+      "keywords": [
+        "cape",
+        "customcharcape",
+        "capephysicstest"
+      ],
+      "human_play_steps": "Enable character cape via `/cape` or EditCape UI, hold W + Space to run and jump in third-person view, capture cloth motion.",
+      "visual_expectations": "Cape attaches to player shoulders and trails dynamically during movement without clipping through torso.",
+      "user_guide_chapter": "02-world-building-and-bmax/index.md"
+    },
+    {
+      "id": "physics-vehicle-workshop-drive",
+      "domain": "6. Physics, Vehicles & Contraptions",
+      "title_en": "Vehicle Workshop UI, spawning cars/planes/boats & WASD live driving",
+      "title_zh": "载具工坊 UI 选车生成、上车驾驶 (WASD) 与载具 HUD 速度表",
+      "repo": "both",
+      "core": true,
+      "estimated_minutes": 2.4,
+      "playbook_id": "pb_human_vehicle_drive",
+      "case_ids": [
+        "S01_vehicle_system_full",
+        "H04_human_vehicle_workshop"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Tasks/Vehicle/",
+        "script/apps/Aries/Creator/Game/Physics/Vehicle",
+        "NPLRuntime/tests/VehiclePhysics"
+      ],
+      "keywords": [
+        "vehicle",
+        "sports_car",
+        "biplane",
+        "speedboat",
+        "vehiclehud",
+        "vehiclelibrarypage"
+      ],
+      "human_play_steps": "Open Vehicle Workshop UI (`VehicleLibraryPage`), click category tab and recipe card, spawn vehicle in world, mount and hold W/A/S/D to drive/turn/reverse while checking VehicleHUD.",
+      "visual_expectations": "Workshop preview icons load; spawned vehicle settles on terrain, accelerates forward under W, and updates HUD speed.",
+      "user_guide_chapter": "05-vehicles-and-contraptions/vehicle-workshop-and-chassis.md"
+    },
+    {
+      "id": "physics-jolt-collision-miny",
+      "domain": "6. Physics, Vehicles & Contraptions",
+      "title_en": "Jolt default physics backend, low-obstacle collision & PhysicsMinY unload",
+      "title_zh": "Jolt 默认物理后端、低矮障碍物碰撞与 PhysicsMinY 坠落自动卸载",
+      "repo": "engine",
+      "core": true,
+      "estimated_minutes": 2.0,
+      "playbook_id": "pb_jolt_physics_probe",
+      "case_ids": [
+        "G00_ctest_all",
+        "S01_vehicle_system_full"
+      ],
+      "path_prefixes": [
+        "NPLRuntime/ParaEngine/3dengine/PhysicsWorld",
+        "NPLRuntime/Plugins/PhysicsJolt/",
+        "NPLRuntime/Plugins/PhysicsBT/"
+      ],
+      "keywords": [
+        "jolt",
+        "physicsworld",
+        "physicsminy",
+        "collider",
+        "seam"
+      ],
+      "human_play_steps": "Run sports-car wall & glancing obstacle collision and drop dynamic rigid body below PhysicsMinY boundary.",
+      "visual_expectations": "Vehicle rebounds/slides realistically without tunneling through terrain seams; out-of-bounds body unloads cleanly.",
+      "user_guide_chapter": "05-vehicles-and-contraptions/vehicle-workshop-and-chassis.md"
+    },
+    {
+      "id": "physics-contraption-workshop-obby",
+      "domain": "6. Physics, Vehicles & Contraptions",
+      "title_en": "Physics Contraption 2.0 library (bounce pads, pendulums, hinges, platforms)",
+      "title_zh": "物理机关 2.0 工坊界面与实景跑酷机关交互 (蹦床/摆锤/旋转门)",
+      "repo": "both",
+      "core": true,
+      "estimated_minutes": 2.2,
+      "playbook_id": "pb_human_contraption_obby",
+      "case_ids": [
+        "S02_contraption_recipes_full"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Tasks/PhysicsContraption/",
+        "script/apps/Aries/Creator/Game/ParacraftCLI/Physics.lua",
+        "NPLRuntime/tests/PhysicsContraption"
+      ],
+      "keywords": [
+        "contraption",
+        "parkour",
+        "obby",
+        "hinge",
+        "bounce_pad",
+        "pendulum"
+      ],
+      "human_play_steps": "Open PhysicsContraptionLibraryPage UI, select category and recipe card, spawn contraption in scene, walk player onto bounce pad / moving platform.",
+      "visual_expectations": "Contraption UI cards render cleanly; jointed rigid bodies animate smoothly at 60Hz and interact with player.",
+      "user_guide_chapter": "05-vehicles-and-contraptions/contraption-workshop-parkour.md"
+    },
+    {
+      "id": "logic-redstone-lever-repeater-piston",
+      "domain": "6. Physics, Vehicles & Contraptions",
+      "title_en": "Logic circuits: levers, repeaters, lamps, pistons & rails",
+      "title_zh": "逻辑电路：拉杆开关、中继器时序、红石灯与活塞推动",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.5,
+      "playbook_id": "pb_logic_lever_circuit",
+      "case_ids": [
+        "R02_build_undo_save_reopen"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/blocks/BlockLogic.lua",
+        "script/apps/Aries/Creator/Game/blocks/BlockRepeater.lua",
+        "script/apps/Aries/Creator/Game/blocks/BlockPiston",
+        "script/apps/Aries/Creator/Game/Commands/CommandActivate.lua"
+      ],
+      "keywords": [
+        "lever",
+        "repeater",
+        "piston",
+        "circuit",
+        "rail",
+        "redstone"
+      ],
+      "human_play_steps": "Build lever -> wire/repeater -> lamp/door circuit, toggle lever on and off, verify signal propagation and lamp state readback.",
+      "visual_expectations": "Lever handle flips orientation and connected lamp/door toggles state visibly.",
+      "user_guide_chapter": "05-vehicles-and-contraptions/index.md"
+    },
+    {
+      "id": "physics-performance-frame-pacing",
+      "domain": "6. Physics, Vehicles & Contraptions",
+      "title_en": "Frame pacing, adaptive character budget & world streaming perf",
+      "title_zh": "帧率平滑控制、多角色预算自适应与区块流式加载性能",
+      "repo": "engine",
+      "core": false,
+      "estimated_minutes": 1.3,
+      "playbook_id": "pb_engine_perf_stats",
+      "case_ids": [
+        "G00_ctest_all"
+      ],
+      "path_prefixes": [
+        "NPLRuntime/tests/FramePacing",
+        "NPLRuntime/tests/AdaptiveCharacterBudget",
+        "NPLRuntime/ParaEngine/Core/ParaEngineAppBase"
+      ],
+      "keywords": [
+        "framepacing",
+        "adaptivecharacterbudget",
+        "luabindoptimization",
+        "fps"
+      ],
+      "human_play_steps": "Run CTest performance sanity binaries and sample live `ParaEngine.GetStats` frame times while orbiting camera over populated scene.",
+      "visual_expectations": "No multi-second main-thread stalls or frame-pacing regressions.",
+      "user_guide_chapter": "05-vehicles-and-contraptions/index.md"
+    },
+    {
+      "id": "env-weather-rain-wet-ssr",
+      "domain": "7. Environment, Shaders & Nature",
+      "title_en": "Sky/time cycle, rain/snow particles, wet puddles & SSR reflections",
+      "title_zh": "昼夜光影过渡、雨雪天气、湿润积水涟漪与 SSR 反射",
+      "repo": "both",
+      "core": true,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_env_weather_shaders",
+      "case_ids": [
+        "R07_weather_shaders_distance",
+        "G00_ctest_all"
+      ],
+      "path_prefixes": [
+        "NPLRuntime/ParaEngine/shaders/",
+        "NPLRuntime/RenderSystem/",
+        "script/apps/Aries/Creator/Game/Shaders/"
+      ],
+      "keywords": [
+        "weather",
+        "rain",
+        "wet",
+        "puddle",
+        "ssr",
+        "sky",
+        "rhi"
+      ],
+      "human_play_steps": "Open Environment panel UI or cycle midday -> heavy rain -> sunset -> night, inspect terrain specular wetness and sky atmospheric gradient.",
+      "visual_expectations": "Sky color and sun shadows shift smoothly across day phases; rain streaks and surface reflections appear without pink/missing shader errors.",
+      "user_guide_chapter": "06-environment-and-nature/index.md"
+    },
+    {
+      "id": "env-postfx-grading-dof-cartoon",
+      "domain": "7. Environment, Shaders & Nature",
+      "title_en": "Live shader post-processing (`/brightness`, `/contrast`, `/cartoon`, `/dof`)",
+      "title_zh": "实时后处理调色、卡通描边 (`/cartoon`) 与景深 (`/dof`)",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.4,
+      "playbook_id": "pb_env_weather_shaders",
+      "case_ids": [
+        "R07_weather_shaders_distance"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Commands/CommandEffect.lua",
+        "script/apps/Aries/Creator/Game/Shaders/"
+      ],
+      "keywords": [
+        "brightness",
+        "contrast",
+        "cartoon",
+        "dof",
+        "postprocess",
+        "color grading"
+      ],
+      "human_play_steps": "Toggle `/brightness`, `/contrast`, and `/cartoon` effects over a colorful block scene, capture comparison stills, and reset to defaults.",
+      "visual_expectations": "Each post-FX visibly alters image tone/outlines without flipping viewport upside-down or blacking out UI.",
+      "user_guide_chapter": "06-environment-and-nature/index.md"
+    },
+    {
+      "id": "env-distant-terrain-2048",
+      "domain": "7. Environment, Shaders & Nature",
+      "title_en": "Distant block terrain & up to 2048-block streaming horizon",
+      "title_zh": "大视距方块地形流式加载与远景地平线渲染",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.5,
+      "playbook_id": "pb_nature_v2_and_distance",
+      "case_ids": [
+        "S03_nature_v2_terrain"
+      ],
+      "path_prefixes": [
+        "NPLRuntime/ParaEngine/BlockEngine/",
+        "script/apps/Aries/Creator/Game/World/ChunkGenerators/"
+      ],
+      "keywords": [
+        "render distance",
+        "2048",
+        "multiframeblockworldrenderer",
+        "chunkgenerator"
+      ],
+      "human_play_steps": "Generate Nature V2 chunks, elevate camera overlooking terrain, adjust render distance and inspect horizon chunk meshing.",
+      "visual_expectations": "Terrain chunks mesh cleanly without missing-chunk holes or z-fighting.",
+      "user_guide_chapter": "06-environment-and-nature/index.md"
+    },
+    {
+      "id": "nature-ambient-wildlife-ecology",
+      "domain": "7. Environment, Shaders & Nature",
+      "title_en": "Nature V2 ambient animals, plant growth, pollination & Nature Guide UI",
+      "title_zh": "Nature V2 自然生态动物群落、植物生长授粉与自然图鉴界面",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.8,
+      "playbook_id": "pb_nature_wildlife_hud",
+      "case_ids": [
+        "S04_nature_ecology_sim"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Tasks/Nature/",
+        "script/apps/Aries/Creator/Game/Items/ItemCreature.lua"
+      ],
+      "keywords": [
+        "nature",
+        "wildlife",
+        "pollination",
+        "itemcreature",
+        "nature guide"
+      ],
+      "human_play_steps": "Open Nature Guide / Environment panel, spawn ambient creatures and plants, observe AI wandering and run NatureSim checks.",
+      "visual_expectations": "Animals render with valid models/animations on terrain surface; Nature UI opens cleanly.",
+      "user_guide_chapter": "06-environment-and-nature/index.md"
+    },
+    {
+      "id": "nature-foodbag-taming-friends",
+      "domain": "7. Environment, Shaders & Nature",
+      "title_en": "Nature food items, pet feeding/taming hearts & Friends HUD",
+      "title_zh": "自然食物背包、投喂爱心驯服小动物与动物伙伴 HUD",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.5,
+      "playbook_id": "pb_nature_wildlife_hud",
+      "case_ids": [
+        "S04_nature_ecology_sim"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Items/ItemNatureGoods.lua",
+        "script/apps/Aries/Creator/Game/Entity/BlockInEntityHand"
+      ],
+      "keywords": [
+        "itemnaturegoods",
+        "food bag",
+        "taming",
+        "friends hud",
+        "hand mesh"
+      ],
+      "human_play_steps": "Equip nature food item, open Food Bag / Friends HUD, verify themed hand mesh and feeding interaction.",
+      "visual_expectations": "Food item icon and HUD panel render without missing textures or raw untranslated keys.",
+      "user_guide_chapter": "06-environment-and-nature/index.md"
+    },
+    {
+      "id": "ui-mcml2-css-flex-grid-svg",
+      "domain": "8. MCML2 UI, Skins & Copilot",
+      "title_en": "MCML2 HTML5/CSS3 Flexbox/Grid layout, Tailwind & GPU SVG icon atlas",
+      "title_zh": "MCML2 HTML5/CSS3 弹性网格布局、Tailwind 与 SVG 矢量图标图集",
+      "repo": "both",
+      "core": true,
+      "estimated_minutes": 1.8,
+      "playbook_id": "pb_settings_and_skins",
+      "case_ids": [
+        "M01_paracraft_ui_v2",
+        "M02_mcml2_h5_css",
+        "M04_tailwind_utility"
+      ],
+      "path_prefixes": [
+        "script/ide/System/Windows/mcml/",
+        "script/apps/Aries/Creator/Game/mcml2/",
+        "script/test/MCMLV2/"
+      ],
+      "keywords": [
+        "mcml2",
+        "flexbox",
+        "grid",
+        "svgicons",
+        "tailwind",
+        "displaylist",
+        "renderpipeline"
+      ],
+      "human_play_steps": "Open Settings, Builder, Resource Mall, and Multiplayer `.v2.html` dialogs, click tabs, inspect `ui_inspect` for zero clipped/zero-size controls.",
+      "visual_expectations": "All SVG icons render crisp anti-aliased shapes; zero clipped or overlapping buttons.",
+      "user_guide_chapter": "01-interface-and-settings/system-settings-and-skins.md"
+    },
+    {
+      "id": "ui-skin-hotswap-settings-tabs",
+      "domain": "8. MCML2 UI, Skins & Copilot",
+      "title_en": "System Settings tabs (Display/Audio/Controls/Advanced) & multi-skin hot-swap",
+      "title_zh": "系统设置四大分页点击切换与多主题皮肤实时热切换",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_settings_and_skins",
+      "case_ids": [
+        "H01_human_ui_settings_bag",
+        "R03_settings_skins_i18n_emoji"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Areas/SystemSettingsPage",
+        "script/apps/Aries/Creator/Game/mcml2/UISkinManager.lua",
+        "script/apps/Aries/Creator/Game/mcml2/css/"
+      ],
+      "keywords": [
+        "uiskinmanager",
+        "systemsettingspage",
+        "dark",
+        "light",
+        "warm",
+        "cyber",
+        "graphite"
+      ],
+      "human_play_steps": "Press Esc -> Settings, click Display, Audio, Controls, and Advanced nav items via `human_input`, hot-swap dark/light/warm/cyber skins and capture frames.",
+      "visual_expectations": "Theme colors update immediately across open panels with legible contrast in both dark and light skins.",
+      "user_guide_chapter": "01-interface-and-settings/system-settings-and-skins.md"
+    },
+    {
+      "id": "ui-freetype-emoji-cjk-ime",
+      "domain": "8. MCML2 UI, Skins & Copilot",
+      "title_en": "FreeType 2.14.1 color Emoji rendering, CJK IME focus & HiDPI text scaling",
+      "title_zh": "FreeType 彩色 Emoji 渲染、中文 IME 焦点切换与高分屏字体清晰度",
+      "repo": "both",
+      "core": true,
+      "estimated_minutes": 1.5,
+      "playbook_id": "pb_emoji_and_ime_focus",
+      "case_ids": [
+        "R03_settings_skins_i18n_emoji",
+        "G00_ctest_all"
+      ],
+      "path_prefixes": [
+        "NPLRuntime/ParaEngine/2dengine/",
+        "NPLRuntime/ParaEngine/OpenGLWrapper/GLFont",
+        "NPLRuntime/tests/MacIMETextInputFocusTest"
+      ],
+      "keywords": [
+        "emoji",
+        "freetype",
+        "ime",
+        "glfont",
+        "caret",
+        "hidpi"
+      ],
+      "human_play_steps": "Type mixed CJK + Color Emoji + ASCII into MCML2 search/chat EditBox via IME, post BBS/chat banner, verify focus release on outside click.",
+      "visual_expectations": "Color emojis render in full color (not monochrome tofu boxes) alongside sharp CJK glyphs.",
+      "user_guide_chapter": "01-interface-and-settings/system-settings-and-skins.md"
+    },
+    {
+      "id": "ui-i18n-bilingual-completeness",
+      "domain": "8. MCML2 UI, Skins & Copilot",
+      "title_en": "Full `enUS` / `zhCN` localization gate & live UI untranslated CJK scan",
+      "title_zh": "中英文双语翻译完整性门禁与界面未翻译硬编码中文实时扫描",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.4,
+      "playbook_id": "pb_i18n_live_scan",
+      "case_ids": [
+        "S05_cli_and_i18n_gate"
+      ],
+      "path_prefixes": [
+        "config/Aries/creator/language/",
+        "script/apps/Aries/Creator/Game/Common/Translation.lua"
+      ],
+      "keywords": [
+        "paracraft_enus.po",
+        "translation",
+        "l\"",
+        "i18n",
+        "locale"
+      ],
+      "human_play_steps": "Switch client to enUS, open primary HUD/Settings/Builder/Vehicle/Movie panels and run `ui_inspect` raw-CJK anomaly detector + `.po` audit.",
+      "visual_expectations": "English UI displays English labels throughout without stray raw Chinese button captions.",
+      "user_guide_chapter": "01-interface-and-settings/system-settings-and-skins.md"
+    },
+    {
+      "id": "copilot-pet-dragon-aichat",
+      "domain": "8. MCML2 UI, Skins & Copilot",
+      "title_en": "CopilotPet (`抱抱龙` 30004) floating orb, skills popup & AIChat UI",
+      "title_zh": "抱抱龙 CopilotPet 悬浮球、技能面板与本地 AI 对话工具界面",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_copilot_pet_ui",
+      "case_ids": [
+        "M01_paracraft_ui_v2"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Tasks/EasyBuilder/Copilot",
+        "script/apps/Aries/Creator/Game/Items/ItemCopilotPet.lua"
+      ],
+      "keywords": [
+        "copilotpet",
+        "aichat",
+        "dragonicon",
+        "30004",
+        "easybuilder"
+      ],
+      "human_play_steps": "Ensure CopilotPet in world (`world_status` petOperation=ensure), inspect floating icon & pet speech bubble (`petStatus`), open/close skill popup.",
+      "visual_expectations": "Copilot dragon entity spawns near player, displays speech bubble cleanly, and UI orb/popup does not block gameplay.",
+      "user_guide_chapter": "07-ai-companions-and-digital-human/index.md"
+    },
+    {
+      "id": "web-wasm-boot-local-disk-fs",
+      "domain": "9. WebParacraft & Cross-Renderer",
+      "title_en": "WebParacraft (WASM) local-disk MEMFS boot, `/fs/manifest` & WebGL2 render",
+      "title_zh": "WebParacraft (WASM) 本地磁盘直挂载启动、Manifest 索引与 WebGL2 渲染",
+      "repo": "engine",
+      "core": true,
+      "estimated_minutes": 2.2,
+      "playbook_id": "pb_web_paracraft_interactive",
+      "case_ids": [
+        "R08_web_paracraft_smoke"
+      ],
+      "path_prefixes": [
+        "web/",
+        "scripts/serve_webparacraft.py",
+        "NPLRuntime/Platform/SDL/emscripten/",
+        "tests/web/"
+      ],
+      "keywords": [
+        "webparacraft",
+        "local_disk_fs",
+        "emscripten",
+        "wasm",
+        "serve_webparacraft"
+      ],
+      "human_play_steps": "Start `serve_webparacraft.py`, open `keepwork/local.html` in browser, wait for WASM boot, execute mouse/Lua round-trip and inspect canvas frame.",
+      "visual_expectations": "Browser boots WASM cleanly with zero uncaught JS/WebGL errors and renders live Paracraft UI/scene on canvas.",
+      "user_guide_chapter": "engine:README.md"
+    },
+    {
+      "id": "web-serviceworker-wiki-f11",
+      "domain": "9. WebParacraft & Cross-Renderer",
+      "title_en": "WebParacraft ServiceWorker cache revalidation & F11 embedded code wiki",
+      "title_zh": "WebParacraft ServiceWorker 缓存重验证与 F11 内嵌代码百科弹窗",
+      "repo": "both",
+      "core": false,
+      "estimated_minutes": 1.6,
+      "playbook_id": "pb_web_paracraft_interactive",
+      "case_ids": [
+        "R08_web_paracraft_smoke"
+      ],
+      "path_prefixes": [
+        "web/ServiceWorker.js",
+        "web/src/webview.js",
+        "script/apps/Aries/Creator/Game/ParacraftCLI/WikiFiles.lua"
+      ],
+      "keywords": [
+        "serviceworker",
+        "f11",
+        "wiki",
+        "webview.js"
+      ],
+      "human_play_steps": "Run `tests/web/` ServiceWorker/FS unit checks and verify embedded NPL HTTP bridge / wiki route inside WebParacraft.",
+      "visual_expectations": "ServiceWorker unit assertions pass and in-page NPL bridge answers `/ajax/paracraft_cli?action=health`.",
+      "user_guide_chapter": "engine:README.md"
+    },
+    {
+      "id": "engine-renderer-metal-opengl-rhi",
+      "domain": "9. WebParacraft & Cross-Renderer",
+      "title_en": "Multi-backend ParaRHI (Metal / OpenGL / D3D / WebGL2) & 37 shader suite",
+      "title_zh": "跨平台多渲染后端 (Metal / OpenGL) 轮换与 ParaRHI 着色器回归",
+      "repo": "engine",
+      "core": true,
+      "estimated_minutes": 2.0,
+      "playbook_id": "pb_renderer_alternate_smoke",
+      "case_ids": [
+        "G00_ctest_all"
+      ],
+      "path_prefixes": [
+        "NPLRuntime/RenderSystem/",
+        "NPLRuntime/Platform/OSX/",
+        "NPLRuntime/Platform/Windows/",
+        "NPLRuntime/Platform/SDL/"
+      ],
+      "keywords": [
+        "metal",
+        "opengl",
+        "rendersystem",
+        "pararhi",
+        "swapchain",
+        "framebuffer"
+      ],
+      "human_play_steps": "Verify active default renderer (Metal on macOS / D3D-OpenGL on Windows) and periodically launch alternate renderer (`--renderer opengl`) smoke check.",
+      "visual_expectations": "Both terrain and MCML2 UI render right-side-up with valid colors and alpha blending.",
+      "user_guide_chapter": "engine:README.md"
+    },
+    {
+      "id": "network-lan-discovery-multiplayer-ui",
+      "domain": "9. WebParacraft & Cross-Renderer",
+      "title_en": "Multiplayer / LAN ServerSetting v2 UI & offline loopback isolation",
+      "title_zh": "多人联网设置界面 (`ServerSetting.v2.html`) 与离线回环隔离校验",
+      "repo": "scripts",
+      "core": false,
+      "estimated_minutes": 1.5,
+      "playbook_id": "pb_multiplayer_lan_ui",
+      "case_ids": [
+        "M01_paracraft_ui_v2"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Network/",
+        "Mod/GeneralGameServerMod/",
+        "script/apps/Aries/Creator/Game/Areas/ServerSetting"
+      ],
+      "keywords": [
+        "serversetting",
+        "lan",
+        "multiplayer",
+        "ggs",
+        "tunnelservice"
+      ],
+      "human_play_steps": "Open Multiplayer / ServerSetting v2 UI dialog, inspect LAN/server tabs and layout, close cleanly without leaking UDP sockets.",
+      "visual_expectations": "ServerSetting v2 modal renders properly centered with clean rows and responsive buttons.",
+      "user_guide_chapter": "08-community-mall-and-multiplayer/index.md"
+    },
+    {
+      "id": "digitalhuman-hall-stage",
+      "domain": "8. MCML2 UI, Skins & Copilot",
+      "title_en": "3D Digital Human Hall of Wisdom (`/digitalhuman`), 14 rigged mentors & lip-sync",
+      "title_zh": "3D 时空智者殿堂 (`/digitalhuman`)、14 位骨骼数字人切换与口型同步问答",
+      "repo": "scripts",
+      "core": true,
+      "estimated_minutes": 1.8,
+      "playbook_id": "pb_digital_human_hall",
+      "case_ids": [
+        "M01_paracraft_ui_v2"
+      ],
+      "path_prefixes": [
+        "script/apps/Aries/Creator/Game/Tasks/DigitalHumanWorld/",
+        "worlds/DesignHouse/DigitalHumanWorld/"
+      ],
+      "keywords": [
+        "digitalhuman",
+        "portraitstagewindow",
+        "lipsync",
+        "characterregistry"
+      ],
+      "human_play_steps": "Run `/digitalhuman start`, switch mentor categories and character cards, click quick prompt bubble, toggle hands-free voice mode, and `/digitalhuman stop`.",
+      "visual_expectations": "3D stage and mentor avatar render crisply with speech bubble and zero console errors.",
+      "user_guide_chapter": "07-ai-companions-and-digital-human/index.md"
+    }
+  ]
+}

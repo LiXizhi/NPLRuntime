@@ -338,7 +338,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
             st_cls = st.lower()
             sec = c.get("duration_s", 0.0)
             media_items = []
-            media = c if c.get("media_reviewed") or "Web" in c.get("tags", []) else {}
+            media = c if c.get("media_reviewed") or "Web" in c.get("tags", []) or "HumanPlay" in c.get("tags", []) else {}
             for img_p in media.get("images", []):
                 url = _rel(img_p, report_dir)
                 if url:
@@ -390,11 +390,28 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
                 f'<tbody>{g_rows}</tbody></table></div></section>'
             )
 
+        mission = r.get("mission_summary") or {}
+        mission_html = ""
+        if mission:
+            cov = mission.get("catalog_coverage", {})
+            bud = mission.get("budget", {})
+            revisits_str = ", ".join(mission.get("pool_b_revisits", [])) or "—"
+            mapped_str = ", ".join(mission.get("pool_a_mapped", []) + mission.get("pool_a_dynamic", [])) or "无新增生产代码提交（预算自动滚入随机重访池）"
+            mission_html = (
+                f'<section class="panel"><h2>🎯 第 {r["round"]} 轮每日 50/50 抽样与新提交覆盖看板</h2>'
+                f'<p><b>新提交深度测试 (Pool A · {bud.get("pool_a_new_commits_minutes", 0)}m)：</b>'
+                f'命中 {mission.get("new_commits_total", 0)} 个提交 → <code>{escape(mapped_str)}</code></p>'
+                f'<p><b>50% 时间衰减随机重访 (Pool B · {bud.get("pool_b_random_revisit_minutes", 0)}m)：</b>'
+                f'抽样 {len(mission.get("pool_b_revisits", []))} 项（目录累计触达 {cov.get("cumulative_touched_or_planned", 0)}/{cov.get("catalog_total", 48)}）→ '
+                f'<code>{escape(revisits_str)}</code></p></section>'
+            )
+
         round_sections.append(
             f'<div class="round-pane {hidden_cls}" data-round="{r["round"]}">'
             f'<section class="panel"><h2>Round {r["round"]} evidence</h2>'
             f'<p>{escape(r.get("timestamp", ""))} · {escape(r.get("os", ""))} · {escape(r.get("renderer", ""))} · {escape(r.get("verdict", ""))}</p>'
             f'<p>{revision_line}</p>{findings_html}<p>{evidence_links}</p></section>'
+            f'{mission_html}'
             f'{gate_html}'
             f'<section class="panel"><h2>🎲 第 {r["round"]} 轮变异探索档案（模拟测试人员多样化组合）</h2>'
             f'<div class="badges">{div_badges}</div>{montage_html}</section>'
@@ -428,6 +445,21 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
         )
     if not fix_cards:
         fix_cards.append('<p class="muted">本周期尚无自动修复记录（若测试发现真实缺陷，AI 修复并提交后将自动展示修复前后对比与 Commit SHA）。</p>')
+
+    escalated_issues = ledger.get("escalated_issues", [])
+    escalated_banner = ""
+    if escalated_issues:
+        esc_items = "".join(
+            f'<li><b>[Round {e.get("round", "?")}] {escape(e.get("title", ""))}</b> — '
+            f'已暂存至本地分支 <code>{escape(e.get("hold_branch", ""))}</code> ({escape(e.get("repo", ""))}) · '
+            f'原因：{escape("; ".join(e.get("reasons", [])))}</li>'
+            for e in reversed(escalated_issues[-6:])
+        )
+        escalated_banner = (
+            '<section class="panel" style="border-color:var(--warn);background:#291d09">'
+            '<h2>⚠️ 需人工审核的高风险/大改动修复 (Held for Human Review)</h2>'
+            f'<ul>{esc_items}</ul></section>'
+        )
 
     trend_svg = _build_trend_svg(rounds)
     historical_links = " · ".join(
@@ -470,6 +502,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     {dated_link}
     <div class="round-tabs">{round_tabs}</div>
   </header>
+  {escalated_banner}
   {visual_baseline_html(ledger.get("visual_baseline", {}), report_dir)}
 
   <section class="panel">
@@ -534,11 +567,26 @@ def render_report_file(ledger_path: Path, report_path: Path, cdn_root: str | Non
             baseline = {}
         ledger["visual_baseline"] = baseline
         root = report_path.parent
-        dated = build_bundle(latest, baseline, root, root / "dated")
+        dated = build_bundle(
+            latest,
+            baseline,
+            root,
+            root / "dated",
+            auto_fixes=ledger.get("auto_fixes"),
+            escalated_issues=ledger.get("escalated_issues"),
+        )
         ledger["dated_report"] = dated.relative_to(root).as_posix()
         print(f"Dated QA report: {dated}")
         if cdn_root:
-            staged = build_bundle(latest, baseline, root, root / "cdn-export", cdn_root)
+            staged = build_bundle(
+                latest,
+                baseline,
+                root,
+                root / "cdn-export",
+                cdn_root,
+                auto_fixes=ledger.get("auto_fixes"),
+                escalated_issues=ledger.get("escalated_issues"),
+            )
             print(f"CDN staging bundle: {staged}")
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(render_html(ledger, report_path), encoding="utf-8")

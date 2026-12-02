@@ -166,7 +166,8 @@ class SParaXCallBackData
 public:
 	SParaXCallBackData(ParaXEntity* pAsset_) :pAsset(pAsset_) {}
 
-	ParaXEntity* pAsset;
+	// The manifest callback can outlive both the processor and the current world.
+	asset_ptr<ParaXEntity> pAsset;
 
 	void operator()(int nResult, AssetFileEntry* pAssetFileEntry)
 	{

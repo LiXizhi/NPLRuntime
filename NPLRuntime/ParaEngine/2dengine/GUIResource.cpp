@@ -464,6 +464,9 @@ void CGUIResource::SetCurrentState(const char* statename)
 void CGUIResource::SetCurrentState(GUIResourceState state)
 {
 	m_CurrentState = state;
+	if (!m_pActiveLayer) {
+		return;
+	}
 	switch (m_CurrentState)
 	{
 	case GUIResourceState_Normal:
@@ -485,7 +488,7 @@ void CGUIResource::SetCurrentState(GUIResourceState state)
 
 void CGUIResource::CloneState(const char * statename)
 {
-	if (!statename || strlen(statename) == 0) { return; }
+	if (!m_pActiveLayer || !m_pActiveLayer->eCurrent || !statename || strlen(statename) == 0) { return; }
 	if (strcmp(statename, "normal") == 0) {
 		m_pActiveLayer->eNormal.Clone(m_pActiveLayer->eCurrent);
 	}
@@ -505,7 +508,7 @@ void CGUIResource::CloneState(const char * statename)
 }
 RECT CGUIResource::GetDrawingRects(int index/* =0 */)const
 {
-	if (index < 0 || index >= (int)m_pActiveLayer->DrawingRects.size()) {
+	if (!m_pActiveLayer || index < 0 || index >= (int)m_pActiveLayer->DrawingRects.size()) {
 		RECT re = { 0, 0, 0, 0 };
 		return re;
 	}
@@ -518,6 +521,9 @@ void CGUIResource::SetDrawingRects(RECT *rcDest, int index/* =0 */)
 	if (index < 0 || rcDest == NULL) {
 		return;
 	}
+	if (!m_pActiveLayer) {
+		SetActiveLayer();
+	}
 	if (index >= (int)m_pActiveLayer->DrawingRects.size()) {
 		m_pActiveLayer->DrawingRects.resize(index + 1);
 	}
@@ -526,7 +532,7 @@ void CGUIResource::SetDrawingRects(RECT *rcDest, int index/* =0 */)
 
 void CGUIResource::SetFont(const char *fontname, int index/* =0 */)
 {
-	if (index < 0 || index >= (int)m_pActiveLayer->eCurrent->FontSize() || !fontname || strlen(fontname) == 0) {
+	if (!m_pActiveLayer || !m_pActiveLayer->eCurrent || index < 0 || index >= (int)m_pActiveLayer->eCurrent->FontSize() || !fontname || strlen(fontname) == 0) {
 		return;
 	}
 	GUIFontElement *pElement = m_pActiveLayer->eCurrent->GetFontElement(index);
@@ -535,7 +541,7 @@ void CGUIResource::SetFont(const char *fontname, int index/* =0 */)
 
 void CGUIResource::SetFontColor(DWORD color, int index/* =0 */)
 {
-	if (index < 0 || index >= (int)m_pActiveLayer->eCurrent->FontSize()) {
+	if (!m_pActiveLayer || !m_pActiveLayer->eCurrent || index < 0 || index >= (int)m_pActiveLayer->eCurrent->FontSize()) {
 		return;
 	}
 	color = color & 0x00ffffff;
@@ -545,7 +551,7 @@ void CGUIResource::SetFontColor(DWORD color, int index/* =0 */)
 
 void CGUIResource::SetFontFormat(DWORD dwFormat, int index/* =0 */)
 {
-	if (index < 0 || index >= (int)m_pActiveLayer->eCurrent->FontSize()) {
+	if (!m_pActiveLayer || !m_pActiveLayer->eCurrent || index < 0 || index >= (int)m_pActiveLayer->eCurrent->FontSize()) {
 		return;
 	}
 	GUIFontElement *pElement = m_pActiveLayer->eCurrent->GetFontElement(index);
@@ -554,7 +560,7 @@ void CGUIResource::SetFontFormat(DWORD dwFormat, int index/* =0 */)
 
 void CGUIResource::SetFontTransparency(DWORD transparency, int index/* =0 */)
 {
-	if (index < 0 || index >= (int)m_pActiveLayer->eCurrent->FontSize()) {
+	if (!m_pActiveLayer || !m_pActiveLayer->eCurrent || index < 0 || index >= (int)m_pActiveLayer->eCurrent->FontSize()) {
 		return;
 	}
 	GUIFontElement *pElement = m_pActiveLayer->eCurrent->GetFontElement(index);
@@ -562,7 +568,7 @@ void CGUIResource::SetFontTransparency(DWORD transparency, int index/* =0 */)
 }
 void CGUIResource::SetTexture(const char *texturename, int index/* =0 */)
 {
-	if (index < 0 || index >= (int)m_pActiveLayer->eCurrent->TextureSize() || !texturename || strlen(texturename) == 0) {
+	if (!m_pActiveLayer || !m_pActiveLayer->eCurrent || index < 0 || index >= (int)m_pActiveLayer->eCurrent->TextureSize() || !texturename || strlen(texturename) == 0) {
 		return;
 	}
 	GUITextureElement *pElement = m_pActiveLayer->eCurrent->GetTextureElement(index);
@@ -571,7 +577,7 @@ void CGUIResource::SetTexture(const char *texturename, int index/* =0 */)
 
 void CGUIResource::SetTextureColor(DWORD color, int index/* =0 */)
 {
-	if (index < 0 || index >= (int)m_pActiveLayer->eCurrent->TextureSize()) {
+	if (!m_pActiveLayer || !m_pActiveLayer->eCurrent || index < 0 || index >= (int)m_pActiveLayer->eCurrent->TextureSize()) {
 		return;
 	}
 	color = color & 0x00ffffff;
@@ -581,7 +587,7 @@ void CGUIResource::SetTextureColor(DWORD color, int index/* =0 */)
 
 void CGUIResource::SetTextureTransparency(DWORD transparency, int index/* =0 */)
 {
-	if (index < 0 || index >= (int)m_pActiveLayer->eCurrent->TextureSize()) {
+	if (!m_pActiveLayer || !m_pActiveLayer->eCurrent || index < 0 || index >= (int)m_pActiveLayer->eCurrent->TextureSize()) {
 		return;
 	}
 	GUITextureElement *pElement = m_pActiveLayer->eCurrent->GetTextureElement(index);
@@ -591,7 +597,7 @@ void CGUIResource::SetTextureTransparency(DWORD transparency, int index/* =0 */)
 
 GUIFontElement* CGUIResource::GetFontElement(int index/* =0 */)
 {
-	if (index < 0 || index >= (int)m_pActiveLayer->eCurrent->FontSize()) {
+	if (!m_pActiveLayer || !m_pActiveLayer->eCurrent || index < 0 || index >= (int)m_pActiveLayer->eCurrent->FontSize()) {
 		return NULL;
 	}
 	return m_pActiveLayer->eCurrent->GetFontElement(index);
@@ -599,7 +605,7 @@ GUIFontElement* CGUIResource::GetFontElement(int index/* =0 */)
 
 GUITextureElement* CGUIResource::GetTextureElement(int index/* =0 */)
 {
-	if (index < 0 || index >= (int)m_pActiveLayer->eCurrent->TextureSize()) {
+	if (!m_pActiveLayer || !m_pActiveLayer->eCurrent || index < 0 || index >= (int)m_pActiveLayer->eCurrent->TextureSize()) {
 		return NULL;
 	}
 	return m_pActiveLayer->eCurrent->GetTextureElement(index);
@@ -607,7 +613,7 @@ GUITextureElement* CGUIResource::GetTextureElement(int index/* =0 */)
 
 GUIFontElement* CGUIResource::GetFontElement(const char *fontname)
 {
-	if (fontname == NULL) {
+	if (fontname == NULL || !m_pActiveLayer || !m_pActiveLayer->eCurrent) {
 		return NULL;
 	}
 	return m_pActiveLayer->eCurrent->GetFontElement(fontname);
@@ -615,7 +621,7 @@ GUIFontElement* CGUIResource::GetFontElement(const char *fontname)
 
 GUITextureElement* CGUIResource::GetTextureElement(const char *texturename)
 {
-	if (texturename == NULL) {
+	if (texturename == NULL || !m_pActiveLayer || !m_pActiveLayer->eCurrent) {
 		return NULL;
 	}
 	return m_pActiveLayer->eCurrent->GetTextureElement(texturename);
@@ -623,17 +629,23 @@ GUITextureElement* CGUIResource::GetTextureElement(const char *texturename)
 
 int CGUIResource::GetLayerType()
 {
-	return m_pActiveLayer->m_objType;
+	return m_pActiveLayer ? m_pActiveLayer->m_objType : GUILAYER::ONE_ELEMENT;
 }
 
 void CGUIResource::SetLayerType(int etype)
 {
+	if (!m_pActiveLayer) {
+		SetActiveLayer();
+	}
 	m_pActiveLayer->m_objType = etype;
 }
 
 void CGUIResource::AddElement(const GUIFontElement* pElement, const char*  name)
 {
 	if (pElement) {
+		if (!m_pActiveLayer) {
+			SetActiveLayer();
+		}
 		m_pActiveLayer->AddElement(pElement, name);
 	}
 }
@@ -641,6 +653,9 @@ void CGUIResource::AddElement(const GUIFontElement* pElement, const char*  name)
 GUITextureElement * CGUIResource::AddElement(const GUITextureElement* pElement, const char*  name)
 {
 	if (pElement) {
+		if (!m_pActiveLayer) {
+			SetActiveLayer();
+		}
 		return m_pActiveLayer->AddElement(pElement, name);
 	}
 	else
@@ -650,6 +665,9 @@ GUITextureElement * CGUIResource::AddElement(const GUITextureElement* pElement, 
 void CGUIResource::SetElement(GUITextureElement* pElement, int index/* =0 */)
 {
 	if (pElement) {
+		if (!m_pActiveLayer) {
+			SetActiveLayer();
+		}
 		m_pActiveLayer->SetElement(pElement, index);
 	}
 }
@@ -657,6 +675,9 @@ void CGUIResource::SetElement(GUITextureElement* pElement, int index/* =0 */)
 void CGUIResource::SetElement(GUIFontElement* pElement, int index/* =0 */)
 {
 	if (pElement) {
+		if (!m_pActiveLayer) {
+			SetActiveLayer();
+		}
 		m_pActiveLayer->SetElement(pElement, index);
 	}
 }

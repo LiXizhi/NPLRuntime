@@ -42,6 +42,9 @@
 #include "ParaScriptingScene.h"
 #include "2dengine/EventBinding.h"
 #include "ParaXAnimInstance.h"
+#include "CustomCharModelInstance.h"
+#include "ParaXModelCanvas.h"
+#include "ParaXModel/ParaXModel.h"
 #include "SelectionManager.h"
 #include "EventsCenter.h"
 #include "MiniSceneGraph.h"
@@ -215,6 +218,7 @@ CSceneObject::CSceneObject()
 
 CSceneObject::~CSceneObject(void)
 {
+	ReleaseRHIResource(m_selectionMask);
 	m_attribute_models.clear();
 	SAFE_RELEASE(m_pEnvironmentSim);
 	SAFE_DELETE(m_event);
@@ -866,9 +870,235 @@ HRESULT CSceneObject::RestoreDeviceObjects()
 	return S_OK;
 }
 
+void CSceneObject::DrawSelectionOutline(CBaseObject* object, CEffectFile* border, const std::function<void()>& draw)
+{
+	if (DrawSelectionMask(object, border, draw))
+		return;
+	for (int x = -1; x <= 1; x += 2)
+	{
+		for (int y = -1; y <= 1; y += 2)
+		{
+			border->SetVector3("g_offsets", Vector3(x * 0.03f, y * 0.03f, 0));
+			draw();
+		}
+	}
+}
+
+static RECT GetSelectionBounds(CBaseObject* object, const ParaViewport& vp, bool zeroToOne)
+{
+	RECT bounds = { (int)vp.X, (int)vp.Y, (int)(vp.X + vp.Width), (int)(vp.Y + vp.Height) };
+	Vector3 corners[8];
+	int count = 0;
+	if (object->IsBiped())
+	{
+		// Physics cylinders can be much narrower than hair, hands and clothing.
+		auto* biped = static_cast<CBipedObject*>(object);
+		auto* anim = biped->GetParaXAnimInstance();
+		auto* character = anim ? anim->GetCharModel() : nullptr;
+		auto* canvas = character ? character->m_pModelCanvas.get() : nullptr;
+		auto* root = canvas ? canvas->m_root.get() : nullptr;
+		auto* model = root && root->model ? root->model->GetModel() : nullptr;
+		// Attached and externally animated geometry may exceed the base model bounds.
+		if (!model || !root->children.empty() || anim->m_CurrentAnim.Provider != 0 ||
+			anim->mUpperAnim.IsValid() || anim->m_fBlendingFactor > 0.f)
+			return bounds;
+		Vector3 lo = model->GetHeader().minExtent;
+		Vector3 hi = model->GetHeader().maxExtent;
+		const auto* sequence = model->GetModelAnimByIndex(anim->m_CurrentAnim.nIndex);
+		if (sequence)
+		{
+			lo.makeFloor(sequence->boxA);
+			lo.makeFloor(sequence->boxB);
+			hi.makeCeil(sequence->boxA);
+			hi.makeCeil(sequence->boxB);
+		}
+		if (lo == hi)
+			return bounds;
+		// Animated parts can rotate outside the bind-pose box. Enclose their range
+		// in all three axes before transforming it into the camera view.
+		const Vector3 center = (hi + lo) * 0.5f;
+		const float radius = std::max(model->GetBoundingRadius(), (hi - lo).length() * 0.5f);
+		const Vector3 extent(radius, radius, radius);
+		lo = center - extent;
+		hi = center + extent;
+		Matrix4 world;
+		biped->GetRenderMatrix(world);
+		for (int i = 0; i < 8; ++i)
+		{
+			Vector3 corner(i & 1 ? hi.x : lo.x, i & 2 ? hi.y : lo.y, i & 4 ? hi.z : lo.z);
+			corner = corner * root->scale + root->m_vOffset;
+			ParaVec3TransformCoord(&corners[i], &corner, &world);
+		}
+		count = 8;
+	}
+	else if (auto* clipping = object->GetViewClippingObject())
+		clipping->GetRenderVertices(corners, &count);
+	const auto viewProjection = CGlobals::GetViewMatrixStack().SafeGetTop() * CGlobals::GetProjectionMatrixStack().SafeGetTop();
+	float left = 1, right = -1, top = -1, bottom = 1;
+	for (int i = 0; i < count; ++i)
+	{
+		const Vector4 p = Vector4(corners[i].x, corners[i].y, corners[i].z, 1) * viewProjection;
+		if (p.w <= 0 || p.z <= (zeroToOne ? 0 : -p.w))
+			return bounds;
+		left = std::min(left, p.x/p.w);
+		right = std::max(right, p.x/p.w);
+		bottom = std::min(bottom, p.y/p.w);
+		top = std::max(top, p.y/p.w);
+	}
+	if (count > 1)
+	{
+		bounds.left = std::max<int>(bounds.left, floorf(vp.X + (left + 1) * 0.5f * vp.Width) - 2);
+		bounds.right = std::min<int>(bounds.right, ceilf(vp.X + (right + 1) * 0.5f * vp.Width) + 2);
+		bounds.top = std::max<int>(bounds.top, floorf(vp.Y + (1 - top) * 0.5f * vp.Height) - 2);
+		bounds.bottom = std::min<int>(bounds.bottom, ceilf(vp.Y + (1 - bottom) * 0.5f * vp.Height) + 2);
+	}
+	return bounds;
+}
+
+bool CSceneObject::DrawSelectionMask(CBaseObject* object, CEffectFile* border, const std::function<void()>& drawMask)
+{
+#ifndef USE_NULL_RENDERER
+	auto* device = CGlobals::GetRenderDevice();
+	if (border->GetFileName() != ":IDR_FX_SIMPLE_MESH_NORMAL_BORDER" ||
+		(device->GetBackendType() != ERHIBackend::Metal && device->GetBackendType() != ERHIBackend::OpenGL))
+		return false;
+	const auto vp = device->GetViewport();
+	auto* active = device->GetCurrentRenderTargetBinding().targets[0];
+	const uint32_t width = active ? active->GetWidth() : device->GetBackBufferWidth();
+	const uint32_t height = active ? active->GetHeight() : device->GetBackBufferHeight();
+	if (!vp.Width || !vp.Height || vp.X + vp.Width > width || vp.Y + vp.Height > height)
+		return false;
+
+	RECT bounds = GetSelectionBounds(object, vp, device->GetCaps().clipSpaceZeroToOne);
+	const bool scissored = device->GetRenderState(ERenderState::SCISSORTESTENABLE) != 0;
+	RECT originalScissor;
+	if (scissored)
+	{
+		device->GetScissorRect(&originalScissor);
+		bounds.left = std::max(bounds.left, originalScissor.left);
+		bounds.top = std::max(bounds.top, originalScissor.top);
+		bounds.right = std::min(bounds.right, originalScissor.right);
+		bounds.bottom = std::min(bounds.bottom, originalScissor.bottom);
+	}
+	if (bounds.left >= bounds.right || bounds.top >= bounds.bottom)
+		return true;
+
+	auto* screen = CGlobals::GetAssetManager()->LoadEffectFile("selection_outline", ":IDR_FX_SELECTION_OUTLINE");
+	if (!screen)
+		return false;
+	screen->LoadAsset();
+	if (!screen->IsValid())
+		return false;
+	const uint32_t boxWidth = bounds.right - bounds.left;
+	const uint32_t boxHeight = bounds.bottom - bounds.top;
+	// Keep spare space for small camera movements without resizing the texture.
+	if (!m_selectionMask || boxWidth > m_selectionMask->GetWidth() || boxHeight > m_selectionMask->GetHeight())
+	{
+		const uint32_t maskWidth = std::max(m_selectionMask ? m_selectionMask->GetWidth() : 0u, (boxWidth + 63u) & ~63u);
+		const uint32_t maskHeight = std::max(m_selectionMask ? m_selectionMask->GetHeight() : 0u, (boxHeight + 63u) & ~63u);
+		auto* replacement = device->CreateRenderTarget(maskWidth, maskHeight, PixelFormat::A8R8G8B8, PixelFormat::D24S8);
+		if (!replacement)
+			return false;
+		ReleaseRHIResource(m_selectionMask);
+		m_selectionMask = replacement;
+	}
+	if (!device->CopyActiveDepth(m_selectionMask, bounds))
+		return false;
+	if (!device->PushRenderTarget(m_selectionMask))
+	{
+		device->PopRenderTarget();
+		device->SetViewport(vp);
+		return false;
+	}
+	const ParaViewport maskViewport = {0, 0, boxWidth, boxHeight, vp.MinZ, vp.MaxZ};
+	device->SetViewport(maskViewport);
+	if (scissored)
+		device->SetRenderState(ERenderState::SCISSORTESTENABLE, FALSE);
+	const float tx = 1.f / m_selectionMask->GetWidth();
+	const float ty = 1.f / m_selectionMask->GetHeight();
+	const float u1 = boxWidth * tx;
+	const bool flip = !device->GetCaps().topLeftScreenOrigin;
+	const float v0 = flip ? 1.f : 0.f;
+	const float v1 = flip ? 1.f - boxHeight * ty : boxHeight * ty;
+	const float x0 = 2.f * (bounds.left - int(vp.X)) / vp.Width - 1.f;
+	const float x1 = 2.f * (bounds.right - int(vp.X)) / vp.Width - 1.f;
+	const float y0 = 1.f - 2.f * (bounds.top - int(vp.Y)) / vp.Height;
+	const float y1 = 1.f - 2.f * (bounds.bottom - int(vp.Y)) / vp.Height;
+	const mesh_vertex_plain compositeQuad[] = {
+		{{x0,y0,0},{0,v0}}, {{x0,y1,0},{0,v1}}, {{x1,y0,0},{u1,v0}}, {{x1,y1,0},{u1,v1}}
+	};
+	const mesh_vertex_plain clearQuad[] = {
+		{{-1,1,0},{}}, {{-1,-1,0},{}}, {{1,1,0},{}}, {{1,-1,0},{}}
+	};
+	auto* manager = CGlobals::GetEffectManager();
+	auto screenPass = [&](int pass)
+	{
+		if (!screen->begin(false, 0))
+			return false;
+		if (!screen->BeginPass(pass))
+		{
+			screen->end();
+			return false;
+		}
+		manager->SetVertexDeclaration(EffectManager::S0_POS_TEX0);
+		if (pass == 1)
+		{
+			screen->setTexture(0, m_selectionMask->GetColorTexture());
+			screen->SetVector2("texel", Vector2(tx, ty));
+			screen->SetVector4("sampleBounds", Vector4(0.5f * tx, std::min(v0,v1) + 0.5f * ty,
+				u1 - 0.5f * tx, std::max(v0,v1) - 0.5f * ty));
+		}
+		screen->CommitChanges();
+		bool drawn = device->DrawPrimitiveUP(EPrimitiveType::TRIANGLESTRIP, 2, pass == 1 ? compositeQuad : clearQuad, sizeof(mesh_vertex_plain));
+		if (pass == 1)
+			screen->setTexture(0, (DeviceTexturePtr_type)nullptr);
+		screen->EndPass();
+		screen->end();
+		manager->SetVertexDeclaration(EffectManager::S0_POS_NORM_TEX0);
+		return drawn;
+	};
+
+	// Mesh materials share the active border pass. Rebind it after drawing the clear quad.
+	bool ok = screenPass(0) && border->BeginPass(0, true);
+	if (ok)
+	{
+		const float scaleX = float(vp.Width) / boxWidth;
+		const float scaleY = float(vp.Height) / boxHeight;
+		border->SetVector4("g_maskTransform", Vector4(scaleX, scaleY, -0.5f * (x0+x1) * scaleX, -0.5f * (y0+y1) * scaleY));
+		border->SetVector3("g_offsets", Vector3(0,0,0));
+		border->SetFloat("g_selectionMask", device->GetCaps().clipSpaceZeroToOne ? 1.f : 2.f);
+		// Submit translucent parts to this target while their pose is current.
+		// Only the primary draw should enqueue them for later scene rendering.
+		SceneState* state = manager->GetScene()->GetSceneState();
+		const bool sortFaces = state->m_bEnableTranslucentFaceSorting;
+		const bool collectGlass = state->collectBMaxGlass;
+		state->m_bEnableTranslucentFaceSorting = false;
+		state->collectBMaxGlass = false;
+		drawMask();
+		state->collectBMaxGlass = collectGlass;
+		state->m_bEnableTranslucentFaceSorting = sortFaces;
+		border->SetFloat("g_selectionMask", 0.f);
+	}
+	device->PopRenderTarget();
+	device->SetViewport(vp);
+	if (scissored)
+	{
+		device->SetScissorRect(&originalScissor);
+		device->SetRenderState(ERenderState::SCISSORTESTENABLE, TRUE);
+	}
+	ok = ok && screenPass(1);
+	if (!ok)
+		border->BeginPass(0, true);
+	return ok;
+#else
+	return false;
+#endif
+}
+
 HRESULT CSceneObject::InvalidateDeviceObjects()
 {
 	CBaseObject::InvalidateDeviceObjects();
+	ReleaseRHIResource(m_selectionMask);
 	HRESULT hr = S_OK;
 	m_globalTerrain->InvalidateDeviceObjects();
 	CGlobals::GetOceanManager()->InvalidateDeviceObjects();
@@ -913,6 +1143,7 @@ HRESULT CSceneObject::RendererRecreated()
 HRESULT CSceneObject::DeleteDeviceObjects()
 {
 	CBaseObject::DeleteDeviceObjects();
+	ReleaseRHIResource(m_selectionMask);
 	HRESULT hr = S_OK;
 	m_globalTerrain->DeleteDeviceObjects();
 
@@ -2367,10 +2598,6 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	sceneState.collectBMaxGlass = false;
 	m_pBlockWorldClient->RenderDeferredLighting();
 
-	RenderSelection(RENDER_SELECTION);
-
-	// draw solid head on
-	RenderHeadOnDisplay(3);
 	//////////////////////////////////////////////////////////////////////////
 	/// Draw SkyBox : we shall render sky after terrain but before transparent meshes, to make z-buffer work better. 
 	if (IsRenderSky() && !(sceneState.m_bSkipSky))
@@ -2379,6 +2606,11 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		// this function should be called after sky box is drawn.
 		BlockWorldClient::GetInstance()->DrawMultiFrameBlockWorldOnSky();
 	}
+
+	// The outline writes color at silhouette pixels with no scene depth. Draw
+	// it after the sky so the sky cannot cover the exterior edge.
+	RenderSelection(RENDER_SELECTION);
+	RenderHeadOnDisplay(3);
 
 	//////////////////////////////////////////////////////////////////////////
 	/// draw missile objects

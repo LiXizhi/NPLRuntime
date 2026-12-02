@@ -446,11 +446,11 @@ void ParaEngine::CFontRendererOpenGL::SetUTF16Text(const char16_t* strText)
 
 
 
-bool ParaEngine::CFontRendererOpenGL::DrawTextW(CSpriteRenderer* pSprite, const char16_t* strText, RECT& rect, DWORD dwTextFormat, DWORD textColor)
+bool ParaEngine::CFontRendererOpenGL::PrepareTextLayout(const char16_t* strText, RECT& rect, DWORD dwTextFormat, bool& outHandledCalcRect)
 {
+	outHandledCalcRect = false;
 	if (!strText || strText[0] == '\0')
 		return false;
-	if (!pSprite) return false;
 	int nWidth = CGUIBase::RectWidth(rect);
 	int nHeight = CGUIBase::RectHeight(rect);
 	int nMaxHeight = nHeight;
@@ -464,10 +464,9 @@ bool ParaEngine::CFontRendererOpenGL::DrawTextW(CSpriteRenderer* pSprite, const 
 		(dwTextFormat & DT_BOTTOM) ? TextVAlignment::BOTTOM :
 		TextVAlignment::TOP;
 
-	// TODO: DT_NOCLIP | DT_SINGLELINE | DT_WORDBREAK | DT_CALCRECT
 	if ((dwTextFormat & DT_NOCLIP) > 0)
 	{
-		// we will not render out of range text,  even if no clip is true. so we just add a very big height here.
+		// we will not render out of range text, even if no clip is true. so we just add a very big height here.
 		if (vAlignment_ == TextVAlignment::TOP && nHeight < 500)
 			nHeight = 500;
 	}
@@ -486,8 +485,6 @@ bool ParaEngine::CFontRendererOpenGL::DrawTextW(CSpriteRenderer* pSprite, const 
 		nScaledHeight = (int)(nHeight / GetFontScaling() + 0.999f);
 		nMaxScaledHeight = (int)(nMaxHeight / GetFontScaling() + 0.999f);
 	}
-	// we will make the height at least of a single line height to prevent starting a new line in the front when calculating layout.
-	// unless nScaledHeight is 0 or DT_CALCRECT is set
 	if (!(dwTextFormat & DT_CALCRECT) && _commonLineHeight > nScaledHeight && nScaledHeight > 0)
 	{
 		if (vAlignment_ == TextVAlignment::CENTER)
@@ -618,35 +615,130 @@ bool ParaEngine::CFontRendererOpenGL::DrawTextW(CSpriteRenderer* pSprite, const 
 		}
 	}
 
-	if (bLayoutReady)
+	if (!bLayoutReady)
+		return false;
+
+	if (dwTextFormat & DT_CALCRECT)
 	{
-		if (dwTextFormat & DT_CALCRECT)
+		outHandledCalcRect = true;
+		int nContentHeight = (!_clipEnabled && _currNumLines > 0)
+			? static_cast<int>(_commonLineHeight * _currNumLines)
+			: static_cast<int>(_contentSize.height);
+		if (vAlignment_ == TextVAlignment::CENTER && nContentHeight > nMaxScaledHeight)
 		{
-			int nContentHeight = (!_clipEnabled && _currNumLines > 0)
-				? static_cast<int>(_commonLineHeight * _currNumLines)
-				: static_cast<int>(_contentSize.height);
-			if (vAlignment_ == TextVAlignment::CENTER && nContentHeight > nMaxScaledHeight)
+			rect.top = rect.top - (int)((nContentHeight - nScaledHeight) / 2 * GetFontScaling());
+		}
+		if (GetFontScaling() == 1.f)
+		{
+			rect.right = rect.left + _contentSize.width;
+			rect.bottom = rect.top + nContentHeight;
+		}
+		else
+		{
+			rect.right = rect.left + (int)(_contentSize.width * GetFontScaling() + 0.999f);
+			rect.bottom = rect.top + (int)(nContentHeight * GetFontScaling() + 0.999f);
+		}
+	}
+	return true;
+}
+
+bool ParaEngine::CFontRendererOpenGL::DrawTextW(CSpriteRenderer* pSprite, const char16_t* strText, RECT& rect, DWORD dwTextFormat, DWORD textColor)
+{
+	if (!pSprite)
+		return false;
+	bool handledCalcRect = false;
+	if (!PrepareTextLayout(strText, rect, dwTextFormat, handledCalcRect))
+		return false;
+	if (!handledCalcRect)
+		RenderLetterSprites(pSprite, textColor);
+	return true;
+}
+
+bool ParaEngine::CFontRendererOpenGL::DrawTextShadowedW(CSpriteRenderer* pSprite, const char16_t* strText, RECT& rect, DWORD dwTextFormat, DWORD textColor, int shadowQuality, DWORD shadowColor, uint8_t unscaledShadowAlpha, bool canUseBakedShadow)
+{
+	if (!pSprite)
+		return false;
+	bool handledCalcRect = false;
+	if (!PrepareTextLayout(strText, rect, dwTextFormat, handledCalcRect))
+		return false;
+	if (handledCalcRect || !_fontAtlas || _limitShowCount <= 0)
+		return true;
+
+	const uint8_t bakedQuality = (shadowQuality == 8) ? 8 : ((shadowQuality == 4) ? 4 : 1);
+	bool useSinglePass = canUseBakedShadow && !m_bUseCustomShader
+		&& ((shadowColor & 0x00ffffffu) == 0)
+		&& (unscaledShadowAlpha > 0)
+		&& !_useDistanceField && (_fontConfig.outlineSize == 0)
+		&& !_fontConfig.fontFilePath.empty();
+
+	if (useSinglePass && bakedQuality >= 4)
+	{
+		float prevRight = -1e9f;
+		float prevLineY = -1e9f;
+		for (int ctr = 0; ctr < _limitShowCount; ++ctr)
+		{
+			const FontLetterDefinition& def = _lettersInfo[ctr].def;
+			if (!def.validDefinition || def.width <= 0.f || def.height <= 0.f)
+				continue;
+			const float curLeft = _lettersInfo[ctr].position.x;
+			const float curY = _lettersInfo[ctr].position.y;
+			if (std::fabs(curY - prevLineY) < 2.0f && curLeft < prevRight + 1.0f)
 			{
-				rect.top = rect.top - (int)((nContentHeight - nScaledHeight) / 2 * GetFontScaling());
-				// again preventing vertical center aligned text to exceed the total height.
-				// nContentHeight = nMaxScaledHeight;
+				useSinglePass = false;
+				break;
 			}
-			if (GetFontScaling() == 1.f)
+			prevRight = curLeft + def.width;
+			prevLineY = curY;
+		}
+	}
+
+	if (useSinglePass)
+	{
+		Matrix4 matOld;
+		pSprite->GetTransform(matOld);
+		int targetRealFontSize = m_nRealFontSize;
+		if (!pSprite->IsUseObjectSpaceTransform() && !_clipEnabled)
+		{
+			const float scaleX = std::sqrt(matOld._11 * matOld._11 + matOld._12 * matOld._12);
+			const float scaleY = std::sqrt(matOld._21 * matOld._21 + matOld._22 * matOld._22);
+			const float spriteScale = (std::max)(scaleX, scaleY);
+			if (spriteScale > 0.01f)
 			{
-				rect.right = rect.left + _contentSize.width;
-				rect.bottom = rect.top + nContentHeight;
+				const float screenFontSize = static_cast<float>(m_nFontSize) * spriteScale;
+				if (std::fabs(screenFontSize - static_cast<float>(m_nRealFontSize)) < 0.08f)
+					targetRealFontSize = m_nRealFontSize;
+				else
+					targetRealFontSize = SelectRenderFontSize(screenFontSize);
 			}
-			else
-			{
-				rect.right = rect.left + (int)(_contentSize.width * GetFontScaling() + 0.999f);
-				rect.bottom = rect.top + (int)(nContentHeight * GetFontScaling() + 0.999f);
-			}
+		}
+
+		const uint8_t step = static_cast<uint8_t>((std::max)(1, static_cast<int>(std::floor(
+			static_cast<float>(targetRealFontSize) / static_cast<float>((std::max)(1, m_nFontSize)) + 0.5f))));
+		GLFontAtlas* shadowAtlas = GetShadowFontAtlas(targetRealFontSize, bakedQuality, unscaledShadowAlpha, step, pSprite);
+		if (shadowAtlas)
+		{
+			DoRenderShadowAtlas(pSprite, shadowAtlas, targetRealFontSize, textColor);
 			return true;
 		}
-		RenderLetterSprites(pSprite, textColor);
-		return true;
 	}
-	return false;
+
+	// Exact single-layout multi-offset fallback (non-black shadows, premultiplied RT, or tight overlapping 4/8-tap borders)
+	static const int kOffsets[8][2] = {
+		{ 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+		{ 1, -1 }, { 1, 1 }, { -1, -1 }, { -1, 1 }
+	};
+	const int startIdx = (shadowQuality == 4 || shadowQuality == 8) ? 0 : 5;
+	const int endIdx = (shadowQuality == 8) ? 8 : ((shadowQuality == 4) ? 4 : 6);
+	const float origX = getPositionX();
+	const float origY = getPositionY();
+	for (int i = startIdx; i < endIdx; ++i)
+	{
+		setPosition(origX + static_cast<float>(kOffsets[i][0]), origY + static_cast<float>(kOffsets[i][1]));
+		RenderLetterSprites(pSprite, shadowColor);
+	}
+	setPosition(origX, origY);
+	RenderLetterSprites(pSprite, textColor);
+	return true;
 }
 
 bool ParaEngine::CFontRendererOpenGL::DrawTextA(CSpriteRenderer* pSprite, const char* strText, RECT& rect, DWORD dwTextFormat, DWORD textColor)
@@ -746,6 +838,9 @@ void ParaEngine::CFontRendererOpenGL::ReleaseScaledFontAtlases()
 	for (const auto& entry : m_scaledFontAtlases)
 		FontAtlasCache::releaseFontAtlas(entry.second);
 	m_scaledFontAtlases.clear();
+	for (const auto& entry : m_shadowFontAtlases)
+		FontAtlasCache::releaseFontAtlas(entry.second);
+	m_shadowFontAtlases.clear();
 }
 
 int ParaEngine::CFontRendererOpenGL::SelectRenderFontSize(float screenFontSize)
@@ -818,6 +913,144 @@ GLFontAtlas* ParaEngine::CFontRendererOpenGL::GetScaledFontAtlas(int nRealFontSi
 		return atlas;
 	}
 	return _fontAtlas;
+}
+
+GLFontAtlas* ParaEngine::CFontRendererOpenGL::GetShadowFontAtlas(int nRealFontSize, uint8_t quality, uint8_t alpha, uint8_t step, CSpriteRenderer* pSprite)
+{
+	if (nRealFontSize <= 0 || quality == 0 || alpha == 0)
+		return nullptr;
+
+	ShadowAtlasKey key{ nRealFontSize, quality, alpha, step };
+	for (auto it = m_shadowFontAtlases.begin(); it != m_shadowFontAtlases.end(); ++it)
+	{
+		if (it->first == key)
+		{
+			GLFontAtlas* atlas = it->second;
+			if (it != m_shadowFontAtlases.begin())
+				m_shadowFontAtlases.splice(m_shadowFontAtlases.begin(), m_shadowFontAtlases, it);
+			return atlas;
+		}
+	}
+
+	TTFConfig cfg(_fontConfig.fontFilePath.c_str(), static_cast<float>(nRealFontSize), GlyphCollection::DYNAMIC, nullptr, false, 0);
+	cfg.bold = _fontConfig.bold;
+	cfg.fallbackFontFilePath = _fontConfig.fallbackFontFilePath;
+	cfg.bakedShadowQuality = quality;
+	cfg.bakedShadowAlpha = alpha;
+	cfg.bakedShadowStep = step;
+	GLFontAtlas* atlas = FontAtlasCache::getFontAtlasTTF(cfg);
+	if (atlas)
+	{
+		constexpr size_t MaxShadowFontAtlases = 12;
+		if (m_shadowFontAtlases.size() >= MaxShadowFontAtlases)
+		{
+			pSprite->Flush();
+			FontAtlasCache::releaseFontAtlas(m_shadowFontAtlases.back().second);
+			m_shadowFontAtlases.pop_back();
+		}
+		atlas->setAntiAliasTexParameters();
+		m_shadowFontAtlases.emplace_front(key, atlas);
+		return atlas;
+	}
+	return nullptr;
+}
+
+void ParaEngine::CFontRendererOpenGL::DoRenderShadowAtlas(CSpriteRenderer* pSprite, GLFontAtlas* shadowAtlas, int targetRealFontSize, DWORD color)
+{
+	if (!shadowAtlas || !_fontAtlas || _limitShowCount <= 0)
+		return;
+
+	shadowAtlas->prepareLetterDefinitions(_currentUTF16String);
+	const auto& textures = shadowAtlas->getTextures();
+	if (textures.empty())
+		return;
+
+	Matrix4 matOld;
+	pSprite->GetTransform(matOld);
+
+	const float fRenderScaling = static_cast<float>(m_nFontSize) / static_cast<float>(targetRealFontSize);
+	const float fLayoutToRender = static_cast<float>(targetRealFontSize) / static_cast<float>(m_nRealFontSize);
+
+	Matrix4 matTransform;
+	Vector2 vScaling(fRenderScaling, fRenderScaling);
+	Vector2 vTranslation(getPositionX(), getPositionY());
+	ParaMatrixTransformation2D(&matTransform, NULL, 0.0, &vScaling, NULL, 0.f, &vTranslation);
+	matTransform = matTransform * matOld;
+	const bool snapScaled1To1 = !pSprite->IsUseObjectSpaceTransform()
+		&& std::fabs(matTransform._12) < 1e-4f && std::fabs(matTransform._21) < 1e-4f
+		&& std::fabs(matTransform._11 - 1.0f) < 0.02f && std::fabs(matTransform._22 - 1.0f) < 0.02f;
+	if (snapScaled1To1)
+	{
+		matTransform._41 = std::floor(matTransform._41 + 0.5f);
+		matTransform._42 = std::floor(matTransform._42 + 0.5f);
+	}
+	pSprite->SetTransform(matTransform);
+
+	// Baked shadow glyphs are RGBA8888 (`[L, L, L, A]`), so standard GUI sprite mode (`SetTextMode(false)`)
+	// multiplies `vertexColor * normalColor` directly and batches seamlessly with non-text GUI quads!
+	pSprite->SetTextMode(false);
+	pSprite->SetForceLinearClamp(true);
+	bool inColorSpriteMode = true;
+	TextureEntityOpenGL atlasTexture;
+	GLTexture2D* currentPage = nullptr;
+
+	const int strLen = static_cast<int>(_currentUTF16String.size());
+	FontLetterDefinition renderDef;
+	for (int ctr = 0; ctr < _limitShowCount && ctr < strLen; ++ctr)
+	{
+		const FontLetterDefinition& layoutDef = _lettersInfo[ctr].def;
+		if (!layoutDef.validDefinition)
+			continue;
+
+		size_t consumed = 1;
+		const char32_t cpKey = decodeUTF16CodePointWithVS(_currentUTF16String, static_cast<size_t>(ctr), consumed);
+		if (!shadowAtlas->getLetterDefinitionForChar(cpKey, renderDef) || !renderDef.validDefinition || renderDef.width <= 0.f || renderDef.height <= 0.f)
+		{
+			if (consumed == 2) ++ctr;
+			continue;
+		}
+
+		auto texIt = textures.find(renderDef.textureID);
+		if (texIt == textures.end() || !texIt->second)
+		{
+			if (consumed == 2) ++ctr;
+			continue;
+		}
+
+		if (renderDef.isColor != inColorSpriteMode)
+		{
+			pSprite->SetTextMode(!renderDef.isColor);
+			inColorSpriteMode = renderDef.isColor;
+		}
+		if (texIt->second != currentPage)
+		{
+			atlasTexture.SetInnerTexture(texIt->second);
+			currentPage = texIt->second;
+		}
+
+		const float penLayoutX = _lettersInfo[ctr].position.x - layoutDef.offsetX;
+		const float lineTopLayoutY = (getHeight() - _lettersInfo[ctr].position.y) - layoutDef.offsetY;
+
+		RECT rect;
+		rect.left = static_cast<LONG>(renderDef.U);
+		rect.top = static_cast<LONG>(renderDef.V);
+		rect.right = rect.left + static_cast<LONG>(renderDef.width);
+		rect.bottom = rect.top + static_cast<LONG>(renderDef.height);
+		const float rx = snapScaled1To1 ? std::floor(penLayoutX * fLayoutToRender + 0.5f) : (penLayoutX * fLayoutToRender);
+		const float ry = snapScaled1To1 ? std::floor(lineTopLayoutY * fLayoutToRender + 0.5f) : (lineTopLayoutY * fLayoutToRender);
+		Vector3 vPos(rx + renderDef.offsetX, ry + renderDef.offsetY, 0.f);
+
+		const DWORD quadColor = renderDef.isBakedShadow
+			? color
+			: (renderDef.isColor ? ((color & 0xFF000000u) | 0x00FFFFFFu) : color);
+		pSprite->DrawQuad(&atlasTexture, &rect, NULL, &vPos, quadColor);
+		if (consumed == 2) ++ctr;
+	}
+
+	if (!inColorSpriteMode)
+		pSprite->SetTextMode(false);
+	pSprite->SetForceLinearClamp(false);
+	pSprite->SetTransform(matOld);
 }
 
 void ParaEngine::CFontRendererOpenGL::DoRender(CSpriteRenderer* pSprite, DWORD color)

@@ -99,6 +99,7 @@ namespace ParaEngine
 
 		/** whether to set text mode.*/
 		virtual void SetTextMode(bool bIsTextMode = true) {};
+		virtual void SetForceLinearClamp(bool bForce = false) {};
 		virtual bool HasQueuedQuads() const { return false; }
 		virtual void PrepareDraw(){};
 	protected:

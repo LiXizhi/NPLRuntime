@@ -54,6 +54,17 @@ HRESULT ParaEngine::SpriteFontEntityOpenGL::DrawTextW(CSpriteRenderer* pSprite, 
 	return S_OK;
 }
 
+HRESULT ParaEngine::SpriteFontEntityOpenGL::DrawTextShadowedW(CSpriteRenderer* pSprite, const char16_t* strText, int nCount, RECT* rect, DWORD dwTextFormat, DWORD textColor, int shadowQuality, DWORD shadowColor, uint8_t unscaledShadowAlpha, bool canUseBakedShadow)
+{
+	LoadAsset();
+	if (m_fontRenderer)
+	{
+		m_fontRenderer->DrawTextShadowedW(pSprite, strText, *rect, dwTextFormat, textColor, shadowQuality, shadowColor, unscaledShadowAlpha, canUseBakedShadow);
+		return S_OK;
+	}
+	return E_FAIL;
+}
+
 HRESULT ParaEngine::SpriteFontEntityOpenGL::DrawTextA(CSpriteRenderer* pSprite, const char* strText, int nCount, RECT* rect, DWORD dwTextFormat, DWORD textColor)
 {
 	LoadAsset();

@@ -1539,6 +1539,35 @@ namespace ParaEngine
 		return true;
 	}
 
+	bool RenderDeviceOpenGL::CopyActiveDepth(IRHIRenderTarget* target, const RECT& bounds)
+	{
+		if (!HasGLBlitFramebuffer(GetCaps().featureLevel))
+			return false;
+		GLint read = 0, draw = 0, samples = 0, bits = 0;
+		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+		glGetIntegerv(GL_SAMPLES, &samples);
+		glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, draw ? GL_DEPTH_ATTACHMENT : GL_DEPTH,
+			GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &bits);
+		if (samples > 1 || !bits)
+			return false;
+		const GLint height = m_RenderTargetHeight;
+		const GLint destHeight = target->GetHeight();
+		const bool scissored = glIsEnabled(GL_SCISSOR_TEST);
+		if (scissored)
+			glDisable(GL_SCISSOR_TEST);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, draw);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLRenderTarget*>(target)->GetFBO());
+		glBlitFramebuffer(bounds.left, height - bounds.bottom, bounds.right, height - bounds.top,
+			0, destHeight - (bounds.bottom - bounds.top), bounds.right - bounds.left, destHeight, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+		const bool ok = glGetError() == GL_NO_ERROR;
+		if (scissored)
+			glEnable(GL_SCISSOR_TEST);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+		return ok;
+	}
+
 	bool RenderDeviceOpenGL::BlitRenderTarget(IRHIRenderTarget* src, IRHIRenderTarget* dst, const RECT* srcRect, const RECT* dstRect, bool linearFilter)
 	{
 		GLint prevFbo = 0;

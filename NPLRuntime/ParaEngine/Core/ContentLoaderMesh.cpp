@@ -186,7 +186,8 @@ class SMeshCallBackData
 public:
 	SMeshCallBackData(MeshEntity * pAsset_) :pAsset(pAsset_){}
 
-	MeshEntity * pAsset;
+	// The manifest callback can outlive both the processor and the current world.
+	asset_ptr<MeshEntity> pAsset;
 
 	void operator()(int nResult, AssetFileEntry* pAssetFileEntry)
 	{

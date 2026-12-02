@@ -915,17 +915,101 @@ void FontFreeType::ensureSystemFallbackChain()
 #endif
 }
 
+static unsigned char* composeBakedShadowBitmap(
+	const unsigned char* monoSrc, int srcPitch,
+	long& ioWidth, long& ioHeight, CCRect& ioRect,
+	uint8_t shadowQuality, uint8_t shadowAlpha, uint8_t shadowStep)
+{
+	if (!monoSrc || ioWidth <= 0 || ioHeight <= 0 || shadowQuality == 0 || shadowAlpha == 0)
+		return nullptr;
+
+	static const int kTaps[8][2] = {
+		{ 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+		{ 1, -1 }, { 1, 1 }, { -1, -1 }, { -1, 1 }
+	};
+	const int step = (shadowStep > 0) ? static_cast<int>(shadowStep) : 1;
+	const int startIdx = (shadowQuality == 4 || shadowQuality == 8) ? 0 : 5;
+	const int endIdx = (shadowQuality == 8) ? 8 : ((shadowQuality == 4) ? 4 : 6);
+
+	const int padL = (shadowQuality >= 4) ? step : 0;
+	const int padT = (shadowQuality >= 4) ? step : 0;
+	const int padR = step;
+	const int padB = step;
+
+	const long srcW = ioWidth;
+	const long srcH = ioHeight;
+	const long dstW = srcW + padL + padR;
+	const long dstH = srcH + padT + padB;
+
+	unsigned char* rgbaOut = new (std::nothrow) unsigned char[static_cast<size_t>(dstW * dstH * 4)];
+	if (!rgbaOut)
+		return nullptr;
+
+	const float shadowOpacity = static_cast<float>(shadowAlpha) * (1.0f / 255.0f);
+	auto sampleSrc = [&](long gx, long gy) -> unsigned char {
+		if (gx < 0 || gx >= srcW || gy < 0 || gy >= srcH)
+			return 0;
+		const unsigned char* row = (srcPitch >= 0)
+			? (monoSrc + gy * srcPitch)
+			: (monoSrc + (srcH - 1 - gy) * (-srcPitch));
+		return row[gx];
+	};
+
+	for (long dy = 0; dy < dstH; ++dy)
+	{
+		const long gy = dy - padT;
+		unsigned char* dstRow = rgbaOut + static_cast<size_t>(dy * dstW * 4);
+		for (long dx = 0; dx < dstW; ++dx)
+		{
+			const long gx = dx - padL;
+			const unsigned char fillByte = sampleSrc(gx, gy);
+
+			float rem = 1.0f;
+			for (int t = startIdx; t < endIdx; ++t)
+			{
+				const unsigned char tapByte = sampleSrc(gx - kTaps[t][0] * step, gy - kTaps[t][1] * step);
+				if (tapByte > 0)
+				{
+					rem *= (1.0f - shadowOpacity * (static_cast<float>(tapByte) * (1.0f / 255.0f)));
+				}
+			}
+			const float sCov = 1.0f - rem;
+			const float fCov = static_cast<float>(fillByte) * (1.0f / 255.0f);
+			const float aTot = fCov + sCov * (1.0f - fCov);
+			const unsigned char aByte = static_cast<unsigned char>((std::min)(255, static_cast<int>(aTot * 255.0f + 0.5f)));
+			const unsigned char lByte = (aByte > 0 && fillByte > 0)
+				? static_cast<unsigned char>((std::min)(255, static_cast<int>((fCov / aTot) * 255.0f + 0.5f)))
+				: 0;
+
+			dstRow[dx * 4 + 0] = lByte;
+			dstRow[dx * 4 + 1] = lByte;
+			dstRow[dx * 4 + 2] = lByte;
+			dstRow[dx * 4 + 3] = aByte;
+		}
+	}
+
+	ioRect.origin.x -= static_cast<float>(padL);
+	ioRect.origin.y -= static_cast<float>(padT);
+	ioRect.size.width = static_cast<float>(dstW);
+	ioRect.size.height = static_cast<float>(dstH);
+	ioWidth = dstW;
+	ioHeight = dstH;
+	return rgbaOut;
+}
+
 unsigned char* FontFreeType::getGlyphBitmap(unsigned short theChar, long &outWidth, long &outHeight, CCRect &outRect, int &xAdvance)
 {
 	bool isColor = false;
 	bool ownsBuffer = false;
-	return getGlyphBitmap(static_cast<char32_t>(theChar), outWidth, outHeight, outRect, xAdvance, isColor, ownsBuffer);
+	return getGlyphBitmap(static_cast<char32_t>(theChar), outWidth, outHeight, outRect, xAdvance, isColor, ownsBuffer, nullptr);
 }
 
-unsigned char* FontFreeType::getGlyphBitmap(char32_t rawCharKey, long &outWidth, long &outHeight, CCRect &outRect, int &xAdvance, bool &outIsColor, bool &outOwnsBuffer)
+unsigned char* FontFreeType::getGlyphBitmap(char32_t rawCharKey, long &outWidth, long &outHeight, CCRect &outRect, int &xAdvance, bool &outIsColor, bool &outOwnsBuffer, bool *outIsBakedShadow)
 {
     outIsColor = false;
     outOwnsBuffer = false;
+    if (outIsBakedShadow)
+        *outIsBakedShadow = false;
     const bool explicitEmojiVS = (rawCharKey & kEmojiPresentationFlag) != 0;
     const char32_t theChar = rawCharKey & ~kEmojiPresentationFlag;
 
@@ -1013,6 +1097,21 @@ unsigned char* FontFreeType::getGlyphBitmap(char32_t rawCharKey, long &outWidth,
                     theChar, scaledSize, _lineHeight, _bold, wantColorEmoji, outWidth, outHeight, outRect, xAdvance, outIsColor);
                 if (ctBmp || xAdvance > 0)
                 {
+                    if (ctBmp && !outIsColor && hasBakedShadow() && outWidth > 0 && outHeight > 0)
+                    {
+                        unsigned char* bakedBmp = composeBakedShadowBitmap(
+                            ctBmp, static_cast<int>(outWidth), outWidth, outHeight, outRect,
+                            _bakedShadowQuality, _bakedShadowAlpha, _bakedShadowStep);
+                        if (bakedBmp)
+                        {
+                            delete[] ctBmp;
+                            outIsColor = true;
+                            outOwnsBuffer = true;
+                            if (outIsBakedShadow)
+                                *outIsBakedShadow = true;
+                            return bakedBmp;
+                        }
+                    }
                     outOwnsBuffer = (ctBmp != nullptr);
                     return ctBmp;
                 }
@@ -1119,6 +1218,23 @@ unsigned char* FontFreeType::getGlyphBitmap(char32_t rawCharKey, long &outWidth,
         outWidth  = face->glyph->bitmap.width;
         outHeight = face->glyph->bitmap.rows;
         ret = face->glyph->bitmap.buffer;
+
+        if (_outlineSize <= 0.0f && !_distanceFieldEnabled && hasBakedShadow() && outWidth > 0 && outHeight > 0 && ret != nullptr)
+        {
+            unsigned char* bakedBmp = composeBakedShadowBitmap(
+                ret, face->glyph->bitmap.pitch, outWidth, outHeight, outRect,
+                _bakedShadowQuality, _bakedShadowAlpha, _bakedShadowStep);
+            if (bakedBmp)
+            {
+                ret = bakedBmp;
+                outIsColor = true;
+                outOwnsBuffer = true;
+                if (outIsBakedShadow)
+                    *outIsBakedShadow = true;
+                invalidChar = false;
+                break;
+            }
+        }
 
         if (_outlineSize > 0 && outWidth > 0 && outHeight > 0 && ret != nullptr)
         {
