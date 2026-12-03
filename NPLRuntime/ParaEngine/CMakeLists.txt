@@ -175,6 +175,17 @@ endif()
 ## Target
 add_library(ParaEngine ${sources_commmon} ${sources_rendersystem})
 
+if (WIN32 AND MSVC AND NOT NPLRUNTIME_SERVER)
+    # Some C++/WinRT SDKs import the Bluetooth activation and error APIs directly.
+    # Delay-load them so clients can still start on Windows without WinRT.
+    target_link_libraries(ParaEngine PRIVATE runtimeobject delayimp)
+    target_link_options(ParaEngine PUBLIC
+        /DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll
+        /DELAYLOAD:api-ms-win-core-winrt-error-l1-1-0.dll
+        /DELAYLOAD:api-ms-win-core-winrt-error-l1-1-1.dll
+        /DELAYLOAD:api-ms-win-core-winrt-string-l1-1-0.dll)
+endif()
+
 # MIDI playback is independent of the host's installed instrument bank.
 if (NOT NPLRUNTIME_SERVER AND (NPLRUNTIME_AUDIO OR HARMONY_OS))
     set(midi_dir ${CMAKE_CURRENT_SOURCE_DIR}/../Platform/Midi)
