@@ -45,7 +45,10 @@ namespace
 			if (module) {
 				auto initialize = reinterpret_cast<decltype(&RoInitialize)>(GetProcAddress(module, "RoInitialize"));
 				uninitialize = reinterpret_cast<decltype(&RoUninitialize)>(GetProcAddress(module, "RoUninitialize"));
-				if (initialize && uninitialize) status = initialize(RO_INIT_MULTITHREADED);
+				// The C++/WinRT projection also needs activation and language-exception support.
+				if (initialize && uninitialize && GetProcAddress(module, "RoGetActivationFactory") &&
+					GetProcAddress(module, "RoOriginateLanguageException"))
+					status = initialize(RO_INIT_MULTITHREADED);
 			}
 		}
 
