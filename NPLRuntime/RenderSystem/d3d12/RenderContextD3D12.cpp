@@ -149,6 +149,7 @@ namespace ParaEngine
 		ComPtr<ID3D12Device> device;
 		D3D_FEATURE_LEVEL achievedFL = D3D_FEATURE_LEVEL_11_0;
 		std::string adapterName = "Direct3D 12 Adapter";
+		std::string driverVersion = "unknown";
 		bool usingWarp = false;
 
 		auto tryCreateOnAdapter = [&](IDXGIAdapter1* adapter) -> bool {
@@ -159,6 +160,13 @@ namespace ParaEngine
 				{
 					device = dev;
 					achievedFL = fl;
+					LARGE_INTEGER version = {};
+					if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version)))
+					{
+						driverVersion = std::to_string(HIWORD(version.HighPart)) + "." +
+							std::to_string(LOWORD(version.HighPart)) + "." +
+							std::to_string(HIWORD(version.LowPart)) + "." + std::to_string(LOWORD(version.LowPart));
+					}
 					return true;
 				}
 			}
@@ -294,12 +302,12 @@ namespace ParaEngine
 		}
 
 		OUTPUT_LOG(
-			"ParaRHI D3D12 initialized: Adapter='%s', FeatureLevel=0x%X, Size=%ux%u, WARP=%d\n",
+			"ParaRHI D3D12 initialized: Adapter='%s', FeatureLevel=0x%X, Size=%ux%u, WARP=%d, Driver=%s\n",
 			adapterName.c_str(),
 			static_cast<unsigned int>(achievedFL),
 			width,
 			height,
-			usingWarp ? 1 : 0);
+			usingWarp ? 1 : 0, driverVersion.c_str());
 
 		auto* renderDevice = new RenderDeviceD3D12(
 			device.Get(),
@@ -307,7 +315,8 @@ namespace ParaEngine
 			swapChain3.Get(),
 			achievedFL,
 			usingWarp,
-			adapterName);
+			adapterName,
+			driverVersion);
 
 		if (!renderDevice->Initialize(width, height))
 		{
@@ -317,6 +326,12 @@ namespace ParaEngine
 		}
 
 		return renderDevice;
+	}
+
+	bool RenderContextD3D12::IsDeviceLost(const IRenderDevice* device)
+	{
+		return device && device->GetBackendType() == ERHIBackend::D3D12 &&
+			static_cast<const RenderDeviceD3D12*>(device)->IsDeviceLost();
 	}
 
 	bool RenderContextD3D12::ResetDevice(IRenderDevice* device, const RenderConfiguration& cfg)

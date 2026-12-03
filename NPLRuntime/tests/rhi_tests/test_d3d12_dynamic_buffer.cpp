@@ -1,5 +1,6 @@
 #include "ParaEngine.h"
 #include "d3d12/RenderContextD3D12.h"
+#include "d3d12/RenderDeviceD3D12.h"
 #include "Framework/Interface/Render/IRenderDevice.h"
 #include "renderer/VertexDeclarationOpenGL.h"
 #include <d3dcompiler.h>
@@ -35,6 +36,39 @@ namespace
 		std::memcpy(dst, data, size);
 		buffer.Unmap();
 		return true;
+	}
+
+	int TestDeviceRemoval(IRenderDevice& device)
+	{
+		if (!device.GetCaps().isSoftwareAdapter)
+		{
+			std::fprintf(stderr, "Device removal test requires --d3d12-warp.\n");
+			return 1;
+		}
+		auto* native = static_cast<RenderDeviceD3D12&>(device).GetD3D12Device();
+		ComPtr<ID3D12Device5> device5;
+		const HRESULT hr = native->QueryInterface(IID_PPV_ARGS(&device5));
+		if (hr == E_NOINTERFACE) return 77;
+		if (FAILED(hr) || !device.Present() || RenderContextD3D12::IsDeviceLost(&device))
+		{
+			std::fprintf(stderr, "Could not present a healthy WARP frame.\n");
+			return 1;
+		}
+
+		device5->RemoveDevice();
+		if (SUCCEEDED(native->GetDeviceRemovedReason()) || device.Present() || !RenderContextD3D12::IsDeviceLost(&device))
+		{
+			std::fprintf(stderr, "The first frame after removal did not report the lost device.\n");
+			return 1;
+		}
+		std::unique_ptr<IRHITexture> texture(device.CreateTexture(Side, Side, PixelFormat::A8R8G8B8));
+		if (texture || device.BeginScene() || device.Present())
+		{
+			std::fprintf(stderr, "The removed device still accepted rendering work.\n");
+			return 1;
+		}
+		device.Flush();
+		return 0;
 	}
 
 	bool TestDraws(IRenderDevice& device)
@@ -117,7 +151,7 @@ namespace
 	}
 }
 
-int main()
+int main(int argc, char** argv)
 {
 	TestWindow window;
 	RenderConfiguration config;
@@ -127,5 +161,7 @@ int main()
 	std::unique_ptr<IRenderDevice> device(context.CreateDevice(config));
 	if (!device) return 77;
 	std::printf("D3D12 adapter: %s\n", device->GetCaps().adapterName);
+	if (argc > 1 && std::strcmp(argv[1], "--test-device-removed") == 0)
+		return TestDeviceRemoval(*device);
 	return TestDraws(*device) ? 0 : 1;
 }
