@@ -94,11 +94,15 @@ namespace ParaEngine
 		virtual bool IsRotateScreen() override;
 
 	private:
+		bool HandleGraphicsDeviceLost();
 		void LoadAndApplySettings();
 		bool UpdateScreenDevice();
 		bool UpdateViewPort();
 		void ApplyFullscreenWindowStyle(HWND hWnd, bool bFullscreen);
 		void handle_mainloop_timer(const boost::system::error_code& err);
+		std::wstring m_launchDirectory;
+		bool m_restartWithD3D11 = false;
+		bool m_recoveryStartupFailed = false;
 
 		HINSTANCE m_hInst;
 		HWND m_hExternalWnd;

@@ -1,4 +1,4 @@
-#include "ParaEngine.h"
+﻿#include "ParaEngine.h"
 #include "ParaEngineSettings.h"
 #include "util/os_calls.h"
 #include "util/StringHelper.h"
@@ -173,6 +173,88 @@ namespace ParaEngine
 				::SetForegroundWindow(hWnd);
 				::BringWindowToTop(hWnd);
 			}
+		}
+
+		int GraphicsMessage(HWND owner, const wchar_t* chinese, const wchar_t* english, UINT buttons = MB_OK)
+		{
+			if (::GetEnvironmentVariableW(L"PARAENGINE_NO_CRASH_DIALOG", nullptr, 0))
+				return IDCANCEL;
+			const bool zh = PRIMARYLANGID(::GetUserDefaultUILanguage()) == LANG_CHINESE;
+			return ::MessageBoxW(owner, zh ? chinese : english, zh ? L"图形设备" : L"Graphics device",
+				buttons | MB_ICONWARNING | MB_SETFOREGROUND);
+		}
+
+		std::wstring GameExecutableForRestart()
+		{
+			std::wstring path(32768, L'\0');
+			const DWORD size = ::GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+			if (!size || size >= path.size())
+				return {};
+			path.resize(size);
+
+			// The Win32 retail EXE hosts the engine DLL. Other DLL hosts own their lifecycle.
+			HMODULE engineModule = nullptr;
+			::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&CreateParaEngineApp), &engineModule);
+			const wchar_t* name = path.c_str() + (path.find_last_of(L"\\/") + 1);
+			if (engineModule != ::GetModuleHandleW(nullptr) &&
+				_wcsicmp(name, L"ParaEngineClient.exe") && _wcsicmp(name, L"ParaEngineClient_d.exe"))
+				return {};
+			return path;
+		}
+
+		unsigned long long ProcessCreationTime(HANDLE process)
+		{
+			FILETIME created, exited, kernel, user;
+			if (!::GetProcessTimes(process, &created, &exited, &kernel, &user))
+				return 0;
+			return (static_cast<unsigned long long>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+		}
+
+		bool PreviousGameExited(const char* previous)
+		{
+			unsigned long pid;
+			unsigned long long created;
+			if (!previous || sscanf_s(previous, "%lu:%llu", &pid, &created) != 2 || !created)
+				return true;
+			HANDLE process = ::OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+			if (!process)
+				return ::GetLastError() == ERROR_INVALID_PARAMETER; // PID no longer exists
+			const bool exited = ProcessCreationTime(process) != created || ::WaitForSingleObject(process, 15000) == WAIT_OBJECT_0;
+			::CloseHandle(process);
+			return exited;
+		}
+
+		bool RestartGameWithD3D11(const std::wstring& directory)
+		{
+			const std::wstring exe = GameExecutableForRestart();
+			if (exe.empty() || directory.empty())
+				return false;
+			// Keep the original UTF-16 argument tail intact, including quoted paths and login options.
+			// An explicit --renderer at the front takes precedence over all original renderer options.
+			const wchar_t* args = ::GetCommandLineW();
+			while (*args == L' ' || *args == L'\t') ++args;
+			bool quoted = false;
+			while (*args && (quoted || (*args != L' ' && *args != L'\t')))
+			{
+				if (*args++ == L'"') quoted = !quoted;
+			}
+			// A single-instance host forwards its whole command line to the first ParaWorld window.
+			// If another game is open, do not send this player's launch arguments to it.
+			const bool single = wcsstr(args, L"-single") || wcsstr(args, L"single=\"true\"") ||
+				wcsstr(args, L"single=true") || wcsstr(args, L"single=%22true%22");
+			if (single && ::FindWindowW(RenderWindowWin32::ClassName, nullptr))
+				return false;
+			std::wstring command = L"\"" + exe + L"\" --renderer=d3d11 graphicsrecovery=d3d11 graphicsrecoveryparent=" +
+				std::to_wstring(::GetCurrentProcessId()) + L":" + std::to_wstring(ProcessCreationTime(::GetCurrentProcess())) + args;
+			STARTUPINFOW startup = {};
+			startup.cb = sizeof(startup);
+			PROCESS_INFORMATION child = {};
+			if (!::CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, directory.c_str(), &startup, &child))
+				return false;
+			::CloseHandle(child.hThread);
+			::CloseHandle(child.hProcess);
+			return true;
 		}
 	} // anonymous namespace
 
@@ -789,6 +871,22 @@ namespace ParaEngine
 	bool CWindowsApplication::InitApp(IRenderWindow* pWindow, const char* sCommandLine)
 	{
 		m_dwWinThreadID = ::GetCurrentThreadId();
+		const DWORD dirSize = ::GetCurrentDirectoryW(0, nullptr);
+		if (dirSize)
+		{
+			m_launchDirectory.resize(dirSize);
+			const DWORD written = ::GetCurrentDirectoryW(dirSize, m_launchDirectory.data());
+			m_launchDirectory.resize(written < dirSize ? written : 0);
+		}
+		CCommandLineParams launch(sCommandLine);
+		const bool recovery = strcmp(launch.GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") == 0;
+		if (recovery && !PreviousGameExited(launch.GetAppCommandLineByParam("graphicsrecoveryparent", nullptr)))
+		{
+			GraphicsMessage(nullptr, L"上一次游戏仍在退出。请稍后重新启动客户端。",
+				L"The previous game is still closing. Please restart the client in a moment.");
+			m_recoveryStartupFailed = true;
+			return false;
+		}
 		if (!m_hInst)
 		{
 			m_hInst = g_hAppInstance ? g_hAppInstance : ::GetModuleHandleW(nullptr);
@@ -896,7 +994,43 @@ namespace ParaEngine
 			RedirectIOToConsole();
 		}
 
-		return CParaEngineAppBase::InitApp(pWindow, verifiedCmd.c_str());
+		const bool initialized = CParaEngineAppBase::InitApp(pWindow, verifiedCmd.c_str());
+		if (recovery && (!m_pRenderDevice || m_pRenderDevice->GetBackendType() != ERHIBackend::D3D11))
+		{
+			GraphicsMessage(GetMainWindow(), L"Direct3D 11 兼容模式启动失败。请更新显卡驱动后重新启动客户端。",
+				L"Direct3D 11 compatibility mode could not start. Update your graphics driver and restart the client.");
+			Exit(EXIT_FAILURE);
+			return false;
+		}
+		return initialized;
+	}
+
+	bool CWindowsApplication::HandleGraphicsDeviceLost()
+	{
+		const bool standalone = (m_dwCoreUsage & 0xf) == PE_USAGE_STANDALONE && !m_bIsExternalWindow &&
+			!GameExecutableForRestart().empty();
+		if (!standalone)
+		{
+			// An external host owns its window and process lifetime.
+			setRenderEnabled(false);
+			return false;
+		}
+#ifdef PARA_RHI_HAS_D3D11
+		if (!m_launchDirectory.empty() && strcmp(GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") != 0)
+		{
+			m_restartWithD3D11 = GraphicsMessage(GetMainWindow(),
+				L"游戏已失去与显卡的连接，画面无法继续更新。是否使用 Direct3D 11 兼容模式重新启动？选择“否”将退出游戏。",
+				L"The game lost its graphics device. Restart in Direct3D 11 compatibility mode? Choose No to exit.",
+				MB_YESNO) == IDYES;
+		}
+		else
+#endif
+		{
+			GraphicsMessage(GetMainWindow(), L"游戏已失去与显卡的连接，即将退出。请重新启动客户端。",
+				L"The game lost its graphics device and will close. Please restart the client.");
+		}
+		Exit(EXIT_FAILURE);
+		return true;
 	}
 
 	void CWindowsApplication::Exit(int nReturnCode /*= 0*/)
@@ -913,9 +1047,18 @@ namespace ParaEngine
 	int CWindowsApplication::Run(HINSTANCE hInstance)
 	{
 		(void)hInstance;
+		if (m_recoveryStartupFailed)
+			return EXIT_FAILURE;
 		NextLoop(1, &CWindowsApplication::handle_mainloop_timer, this);
 		MainLoopRun();
 		FinalCleanup();
+		// Exit() destroyed our window before cleanup. The retail host checks for that window
+		// before loading the DLL. The new DLL then waits for the last process teardown.
+		if (m_restartWithD3D11 && !RestartGameWithD3D11(m_launchDirectory))
+		{
+			GraphicsMessage(nullptr, L"无法重新启动客户端。请从原来的游戏快捷方式重新打开游戏。",
+				L"The client could not restart. Open it again using the original game shortcut.");
+		}
 
 		return GetReturnCode();
 	}
@@ -944,6 +1087,11 @@ namespace ParaEngine
 			MainLoopStop();
 			return;
 		}
+
+#ifdef PARA_WIN_HAS_D3D12_CTX
+		if (getRenderEnabled() && RenderContextD3D12::IsDeviceLost(m_pRenderDevice) && HandleGraphicsDeviceLost())
+			return;
+#endif
 
 		if (bHasNativeWindow && Is3DRenderingEnabled())
 		{

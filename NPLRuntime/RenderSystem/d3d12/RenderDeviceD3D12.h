@@ -14,6 +14,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cstdint>
 #include <stack>
 #include <string>
@@ -56,7 +57,8 @@ namespace ParaEngine
 			IDXGISwapChain3* swapChain,
 			D3D_FEATURE_LEVEL featureLevel,
 			bool isWarp,
-			const std::string& adapterName);
+			const std::string& adapterName,
+			const std::string& driverVersion);
 
 		virtual ~RenderDeviceD3D12() override;
 
@@ -70,7 +72,8 @@ namespace ParaEngine
 		bool TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas) override;
 		bool TraceBlockReflections(const BlockReflectionView& view, IRHITexture* depth, IRHITexture* normal,
 			IRHITexture* material, IRHITexture* sceneColor, IRHITexture* output, const PlayerReflectionMesh* player) override;
-		void ExecuteAndSyncGPU();
+		bool ExecuteAndSyncGPU();
+		bool IsDeviceLost() const { return m_deviceLost.load(); }
 		void DeferRelease(IUnknown* obj);
 		void NotifyTextureDestroyed(D3D12Texture* tex);
 		void NotifyBufferDestroyed(D3D12Buffer* buf);
@@ -185,7 +188,10 @@ namespace ParaEngine
 		bool CreateRootSignatureAndHeaps();
 		bool CreateBackBufferViews(uint32_t width, uint32_t height);
 		void ReleaseBackBufferViews();
-		void WaitForFenceValue(uint64_t fenceValue);
+		bool CheckResult(HRESULT hr, const char* operation);
+		bool SubmitRecordedCommands();
+		bool SignalFrameFence();
+		bool WaitForFenceValue(uint64_t fenceValue);
 		void ReclaimCompletedFrameResources(uint32_t frameSlot);
 		void BindActiveRenderTargetsToCmdList();
 		bool BindDrawConstants(ID3D12GraphicsCommandList* cmd, UINT slot, const void* data, uint32_t size,
@@ -224,6 +230,8 @@ namespace ParaEngine
 		D3D_FEATURE_LEVEL m_featureLevel;
 		bool m_isWarp = false;
 		std::string m_adapterName;
+		std::string m_driverVersion;
+		std::atomic<bool> m_deviceLost{ false };
 		RHIDeviceCaps m_caps;
 		RHIStateTracker m_stateTracker;
 
