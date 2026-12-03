@@ -80,6 +80,7 @@
 #include <vector>
 #include <objbase.h>
 #include <objidl.h>
+#include <VersionHelpers.h>
 #include <gdiplus.h>
 #include "resource.h"
 
@@ -899,7 +900,9 @@ namespace ParaEngine
 		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::Vulkan, "Vulkan", CreateRenderContextVulkan, 95);
 #endif
 #ifdef PARA_RHI_HAS_D3D11
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D11, "D3D11", CreateRenderContextD3D11, 90);
+		// Legacy Windows 7 drivers can initialize Vulkan and then crash while drawing the world.
+		const int d3d11Priority = IsWindows8OrGreater() ? 90 : 110;
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D11, "D3D11", CreateRenderContextD3D11, d3d11Priority);
 #endif
 #ifdef PARA_WIN_HAS_WEBGPU_CTX
 		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::WebGPU, "WebGPU", CreateRenderContextWebGPU, 60);

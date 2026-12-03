@@ -15,6 +15,9 @@
 #include "util/regularexpression.h"
 #include "IParaEngineApp.h"
 #include "PluginManager.h"
+#ifdef WIN32
+#include <VersionHelpers.h>
+#endif
 
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/path.hpp>
@@ -153,8 +156,6 @@ int DLLPlugInEntity::GetNumberOfClasses()
 
 void DLLPlugInEntity::Init(const char* sFilename)
 {
-	OUTPUT_LOG("DLLPlugInEntity::Init %s \n", sFilename);
-
 	m_bIsInitialized = true;
 	m_bIsValid = true;
 
@@ -220,8 +221,18 @@ void DLLPlugInEntity::Init(const char* sFilename)
 			}
 		}
 	}
+	const std::string dllName = CParaFile::GetFileName(sDLLPath);
+	if ((_stricmp(dllName.c_str(), "ParaWebView.dll") == 0 || _stricmp(dllName.c_str(), "ParaWebView_d.dll") == 0)
+		&& !IsWindows8OrGreater())
+	{
+		// The shipping WebView plugin imports DirectComposition, introduced in Windows 8.
+		m_bIsValid = false;
+		OUTPUT_LOG("Skipping %s: DirectComposition is unavailable on this Windows version\n", sFilename);
+		return;
+	}
 #endif
 
+	OUTPUT_LOG("DLLPlugInEntity::Init %s \n", sFilename);
 	// load the library.
 	if ( CParaFile::DoesFileExist2(sDLLPath.c_str(), FILE_ON_DISK | FILE_ON_SEARCH_PATH, &sDLLPath) == 0)
 	{
