@@ -97,6 +97,7 @@ namespace ParaEngine
 
 	private:
 		bool HandleGraphicsDeviceLost();
+		bool InitCommandLineParams() override;
 		void LoadAndApplySettings();
 		bool UpdateScreenDevice();
 		bool UpdateViewPort();
@@ -105,6 +106,7 @@ namespace ParaEngine
 		std::wstring m_launchDirectory;
 		bool m_restartWithD3D11 = false;
 		bool m_recoveryStartupFailed = false;
+		bool m_trialWithD3D11 = false;
 		WindowsGraphicsRecovery m_graphicsRecovery;
 
 		HINSTANCE m_hInst;

@@ -952,12 +952,17 @@ namespace ParaEngine
 			strcmp(GetAppCommandLineByParam("i", ""), "true") != 0)
 		{
 			m_graphicsRecovery.Open(GameExecutableForRestart());
-			if (preferred == ERHIBackend::Auto && m_graphicsRecovery.PrefersD3D11())
+			const auto action = preferred == ERHIBackend::Auto ? m_graphicsRecovery.TakeAutomaticStartup() :
+				WindowsGraphicsRecovery::Startup::Default;
+			if (action != WindowsGraphicsRecovery::Startup::Default)
 			{
 				recovery = true;
 				preferred = ERHIBackend::D3D11;
 				verifiedCmd = "--renderer=d3d11 " + verifiedCmd + " graphicsrecovery=d3d11";
-				OUTPUT_LOG("ParaRHI: previous graphics failure on this driver; using D3D11 compatibility mode\n");
+				m_trialWithD3D11 = action == WindowsGraphicsRecovery::Startup::Trial;
+				OUTPUT_LOG("ParaRHI: %s\n", m_trialWithD3D11 ?
+					"unexplained access violation; trying D3D11 for this launch only" :
+					"confirmed D3D12 device loss on this driver; using D3D11 compatibility mode");
 			}
 		}
 #endif
@@ -1016,8 +1021,15 @@ namespace ParaEngine
 		const bool initialized = CParaEngineAppBase::InitApp(pWindow, verifiedCmd.c_str());
 		if (recovery && (!m_pRenderDevice || m_pRenderDevice->GetBackendType() != ERHIBackend::D3D11))
 		{
-			GraphicsMessage(GetMainWindow(), L"Direct3D 11 兼容模式启动失败。请更新显卡驱动后重新启动客户端。",
-				L"Direct3D 11 compatibility mode could not start. Update your graphics driver and restart the client.");
+			if (m_trialWithD3D11)
+			{
+				m_graphicsRecovery.ArchiveLog("D3D11 trial failed to initialize; next launch uses the default renderer");
+				GraphicsMessage(GetMainWindow(), L"Direct3D 11 试用启动失败。下次打开游戏时将使用默认渲染设置。",
+					L"The Direct3D 11 trial could not start. The next launch will use the default renderer.");
+			}
+			else
+				GraphicsMessage(GetMainWindow(), L"Direct3D 11 兼容模式启动失败。请更新显卡驱动后重新启动客户端。",
+					L"Direct3D 11 compatibility mode could not start. Update your graphics driver and restart the client.");
 			Exit(EXIT_FAILURE);
 			m_recoveryStartupFailed = true;
 			return false;
@@ -1025,12 +1037,23 @@ namespace ParaEngine
 		return initialized;
 	}
 
+	bool CWindowsApplication::InitCommandLineParams()
+	{
+		const bool initialized = CParaEngineAppBase::InitCommandLineParams();
+		if (m_trialWithD3D11)
+			m_graphicsRecovery.WatchForCrash(StringHelper::MultiByteToWideChar(
+				CLogger::GetSingleton().GetLogFile().c_str(), CP_UTF8), L"D3D11", true);
+		return initialized;
+	}
+
 	HRESULT CWindowsApplication::InitDeviceObjects()
 	{
 		if (m_pRenderDevice && (m_pRenderDevice->GetBackendType() == ERHIBackend::D3D12 ||
 			m_pRenderDevice->GetBackendType() == ERHIBackend::Vulkan))
-			m_graphicsRecovery.WatchForCrash();
-		else
+			m_graphicsRecovery.WatchForCrash(StringHelper::MultiByteToWideChar(
+				CLogger::GetSingleton().GetLogFile().c_str(), CP_UTF8),
+				m_pRenderDevice->GetBackendType() == ERHIBackend::D3D12 ? L"D3D12" : L"Vulkan");
+		else if (!m_trialWithD3D11)
 			m_graphicsRecovery.StopWatching();
 		return CParaEngineAppBase::InitDeviceObjects();
 	}
@@ -1046,7 +1069,7 @@ namespace ParaEngine
 			return false;
 		}
 #ifdef PARA_RHI_HAS_D3D11
-		m_graphicsRecovery.RememberFailure();
+		m_graphicsRecovery.RememberDeviceLoss();
 		if (!m_launchDirectory.empty() && strcmp(GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") != 0)
 		{
 			m_restartWithD3D11 = true;

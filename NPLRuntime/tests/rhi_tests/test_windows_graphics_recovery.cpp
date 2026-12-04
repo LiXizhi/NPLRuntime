@@ -1,5 +1,9 @@
 #include "WindowsGraphicsRecovery.h"
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iterator>
 
 using ParaEngine::WindowsGraphicsRecovery;
 
@@ -13,40 +17,76 @@ namespace
 		return EXCEPTION_EXECUTE_HANDLER;
 	}
 
-	bool CheckRecovery()
+	bool NotifyHost(DWORD code)
 	{
-		const auto original = SetUnhandledExceptionFilter(HostFilter);
-		WindowsGraphicsRecovery clean;
-		clean.Open(L"clean-exit");
-		clean.WatchForCrash();
-		clean.StopWatching();
-		bool passed = !clean.PrefersD3D11() && SetUnhandledExceptionFilter(HostFilter) == HostFilter;
-
-		WindowsGraphicsRecovery session;
-		session.Open(L"test-client");
-		session.WatchForCrash();
 		const auto observer = SetUnhandledExceptionFilter(HostFilter);
 		SetUnhandledExceptionFilter(observer);
 		EXCEPTION_RECORD record = {};
+		record.ExceptionCode = code;
 		EXCEPTION_POINTERS info = { &record, nullptr };
+		return observer && observer != HostFilter && observer(&info) == EXCEPTION_EXECUTE_HANDLER;
+	}
 
-		record.ExceptionCode = EXCEPTION_BREAKPOINT;
-		passed = passed && observer && observer != HostFilter &&
-			observer(&info) == EXCEPTION_EXECUTE_HANDLER && forwarded == 1 && !session.PrefersD3D11();
-		record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
-		passed = passed && observer(&info) == EXCEPTION_EXECUTE_HANDLER && forwarded == 2;
+	bool CheckRecovery(const std::filesystem::path& directory)
+	{
+		using Startup = WindowsGraphicsRecovery::Startup;
+		const auto log = directory / L"log.txt";
+		const auto original = SetUnhandledExceptionFilter(HostFilter);
+		WindowsGraphicsRecovery clean;
+		clean.Open(L"clean-exit");
+		clean.WatchForCrash(log.wstring(), L"D3D12");
+		clean.StopWatching();
+		bool passed = clean.TakeAutomaticStartup() == Startup::Default && SetUnhandledExceptionFilter(HostFilter) == HostFilter;
+
+		WindowsGraphicsRecovery session;
+		session.Open(L"test-client");
+		std::ofstream(log) << "original: entering world\n";
+		session.WatchForCrash(log.wstring(), L"D3D12");
+		passed = passed && NotifyHost(EXCEPTION_BREAKPOINT) && forwarded == 1 && session.TakeAutomaticStartup() == Startup::Default;
+		passed = passed && NotifyHost(EXCEPTION_ACCESS_VIOLATION) && forwarded == 2;
 		session.StopWatching();
-		passed = (SetUnhandledExceptionFilter(original) == HostFilter) && passed;
 
-		WindowsGraphicsRecovery nextLaunch, otherClient;
+		WindowsGraphicsRecovery nextLaunch, simultaneous, otherClient;
 		nextLaunch.Open(L"test-client");
+		simultaneous.Open(L"test-client");
 		otherClient.Open(L"other-client");
-		passed = passed && nextLaunch.PrefersD3D11() && !otherClient.PrefersD3D11();
+		auto second = std::async(std::launch::async, [&] { return simultaneous.TakeAutomaticStartup(); });
+		const auto firstAction = nextLaunch.TakeAutomaticStartup();
+		const auto secondAction = second.get();
+		passed = passed && ((firstAction == Startup::Trial && secondAction == Startup::Default) ||
+			(firstAction == Startup::Default && secondAction == Startup::Trial));
+		passed = passed && otherClient.TakeAutomaticStartup() == Startup::Default;
 
+		std::ofstream(log) << "trial: entering world\n";
+		nextLaunch.WatchForCrash(log.wstring(), L"D3D11", true);
+		passed = passed && NotifyHost(EXCEPTION_ACCESS_VIOLATION) && forwarded == 3;
+		nextLaunch.StopWatching();
+		passed = passed && session.TakeAutomaticStartup() == Startup::Default;
+		bool originalSaved = false, trialSaved = false;
+		for (const auto& entry : std::filesystem::directory_iterator(directory))
+		{
+			if (entry.path() == log)
+				continue;
+			std::ifstream file(entry.path());
+			std::string contents{std::istreambuf_iterator<char>(file), {}};
+			if (contents.find("0xC0000005") == std::string::npos)
+				continue;
+			originalSaved |= contents.find("original: entering world") != std::string::npos;
+			trialSaved |= contents.find("trial: entering world") != std::string::npos && contents.find("trial=1") != std::string::npos;
+		}
+		passed = passed && originalSaved && trialSaved;
+		session.WatchForCrash(log.wstring(), L"Vulkan");
+		passed = passed && NotifyHost(EXCEPTION_ACCESS_VIOLATION) && session.TakeAutomaticStartup() == Startup::Default;
+		session.StopWatching();
+
+		session.RememberDeviceLoss();
+		passed = passed && nextLaunch.TakeAutomaticStartup() == Startup::ConfirmedDeviceLoss &&
+			simultaneous.TakeAutomaticStartup() == Startup::ConfirmedDeviceLoss;
 		const wchar_t oldDriver[] = L"previous driver";
-		const auto changed = RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\ParaEngine\\GraphicsRecovery", L"test-client",
+		const auto changed = RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\ParaEngine\\GraphicsRecovery", L"device-lost|test-client",
 			REG_SZ, oldDriver, sizeof(oldDriver));
-		return passed && changed == ERROR_SUCCESS && !nextLaunch.PrefersD3D11();
+		passed = (SetUnhandledExceptionFilter(original) == HostFilter) && passed;
+		return passed && changed == ERROR_SUCCESS && nextLaunch.TakeAutomaticStartup() == Startup::Default;
 	}
 }
 
@@ -59,7 +99,12 @@ int main()
 		nullptr, &isolated, nullptr) != ERROR_SUCCESS)
 		return 1;
 	const bool redirected = RegOverridePredefKey(HKEY_CURRENT_USER, isolated) == ERROR_SUCCESS;
-	const bool passed = redirected && CheckRecovery();
+	const auto directory = std::filesystem::temp_directory_path() /
+		(L"ParaEngine-recovery-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	const bool created = std::filesystem::create_directory(directory);
+	const bool passed = redirected && created && CheckRecovery(directory);
+	if (created)
+		std::filesystem::remove_all(directory);
 	RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
 	RegCloseKey(isolated);
 	RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str());

@@ -10,20 +10,30 @@ namespace ParaEngine
 	class WindowsGraphicsRecovery
 	{
 	public:
+		enum class Startup { Default, Trial, ConfirmedDeviceLoss };
 		WindowsGraphicsRecovery() = default;
 		WindowsGraphicsRecovery(const WindowsGraphicsRecovery&) = delete;
 		WindowsGraphicsRecovery& operator=(const WindowsGraphicsRecovery&) = delete;
 		~WindowsGraphicsRecovery();
 
 		void Open(const std::wstring& executable);
-		bool PrefersD3D11() const;
-		void RememberFailure() const;
-		void WatchForCrash();
+		Startup TakeAutomaticStartup();
+		void RememberDeviceLoss() const;
+		void ArchiveLog(const char* diagnostic) const;
+		void WatchForCrash(const std::wstring& logFile, const wchar_t* backend, bool trial = false);
 		void StopWatching();
 
 	private:
+		static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info);
+		bool MatchesDriver(const std::wstring& value) const;
+		void SaveDriver(const std::wstring& value) const;
 		HKEY m_key = nullptr;
 		std::wstring m_executable;
 		std::wstring m_drivers;
+		std::wstring m_deviceLossValue;
+		std::wstring m_trialClaim;
+		std::wstring m_logFile;
+		std::wstring m_crashLog;
+		bool m_isTrial = false;
 	};
 }
