@@ -81,6 +81,7 @@ target_compile_definitions(WindowsApplication PRIVATE
 target_link_libraries(WindowsApplication PRIVATE
     ${RenderSystem}
     ParaEngine
+    setupapi.lib
     gdiplus.lib
     comctl32.lib
     Dbghelp.lib

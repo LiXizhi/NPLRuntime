@@ -2,6 +2,7 @@
 #include "ParaEngineAppBase.h"
 #include "Core/MainLoopBase.h"
 #include "Render/IRenderContext.h"
+#include "WindowsGraphicsRecovery.h"
 
 namespace ParaEngine
 {
@@ -35,6 +36,7 @@ namespace ParaEngine
 
 		virtual int Run(HINSTANCE hInstance) override;
 		virtual bool InitApp(IRenderWindow* pWindow, const char* sCommandLine = nullptr) override;
+		HRESULT InitDeviceObjects() override;
 		virtual void Exit(int nReturnCode = 0) override;
 
 		virtual void SetMainWindow(HWND hWnd, bool bIsExternalWindow = true) override;
@@ -95,6 +97,7 @@ namespace ParaEngine
 
 	private:
 		bool HandleGraphicsDeviceLost();
+		bool InitCommandLineParams() override;
 		void LoadAndApplySettings();
 		bool UpdateScreenDevice();
 		bool UpdateViewPort();
@@ -103,6 +106,8 @@ namespace ParaEngine
 		std::wstring m_launchDirectory;
 		bool m_restartWithD3D11 = false;
 		bool m_recoveryStartupFailed = false;
+		bool m_trialRenderedWorld = false;
+		WindowsGraphicsRecovery m_graphicsRecovery;
 
 		HINSTANCE m_hInst;
 		HWND m_hExternalWnd;

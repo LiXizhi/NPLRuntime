@@ -75,6 +75,12 @@ if(WIN32)
     endif()
 
     if(NOT NPLRUNTIME_SERVER AND TARGET WindowsApplication)
+        add_executable(test_windows_graphics_recovery test_windows_graphics_recovery.cpp
+            "${PROJECT_SOURCE_DIR}/Platform/Windows/src/WindowsGraphicsRecovery.cpp")
+        target_include_directories(test_windows_graphics_recovery PRIVATE "${PROJECT_SOURCE_DIR}/Platform/Windows/src")
+        target_link_libraries(test_windows_graphics_recovery PRIVATE setupapi)
+        add_test(NAME windows_graphics_recovery_unit COMMAND test_windows_graphics_recovery)
+
         add_test(
             NAME rhi_multi_backend_and_subsystems
             COMMAND "${NPL_POWERSHELL_EXE}" -NoProfile -ExecutionPolicy Bypass
