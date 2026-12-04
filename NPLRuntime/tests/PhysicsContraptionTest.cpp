@@ -425,6 +425,44 @@ namespace
 		TEST_CHECK(walk(24.f, 0.45f, 2.f, 0.15f, true).x < edgeX);
 		TEST_CHECK(walk(28.f, 0.45f, 2.f, 3.f, true, true).x < edgeX);
 		TEST_CHECK(walk(34.f, 0.45f, 2.f, 3.f, true, false, 1.f).x < edgeX);
+
+		// The Haqi clothing store exports the lower floor, riser and carpet as one mesh.
+		// The floor continues under the carpet, with the front face starting below it.
+		auto walkRoomFloor = [&](float z, float rise) {
+			PARAVECTOR3 vertices[] = {
+				{-2, 0, -2}, {-2, 0, 2}, {2, 0, 2}, {2, 0, -2},
+				{0, -0.06f, -2}, {0, -0.06f, 2}, {0, rise, 2}, {0, rise, -2},
+				{2, rise, 2}, {2, rise, -2}
+			};
+			uint16_t indices[] = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 7, 6, 8, 7, 8, 9};
+			ParaPhysicsTriangleMeshDesc mesh{};
+			mesh.m_points = vertices;
+			mesh.m_numVertices = 10;
+			mesh.m_pointStrideBytes = sizeof(vertices[0]);
+			mesh.m_triangles = indices;
+			mesh.m_numTriangles = 6;
+			mesh.m_triangleStrideBytes = 3 * sizeof(indices[0]);
+			ParaPhysicsActorDesc actor;
+			actor.m_pShape = physics->CreateTriangleMeshShape(mesh);
+			actor.m_origin = PARAVECTOR3(edgeX, floorY, z);
+			actor.m_mass = 0.f;
+			TEST_CHECK(actor.m_pShape && physics->CreateActor(actor));
+			Walker walker;
+			CVariable enabled;
+			enabled = true;
+			walker.SetDynamicField("WalkUpStaticSteps", enabled);
+			walker.SetPhysicsRadius(0.25f);
+			walker.SetPhysicsHeight(1.f);
+			walker.SetPosition(DVector3(edgeX - 1.f, floorY, z));
+			walker.SetSpeed(2.f);
+			walker.SetSpeedAngle(0.f);
+			for (int i = 0; i < 60; ++i)
+				walker.MoveTowards(1.0 / 60.0, DVector3(edgeX + 1.5f, floorY + rise, z), 0.f);
+			return walker.GetPosition();
+		};
+		TEST_CHECK(onStep(walkRoomFloor(65.f, 0.563f), 0.563f));
+		TEST_CHECK(onStep(walkRoomFloor(70.f, 0.647f), 0.647f));
+		TEST_CHECK(walkRoomFloor(75.f, 0.70f).x < edgeX);
 	}
 
 	/** CPhysicsWorld wired to a private Bullet world (no plugin DLL / scene needed). */

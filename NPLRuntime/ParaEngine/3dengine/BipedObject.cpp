@@ -2055,10 +2055,12 @@ static bool HasWalkableStaticTread(IParaPhysics& physics, IParaPhysicsActor* fac
 	const PARAVECTOR3& edge, const PARAVECTOR3& normal, const PARAVECTOR3& feet,
 	float radius, float bodyHeight, short mask)
 {
-	const float maxRise = 0.55f;
+	const float propRise = 0.55f;
+	// Raised carpets and perimeter floors can be part of the room's own static mesh.
+	const float floorRise = 0.65f;
 	const float skin = 0.02f;
 	// At room heights of 10,000-50,000m, ground and tread raycasts can round independently.
-	const float heightLimit = feet.y + maxRise + 0.01f;
+	const float heightLimit = feet.y + floorRise + 0.01f;
 	if (!face || !face->IsStaticObject() || face->IsKinematicObject() ||
 		edge.y > heightLimit || std::fabs(normal.y) > 0.3f)
 		return false;
@@ -2100,6 +2102,15 @@ static bool HasWalkableStaticTread(IParaPhysics& physics, IParaPhysicsActor* fac
 	}
 	if (lowest > heightLimit)
 		return false;
+	const float propLimit = feet.y + propRise + 0.01f;
+	if (lowest > propLimit || highest > propLimit + 0.04f)
+	{
+		RayCastHitResult support;
+		const PARAVECTOR3 sole(feet.x, feet.y + skin, feet.z);
+		if (physics.RaycastClosestShape(sole, down, 0, support, mask, skin * 2.f) != face ||
+			support.m_vHitNormalWorld.y < 0.8f)
+			return false;
+	}
 	RayCastHitResult overhead;
 	const PARAVECTOR3 head(feet.x, feet.y + bodyHeight - skin, feet.z);
 	return !physics.RaycastClosestShape(head, up, 0, overhead, mask, highest - feet.y + skin);
