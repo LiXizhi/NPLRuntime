@@ -19,6 +19,8 @@
 #include "../Plugins/PhysicsBT/ParaPhysicsWorld.h"
 #endif
 #include "3dengine/PhysicsWorld.h"
+#include "3dengine/BipedObject.h"
+#include "3dengine/SceneObject.h"
 #include "3dengine/BaseObject.h"
 #include "NPL/NPLHelper.h"
 #include "NPL/NPLTable.h"
@@ -374,6 +376,55 @@ namespace
 	IParaPhysicsActor* MakeFloor(IParaPhysics* world)
 	{
 		return MakeBox(world, 20.f, 0.5f, 20.f, PARAVECTOR3(0.f, -0.5f, 0.f), 0.f);
+	}
+
+	void TestStaticWalkupTread()
+	{
+		struct Walker : CBipedObject { using CBipedObject::MoveTowards; };
+		CSceneObject scene;
+		auto* physics = new TestPhysicsWorldImpl();
+		scene.GetPhysicsWorld()->m_pPhysicsWorld = physics;
+		physics->InitPhysics();
+		// Raised Haqi rooms are far from the origin. Approach each test box from -X.
+		const float floorY = 10000.f, edgeX = 20000.f;
+		MakeBox(physics, 6.f, 0.5f, 40.f, PARAVECTOR3(edgeX, floorY - 0.5f, 16.f), 0.f);
+		auto walk = [&](float z, float rise, float depth, float width, bool enabled,
+			bool lowCeiling = false, float mass = 0.f, float angle = 0.f) {
+			auto* box = MakeBox(physics, depth * 0.5f, rise * 0.5f, width * 0.5f,
+				PARAVECTOR3(edgeX + depth * 0.5f, floorY + rise * 0.5f, z), mass);
+			TEST_CHECK(box != nullptr);
+			if (lowCeiling)
+				MakeBox(physics, 2.f, 0.1f, 2.f, PARAVECTOR3(edgeX, floorY + 1.9f, z), 0.f);
+			Walker walker;
+			if (enabled)
+			{
+				CVariable value;
+				value = true;
+				walker.SetDynamicField("WalkUpStaticSteps", value);
+			}
+			walker.SetPhysicsRadius(0.4f);
+			walker.SetPhysicsHeight(1.6f);
+			walker.SetPosition(DVector3(edgeX - 1.f, floorY, z));
+			walker.SetSpeed(2.f);
+			walker.SetSpeedAngle(angle);
+			const DVector3 target(edgeX + 3.f, floorY, z - 4.f * std::tan(angle));
+			for (int i = 0; i < 60; ++i)
+				walker.MoveTowards(1.0 / 60.0, target, 0.f);
+			return walker.GetPosition();
+		};
+		auto onStep = [&](const DVector3& pos, float rise) {
+			return pos.x > edgeX + 0.3f && std::fabs(pos.y - floorY - rise) < 0.02f;
+		};
+		TEST_CHECK(onStep(walk(40.f, 0.45f, 2.f, 5.f, true), 0.45f));
+		TEST_CHECK(onStep(walk(6.f, 0.55f, 2.f, 5.f, true, false, 0.f, 0.5f), 0.55f));
+		TEST_CHECK(walk(12.f, 0.45f, 2.f, 3.f, false).x < edgeX);
+		TEST_CHECK(walk(44.f, 0.58f, 2.f, 3.f, true).x < edgeX);
+		TEST_CHECK(walk(48.f, 2.f, 0.12f, 3.f, true).x < edgeX);
+		TEST_CHECK(walk(16.f, 0.60f, 2.f, 3.f, true).x < edgeX);
+		TEST_CHECK(walk(20.f, 0.45f, 0.12f, 3.f, true).x < edgeX);
+		TEST_CHECK(walk(24.f, 0.45f, 2.f, 0.15f, true).x < edgeX);
+		TEST_CHECK(walk(28.f, 0.45f, 2.f, 3.f, true, true).x < edgeX);
+		TEST_CHECK(walk(34.f, 0.45f, 2.f, 3.f, true, false, 1.f).x < edgeX);
 	}
 
 	/** CPhysicsWorld wired to a private Bullet world (no plugin DLL / scene needed). */
@@ -911,6 +962,7 @@ int main()
 	TestAutoCCD();
 	TestReleaseActorPurgesContactsAndConstraints();
 	TestPhysicsMinYFallOut();
+	TestStaticWalkupTread();
 
 	std::printf("PhysicsContraptionTest: %d passed, %d failed\n", g_passed, g_failed);
 	return (g_failed == 0) ? 0 : 1;
