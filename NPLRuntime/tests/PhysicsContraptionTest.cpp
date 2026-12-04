@@ -19,6 +19,8 @@
 #include "../Plugins/PhysicsBT/ParaPhysicsWorld.h"
 #endif
 #include "3dengine/PhysicsWorld.h"
+#include "3dengine/BipedObject.h"
+#include "3dengine/SceneObject.h"
 #include "3dengine/BaseObject.h"
 #include "NPL/NPLHelper.h"
 #include "NPL/NPLTable.h"
@@ -374,6 +376,108 @@ namespace
 	IParaPhysicsActor* MakeFloor(IParaPhysics* world)
 	{
 		return MakeBox(world, 20.f, 0.5f, 20.f, PARAVECTOR3(0.f, -0.5f, 0.f), 0.f);
+	}
+
+	void TestStaticWalkupTread()
+	{
+		struct Walker : CBipedObject { using CBipedObject::MoveTowards; };
+		CSceneObject scene;
+		auto* physics = new TestPhysicsWorldImpl();
+		scene.GetPhysicsWorld()->m_pPhysicsWorld = physics;
+		physics->InitPhysics();
+		// Raised Haqi rooms are far from the origin. Approach each test box from -X.
+		const float floorY = 10000.f, edgeX = 20000.f;
+		MakeBox(physics, 6.f, 0.5f, 40.f, PARAVECTOR3(edgeX, floorY - 0.5f, 16.f), 0.f);
+		auto walk = [&](float z, float rise, float depth, float width, bool enabled,
+			bool lowCeiling = false, float mass = 0.f, float angle = 0.f) {
+			auto* box = MakeBox(physics, depth * 0.5f, rise * 0.5f, width * 0.5f,
+				PARAVECTOR3(edgeX + depth * 0.5f, floorY + rise * 0.5f, z), mass);
+			TEST_CHECK(box != nullptr);
+			if (lowCeiling)
+				MakeBox(physics, 2.f, 0.1f, 2.f, PARAVECTOR3(edgeX, floorY + 1.9f, z), 0.f);
+			Walker walker;
+			if (enabled)
+			{
+				CVariable value;
+				value = true;
+				walker.SetDynamicField("WalkUpStaticSteps", value);
+			}
+			walker.SetPhysicsRadius(0.4f);
+			walker.SetPhysicsHeight(1.6f);
+			walker.SetPosition(DVector3(edgeX - 1.f, floorY, z));
+			walker.SetSpeed(2.f);
+			walker.SetSpeedAngle(angle);
+			const DVector3 target(edgeX + 3.f, floorY, z - 4.f * std::tan(angle));
+			for (int i = 0; i < 60; ++i)
+				walker.MoveTowards(1.0 / 60.0, target, 0.f);
+			return walker.GetPosition();
+		};
+		auto onStep = [&](const DVector3& pos, float rise) {
+			return pos.x > edgeX + 0.3f && std::fabs(pos.y - floorY - rise) < 0.02f;
+		};
+		TEST_CHECK(onStep(walk(40.f, 0.45f, 2.f, 5.f, true), 0.45f));
+		TEST_CHECK(onStep(walk(6.f, 0.55f, 2.f, 5.f, true, false, 0.f, 0.5f), 0.55f));
+		TEST_CHECK(walk(12.f, 0.45f, 2.f, 3.f, false).x < edgeX);
+		TEST_CHECK(walk(44.f, 0.58f, 2.f, 3.f, true).x < edgeX);
+		TEST_CHECK(walk(48.f, 2.f, 0.12f, 3.f, true).x < edgeX);
+		TEST_CHECK(walk(16.f, 0.60f, 2.f, 3.f, true).x < edgeX);
+		TEST_CHECK(walk(20.f, 0.45f, 0.12f, 3.f, true).x < edgeX);
+		TEST_CHECK(walk(24.f, 0.45f, 2.f, 0.15f, true).x < edgeX);
+		TEST_CHECK(walk(28.f, 0.45f, 2.f, 3.f, true, true).x < edgeX);
+		TEST_CHECK(walk(34.f, 0.45f, 2.f, 3.f, true, false, 1.f).x < edgeX);
+
+		// The Haqi clothing store exports the lower floor, riser and carpet as one mesh.
+		// The floor continues under the carpet, with the front face starting below it.
+		auto walkRoomFloor = [&](float z, float rise, int steps = 1, float bodyHeight = 1.f) {
+			const float run = 1.8f;
+			std::vector<PARAVECTOR3> vertices;
+			std::vector<uint16_t> indices;
+			auto addStrip = [&](float x0, float y0, float x1, float y1) {
+				auto i = static_cast<uint16_t>(vertices.size());
+				vertices.insert(vertices.end(), {{x0, y0, -2}, {x0, y0, 2}, {x1, y1, 2}, {x1, y1, -2}});
+				for (int offset : {0, 1, 2, 0, 2, 3})
+					indices.push_back(i + offset);
+			};
+			addStrip(-2.f, 0.f, steps * run, 0.f);
+			for (int i = 0; i < steps; ++i)
+			{
+				float top = (i + 1) * rise;
+				addStrip(i * run, i * rise - 0.06f, i * run, top);
+				addStrip(i * run, top, (i + 1) * run, top);
+			}
+			ParaPhysicsTriangleMeshDesc mesh{};
+			mesh.m_points = vertices.data();
+			mesh.m_numVertices = static_cast<uint32_t>(vertices.size());
+			mesh.m_pointStrideBytes = sizeof(vertices[0]);
+			mesh.m_triangles = indices.data();
+			mesh.m_numTriangles = static_cast<uint32_t>(indices.size() / 3);
+			mesh.m_triangleStrideBytes = 3 * sizeof(indices[0]);
+			ParaPhysicsActorDesc actor;
+			actor.m_pShape = physics->CreateTriangleMeshShape(mesh);
+			actor.m_origin = PARAVECTOR3(edgeX, floorY, z);
+			actor.m_mass = 0.f;
+			TEST_CHECK(actor.m_pShape && physics->CreateActor(actor));
+			Walker walker;
+			CVariable enabled;
+			enabled = true;
+			walker.SetDynamicField("WalkUpStaticSteps", enabled);
+			walker.SetPhysicsRadius(0.25f);
+			walker.SetPhysicsHeight(bodyHeight);
+			walker.SetPosition(DVector3(edgeX - 1.f, floorY, z));
+			walker.SetSpeed(2.f);
+			walker.SetSpeedAngle(0.f);
+			// MoveTo(dx, 0, dz) keeps the starting Y even when the landing is several steps higher.
+			const DVector3 landing(edgeX + (steps - 0.5f) * run, floorY, z);
+			for (int i = 0; i < 75 * steps; ++i)
+				walker.MoveTowards(1.0 / 60.0, landing, 0.f);
+			return walker.GetPosition();
+		};
+		TEST_CHECK(onStep(walkRoomFloor(65.f, 0.563f), 0.563f));
+		TEST_CHECK(onStep(walkRoomFloor(70.f, 0.647f), 0.647f));
+		TEST_CHECK(onStep(walkRoomFloor(75.f, 0.79f, 4), 4.f * 0.79f));
+		TEST_CHECK(onStep(walkRoomFloor(80.f, 1.f), 1.f));
+		TEST_CHECK(walkRoomFloor(85.f, 1.05f).x < edgeX);
+		TEST_CHECK(onStep(walkRoomFloor(90.f, 1.f, 1, 0.8f), 1.f));
 	}
 
 	/** CPhysicsWorld wired to a private Bullet world (no plugin DLL / scene needed). */
@@ -911,6 +1015,7 @@ int main()
 	TestAutoCCD();
 	TestReleaseActorPurgesContactsAndConstraints();
 	TestPhysicsMinYFallOut();
+	TestStaticWalkupTread();
 
 	std::printf("PhysicsContraptionTest: %d passed, %d failed\n", g_passed, g_failed);
 	return (g_failed == 0) ? 0 : 1;
