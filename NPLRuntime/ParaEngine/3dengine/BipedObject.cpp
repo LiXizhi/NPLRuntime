@@ -2053,11 +2053,11 @@ void CBipedObject::AnimateIdle(double dTimeDelta)
 // downward ground probe still moves the feet onto the tread at the edge.
 static bool HasWalkableStaticTread(IParaPhysics& physics, IParaPhysicsActor* face,
 	const PARAVECTOR3& edge, const PARAVECTOR3& normal, const PARAVECTOR3& feet,
-	float radius, float bodyHeight, short mask)
+	float radius, float bodyHeight, short mask, float& groundProbeHeight)
 {
 	const float propRise = 0.55f;
-	// Raised carpets and perimeter floors can be part of the room's own static mesh.
-	const float floorRise = 0.65f;
+	// Haqi room meshes include raised floors and full stair flights. Limit each riser independently.
+	const float floorRise = 1.0f;
 	const float skin = 0.02f;
 	// At room heights of 10,000-50,000m, ground and tread raycasts can round independently.
 	const float heightLimit = feet.y + floorRise + 0.01f;
@@ -2113,7 +2113,11 @@ static bool HasWalkableStaticTread(IParaPhysics& physics, IParaPhysicsActor* fac
 	}
 	RayCastHitResult overhead;
 	const PARAVECTOR3 head(feet.x, feet.y + bodyHeight - skin, feet.z);
-	return !physics.RaycastClosestShape(head, up, 0, overhead, mask, highest - feet.y + skin);
+	if (physics.RaycastClosestShape(head, up, 0, overhead, mask, highest - feet.y + skin))
+		return false;
+	// Bullet can miss a tread when the downward ray starts exactly on its surface.
+	groundProbeHeight = (std::max)(groundProbeHeight, highest - feet.y + skin);
+	return true;
 }
 
 /** used for ray casting biped for low level navigation.
@@ -2686,6 +2690,14 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	DVector3 vSub;
 	float fDist;
 
+	auto canWalkUpStaticSteps = [&]() {
+		if (is_in_block_world || bFeetUnderWater || m_fSpeedVertical != 0.f)
+			return false;
+		static const std::string stepField("WalkUpStaticSteps");
+		auto* enabled = GetDynamicField(stepField);
+		return enabled && static_cast<bool>(*enabled);
+	};
+
 	// get distance from target
 	vSub = m_vPos - vPosTarget;
 	fDist = Vector2((float)vSub.x, (float)vSub.z).squaredLength();
@@ -2699,6 +2711,10 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 			bReachPos = true;
 			// set the exact point
 			vMovePos = vPosTarget;
+			// Horizontal waypoints can keep the starting floor's Y through an entire flight.
+			// Probe from the current floor when taking the last stride onto the landing.
+			if (vMovePos.y != m_vPos.y && canWalkUpStaticSteps())
+				vMovePos.y = m_vPos.y;
 		}
 	}
 	else if (fStopDistance > fDist)
@@ -2774,6 +2790,7 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	GetSpeedDirection(&vBipedFacing);
 	// physical radius
 	float fRadius = GetPhysicsRadius();
+	float groundProbeHeight = GetPhysicsHeight();
 
 	// if we have not reached position , we will move on.
 	if (m_nMovementStyle == MOVESTYLE_HEIGHTONLY)
@@ -2808,27 +2825,26 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 				g_sensorGroups[0].ComputeSensorGroup(lowOrig, vBipedFacing, fRadius, GetPhysicsGroupMask());
 			}
 			auto& group = g_sensorGroups[0];
-			if (group.HasHitAnything() && !is_in_block_world && !bFeetUnderWater && m_fSpeedVertical == 0.f)
+			if (group.HasHitAnything() && canWalkUpStaticSteps())
 			{
-				static const std::string stepField("WalkUpStaticSteps");
-				auto* enabled = GetDynamicField(stepField);
-				if (enabled && static_cast<bool>(*enabled))
+				auto* physics = CGlobals::GetPhysicsWorld()->GetPhysicsInterface();
+				const PARAVECTOR3 feet((float)m_vPos.x, (float)m_vPos.y, (float)m_vPos.z);
+				float stepProbeHeight = groundProbeHeight;
+				bool walkable = true;
+				for (const auto& ray : group.m_sensors)
 				{
-					auto* physics = CGlobals::GetPhysicsWorld()->GetPhysicsInterface();
-					const PARAVECTOR3 feet((float)m_vPos.x, (float)m_vPos.y, (float)m_vPos.z);
-					bool walkable = true;
-					for (const auto& ray : group.m_sensors)
+					if (ray.bIsHit && !HasWalkableStaticTread(*physics, ray.actor,
+						CONVERT_PARAVECTOR3(ray.impactPoint), CONVERT_PARAVECTOR3(ray.impactNorm),
+						feet, fRadius, GetPhysicsHeight(), (int16)GetPhysicsGroupMask(), stepProbeHeight))
 					{
-						if (ray.bIsHit && !HasWalkableStaticTread(*physics, ray.actor,
-							CONVERT_PARAVECTOR3(ray.impactPoint), CONVERT_PARAVECTOR3(ray.impactNorm),
-							feet, fRadius, GetPhysicsHeight(), (int16)GetPhysicsGroupMask()))
-						{
-							walkable = false;
-							break;
-						}
+						walkable = false;
+						break;
 					}
-					if (walkable)
-						group.Reset();
+				}
+				if (walkable)
+				{
+					groundProbeHeight = stepProbeHeight;
+					group.Reset();
 				}
 			}
 		}
@@ -3052,7 +3068,7 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	*/
 	// calculate the vertical position of the character according to the larger of the terrain and physics height at its feet
 	Vector3 orig = vMovePos;
-	orig.y += GetPhysicsHeight();
+	orig.y += groundProbeHeight;
 	RayCastHitResult hit;
 
 	// Get the closest shape

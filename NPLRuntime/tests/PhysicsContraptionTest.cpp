@@ -428,19 +428,29 @@ namespace
 
 		// The Haqi clothing store exports the lower floor, riser and carpet as one mesh.
 		// The floor continues under the carpet, with the front face starting below it.
-		auto walkRoomFloor = [&](float z, float rise) {
-			PARAVECTOR3 vertices[] = {
-				{-2, 0, -2}, {-2, 0, 2}, {2, 0, 2}, {2, 0, -2},
-				{0, -0.06f, -2}, {0, -0.06f, 2}, {0, rise, 2}, {0, rise, -2},
-				{2, rise, 2}, {2, rise, -2}
+		auto walkRoomFloor = [&](float z, float rise, int steps = 1, float bodyHeight = 1.f) {
+			const float run = 1.8f;
+			std::vector<PARAVECTOR3> vertices;
+			std::vector<uint16_t> indices;
+			auto addStrip = [&](float x0, float y0, float x1, float y1) {
+				auto i = static_cast<uint16_t>(vertices.size());
+				vertices.insert(vertices.end(), {{x0, y0, -2}, {x0, y0, 2}, {x1, y1, 2}, {x1, y1, -2}});
+				for (int offset : {0, 1, 2, 0, 2, 3})
+					indices.push_back(i + offset);
 			};
-			uint16_t indices[] = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 7, 6, 8, 7, 8, 9};
+			addStrip(-2.f, 0.f, steps * run, 0.f);
+			for (int i = 0; i < steps; ++i)
+			{
+				float top = (i + 1) * rise;
+				addStrip(i * run, i * rise - 0.06f, i * run, top);
+				addStrip(i * run, top, (i + 1) * run, top);
+			}
 			ParaPhysicsTriangleMeshDesc mesh{};
-			mesh.m_points = vertices;
-			mesh.m_numVertices = 10;
+			mesh.m_points = vertices.data();
+			mesh.m_numVertices = static_cast<uint32_t>(vertices.size());
 			mesh.m_pointStrideBytes = sizeof(vertices[0]);
-			mesh.m_triangles = indices;
-			mesh.m_numTriangles = 6;
+			mesh.m_triangles = indices.data();
+			mesh.m_numTriangles = static_cast<uint32_t>(indices.size() / 3);
 			mesh.m_triangleStrideBytes = 3 * sizeof(indices[0]);
 			ParaPhysicsActorDesc actor;
 			actor.m_pShape = physics->CreateTriangleMeshShape(mesh);
@@ -452,17 +462,22 @@ namespace
 			enabled = true;
 			walker.SetDynamicField("WalkUpStaticSteps", enabled);
 			walker.SetPhysicsRadius(0.25f);
-			walker.SetPhysicsHeight(1.f);
+			walker.SetPhysicsHeight(bodyHeight);
 			walker.SetPosition(DVector3(edgeX - 1.f, floorY, z));
 			walker.SetSpeed(2.f);
 			walker.SetSpeedAngle(0.f);
-			for (int i = 0; i < 60; ++i)
-				walker.MoveTowards(1.0 / 60.0, DVector3(edgeX + 1.5f, floorY + rise, z), 0.f);
+			// MoveTo(dx, 0, dz) keeps the starting Y even when the landing is several steps higher.
+			const DVector3 landing(edgeX + (steps - 0.5f) * run, floorY, z);
+			for (int i = 0; i < 75 * steps; ++i)
+				walker.MoveTowards(1.0 / 60.0, landing, 0.f);
 			return walker.GetPosition();
 		};
 		TEST_CHECK(onStep(walkRoomFloor(65.f, 0.563f), 0.563f));
 		TEST_CHECK(onStep(walkRoomFloor(70.f, 0.647f), 0.647f));
-		TEST_CHECK(walkRoomFloor(75.f, 0.70f).x < edgeX);
+		TEST_CHECK(onStep(walkRoomFloor(75.f, 0.79f, 4), 4.f * 0.79f));
+		TEST_CHECK(onStep(walkRoomFloor(80.f, 1.f), 1.f));
+		TEST_CHECK(walkRoomFloor(85.f, 1.05f).x < edgeX);
+		TEST_CHECK(onStep(walkRoomFloor(90.f, 1.f, 1, 0.8f), 1.f));
 	}
 
 	/** CPhysicsWorld wired to a private Bullet world (no plugin DLL / scene needed). */
