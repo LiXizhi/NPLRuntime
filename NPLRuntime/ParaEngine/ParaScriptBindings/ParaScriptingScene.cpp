@@ -2764,7 +2764,8 @@ ParaScripting::ParaObject ParaScene::CreateObject(const char* strType, const cha
 //--------------------------------------------------------------
 ParaAttributeObject ParaCamera::GetAttributeObject()
 {
-	return ParaAttributeObject(CGlobals::GetScene()->GetCurrentCamera());
+	auto scene = CGlobals::GetScene();
+	return ParaAttributeObject(scene ? scene->GetCurrentCamera() : nullptr);
 }
 void ParaCamera::GetAttributeObject_(ParaAttributeObject& output)
 {

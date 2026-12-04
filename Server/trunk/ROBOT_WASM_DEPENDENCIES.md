@@ -9,4 +9,4 @@
 - 使用 paracraft-64bit-cli 的 `build:web:wasm:robot:debug` 和 `test:web:robot`。工具链仍为 Emscripten 4.0.10，单线程 SIMD。
 - CMake 的机器人依赖根路径检查拒绝其他 checkout；CLI 的 `-local` 构建目录隔离此前跨源码树的缓存。
 
-世界及 Robot Lua 继续使用 HTTP loose 文件加载，不编入引擎 WASM。独立 C++ WASM 测试使用单独的测试 .data 文件，不会复制到站点的 auto_generate_files 目录。
+世界及 Robot NPL 继续使用 HTTP loose 文件加载，不编入引擎 WASM。独立 C++ WASM 测试使用单独的测试 .data 文件，不会复制到站点的 auto_generate_files 目录。

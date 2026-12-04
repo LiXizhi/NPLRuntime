@@ -164,10 +164,15 @@ void ParaEngine::CParaEngineAppOSX::handle_mainloop_timer(const boost::system::e
     if (!err)
     {
         auto pWindow = (RenderWindowOSX*)m_pRenderWindow;
-        if (pWindow && !pWindow->ShouldClose())
+        if (pWindow && !pWindow->ShouldClose() && GetAppState() != PEAppState_Exiting)
         {
             const auto frameStart = std::chrono::steady_clock::now();
             pWindow->PollEvents();
+            if (pWindow->ShouldClose() || GetAppState() == PEAppState_Exiting)
+            {
+                MainLoopStop();
+                return;
+            }
             if (m_pRenderDevice && GetAppState() == PEAppState_Ready)
             {
                 const uint32_t winW = pWindow->GetWidth();
@@ -187,6 +192,13 @@ void ParaEngine::CParaEngineAppOSX::handle_mainloop_timer(const boost::system::e
                 }
             }
             this->DoWork();
+            // A script can request exit during this frame. Run() owns cleanup
+            // after the script and frame callbacks have unwound.
+            if (GetAppState() == PEAppState_Exiting)
+            {
+                MainLoopStop();
+                return;
+            }
 
             // Render/Present may already consume the frame budget (including
             // display sync). Wait only for the remainder, not another 10 ms.
@@ -215,13 +227,6 @@ void ParaEngine::CParaEngineAppOSX::StopApp()
 {
     CParaEngineAppBase::StopApp();
     MainLoopStop();
-}
-
-void ParaEngine::CParaEngineAppOSX::Exit(int nReturnCode /*= 0*/)
-{
-    SetReturnCode(nReturnCode);
-    StopApp();
-    [[NSRunningApplication currentApplication] terminate];
 }
 
 /** set the window title when at windowed mode */

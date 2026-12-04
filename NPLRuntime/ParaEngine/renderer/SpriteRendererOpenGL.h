@@ -37,6 +37,7 @@ namespace ParaEngine
 
 		/** whether to set text mode.*/
 		virtual void SetTextMode(bool bIsTextMode = true);
+		virtual void SetForceLinearClamp(bool bForce = false) override { m_bForceLinearClamp = bForce; }
 
 		bool HasQueuedQuads() const override { return m_sprite_count > 0; }
 		virtual void PrepareDraw();
@@ -58,6 +59,7 @@ namespace ParaEngine
 		std::vector<SpriteQuad> m_sprites;
 		// number of sprites to be drawn
 		int m_sprite_count; 
+		bool m_bForceLinearClamp = false;
 		CEffectFile* m_pEffectFile;
 		CEffectFile* m_batchEffect = nullptr;
 		struct BatchVertex

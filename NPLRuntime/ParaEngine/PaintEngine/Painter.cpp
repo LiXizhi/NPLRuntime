@@ -725,14 +725,21 @@ HRESULT CPainter::DrawText(const char16_t* strText, GUIFontElement* pElement, RE
 		{
 			if (bShadow)
 			{
-				DWORD shadowColor = shadowColor_;
-				if (shadowColor == 0)
-					shadowColor = ComputeTextShadowColor(pElement->FontColor);
+				const bool isCustomShadow = ((DWORD)shadowColor_ != 0);
+				DWORD shadowColor = isCustomShadow ? (DWORD)shadowColor_ : (DWORD)ComputeTextShadowColor(pElement->FontColor);
+				uint8_t unscaledAlpha = isCustomShadow
+					? static_cast<uint8_t>((shadowColor >> 24) & 0xffu)
+					: g_ShadowAlpha;
 
-				int alpha = (shadowColor & 0xff000000) % 0xff;
-				alpha = (int)(alpha * pElement->FontColor.a);
-				shadowColor &= 0xffffff;
-				shadowColor += (alpha << 24);
+				int alpha = static_cast<int>(unscaledAlpha * pElement->FontColor.a);
+				alpha = (std::max)(0, (std::min)(255, alpha));
+				shadowColor = (shadowColor & 0x00ffffffu) | (static_cast<DWORD>(alpha) << 24);
+
+				const bool canUseBaked = (nCount < 0) && (!state || state->m_composition_mode == CompositionMode_SourceBlend);
+				if (SUCCEEDED(engine->drawTextShadowed(pFontNode, strText, nCount, &rcScreen, pElement->dwTextFormat, pElement->FontColor, shadowQuality, shadowColor, unscaledAlpha, canUseBaked)))
+				{
+					break;
+				}
 
 				int startIdx = 5;
 				int endIdx = 6;
@@ -751,11 +758,6 @@ HRESULT CPainter::DrawText(const char16_t* strText, GUIFontElement* pElement, RE
 				{
 					RECT rcShadow = rcScreen;
 					CGUIBase::OffsetRect(&rcShadow, g_offsets[i][0], g_offsets[i][1]);
-					/*
-					V_RETURN(engine->drawText(pFontNode, strText, \
-					nCount, &rcShadow, pElement->dwTextFormat, shadowColor));
-					*/
-
 					hr = engine->drawText(pFontNode, strText, \
 						nCount, &rcShadow, pElement->dwTextFormat, shadowColor);
 					if (FAILED(hr))
@@ -866,14 +868,21 @@ HRESULT CPainter::DrawText(const char16_t* strText, GUIFontElement* pElement, RE
 		{
 			if (bShadow)
 			{
-				DWORD shadowColor = shadowColor_;
-				if (shadowColor == 0)
-					shadowColor = ComputeTextShadowColor(pElement->FontColor);
+				const bool isCustomShadow = ((DWORD)shadowColor_ != 0);
+				DWORD shadowColor = isCustomShadow ? (DWORD)shadowColor_ : (DWORD)ComputeTextShadowColor(pElement->FontColor);
+				uint8_t unscaledAlpha = isCustomShadow
+					? static_cast<uint8_t>((shadowColor >> 24) & 0xffu)
+					: g_ShadowAlpha;
 
-				int alpha = (shadowColor & 0xff000000) % 0xff;
-				alpha = (int)(alpha*color.a);
-				shadowColor &= 0xffffff;
-				shadowColor += (alpha << 24);
+				int alpha = static_cast<int>(unscaledAlpha * color.a);
+				alpha = (std::max)(0, (std::min)(255, alpha));
+				shadowColor = (shadowColor & 0x00ffffffu) | (static_cast<DWORD>(alpha) << 24);
+
+				const bool canUseBaked = (nCount < 0) && (!state || state->m_composition_mode == CompositionMode_SourceBlend);
+				if (SUCCEEDED(engine->drawTextShadowed(pFontNode, strText, nCount, &rcScreen, pElement->dwTextFormat, color, shadowQuality, shadowColor, unscaledAlpha, canUseBaked)))
+				{
+					break;
+				}
 
 				int startIdx = 5;
 				int endIdx = 6;

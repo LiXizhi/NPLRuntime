@@ -1,13 +1,13 @@
 # NPL Runtime
 
-The NPL (Neural Parallel Language) runtime is the scripting and concurrency core of NPLRuntime. It provides Lua 5.1–compatible execution with message-passing activation across threads and network peers.
+The NPL (Neural Parallel Language) runtime is the scripting and concurrency core of NPLRuntime. It executes NPL scripts and handles message-passing activation across threads and network peers.
 
 ## Overview
 
-NPL extends Lua with:
+NPL provides the following runtime features.
 
 - **Activation** — asynchronous message delivery to `.npl` neuron files
-- **Runtime states** — isolated Lua environments, each optionally on its own thread
+- **Runtime states** — isolated NPL environments, each optionally on its own thread
 - **Distributed networking** — activate scripts on remote machines via TCP/UDP
 - **Timers, channels, compression** — built into the runtime
 
@@ -18,8 +18,8 @@ All implementation lives under `NPLRuntime/ParaEngine/NPL/`.
 | Class | Header | Role |
 |-------|--------|------|
 | `CNPLRuntime` | `NPL/NPLRuntime.h` | Singleton runtime; Init/Run/Cleanup, networking |
-| `CNPLRuntimeState` | `NPL/NPLRuntimeState.h` | Per-thread Lua state + message queue |
-| `CNPLScriptingState` | `NPL/NPLScriptingState.h` | Lua stack operations, file loading |
+| `CNPLRuntimeState` | `NPL/NPLRuntimeState.h` | Per-thread NPL state + message queue |
+| `CNPLScriptingState` | `NPL/NPLScriptingState.h` | NPL stack operations, file loading |
 | `CNPLDispatcher` | `NPL/NPLDispatcher.h` | Routes local vs remote activations |
 | `CNPLNetServer` | `NPL/NPLNetServer.h` | TCP server for remote activation |
 | `CNPLNetClient` | `NPL/NPLNetClient.h` | TCP client connections |
@@ -51,7 +51,7 @@ runtime->Cleanup();
 
 A `CNPLRuntimeState` owns:
 
-- A Lua VM stack (`CNPLScriptingState`)
+- A NPL VM stack (`CNPLScriptingState`)
 - A message queue (`CNPLMessageQueue`)
 - Timers, debug hooks, neuron file registry
 - Optional dedicated thread
@@ -61,7 +61,7 @@ A `CNPLRuntimeState` owns:
 `NPLRuntimeStateType` (see `NPLCommon.h`):
 
 - `NPLRuntimeStateType_NPL` — standard NPL state (default)
-- External Lua states can be injected via `SetDefaultNPLStateType()` before `GetInstance()`
+- External NPL states can be injected via `SetDefaultNPLStateType()` before `GetInstance()`
 
 ### Threading modes
 
@@ -141,7 +141,7 @@ Routing:
 2. If local state exists → `CNPLRuntimeState::Activate_async`
 3. If remote → `CNPLDispatcher::Activate_Async` → TCP or UDP
 
-### Activation prefixes (Lua API)
+### Activation prefixes (NPL API)
 
 Documented in `ParaScriptBindings/ParaScriptingNPL.h`:
 
@@ -154,7 +154,7 @@ Documented in `ParaScriptBindings/ParaScriptingNPL.h`:
 
 ## Message Format
 
-Messages are Lua tables serialized for queueing and network transport. Tables are converted to strings for cross-thread/cross-process delivery — **not shared memory**.
+Messages are NPL tables serialized for queueing and network transport. Tables are converted to strings for cross-thread/cross-process delivery — **not shared memory**.
 
 Implications:
 
@@ -207,7 +207,7 @@ Runtime supports optional packet compression for network activations.
 Each `CNPLRuntimeState` maintains a timer pool:
 
 ```cpp
-// Via Lua API (ParaScriptingNPL.cpp):
+// Via NPL API (ParaScriptingNPL.cpp):
 NPL.SetTimer(callback, interval_ms, ...)
 ```
 
@@ -228,7 +228,7 @@ state->PauseAllPreemptiveFunction(true);
 
 ## Script Bindings
 
-Primary Lua API surface: `ParaEngine/ParaScriptBindings/ParaScriptingNPL.cpp`
+Primary NPL API surface: `ParaEngine/ParaScriptBindings/ParaScriptingNPL.cpp`
 
 Key exported functions:
 
@@ -261,15 +261,15 @@ boost::asio timer → FrameMove()
 
 `CNPLRuntime` uses `ParaEngine::mutex m_mutex` for state pool access. Many header methods are documented as thread-safe. Individual `CNPLRuntimeState` message queues are per-state — activations to different states can proceed concurrently.
 
-## Lua Compatibility Rules
+## NPL Syntax Rules
 
-NPL strictly targets **Lua 5.1 semantics**:
+Use these rules for scripts that run on the supported execution backends.
 
 | Allowed | Not allowed |
 |---------|-------------|
-| `getfenv` / `setfenv` | `_ENV` (Lua 5.2+) |
+| `getfenv` / `setfenv` | `_ENV` |
 | LuaJIT extensions (when using LuaJIT) | `goto` statement |
-| Standard 5.1 metatables | Lua 5.3+ integer division changes |
+| Standard 5.1 metatables | The `//` integer-division operator |
 
 Default VM: **LuaJIT 2.1** with GC64 (`NPLRUNTIME_LUAJIT21=ON`).
 
@@ -307,5 +307,5 @@ module(L)[
 ## Further Reading
 
 - [architecture.md](architecture.md) — activation flow diagram
-- [conventions.md](conventions.md) — Lua binding patterns
+- [conventions.md](conventions.md) — NPL binding patterns
 - [NPL Wiki: What is NPL?](https://github.com/LiXizhi/NPLRuntime/wiki/WhatIsNPL)

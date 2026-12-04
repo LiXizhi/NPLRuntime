@@ -416,7 +416,7 @@ namespace ParaEngine
 	private:
 		/** return file index. -1 is returned if file not found.*/
 		int findFile(const ArchiveFileFindItem* item);
-		int findFileImp(const ArchiveFileFindItem* item, const char* filename, bool bRefreshHash);
+		int findFileImp(const char* filename, const uint32* cachedHash, bool foldInput);
 
 		IReadFile* openFile(int index);
 		/* open a zip file. this function is only called inside OpenFile() virtual method */

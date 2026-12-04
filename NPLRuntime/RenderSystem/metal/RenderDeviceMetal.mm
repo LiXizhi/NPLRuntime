@@ -1717,6 +1717,28 @@ namespace ParaEngine
 		EndActiveRenderPass();
 	}
 
+	bool RenderDeviceMetal::CopyActiveDepth(IRHIRenderTarget* target, const RECT& bounds)
+	{
+		auto* dst = static_cast<MetalRenderTarget*>(target)->GetMetalDepth();
+		id<MTLTexture> source = m_usingBackBufferRT ? reinterpret_cast<id<MTLTexture>>(m_defaultDepthTex)
+			: (m_activeDepthTarget ? m_activeDepthTarget->GetMTLTexture() : nil);
+		id<MTLTexture> destination = dst ? dst->GetMTLTexture() : nil;
+		if (!source || !destination || !m_activeCmdBuf || source.sampleCount != destination.sampleCount ||
+			source.pixelFormat != destination.pixelFormat || bounds.right > source.width || bounds.bottom > source.height ||
+			(uint32_t)(bounds.right-bounds.left) > destination.width || (uint32_t)(bounds.bottom-bounds.top) > destination.height)
+			return false;
+		EndActiveRenderPass();
+		id<MTLBlitCommandEncoder> blit = [reinterpret_cast<id<MTLCommandBuffer>>(m_activeCmdBuf) blitCommandEncoder];
+		if (!blit)
+			return false;
+		MTLOrigin origin = MTLOriginMake(bounds.left, bounds.top, 0);
+		MTLSize size = MTLSizeMake(bounds.right - bounds.left, bounds.bottom - bounds.top, 1);
+		[blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+			toTexture:destination destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+		[blit endEncoding];
+		return true;
+	}
+
 	bool RenderDeviceMetal::BlitRenderTarget(IRHIRenderTarget* src, IRHIRenderTarget* dst, const RECT* srcRect, const RECT* dstRect, bool linearFilter)
 	{
 		if (src == dst)

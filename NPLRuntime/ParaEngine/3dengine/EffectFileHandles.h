@@ -87,5 +87,6 @@ namespace ParaEngine
 		TECH_BMAX_SKINNED,
 		// for external unknown effect. 
 		TECH_UNKNOWN,
+		TECH_OCEAN_DEFERRED,
 	};
 }

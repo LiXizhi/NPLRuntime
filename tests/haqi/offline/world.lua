@@ -8,7 +8,7 @@ do
     file:close()
     assert(profile and profile.world == "61HaqiTown", "missing offline test session")
     local assetManager = ParaEngine.GetAttributeObject():GetChild("AssetManager")
-    assetManager:SetField("EnableAssetManifest", false)
+    assetManager:SetField("EnableAssetManifest", not profile.localAssetsOnly)
     assetManager:SetField("UseLocalFileFirst", true)
     assert(ParaAsset.OpenArchive("haqi-test/plaza.zip", false), "missing local world archive")
     -- Use the real auth wrapper and its post-login initialization against a local reply.

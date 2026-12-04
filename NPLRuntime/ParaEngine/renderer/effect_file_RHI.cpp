@@ -187,10 +187,22 @@ namespace ParaEngine
 				if (slash != std::string::npos)
 					incLower = incLower.substr(slash + 1);
 
+				if (incLower == "wet_glass.h" && TryReadParaFile(":IDR_SHADER_INC_WET_GLASS", outContent))
+					return true;
+
+				if (incLower == "atmosphere.h" && TryReadParaFile(":IDR_SHADER_INC_ATMOSPHERE", outContent))
+					return true;
+
+				if (incLower == "water_transmission.h" && TryReadParaFile(":IDR_SHADER_INC_WATER_TRANSMISSION", outContent))
+					return true;
+
 				if (incLower == "screen_space_reflection.h" && TryReadParaFile(":IDR_SHADER_INC_SCREEN_SPACE_REFLECTION", outContent))
 					return true;
 
 				if (incLower == "composite.fx" && TryReadParaFile(":IDR_FX_COMPOSITE", outContent))
+					return true;
+
+				if (incLower == "ocean_water_high.fx" && TryReadParaFile(":IDR_FX_OCEANWATER_HIGH", outContent))
 					return true;
 
 				if (incLower == "simple_mesh_normal_low.fx" && TryReadParaFile(":IDR_FX_SIMPLE_MESH_NORMAL_LOW", outContent))
@@ -369,6 +381,7 @@ namespace ParaEngine
 
 				s_table["materialbasecolor"] = CEffectFileBase::k_material_base_color;
 				s_table["materialmetallic"] = CEffectFileBase::k_material_metallic;
+				s_table["materialhasnormal"] = CEffectFileBase::k_material_has_normal;
 				s_table["materialspecular"] = CEffectFileBase::k_material_specular;
 				s_table["materialroughness"] = CEffectFileBase::k_material_roughness;
 				s_table["materialemissivecolor"] = CEffectFileBase::k_material_emissive_color;
@@ -694,9 +707,13 @@ namespace ParaEngine
 					}
 				}
 			}
-			else if (ToLowerStr(p.name) == "curnumbones")
+			else
 			{
-				m_handleToSlot[k_boneInfluenceCount] = slotIdx;
+				std::string nameLower = ToLowerStr(p.name);
+				if (nameLower == "curnumbones")
+					m_handleToSlot[k_boneInfluenceCount] = slotIdx;
+				else if (nameLower == "materialhasnormal")
+					m_handleToSlot[k_material_has_normal] = slotIdx;
 			}
 
 			// Apply default initializers declared in .fx

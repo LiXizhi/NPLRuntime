@@ -505,8 +505,8 @@ HRESULT CMeshObject::DrawInner( SceneState * sceneState, const Matrix4* pMxWorld
 			int nSelectionEffectStyle = GetSelectionEffect();
 			if(nSelectionEffectStyle == RenderSelectionStyle_border)
 			{
-				// Let us render the border using the same technique as rendering text shadow.
-				// i.e. render 4 times shifting 2 pixels around the border. 
+				// Render the visible silhouette into the selection mask.
+				// Incompatible depth attachments use the shifted geometry fallback.
 				CGlobals::GetEffectManager()->BeginEffect(TECH_SIMPLE_MESH_NORMAL_BORDER, &(sceneState->m_pCurrentEffect));
 				pEffectFile = CGlobals::GetEffectManager()->GetCurrentEffectFile();
 
@@ -517,18 +517,9 @@ HRESULT CMeshObject::DrawInner( SceneState * sceneState, const Matrix4* pMxWorld
 					if(pMxWorld!=0)
 						CGlobals::GetWorldMatrixStack().push(*pMxWorld);
 
-					// the border width in meters. 
-					const float border_width = 0.03f;
-				
-					for(int x=-1; x<=1; x+=2)
-					{
-						for(int y=-1; y<=1; y+=2)
-						{
-							Vector3 vOffsets(x*border_width, y*border_width, 0.f);
-							pEffectFile->SetRawValue("g_offsets", &vOffsets, 0, sizeof(Vector3));
-							pMesh->Render(sceneState, pEffectFile, true, true,sceneState->fAlphaFactor);
-						}
-					}
+					CGlobals::GetScene()->DrawSelectionOutline(this, pEffectFile, [&]() {
+						pMesh->Render(sceneState, pEffectFile, true, true, sceneState->fAlphaFactor, materialParams);
+					});
 				
 					if(pMxWorld!=0)
 						CGlobals::GetWorldMatrixStack().pop();

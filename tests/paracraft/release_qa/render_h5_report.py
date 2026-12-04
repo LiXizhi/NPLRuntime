@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from dated_report import build_bundle
+
 
 def _rel(target: str | Path, report_dir: Path) -> str:
     if not target:
@@ -125,6 +127,12 @@ article.card{background:var(--card);border:1px solid var(--line);border-radius:1
 .media-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
 .media-strip img{width:100%;height:auto;border-radius:8px;border:1px solid #334155;cursor:zoom-in;display:block;background:#020617}
 .media-strip video{width:100%;border-radius:8px;border:1px solid #334155;background:#000;display:block}
+.baseline-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px}
+.baseline-cards video{width:100%;aspect-ratio:16/9;background:#030712;border-radius:8px}
+.checkpoints{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.checkpoints figure{margin:0}
+.checkpoints img{display:block;width:100%;cursor:zoom-in}
+.checkpoints figcaption{color:#cbd5e1;font-size:.8rem}
 .trend-svg{width:100%;max-height:190px;background:#0f172a;border-radius:10px;border:1px solid #1e293b}
 table{width:100%;border-collapse:collapse;font-size:.88rem}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #1e293b;vertical-align:top}
@@ -192,15 +200,55 @@ document.querySelectorAll('.jump-chap').forEach(a => {
 """
 
 
+def visual_baseline_html(baseline: dict[str, Any], report_dir: Path) -> str:
+    workflows = baseline.get("workflows", [])
+    if not workflows:
+        return ""
+    cards = []
+    count = 0
+    for workflow in workflows:
+        title = escape(workflow["title"])
+        figures = []
+        for shot in workflow["images"]:
+            label = escape(shot["label"])
+            url = escape(_rel(shot["file"], report_dir))
+            figures.append(
+                f'<figure><img class="zoomable" loading="lazy" src="{url}" alt="{title} · {label}">'
+                f'<figcaption>{label}</figcaption></figure>'
+            )
+        count += len(figures)
+        clip = escape(_rel(workflow["video"], report_dir))
+        cards.append(
+            f'<article class="card"><h3>{title}</h3>'
+            f'<video controls playsinline preload="metadata" aria-label="{title}" src="{clip}"></video>'
+            f'<div class="checkpoints">{"".join(figures)}</div></article>'
+        )
+    return (
+        f'<section id="visual-baseline" class="panel"><h2>Visual baseline · 实机画面</h2>'
+        f'<p>{escape(baseline["environment"])} · {len(cards)} workflow videos · {count} checkpoints</p>'
+        f'<p>{escape(baseline["scope"])}</p><p>{escape(baseline["findings"])}</p>'
+        f'<details><summary>Capture details and evidence correction</summary>'
+        f'<p>{escape(baseline["method"])}</p></details><br>'
+        f'<div class="baseline-cards">{"".join(cards)}</div></section>'
+    )
+
+
 def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     report_dir = report_path.parent
     rounds = ledger.get("rounds", [])
     latest = rounds[-1] if rounds else None
+    dated_link = ""
+    if ledger.get("dated_report"):
+        url = escape(ledger["dated_report"])
+        dated_link = f'<p><a href="{url}">Dated report</a> · <a href="{url[:-5]}.md">Markdown</a></p>'
     heads = ledger.get("current_heads", {})
     eng_sha = heads.get("engine", {}).get("short_sha", "unknown")
     scr_sha = heads.get("scripts", {}).get("short_sha", "unknown")
 
     if latest:
+        revisions = latest.get("revisions", {})
+        eng_sha = revisions.get("engine", eng_sha)[:12]
+        scr_sha = revisions.get("paraworld", scr_sha)[:12]
         verdict_raw = latest.get("verdict", "Conditional Go")
         verdict_cls = "go" if verdict_raw == "Go" else ("nogo" if "No" in verdict_raw else "conditional")
         s = latest.get("summary", {})
@@ -253,9 +301,19 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     for idx, r in enumerate(rounds):
         hidden_cls = "" if idx == len(rounds) - 1 else "hidden"
         div = r.get("diversity", {})
-        montage = r.get("montage") or {}
+        montage = (r.get("montage") or {}) if r.get("montage_reviewed") else {}
         montage_rel = _rel(montage.get("video_path", ""), report_dir) if montage.get("video_path") else ""
         montage_chapters = montage.get("chapters", {})
+        evidence_links = " · ".join(
+            f'<a href="{escape(_rel(path, report_dir), quote=True)}">{escape(label)}</a>'
+            for label, path in r.get("evidence", {}).items() if Path(path).is_file()
+        )
+        revisions = r.get("revisions", {})
+        revision_line = " · ".join(
+            f'{escape(repo)} <code>{escape(sha[:12])}</code>' for repo, sha in revisions.items()
+        )
+        findings = "".join(f'<li>{escape(item)}</li>' for item in r.get("findings", []))
+        findings_html = f'<ul>{findings}</ul>' if findings else ""
 
         montage_html = ""
         if montage_rel:
@@ -275,17 +333,20 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
             f'<span class="badge">😀 Emoji 探针: <b>{escape(str(div.get("emoji_probe", "")))}</b></span>',
         ])
 
+        main_cases = r.get("cases", [])
+        supplemental_cases = r.get("supplemental_cases", [])
         case_cards = []
-        for c in r.get("cases", []):
+        for c in main_cases + supplemental_cases:
             st = c.get("status", "Pending")
             st_cls = st.lower()
             sec = c.get("duration_s", 0.0)
             media_items = []
-            for img_p in c.get("images", []):
+            media = c if c.get("media_reviewed") or "Web" in c.get("tags", []) or "HumanPlay" in c.get("tags", []) else {}
+            for img_p in media.get("images", []):
                 url = _rel(img_p, report_dir)
                 if url:
                     media_items.append(f'<img loading="lazy" class="zoomable" src="{url}" alt="{escape(c["title"])}">')
-            for vid_p in c.get("videos", []):
+            for vid_p in media.get("videos", []):
                 url = _rel(vid_p, report_dir)
                 if url:
                     media_items.append(f'<video controls loop muted playsinline preload="metadata" src="{url}"></video>')
@@ -332,12 +393,32 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
                 f'<tbody>{g_rows}</tbody></table></div></section>'
             )
 
+        mission = r.get("mission_summary") or {}
+        mission_html = ""
+        if mission:
+            cov = mission.get("catalog_coverage", {})
+            bud = mission.get("budget", {})
+            revisits_str = ", ".join(mission.get("pool_b_revisits", [])) or "—"
+            mapped_str = ", ".join(mission.get("pool_a_mapped", []) + mission.get("pool_a_dynamic", [])) or "无新增生产代码提交（预算自动滚入随机重访池）"
+            mission_html = (
+                f'<section class="panel"><h2>🎯 第 {r["round"]} 轮每日 50/50 抽样与新提交覆盖看板</h2>'
+                f'<p><b>新提交深度测试 (Pool A · {bud.get("pool_a_new_commits_minutes", 0)}m)：</b>'
+                f'命中 {mission.get("new_commits_total", 0)} 个提交 → <code>{escape(mapped_str)}</code></p>'
+                f'<p><b>50% 时间衰减随机重访 (Pool B · {bud.get("pool_b_random_revisit_minutes", 0)}m)：</b>'
+                f'抽样 {len(mission.get("pool_b_revisits", []))} 项（目录累计触达 {cov.get("cumulative_touched_or_planned", 0)}/{cov.get("catalog_total", 48)}）→ '
+                f'<code>{escape(revisits_str)}</code></p></section>'
+            )
+
         round_sections.append(
             f'<div class="round-pane {hidden_cls}" data-round="{r["round"]}">'
+            f'<section class="panel"><h2>Round {r["round"]} evidence</h2>'
+            f'<p>{escape(r.get("timestamp", ""))} · {escape(r.get("os", ""))} · {escape(r.get("renderer", ""))} · {escape(r.get("verdict", ""))}</p>'
+            f'<p>{revision_line}</p>{findings_html}<p>{evidence_links}</p></section>'
+            f'{mission_html}'
             f'{gate_html}'
             f'<section class="panel"><h2>🎲 第 {r["round"]} 轮变异探索档案（模拟测试人员多样化组合）</h2>'
             f'<div class="badges">{div_badges}</div>{montage_html}</section>'
-            f'<section class="panel"><h2>✅ 第 {r["round"]} 轮全量分层测试明细 ({len(r.get("cases", []))} 大套件)</h2>'
+            f'<section class="panel"><h2>第 {r["round"]} 轮测试明细 ({len(main_cases)} suites · {len(supplemental_cases)} supplemental)</h2>'
             f'<div class="cards">{"".join(case_cards)}</div></section>'
             f'</div>'
         )
@@ -348,7 +429,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
         before_u = _rel(fx.get("before_image", ""), report_dir)
         after_u = _rel(fx.get("after_image", ""), report_dir)
         imgs = ""
-        if before_u or after_u:
+        if fx.get("media_reviewed") and (before_u or after_u):
             imgs = '<div class="media-strip">'
             if before_u:
                 imgs += f'<div><div class="muted">修复前 Before</div><img class="zoomable" src="{before_u}" alt="Before"></div>'
@@ -368,7 +449,31 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     if not fix_cards:
         fix_cards.append('<p class="muted">本周期尚无自动修复记录（若测试发现真实缺陷，AI 修复并提交后将自动展示修复前后对比与 Commit SHA）。</p>')
 
+    escalated_issues = ledger.get("escalated_issues", [])
+    escalated_banner = ""
+    if escalated_issues:
+        esc_items = "".join(
+            f'<li><b>[Round {e.get("round", "?")}] {escape(e.get("title", ""))}</b> — '
+            f'已暂存至本地分支 <code>{escape(e.get("hold_branch", ""))}</code> ({escape(e.get("repo", ""))}) · '
+            f'原因：{escape("; ".join(e.get("reasons", [])))}</li>'
+            for e in reversed(escalated_issues[-6:])
+        )
+        escalated_banner = (
+            '<section class="panel" style="border-color:var(--warn);background:#291d09">'
+            '<h2>⚠️ 需人工审核的高风险/大改动修复 (Held for Human Review)</h2>'
+            f'<ul>{esc_items}</ul></section>'
+        )
+
     trend_svg = _build_trend_svg(rounds)
+    historical_links = " · ".join(
+        f'<a href="../{name}">{label}</a>'
+        for name, label in (
+            ("report-smoke.html", "Offline smoke"),
+            ("report-zh-CN.html", "Simplified Chinese editor replay"),
+            ("report-en.html", "English editor replay"),
+        )
+        if (report_dir.parent / name).is_file()
+    )
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -384,7 +489,7 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
     <div class="hero-top">
       <div>
         <h1>Paracraft 上线前 AI 迭代式 QA 报告</h1>
-        <p class="sub">零打扰自动化测试 · Git 热点动态收敛 (RSI) · Windows &amp; macOS 通用 · {escape(host_info)}</p>
+        <p class="sub">本轮实测环境 · {escape(host_info)}</p>
         <p class="sub" style="margin-top:4px">Engine <code>{escape(eng_sha)}</code> · ParaWorld <code>{escape(scr_sha)}</code> · 已迭代 <b>{len(rounds)}</b> 轮</p>
       </div>
       <div class="verdict {verdict_cls}">发版评估：{escape(verdict_raw)}</div>
@@ -397,8 +502,11 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
       <div class="kpi"><dt>失败 / 自动修复</dt><dd><span style="color:var(--fail)">{fail_cnt}</span> / <span style="color:var(--accent)">{len(auto_fixes)}</span></dd></div>
       <div class="kpi"><dt>本轮耗时</dt><dd>{duration_s:.1f}s</dd></div>
     </dl>
+    {dated_link}
     <div class="round-tabs">{round_tabs}</div>
   </header>
+  {escalated_banner}
+  {visual_baseline_html(ledger.get("visual_baseline", {}), report_dir)}
 
   <section class="panel">
     <div class="grid-2">
@@ -434,15 +542,9 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
   {"".join(round_sections)}
 
   <section class="panel">
-    <h2>🌍 跨平台与外围发版门禁状态</h2>
-    <table>
-      <thead><tr><th>平台 / 门禁</th><th>状态</th><th>说明</th></tr></thead>
-      <tbody>
-        <tr><td>Windows 原生客户端 + CTest + WebParacraft</td><td><span class="pill pass">已自动闭环</span></td><td class="muted">本机零打扰后台执行，含图片与 MP4 视频证据</td></tr>
-        <tr><td>macOS 客户端 (Metal / OpenGL)</td><td><span class="pill pending">支持同脚本运行</span></td><td class="muted">在 Mac 宿主机执行同一条 <code>run_qa_round.py</code> 即可汇入本报告账本</td></tr>
-        <tr><td>Android / iOS 移动端与云端多人联机</td><td><span class="pill pending">待真机/账号验收</span></td><td class="muted">参考 <code>docs/mobile-emulator-testing.md</code> 与专用 QA 账号验收</td></tr>
-      </tbody>
-    </table>
+    <h2>Earlier interactive QA</h2>
+    <p>Historical evidence from separate candidates and profiles.</p>
+    <p>{historical_links}</p>
   </section>
 </main>
 
@@ -457,8 +559,38 @@ def render_html(ledger: dict[str, Any], report_path: Path) -> str:
 """
 
 
-def render_report_file(ledger_path: Path, report_path: Path) -> Path:
+def render_report_file(ledger_path: Path, report_path: Path, cdn_root: str | None = None) -> Path:
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    manifest = report_path.with_name("visual-baseline.json")
+    rounds = ledger.get("rounds", [])
+    baseline = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
+    if rounds:
+        latest = rounds[-1]
+        if baseline.get("round") != latest["round"]:
+            baseline = {}
+        ledger["visual_baseline"] = baseline
+        root = report_path.parent
+        dated = build_bundle(
+            latest,
+            baseline,
+            root,
+            root / "dated",
+            auto_fixes=ledger.get("auto_fixes"),
+            escalated_issues=ledger.get("escalated_issues"),
+        )
+        ledger["dated_report"] = dated.relative_to(root).as_posix()
+        print(f"Dated QA report: {dated}")
+        if cdn_root:
+            staged = build_bundle(
+                latest,
+                baseline,
+                root,
+                root / "cdn-export",
+                cdn_root,
+                auto_fixes=ledger.get("auto_fixes"),
+                escalated_issues=ledger.get("escalated_issues"),
+            )
+            print(f"CDN staging bundle: {staged}")
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(render_html(ledger, report_path), encoding="utf-8")
     return report_path
@@ -468,8 +600,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ledger", type=Path, default=Path("build/paracraft-qa/qa_ledger.json"))
     parser.add_argument("--output", type=Path, default=Path("build/paracraft-qa/report/index.html"))
+    parser.add_argument("--cdn-root", help="Stage a separate bundle using this public HTTPS prefix")
     args = parser.parse_args()
-    out = render_report_file(args.ledger.resolve(), args.output.resolve())
+    out = render_report_file(args.ledger.resolve(), args.output.resolve(), args.cdn_root)
     print(f"Rendered H5 QA report: {out}")
 
 

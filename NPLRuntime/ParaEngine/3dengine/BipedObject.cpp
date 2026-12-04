@@ -1843,8 +1843,8 @@ HRESULT CBipedObject::Draw(SceneState* sceneState)
 				int nSelectionEffectStyle = GetSelectionEffect();
 				if (nSelectionEffectStyle == RenderSelectionStyle_border)
 				{
-					// Let us render the border using the same technique as rendering text shadow.
-					// i.e. render 4 times shifting 2 pixels around the border. 
+					// Render the visible silhouette into the selection mask.
+					// Incompatible depth attachments use the shifted geometry fallback.
 					pEffectManager->BeginEffect(TECH_SIMPLE_MESH_NORMAL_BORDER, &(sceneState->m_pCurrentEffect));
 					pEffectFile = pEffectManager->GetCurrentEffectFile();
 
@@ -1853,18 +1853,9 @@ HRESULT CBipedObject::Draw(SceneState* sceneState)
 
 					if (pEffectFile != 0)
 					{
-						// the border width in meters. 
-						const float border_width = 0.03f;
-
-						for (int x = -1; x <= 1; x += 2)
-						{
-							for (int y = -1; y <= 1; y += 2)
-							{
-								Vector3 vOffsets(x * border_width, y * border_width, 0.f);
-								pEffectFile->SetRawValue("g_offsets", &vOffsets, 0, sizeof(Vector3));
-								pAI->Draw(sceneState, mat);
-							}
-						}
+						CGlobals::GetScene()->DrawSelectionOutline(this, pEffectFile, [&]() {
+							pAI->Draw(sceneState, mat, GetEffectParamBlock());
+						});
 					}
 
 					pRenderDevice->SetRenderState(ERenderState::ZWRITEENABLE, TRUE);
@@ -2058,6 +2049,77 @@ void CBipedObject::AnimateIdle(double dTimeDelta)
 {
 }
 
+// A side hit may be ignored for this walking substep only. The ordinary
+// downward ground probe still moves the feet onto the tread at the edge.
+static bool HasWalkableStaticTread(IParaPhysics& physics, IParaPhysicsActor* face,
+	const PARAVECTOR3& edge, const PARAVECTOR3& normal, const PARAVECTOR3& feet,
+	float radius, float bodyHeight, short mask, float& groundProbeHeight)
+{
+	const float propRise = 0.55f;
+	// Haqi room meshes include raised floors and full stair flights. Limit each riser independently.
+	const float floorRise = 1.0f;
+	const float skin = 0.02f;
+	// At room heights of 10,000-50,000m, ground and tread raycasts can round independently.
+	const float heightLimit = feet.y + floorRise + 0.01f;
+	if (!face || !face->IsStaticObject() || face->IsKinematicObject() ||
+		edge.y > heightLimit || std::fabs(normal.y) > 0.3f)
+		return false;
+
+	// Sample perpendicular to the face so diagonal approaches test the same tread.
+	const float horizontal = std::sqrt(normal.x * normal.x + normal.z * normal.z);
+	if (horizontal < 0.5f)
+		return false;
+	const float nx = normal.x / horizontal;
+	const float nz = normal.z / horizontal;
+	const PARAVECTOR3 down(0.f, -1.f, 0.f), up(0.f, 1.f, 0.f);
+	const float probeY = heightLimit + 0.1f;
+	float highest = feet.y;
+	float lowest = probeY;
+	const float footprint[][2] = {
+		{skin, 0.f}, {radius, 0.f},
+		{radius * 0.5f, -radius * 0.75f}, {radius * 0.5f, radius * 0.75f}
+	};
+	for (const auto& offset : footprint)
+	{
+		PARAVECTOR3 origin(edge.x - nx * offset[0] - nz * offset[1], probeY,
+			edge.z - nz * offset[0] + nx * offset[1]);
+		RayCastHitResult hit;
+		if (physics.RaycastClosestShape(origin, down, 0, hit, mask, probeY - edge.y + skin) != face ||
+			hit.m_vHitNormalWorld.y < 0.8f)
+			return false;
+		const float tread = hit.m_vHitPointWorld.y;
+		// Bullet's convex contact margin can raise individual samples by several cm.
+		// Require a landing within the limit and reject larger changes across the footprint.
+		if (tread > heightLimit + 0.04f)
+			return false;
+		if (tread < lowest)
+			lowest = tread;
+		if (tread > highest)
+			highest = tread;
+		origin.y = tread + skin;
+		if (physics.RaycastClosestShape(origin, up, 0, hit, mask, bodyHeight - skin))
+			return false;
+	}
+	if (lowest > heightLimit)
+		return false;
+	const float propLimit = feet.y + propRise + 0.01f;
+	if (lowest > propLimit || highest > propLimit + 0.04f)
+	{
+		RayCastHitResult support;
+		const PARAVECTOR3 sole(feet.x, feet.y + skin, feet.z);
+		if (physics.RaycastClosestShape(sole, down, 0, support, mask, skin * 2.f) != face ||
+			support.m_vHitNormalWorld.y < 0.8f)
+			return false;
+	}
+	RayCastHitResult overhead;
+	const PARAVECTOR3 head(feet.x, feet.y + bodyHeight - skin, feet.z);
+	if (physics.RaycastClosestShape(head, up, 0, overhead, mask, highest - feet.y + skin))
+		return false;
+	// Bullet can miss a tread when the downward ray starts exactly on its surface.
+	groundProbeHeight = (std::max)(groundProbeHeight, highest - feet.y + skin);
+	return true;
+}
+
 /** used for ray casting biped for low level navigation.
 * @see CBipedObject::MoveTowards()*/
 struct SensorGroups
@@ -2067,6 +2129,7 @@ struct SensorGroups
 
 	struct SensorRay
 	{
+		IParaPhysicsActor* actor = nullptr;
 		/// direction of the ray in the x,z plane
 		Vector3 vDir;
 		/// the impact norm of the ray 
@@ -2123,6 +2186,7 @@ public:
 		for (int i = 0; i < BIPED_SENSOR_RAY_NUM; i++)
 		{
 			m_sensors[i].bIsHit = false;
+			m_sensors[i].actor = nullptr;
 			m_sensors[i].nSide = -1;
 		}
 		memset(&m_block_pick_result, 0, sizeof(PickResult));
@@ -2213,6 +2277,7 @@ public:
 			//OUTPUT_LOG(" end\n");
 			if (closestShape && m_fSensorRange >= hit.m_fDistance)
 			{
+				sensor.actor = closestShape;
 				nHitCount++;
 				sensor.bIsHit = true;
 				sensor.fDist = hit.m_fDistance;
@@ -2625,6 +2690,14 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	DVector3 vSub;
 	float fDist;
 
+	auto canWalkUpStaticSteps = [&]() {
+		if (is_in_block_world || bFeetUnderWater || m_fSpeedVertical != 0.f)
+			return false;
+		static const std::string stepField("WalkUpStaticSteps");
+		auto* enabled = GetDynamicField(stepField);
+		return enabled && static_cast<bool>(*enabled);
+	};
+
 	// get distance from target
 	vSub = m_vPos - vPosTarget;
 	fDist = Vector2((float)vSub.x, (float)vSub.z).squaredLength();
@@ -2638,6 +2711,10 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 			bReachPos = true;
 			// set the exact point
 			vMovePos = vPosTarget;
+			// Horizontal waypoints can keep the starting floor's Y through an entire flight.
+			// Probe from the current floor when taking the last stride onto the landing.
+			if (vMovePos.y != m_vPos.y && canWalkUpStaticSteps())
+				vMovePos.y = m_vPos.y;
 		}
 	}
 	else if (fStopDistance > fDist)
@@ -2713,6 +2790,7 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	GetSpeedDirection(&vBipedFacing);
 	// physical radius
 	float fRadius = GetPhysicsRadius();
+	float groundProbeHeight = GetPhysicsHeight();
 
 	// if we have not reached position , we will move on.
 	if (m_nMovementStyle == MOVESTYLE_HEIGHTONLY)
@@ -2745,6 +2823,29 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 				Vector3 lowOrig = m_vPos;
 				lowOrig.y += 0.35f;
 				g_sensorGroups[0].ComputeSensorGroup(lowOrig, vBipedFacing, fRadius, GetPhysicsGroupMask());
+			}
+			auto& group = g_sensorGroups[0];
+			if (group.HasHitAnything() && canWalkUpStaticSteps())
+			{
+				auto* physics = CGlobals::GetPhysicsWorld()->GetPhysicsInterface();
+				const PARAVECTOR3 feet((float)m_vPos.x, (float)m_vPos.y, (float)m_vPos.z);
+				float stepProbeHeight = groundProbeHeight;
+				bool walkable = true;
+				for (const auto& ray : group.m_sensors)
+				{
+					if (ray.bIsHit && !HasWalkableStaticTread(*physics, ray.actor,
+						CONVERT_PARAVECTOR3(ray.impactPoint), CONVERT_PARAVECTOR3(ray.impactNorm),
+						feet, fRadius, GetPhysicsHeight(), (int16)GetPhysicsGroupMask(), stepProbeHeight))
+					{
+						walkable = false;
+						break;
+					}
+				}
+				if (walkable)
+				{
+					groundProbeHeight = stepProbeHeight;
+					group.Reset();
+				}
 			}
 		}
 
@@ -2967,7 +3068,7 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	*/
 	// calculate the vertical position of the character according to the larger of the terrain and physics height at its feet
 	Vector3 orig = vMovePos;
-	orig.y += GetPhysicsHeight();
+	orig.y += groundProbeHeight;
 	RayCastHitResult hit;
 
 	// Get the closest shape

@@ -44,6 +44,12 @@ struct BlockPSOut
 	float4 Normal : COLOR3;
 };
 
+// The instance stream supplies affine columns, including translation in w.
+float4 InstancePosition(float4 pos, float4 x, float4 y, float4 z)
+{
+	return float4(dot(pos, x), dot(pos, y), dot(pos, z), 1);
+}
+
 Interpolants vertexShader(
 	float4 Pos : POSITION,
 	float3 Norm : NORMAL,
@@ -54,17 +60,11 @@ Interpolants vertexShader(
 {
 	Interpolants o = (Interpolants)0;
 
-	float4 row1 = float4(vInstanceMatrix1.x, vInstanceMatrix2.x, vInstanceMatrix3.x, 0);
-	float4 row2 = float4(vInstanceMatrix1.y, vInstanceMatrix2.y, vInstanceMatrix3.y, 0);
-	float4 row3 = float4(vInstanceMatrix1.z, vInstanceMatrix2.z, vInstanceMatrix3.z, 0);
-	float4 row4 = float4(vInstanceMatrix1.w, vInstanceMatrix2.w, vInstanceMatrix3.w, 1);
-	float4x4 mWorld = float4x4(row1, row2, row3, row4);
-
-	float4 worldPos = mul(Pos, mWorld);
+	float4 worldPos = InstancePosition(Pos, vInstanceMatrix1, vInstanceMatrix2, vInstanceMatrix3);
 	float4 cameraPos = mul(worldPos, mView);
 	o.positionSS = mul(worldPos, mViewProj);
 
-	float3 worldNormal = normalize(mul(Norm, (float3x3)mWorld));
+	float3 worldNormal = normalize(float3(dot(Norm, vInstanceMatrix1.xyz), dot(Norm, vInstanceMatrix2.xyz), dot(Norm, vInstanceMatrix3.xyz)));
 	o.normal.xyz = worldNormal * 0.5 + 0.5;
 	o.normal.a = cameraPos.z;
 
@@ -116,13 +116,7 @@ void VertShadow(
 	out float4 oPos : POSITION,
 	out float4 outTex : TEXCOORD0)
 {
-	float4 row1 = float4(vInstanceMatrix1.x, vInstanceMatrix2.x, vInstanceMatrix3.x, 0);
-	float4 row2 = float4(vInstanceMatrix1.y, vInstanceMatrix2.y, vInstanceMatrix3.y, 0);
-	float4 row3 = float4(vInstanceMatrix1.z, vInstanceMatrix2.z, vInstanceMatrix3.z, 0);
-	float4 row4 = float4(vInstanceMatrix1.w, vInstanceMatrix2.w, vInstanceMatrix3.w, 1);
-	float4x4 mWorld = float4x4(row1, row2, row3, row4);
-
-	float4 worldPos = mul(Pos, mWorld);
+	float4 worldPos = InstancePosition(Pos, vInstanceMatrix1, vInstanceMatrix2, vInstanceMatrix3);
 	oPos = mul(worldPos, mViewProj);
 	outTex.xy = Tex;
 	outTex.zw = oPos.zw;

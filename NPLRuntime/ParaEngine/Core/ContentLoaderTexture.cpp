@@ -70,7 +70,8 @@ public:
 	STextureCallBackData(TextureEntity * pAsset_) :pAsset(pAsset_),
 		m_ppTexture(NULL), m_dwTextureFormat(PixelFormat::Unknown), m_nMipLevels(D3DX_DEFAULT), m_dwColorKey(0) {}
 
-	TextureEntity * pAsset;
+	// The manifest callback can outlive both the loader and the current world.
+	asset_ptr<TextureEntity> pAsset;
 
 	/// the format of the texture, default to D3DFMT_UNKNOWN
 	PixelFormat m_dwTextureFormat;

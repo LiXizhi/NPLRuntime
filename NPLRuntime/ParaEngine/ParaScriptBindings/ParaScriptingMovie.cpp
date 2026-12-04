@@ -12,6 +12,7 @@
 #include "AISimulator.h"
 #include "MoviePlatform.h"
 #include "ParaScriptingMovie.h"
+#include "ParaEngineAppBase.h"
 
 using namespace ParaEngine;
 
@@ -62,6 +63,12 @@ namespace ParaScripting
 	bool ParaMovie::IsRecording()
 	{
 		return CGlobals::GetMoviePlatform()->IsRecording();
+	}
+
+	bool ParaMovie::RenderAndCapture(const char* filename, int width, int height)
+	{
+		auto* app = dynamic_cast<CParaEngineAppBase*>(CGlobals::GetApp());
+		return app && app->RenderAndCapture(filename, width, height);
 	}
 
 	bool ParaMovie::TakeScreenShot(const char* filename)

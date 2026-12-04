@@ -6,6 +6,7 @@ import secrets
 import time
 import webbrowser
 from datetime import datetime
+from hashlib import sha256
 from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,8 +19,11 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 PREFIX = "/npl/webparacraft/"
 BOOT = "script/apps/Aries/main_loop.lua"
+# The packaged quest tracker clips the animated teleport hint at the HUD boundary.
+QUEST_TRACKER = "script/apps/Aries/Quest/QuestTrackerPane.lua"
 SESSION = "haqi-test/session.json"
 ARCHIVE = "haqi-test/plaza.zip"
+ENGINE_FILES = ("ParaCraftSingleThread.js", "ParaCraftSingleThread.wasm")
 LOGIN_PAGE = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <title>哈奇本地测试服</title><main><h1>哈奇本地测试服</h1>
 <p>临时测试角色 · 哈奇岛 · 36 个陪测角色</p>
@@ -75,7 +79,24 @@ class Session:
         }
 
 
-def serve(site, paraworld, archive, port, open_browser, check_output=None):
+def read_script_overrides(paraworld, names):
+    aries = (paraworld / "script/apps/Aries").resolve()
+    overrides = {}
+    for name in names:
+        path = (paraworld / name).resolve()
+        if aries not in path.parents or path.suffix != ".lua" or not path.is_file():
+            raise ValueError(f"Expected an existing Aries NPL script: {name}")
+        relative = path.relative_to(paraworld).as_posix()
+        if relative == BOOT:
+            raise ValueError(f"{BOOT} already uses the local source with the fixture bootstrap")
+        overrides[relative] = path.read_bytes()
+    return overrides
+
+
+def serve(site, paraworld, archive, port, open_browser, check_output=None,
+          record_video=False, script_overrides=None, engine_dir=None, pose_fixture=False):
+    script_overrides = script_overrides or {}
+    requested_scripts = set()
     base = f"http://127.0.0.1:{port}"
     entry = (
         PREFIX
@@ -84,7 +105,7 @@ def serve(site, paraworld, archive, port, open_browser, check_output=None):
             {
                 "renderer": "opengl",
                 "searchroot": "haqi-test",
-                "searchpath": f"{BOOT},{SESSION},{ARCHIVE}",
+                "searchpath": ",".join([BOOT, SESSION, ARCHIVE, *script_overrides]),
                 "mcp": base,
             }
         )
@@ -105,6 +126,9 @@ def serve(site, paraworld, archive, port, open_browser, check_output=None):
         observer = (HERE / "offline/observe.lua").read_bytes()
         anchor = b"HaqiTest.Plaza.Start(profile)"
         startup = startup.replace(anchor, anchor + b"\n" + observer)
+    if pose_fixture:
+        anchor = b"HaqiTest.Plaza.Start(profile)"
+        startup = startup.replace(anchor, anchor + b"\n" + (HERE / "offline/pose_fixture.lua").read_bytes())
     bootstrap = stock.replace(
         start, b'System.options.version="kids"; Aries_Init();\n' + startup
     )
@@ -248,10 +272,16 @@ def serve(site, paraworld, archive, port, open_browser, check_output=None):
                 if name == SESSION:
                     with lock:
                         snapshot = session.snapshot(base)
+                        snapshot["localAssetsOnly"] = check_output is not None
                     self.send_json(snapshot)
                     return
                 if name == BOOT:
                     self.send_bytes(bootstrap, "application/octet-stream")
+                    return
+                if name in script_overrides:
+                    self.send_bytes(script_overrides[name], "application/octet-stream")
+                    with lock:
+                        requested_scripts.add(name)
                     return
                 if name != ARCHIVE:
                     self.send_error(404)
@@ -266,6 +296,8 @@ def serve(site, paraworld, archive, port, open_browser, check_output=None):
                 return str(archive)
             if path.path.startswith(PREFIX):
                 rel = Path(unquote(path.path[len(PREFIX) :]))
+                if engine_dir and rel.parent == Path("auto_generate_files") and rel.name in ENGINE_FILES:
+                    return str(engine_dir / rel.name)
                 if not rel.is_absolute() and all(
                     not x.startswith(".") for x in rel.parts
                 ):
@@ -278,14 +310,28 @@ def serve(site, paraworld, archive, port, open_browser, check_output=None):
         print(f"Haqi local test realm: {base}/", flush=True)
         if check_output is not None:
             from verify_offline_world import verify
+            from script_qa_report import write_report
+
+            completed = False
 
             worker = Thread(target=server.serve_forever)
             worker.start()
             try:
-                verify(base, check_output, "chrome")
+                verify(base, check_output, "chrome", record_video=record_video)
+                completed = True
             finally:
                 server.shutdown()
                 worker.join()
+                evidence = {name: {"sha256": sha256(data).hexdigest(),
+                                   "served": name in requested_scripts}
+                            for name, data in script_overrides.items()}
+                if script_overrides:
+                    (check_output / "scripts.json").write_text(
+                        json.dumps(evidence, indent=2), encoding="utf-8")
+                write_report(check_output, completed and not (script_overrides.keys() - requested_scripts), evidence)
+            missing = script_overrides.keys() - requested_scripts
+            if missing:
+                raise AssertionError("Local scripts never requested: " + ", ".join(sorted(missing)))
             return
         if open_browser:
             webbrowser.open(base + "/")
@@ -295,6 +341,8 @@ def serve(site, paraworld, archive, port, open_browser, check_output=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--web-root", type=Path, default=REPO.parent / "webparacraft")
+    parser.add_argument("--engine-dir", type=Path,
+                        help="Use the JS and WASM from this build with the Haqi game packages")
     parser.add_argument(
         "--paraworld-root", type=Path, default=REPO.parent / "ParaEngine/paraworld"
     )
@@ -311,8 +359,15 @@ def main():
         "--check", action="store_true", help="Run the Chrome regression and exit"
     )
     parser.add_argument("--port", type=int, default=8094)
+    parser.add_argument("--pose-fixture", action="store_true", help="Add a controlled character render target for pose comparisons")
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--check-output", type=Path, help="Directory for this regression run")
+    parser.add_argument("--record-video", action="store_true", help="Record the browser check as WebM")
+    parser.add_argument("--script", action="append", default=[], metavar="ARIES_PATH",
+                        help="Overlay one local NPL script (relative to ParaWorld); repeat per file")
     args = parser.parse_args()
+    if (args.check_output or args.record_video) and not args.check:
+        parser.error("--check-output and --record-video require --check")
     web, scripts, archive = (
         p.resolve() for p in (args.web_root, args.paraworld_root, args.archive)
     )
@@ -325,20 +380,21 @@ def main():
         parser.error(
             "Missing town archive. Run this launcher with --prepare once before going offline."
         )
-    for file in (
-        "haqi1.html",
-        "auto_generate_files/ParaCraftSingleThread.js",
-        "auto_generate_files/ParaCraftSingleThread.wasm",
-    ):
-        if not (web / file).is_file():
-            parser.error(f"Missing {web / file}")
+    engine_dir = (args.engine_dir or web / "auto_generate_files").resolve()
+    for file in (web / "haqi1.html", *(engine_dir / name for name in ENGINE_FILES)):
+        if not file.is_file():
+            parser.error(f"Missing {file}")
     serve(
         web,
         scripts,
         archive,
         args.port,
         not args.no_browser,
-        archive.parent / "checks" if args.check else None,
+        (args.check_output or archive.parent / "checks") if args.check else None,
+        args.record_video,
+        read_script_overrides(scripts, [QUEST_TRACKER, *args.script]),
+        engine_dir if args.engine_dir else None,
+        args.pose_fixture,
     )
 
 

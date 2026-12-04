@@ -272,15 +272,21 @@ int main(int argc, char* argv[])
     if (!token.empty()) sCmdLine = sCmdLine + " paracraft://usertoken=\"" + token + "\"";
     if (!worldcmd.empty()) sCmdLine = sCmdLine + " world/cmd(" + worldcmd + ")";
     sCmdLine = sCmdLine + " " + cmdline;
+    // HaqiPro pages set this flag only after installing the release manifest.
     if (haqi == 1 && EM_ASM_INT({ return Module.haqiproReleaseActive ? 1 : 0; }))
     {
-        sCmdLine += R"( HaqiProAssetManifest="assets_manifest.txt")";
+        sCmdLine += R"( projectType="haqipro-kids" version="kids" mc="false" HaqiProAssetManifest="assets_manifest.txt")";
         const int environment = EM_ASM_INT({
             return "local dev prod".split(" ").indexOf(Module.haqiproEnvironment);
         });
         static const char* environments[] = {"local", "dev", "prod"};
         if (environment >= 0 && environment < 3)
-            sCmdLine += std::string(" HaqiProEnvironment=\"") + environments[environment] + "\"";
+            sCmdLine += std::string(" haqipro-env=\"") + environments[environment] + "\"";
+        const auto platform = JS::GetQueryStringArg("haqipro-platform");
+        if (platform == "desktop" || platform == "mobile")
+            sCmdLine += " haqipro-platform=\"" + platform + "\"";
+        else
+            sCmdLine += R"( haqipro-platform="web")";
     }
 #ifdef USE_MUJOCO
     char* robotCommandLine = (char*)EM_ASM_PTR({ return stringToNewUTF8(Module.robotCommandLine || ""); });

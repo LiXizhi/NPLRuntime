@@ -24,6 +24,7 @@ float4   g_fogParam : fogparameters; // (fogstart, fogrange, fogDensity, reserve
 float4    g_fogColor : fogColor;
 
 // static branch boolean constants
+bool g_bEnableFog : fogenable;
 bool g_bAlphaTesting	:alphatesting;
 bool g_bEnableSunLight: sunlightenable;
 
@@ -67,7 +68,7 @@ Interpolants vertexShader(	float4	Pos			: POSITION,
 	}
 	
 	//save the fog distance for later
-    o.tex.xy = Tex;
+    o.tex = float3(Tex, mul(Pos, mWorldView).z);
 	return o;
 }
 
@@ -77,11 +78,9 @@ Interpolants vertexShader(	float4	Pos			: POSITION,
 //
 ////////////////////////////////////////////////////////////////////////////////
 // Calculates fog factor based upon distance
-half CalcFogFactor( half d )
+float CalcFogFactor(float depth)
 {
-    half fogCoeff = 0;
-	fogCoeff = (d - g_fogParam.x)/g_fogParam.y;
-    return saturate( fogCoeff);
+	return saturate((depth - g_fogParam.x) / max(g_fogParam.y, 0.0001));
 }
 
 half4 pixelShader(Interpolants i) : COLOR
@@ -97,7 +96,7 @@ half4 pixelShader(Interpolants i) : COLOR
 	}
 		
 	//calculate the fog factor
-	half fog = CalcFogFactor(i.tex.z);
+	half fog = g_bEnableFog ? CalcFogFactor(i.tex.z) : 0;
 	o.xyz = lerp(normalColor.xyz, g_fogColor.xyz, fog);
 	fog = saturate( (fog-0.2)*1.25 );
 	o.w = lerp(normalColor.w, 0, fog);

@@ -6,6 +6,7 @@
 #include "BlockEngine/BlockChunk.h"
 #include "BlockEngine/BlockIndex.h"
 #include "BlockEngine/BlockRegion.h"
+#include "BlockEngine/BlockRenderTask.h"
 #include "BlockEngine/BlockWorld.h"
 #include "BlockEngine/BlockTemplate.h"
 #include "BlockEngine/BlockDirection.h"
@@ -20,6 +21,7 @@
 #include "ShapeAABB.h"
 #include "3dengine/ParaEngineSettings.h"
 #include <chrono>
+#include <unordered_set>
 #include "IParaWebXR.h"
 #include "2dengine/GUIEdit.h"
 #include "util/NetworkAdapter.h"
@@ -34,6 +36,7 @@
 #include "ParaXModel/ParaXBone.h"
 #include "ParaXModel/particle.h"
 #include "Core/AttributeClass.h"
+#include "Core/DynamicAttributeField.h"
 #include "RHIStateTracker.h"
 
 #include <cstdio>
@@ -89,6 +92,34 @@ namespace
 		return m;
 	}
 
+	void TestBlockRenderTaskReuse()
+	{
+		// Keep more tasks live than a signed 16-bit slot index can represent.
+		std::vector<BlockRenderTask*> tasks(40000);
+		for (auto& task : tasks)
+			task = BlockRenderTask::CreateTask();
+		std::unordered_set<BlockRenderTask*> expected(tasks.begin(), tasks.end());
+		TEST_CHECK(expected.size() == tasks.size());
+		for (auto* task : tasks)
+			BlockRenderTask::ReleaseTask(task);
+		BlockRenderTask::ReleaseTask(tasks.front());
+
+		bool reusedEachTaskOnce = true;
+		for (auto& task : tasks)
+		{
+			task = BlockRenderTask::CreateTask();
+			if (expected.erase(task) != 1)
+				reusedEachTaskOnce = false;
+		}
+		TEST_CHECK(reusedEachTaskOnce && expected.empty());
+		auto* extraTask = BlockRenderTask::CreateTask();
+		TEST_CHECK(std::find(tasks.begin(), tasks.end(), extraTask) == tasks.end());
+		BlockRenderTask::ReleaseTask(extraTask);
+		for (auto* task : tasks)
+			BlockRenderTask::ReleaseTask(task);
+		BlockRenderTask::ReleaseTaskPool();
+	}
+
 	void TestAnimationKeyIntervals()
 	{
 		Animated<float> rotationWeight;
@@ -107,6 +138,129 @@ namespace
 		TEST_CHECK(opacity.getValue(0, 6) == 16.f);
 		TEST_CHECK(rotationWeight.getValue(1, 0) == 24.f);
 		TEST_CHECK(rotationWeight.getValue(1, 30) == 40.f);
+	}
+
+	void CheckPoseMatrix(const Matrix4& actual, const Matrix4& expected)
+	{
+		for (int row = 0; row < 4; ++row)
+			for (int col = 0; col < 4; ++col)
+				TEST_CHECK(std::fabs(actual.m[row][col] - expected.m[row][col]) < 0.00002f);
+	}
+
+	void TestBlendedPoseAndAttachments()
+	{
+		ParaXHeaderDef header{};
+		header.IsAnimated = 1;
+		CParaXModel model(header);
+		model.m_objNum.nBones = 3;
+		model.bones = new Bone[3];
+		Bone& hand = model.bones[0];
+		Bone& root = model.bones[1];
+		Bone& foot = model.bones[2];
+		hand.parent = foot.parent = 1;  // Hand precedes its parent in storage.
+		hand.mIsUpper = true;
+		hand.pivot = Vector3(2, 1, 0);
+		const Quaternion turn(Vector3(0, 0, 1), 0.75f);
+		hand.rot.used = true;
+		hand.rot.data = {turn};
+		hand.scale.used = true;
+		hand.scale.data = {Vector3(2, 1, 0.5f)};
+		root.trans.used = true;
+		root.trans.times = {0, 100, 0, 100};
+		root.trans.data = {Vector3(0, 0, 0), Vector3(8, 0, 0),
+			Vector3(20, 0, 0), Vector3(28, 0, 0)};
+		root.trans.ranges = {{0, 1}, {2, 3}};
+		model.NewAttachment(false, 1, 0, Vector3(3, 0, 1));
+		model.NewAttachment(false, 2, 2, Vector3(0, -2, 0));
+
+		AnimIndex lower(0), blend(1), upper(1), upperBlend(0), none;
+		lower.nCurrentFrame = 25;       // root x = 2
+		blend.nCurrentFrame = 75;       // root x = 26
+		upper.nCurrentFrame = 50;       // root x = 24
+		upperBlend.nCurrentFrame = 50;  // root x = 4
+		Matrix4 pivotFrom, scale, pivotTo, grip, heel;
+		pivotFrom.makeTrans(-hand.pivot);
+		pivotTo.makeTrans(hand.pivot);
+		scale.makeScale(hand.scale.data[0]);
+		grip.makeTrans(3, 0, 1);
+		heel.makeTrans(0, -2, 0);
+		for (bool layered : {false, true})
+		{
+			const AnimIndex& top = layered ? upper : none;
+			for (float weight : {0.0f, 0.25f, 1.0f, 0.5f})
+			{
+				Matrix4 lowerRoot, handParent;
+				lowerRoot.makeTrans(2 + 24 * weight, 0, 0);
+				handParent.makeTrans(layered ? 24 - 20 * weight : 2 + 24 * weight, 0, 0);
+				const Matrix4 expectedHand = pivotFrom * scale * Matrix4(Quaternion(turn).invertWinding()) * pivotTo * handParent;
+				model.calcBones(nullptr, lower, blend, weight, top, upperBlend, weight);
+				CheckPoseMatrix(root.mat, lowerRoot);
+				CheckPoseMatrix(foot.mat, lowerRoot);
+				CheckPoseMatrix(hand.mat, expectedHand);
+				for (bool recalc : {false, true})
+				{
+					Matrix4 result;
+					TEST_CHECK(model.GetAttachmentMatrix(&result, 1, lower, blend, weight, top, upperBlend, weight, recalc) == &result);
+					CheckPoseMatrix(result, grip * expectedHand);
+					TEST_CHECK(model.GetAttachmentMatrix(&result, 2, lower, blend, weight, top, upperBlend, weight, true) == &result);
+					CheckPoseMatrix(result, heel * lowerRoot);
+				}
+			}
+		}
+		// A scripted rotation is already in engine winding. The override can
+		// change while the model, animation ID and sampled frame stay the same.
+		hand.SetIdentifier("pose_test_hand");
+		IAttributeFields instance;
+		instance.AddDynamicField(hand.GetRotName(), FieldType_AnimatedQuaternion);
+		auto* rotation = instance.GetDynamicField(hand.GetRotName());
+		const int key = rotation->AddKey(0);
+		for (float angle : {0.35f, -0.6f})
+		{
+			const Quaternion overrideRotation(Vector3(0, 1, 0), angle);
+			rotation->SetValue(key, overrideRotation);
+			Matrix4 lowerRoot, result;
+			lowerRoot.makeTrans(2, 0, 0);
+			const Matrix4 expectedHand = pivotFrom * scale * Matrix4(overrideRotation) * pivotTo * lowerRoot;
+			model.calcBones(nullptr, lower, none, 0, none, none, 0, &instance);
+			CheckPoseMatrix(hand.mat, expectedHand);
+			TEST_CHECK(model.GetAttachmentMatrix(&result, 1, lower, none, 0, none, none, 0, true, &instance) == &result);
+			CheckPoseMatrix(result, grip * expectedHand);
+		}
+	}
+
+	void TestPoseWithSharedAncestors()
+	{
+		ParaXHeaderDef header{};
+		header.IsAnimated = 1;
+		CParaXModel model(header);
+		model.m_objNum.nBones = 5;
+		model.bones = new Bone[5];
+		// Both leaves are visited before the chain of three shared ancestors.
+		const int parents[] = {2, 2, 3, 4, -1};
+		for (int i = 0; i < 5; ++i)
+		{
+			Bone& bone = model.bones[i];
+			bone.parent = parents[i];
+			bone.mIsUpper = i == 0;
+			bone.trans.used = true;
+			bone.trans.data = {Vector3(float(i + 1), 0, 0), Vector3(0, float(i + 1), 0)};
+			bone.trans.ranges = {{0, 0}, {1, 1}};
+		}
+		const float sums[] = {13, 14, 12, 9, 5};
+		AnimIndex xPose(0), yPose(1), none;
+		for (const auto& lower : {xPose, yPose, xPose})
+		{
+			const bool lowerOnX = lower.nIndex == 0;
+			const auto& upper = lowerOnX ? yPose : xPose;
+			model.calcBones(nullptr, lower, none, 0, upper, none, 0);
+			for (int i = 0; i < 5; ++i)
+			{
+				const bool onX = i == 0 ? !lowerOnX : lowerOnX;
+				Matrix4 expected;
+				expected.makeTrans(onX ? sums[i] : 0.f, onX ? 0.f : sums[i], 0.f);
+				CheckPoseMatrix(model.bones[i].mat, expected);
+			}
+		}
 	}
 
 	void TestLongRenderDistance()
@@ -1153,7 +1307,10 @@ int main()
 	std::printf("=== Running World & Block Rendering Optimization Unit Tests ===\n");
 
 	CParaEngineAppBase application;
+	TestBlockRenderTaskReuse();
 	TestAnimationKeyIntervals();
+	TestBlendedPoseAndAttachments();
+	TestPoseWithSharedAncestors();
 	TestLongRenderDistance();
 	TestBlockHeightRange();
 	TestSparseSkyLight();

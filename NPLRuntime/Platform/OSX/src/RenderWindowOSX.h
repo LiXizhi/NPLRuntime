@@ -11,13 +11,14 @@ namespace ParaEngine
     class RenderWindowOSX : public CParaEngineRenderBase
     {
     public:
-        RenderWindowOSX(const int width,const int height);
+        RenderWindowOSX(const int width, const int height, bool showWindow = true);
         explicit RenderWindowOSX(NSWindow* existingWindow);
         virtual ~RenderWindowOSX() override;
     public:
         virtual unsigned int GetWidth() const override;
         virtual unsigned int GetHeight() const override;
         virtual intptr_t GetNativeHandle() const override;
+        bool GetMonitorSize(int& width, int& height) const override;
         void PollEvents();
         bool ShouldClose() const;
 

@@ -1180,6 +1180,38 @@ const std::string& ParaTerrain::GetMapChunkData(uint32_t chunkX, uint32_t chunkZ
 // for LuaJit, only for function that maybe called millions of time per second
 extern "C" {
 
+	// Read-only geometry bridge for renderers that consume the open editor world.
+	// Custom faces are returned in block-local units, including the block data's orientation.
+	PE_CORE_DECL int ParaTerrain_GetBlockRenderStyle(uint16_t id, uint32_t data, uint32_t* color)
+	{
+		auto world = BlockWorldClient::GetInstance();
+		auto block = world ? world->GetBlockTemplate(id) : nullptr;
+		if (!block || !color) return 0;
+		*color = block->GetBlockColor(data);
+		return block->IsMatchAttribute(BlockTemplate::batt_customModel) ? 2 : 1;
+	}
+
+	PE_CORE_DECL void ParaTerrain_VisitBlockModel(uint16_t x, int32_t y, uint16_t z, void* context,
+		void (*emitFace)(void*, const float*, int32_t))
+	{
+		auto world = BlockWorldClient::GetInstance();
+		auto block = world ? world->GetUnlockBlock(x, y, z) : nullptr;
+		if (!block || !emitFace) return;
+		Block* neighbors[27] = {block};
+		auto chunk = world->GetChunk(x, y, z, false);
+		if (!chunk) return;
+		chunk->QueryNeighborBlockData(Uint16x3(x & 15, y & 15, z & 15), neighbors + 1, 1, 26);
+		auto& model = block->GetTemplate()->GetBlockModel(world, x, y, z, block->GetUserData(), neighbors);
+		const auto* vertices = model.GetVerticesConst();
+		for (int face = 0; face < model.GetFaceCount(); ++face)
+		{
+			float corners[12];
+			for (int i = 0; i < 4; ++i)
+				std::copy_n(vertices[4 * face + i].position, 3, corners + 3 * i);
+			emitFace(context, corners, world->GetBlockMaterial(x, y, z, face));
+		}
+	}
+
 	PE_CORE_DECL void ParaTerrain_GetBlockFullData(uint16_t x, int32_t y, uint16_t z, uint16_t* pId, uint32_t* pUserData)
 	{
 		ParaScripting::ParaTerrain::GetBlockFullData(x, y, z, pId, pUserData);

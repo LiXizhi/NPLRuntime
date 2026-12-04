@@ -1000,6 +1000,18 @@ bool CZipArchive::DoesFileExist(const string &filename)
 	return findFile(&item) >= 0;
 }
 
+static const char* FoldArchivePath(const char* path, char (&folded)[MAX_PATH_LENGTH + 1])
+{
+	size_t i = 0;
+	for (; i < MAX_PATH_LENGTH && path[i] != 0; ++i)
+	{
+		char c = path[i];
+		folded[i] = (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+	}
+	folded[i] = 0;
+	return folded;
+}
+
 int CZipArchive::findFile(const ArchiveFileFindItem *item)
 {
 	const char *filename = item->filename;
@@ -1049,54 +1061,35 @@ int CZipArchive::findFile(const ArchiveFileFindItem *item)
 			return -1; // return file not found
 	}
 
-	char tmp[MAX_PATH_LENGTH + 1];
-	if (m_bIgnoreCase)
-	{
-		size_t i = 0;
-		for (; filename[i] != 0 && i < MAX_PATH_LENGTH; i++)
-		{
-			tmp[i] = filename[i];
-			if (tmp[i] >= 'A' && tmp[i] <= 'Z')
-				tmp[i] += 'a' - 'A';
-		}
-		tmp[i] = 0;
-
-		filename = tmp;
-	}
-
 	ReBuild();
 
-	int nIndex = findFileImp(item, filename, bRefreshHash);
+	const uint32* cachedHash = m_bIgnoreCase ? item->hashlower : item->hashValue;
+	int nIndex = findFileImp(filename, bRefreshHash ? nullptr : cachedHash, m_bIgnoreCase);
 	if (nIndex < 0 && !m_fileAliasMap.empty())
 	{
-		const std::string *aliasFilename = GetAlias(filename);
-		if (aliasFilename != nullptr)
-		{
-			nIndex = findFileImp(item, aliasFilename->c_str(), true);
-		}
+		char folded[MAX_PATH_LENGTH + 1];
+		const std::string* aliasFilename = GetAlias(m_bIgnoreCase ? FoldArchivePath(filename, folded) : filename);
+		if (aliasFilename)
+			nIndex = findFileImp(aliasFilename->c_str(), nullptr, false);
 	}
 	return nIndex;
 }
 
-int ParaEngine::CZipArchive::findFileImp(const ArchiveFileFindItem *item, const char *filename, bool bRefreshHash)
+int ParaEngine::CZipArchive::findFileImp(const char* filename, const uint32* cachedHash, bool foldInput)
 {
-	// auto hash = (hashValue == nullptr) ? (SZipFileEntry::Hash(filename, false)): *hashValue;
-	uint32 hash;
-	if (bRefreshHash)
-		hash = SZipFileEntry::Hash(filename, false);
-	else
-	{
-		if (m_bIgnoreCase)
-		{
-			hash = item->hashlower ? *item->hashlower : SZipFileEntry::Hash(filename, false);
-		}
-		else
-		{
-			hash = item->hashValue ? *item->hashValue : SZipFileEntry::Hash(filename, false);
-		}
-	}
+	char folded[MAX_PATH_LENGTH + 1];
+	if (foldInput && !cachedHash)
+		filename = FoldArchivePath(filename, folded);
+	const uint32 hash = cachedHash ? *cachedHash : SZipFileEntry::Hash(filename, false);
 	auto it = std::lower_bound(m_FileList.begin(), m_FileList.end(), hash, [](const SZipFileEntryPtr &a, const uint32 &hash)
 							   { return a.m_pEntry->hashValue < hash; });
+
+	// The file manager hashes the query once for all mounted archives. Misses
+	// can return before converting the path again in each case-insensitive archive.
+	if (it == m_FileList.end() || it->m_pEntry->hashValue != hash)
+		return -1;
+	if (foldInput && cachedHash)
+		filename = FoldArchivePath(filename, folded);
 
 	if (m_bIgnoreCase)
 	{

@@ -144,6 +144,75 @@ float4 NightSkyPS(SkyDomeVSOut i) : COLOR0
 	return float4(skyColor, fog);
 }
 
+
+#include "atmosphere.h"
+float solarHeight;
+float3 horizonFog;
+
+float4 AdvancedSkyPS(SkyDomeVSOut i) : COLOR0
+{
+    float3 ray = normalize(i.normal);
+    float3 light = normalize(sunvector.xyz);
+    float daylight = smoothstep(-0.18, 0.14, solarHeight);
+    float3 horizon = AtmosphereHorizon(horizonFog, ray, light, solarHeight, cloudThickness);
+    float3 zenith = lerp(float3(0.037, 0.066, 0.13), float3(0.20, 0.47, 0.76), daylight);
+    float3 sky = lerp(horizon, zenith, smoothstep(0.0, 0.74, ray.y));
+
+    // The green channel of the existing cloud atlas contains mip-filtered stars.
+    float twilight = 1.0 - smoothstep(-0.28, -0.045, solarHeight);
+    if (twilight > 0.0)
+    {
+        float star = tex2D(tex1Sampler, i.uv.xy * 6.0).g;
+        sky += float3(0.78, 0.84, 1.0) * star * twilight * smoothstep(0.02, 0.24, ray.y);
+    }
+
+    float3 bodyDirection = AtmosphereBodyDirection(light, solarHeight);
+    float3 delta = ray - bodyDirection;
+    float separation = length(delta);
+    float solar = smoothstep(0.0, 0.055, solarHeight);
+    float lunar = 1.0 - smoothstep(-0.13, -0.02, solarHeight);
+    float radius = sqrt(0.32 / max(1.0, lerp(moonSize.x, sunSize.x, solar)));
+    float edge = max(0.0003, fwidth(separation));
+    float disc = 1.0 - smoothstep(radius - edge, radius + edge, separation);
+    float3 moon = float3(0.72, 0.79, 0.89);
+    float3 sun = lerp(float3(1.0,0.67,0.41), float3(1.0,0.97,0.89), smoothstep(0.0,0.45,solarHeight)) * sunColor;
+    float halo = pow(saturate(dot(ray,bodyDirection)), max(2.0, lerp(moonSize.y,sunSize.y,solar) * 3.0));
+    sky += (sun * solar + moon * lunar) * halo * sunIntensity.y;
+    if (disc > 0.0)
+    {
+        float3 bodyColor = sun * sunIntensity.x;
+        if (solarHeight < 0.0)
+        {
+            // Tangent basis continuous through zenith for an upper-hemisphere light.
+            float tangentScale = bodyDirection.x / (1.0 + bodyDirection.y);
+            float3 right = float3(1.0 - bodyDirection.x * tangentScale, -bodyDirection.x, -bodyDirection.z * tangentScale);
+            float2 lunarUV = float2(dot(delta, right), dot(delta, cross(bodyDirection, right))) / radius;
+            float maria = 0.85 + 0.11 * sin(lunarUV.x * 5.4 + sin(lunarUV.y * 3.1)) * cos(lunarUV.y * 4.3);
+            bodyColor = moon * maria;
+        }
+        sky = lerp(sky, bodyColor, disc * saturate(solar + lunar));
+    }
+
+    if (cloudThickness > 0.001 && ray.y > 0.0)
+    {
+        float2 baseUV = i.uv.xy * 1.8 + cloudOffset;
+        float coarse = tex2D(tex1Sampler, baseUV).r;
+        float detail = tex2D(tex1Sampler, i.uv.xy * 5.0 + cloudOffset * 2.0).r;
+        float density = coarse * 0.76 + detail * 0.24;
+        float threshold = lerp(0.92, 0.18, saturate(cloudThickness));
+        float opacity = smoothstep(threshold - 0.12, threshold + 0.15, density)
+            * smoothstep(0.0, 0.10, cloudThickness) * smoothstep(0.0, 0.08, ray.y);
+        float neighbour = tex2D(tex1Sampler, baseUV + light.xz * 0.035).r;
+        float rim = saturate(0.35 + (coarse - neighbour) * 4.0) * (1.0 - opacity);
+        float3 cloud = lerp(float3(0.09,0.13,0.19), float3(0.74,0.79,0.83), daylight);
+        cloud = cloud * (1.0 - 0.22 * density) + rim * (moon * (0.12 * lunar) + sun * daylight * 0.30);
+        float sunset = (1.0 - smoothstep(0.02, 0.38, abs(solarHeight))) * saturate(dot(ray, light));
+        cloud *= lerp(float3(1.0, 1.0, 1.0), float3(1.12, 0.79, 0.61), sunset);
+        sky = lerp(sky, cloud * cloudColor, opacity);
+    }
+    return float4(sky, 1.0);
+}
+
 technique SimpleMesh_vs20_ps20
 {
 	pass P0
@@ -156,6 +225,12 @@ technique SimpleMesh_vs20_ps20
 	{
 		VertexShader = compile vs_2_0 Transform();
 		PixelShader = compile ps_2_0 NightSkyPS();
+		FogEnable = false;
+	}
+	pass P2
+	{
+		VertexShader = compile vs_2_0 Transform();
+		PixelShader = compile ps_2_0 AdvancedSkyPS();
 		FogEnable = false;
 	}
 }

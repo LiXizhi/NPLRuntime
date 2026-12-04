@@ -1032,6 +1032,18 @@ namespace ParaEngine {
 		}
 	}
 
+	bool RenderWindowWin32::GetMonitorSize(int& width, int& height) const
+	{
+		MONITORINFO info = {};
+		info.cbSize = sizeof(info);
+		HWND hwnd = reinterpret_cast<HWND>(GetNativeHandle());
+		if (!hwnd || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info))
+		    return false;
+		width = info.rcMonitor.right - info.rcMonitor.left;
+		height = info.rcMonitor.bottom - info.rcMonitor.top;
+		return width > 0 && height > 0;
+	}
+
 	intptr_t RenderWindowWin32::GetNativeHandle() const
 	{
 		return (intptr_t)GetHandle();

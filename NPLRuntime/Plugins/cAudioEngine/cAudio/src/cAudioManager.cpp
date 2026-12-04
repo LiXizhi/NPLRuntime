@@ -38,7 +38,11 @@ namespace cAudio
 		{
 			// fixing a bug, where device name can not be reserved. 
 			if (!deviceName || !AudioContext->initialize(NULL, outputFrequency, eaxEffectSlots))
+			{
+				AudioContext->release();
+				AudioContext = NULL;
 				return false;
+			}
 		}
 
 #ifdef CAUDIO_USE_INTERNAL_THREAD

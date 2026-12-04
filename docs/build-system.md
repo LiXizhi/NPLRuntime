@@ -9,7 +9,7 @@ CMake-based build configuration for NPLRuntime. All builds start from `NPLRuntim
 | CMake | ≥ 3.15 | 3.28+ recommended for Emscripten |
 | C++ compiler | C++11–20 | Platform-dependent (see below) |
 | Boost | 1.55–1.85 | thread, filesystem, system, chrono, serialization, iostreams, locale |
-| Lua VM | LuaJIT 2.1 (default) | Or LuaJIT 2.0 / Lua 5.1 via CMake options |
+| Script execution backend | LuaJIT 2.1 (default) | Select another backend via CMake |
 
 ### Platform-specific
 
@@ -70,13 +70,13 @@ Platform defaults (`NPLRuntime/CMakeLists.txt`):
 - **Linux / macOS / iOS / Android / SDL / Emscripten** → `OPENGL`
 - **Unknown** → `NULL`
 
-### Lua VM
+### Script execution backends
 
 | Option | Description |
 |--------|-------------|
 | `NPLRUNTIME_LUAJIT21` | LuaJIT 2.1 with GC64 (default on server) |
 | `NPLRUNTIME_LUAJIT20` | LuaJIT 2.0.4 |
-| `NPLRUNTIME_LUA51` | Vanilla Lua 5.1.5 |
+| `NPLRUNTIME_LUA51` | Reference interpreter (version 5.1.5) |
 
 Only one should be ON.
 

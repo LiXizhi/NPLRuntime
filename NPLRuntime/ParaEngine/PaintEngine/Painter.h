@@ -129,7 +129,8 @@ namespace ParaEngine
 			RasterOp_SourceOrNotDestination,
 			RasterOp_ClearDestination,
 			RasterOp_SetDestination,
-			RasterOp_NotDestination
+			RasterOp_NotDestination,
+			CompositionMode_SourceBlendPremul
 		};
 
 		CPaintEngine* paintEngine() const;

@@ -24,6 +24,21 @@ CBlockMaterial::CBlockMaterial(const AssetKey& key) :AssetEntity(key)
 CBlockMaterial::~CBlockMaterial() {
 }
 
+const std::string& CBlockMaterial::GetTexturePath(TextureChannel channel)
+{
+	static const char* const keys[][2] = {
+		{"DiffuseFullPath", "Diffuse"}, {"NormalFullPath", "Normal"}, {"EmissiveFullPath", "Emissive"}
+	};
+	for (const char* key : keys[static_cast<int>(channel)])
+	{
+		auto* param = m_SharedParamBlock.GetParameter(key);
+		if (param && !param->GetValueAsConstString().empty())
+			return param->GetValueAsConstString();
+	}
+	static const std::string empty;
+	return empty;
+}
+
 void CBlockMaterial::InitParamBlock()
 {
 	// 设置材质名默认值

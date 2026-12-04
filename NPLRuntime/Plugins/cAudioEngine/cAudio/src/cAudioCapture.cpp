@@ -39,17 +39,23 @@ namespace cAudio
 
 		// Fixed by LiXizhi, 2021.10.14, on some android devices, only buffer size 32768 is possible to alcCaptureOpenDevice. 
 		InternalBufferSize = 32768;
-		if(DeviceName.empty())
+		if(RequestedDeviceName.empty())
 			CaptureDevice = alcCaptureOpenDevice(NULL, Frequency, convertAudioFormatEnum(Format), InternalBufferSize);
 		else
-			CaptureDevice = alcCaptureOpenDevice(toUTF8(DeviceName), Frequency, convertAudioFormatEnum(Format), InternalBufferSize);
+			CaptureDevice = alcCaptureOpenDevice(toUTF8(RequestedDeviceName), Frequency, convertAudioFormatEnum(Format), InternalBufferSize);
 		if(CaptureDevice)
 		{
 			DeviceName = fromUTF8(alcGetString(CaptureDevice, ALC_CAPTURE_DEVICE_SPECIFIER));
 			Ready = true;
 			checkError();
 			getLogger()->logDebug("AudioCapture", "OpenAL Capture Device Opened.");
-
+#ifdef CAUDIO_USE_INTERNAL_THREAD
+			if (!AudioThread)
+			{
+				AudioThread = new cAudioThread(this);
+				AudioThread->start();
+			}
+#endif
 			return true;
 		}
 		checkError();
@@ -122,13 +128,12 @@ namespace cAudio
 	
 		if(!Capturing)
 		{
-#ifdef __EMSCRIPTEN__
 			if (!CaptureDevice || !Ready || checkError())
 			{
 				shutdownOpenALDevice();
-				initOpenALDevice();
+				if (!initOpenALDevice())
+					return false;
 			}
-#endif
 			CaptureBuffer.clear();
 			if(CaptureDevice && Ready)
 			{
@@ -137,13 +142,11 @@ namespace cAudio
 				{
 					// device may be disconnected. we will try initialize it again 
 					shutdownOpenALDevice();
-					initOpenALDevice();
-
-					if (CaptureDevice && Ready)
-					{
-						alcCaptureStart(CaptureDevice);
-						checkError();
-					}
+					if (!initOpenALDevice())
+						return false;
+					alcCaptureStart(CaptureDevice);
+					if (checkError())
+						return false;
 				}
 				Capturing = true;
 				getLogger()->logDebug("AudioCapture", "OpenAL Capture Started.");
@@ -246,7 +249,7 @@ namespace cAudio
 	bool cAudioCapture::setDevice(const char* deviceName)
 	{
 		cAudioMutexBasicLock lock(Mutex);
-		DeviceName = fromUTF8(deviceName);
+		RequestedDeviceName = fromUTF8(deviceName ? deviceName : "");
 
 		shutdownOpenALDevice();
 		return initOpenALDevice();
@@ -255,7 +258,7 @@ namespace cAudio
 	bool cAudioCapture::initialize(const char* deviceName, unsigned int frequency, AudioFormats format, unsigned int internalBufferSize)
 	{
 		cAudioMutexBasicLock lock(Mutex);
-		DeviceName = fromUTF8(deviceName);
+		RequestedDeviceName = fromUTF8(deviceName ? deviceName : "");
 		Frequency = frequency;
 		InternalBufferSize = internalBufferSize;
 
@@ -271,19 +274,7 @@ namespace cAudio
 
 		shutdownOpenALDevice();
 		signalEvent(ON_INIT);
-		bool isInit = initOpenALDevice();
-
-#ifdef CAUDIO_USE_INTERNAL_THREAD
-		if(isInit)
-		{ 
-			if (!AudioThread)
-			{
-				AudioThread = new cAudioThread(this);
-			}
-			AudioThread->start();
-		}
-#endif
-		return isInit;
+		return initOpenALDevice();
 	}
 
 	bool cAudioCapture::checkError()

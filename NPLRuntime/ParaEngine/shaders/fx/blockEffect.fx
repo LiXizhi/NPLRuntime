@@ -20,6 +20,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 //  Per frame parameters
 float4x4 mWorldViewProj : worldviewprojection;
+float4 vCameraPos : worldcamerapos;
 
 // for selection effect: light_params.x: sun_lightIntensity, light_params.y: damageDegree
 // for block effect: light_params.xyz: light color, light_params.w light intensity
@@ -123,6 +124,19 @@ SimpleVSOut SimpleMainVS(	float4 pos		: POSITION,
 	//output.color.xyz = min(float3(1,1,1), final_light)*color.w;
 	output.color.xyz = final_light*color.w;
 	output.color.xyz *= color2.rgb;
+	if ((int)(color.z * 255.0 + 0.4) == 50)
+	{
+		float3 worldPos = vWorldPos.xyz + pos.xyz * BLOCK_SIZE;
+		float3 viewDir = normalize(vCameraPos.xyz - worldPos);
+		float3 reflected = reflect(-viewDir, Norm);
+		float glint = pow(saturate(dot(reflected, sun_vec.xyz)), 24.0);
+		float invRim = 1.0 - saturate(dot(viewDir, Norm));
+		float rim2 = invRim * invRim;
+		float rim = rim2 * rim2;
+		float3 tint = lerp(color2.rgb, float3(1, 1, 1), 0.22);
+		output.color.xyz = output.color.xyz * 0.78 + tint * color.w *
+			(final_light * (0.10 + 0.32 * rim) + sun_light_strength * glint);
+	}
 	
 	//calculate the fog factor
 	output.color.w = CalcFogFactor(length(output.pos.xyz));

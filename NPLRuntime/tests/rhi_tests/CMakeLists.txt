@@ -1,6 +1,11 @@
 # Automated CTest Verification Suite for ParaRHI & Unified Subsystems
 
 if(NOT EMSCRIPTEN)
+    add_executable(test_webgl_vertex_attrib_cache test_webgl_vertex_attrib_cache.cpp)
+    target_include_directories(test_webgl_vertex_attrib_cache PRIVATE
+        "${PROJECT_SOURCE_DIR}/RenderSystem/opengl")
+    add_test(NAME webgl_vertex_attrib_cache_unit COMMAND test_webgl_vertex_attrib_cache)
+
     add_executable(test_texture_compression
         test_texture_compression.cpp
         "${PROJECT_SOURCE_DIR}/RenderSystem/rhi_core/RHISoftwareS3TC.cpp")
@@ -70,6 +75,12 @@ if(WIN32)
     endif()
 
     if(NOT NPLRUNTIME_SERVER AND TARGET WindowsApplication)
+        add_executable(test_windows_graphics_recovery test_windows_graphics_recovery.cpp
+            "${PROJECT_SOURCE_DIR}/Platform/Windows/src/WindowsGraphicsRecovery.cpp")
+        target_include_directories(test_windows_graphics_recovery PRIVATE "${PROJECT_SOURCE_DIR}/Platform/Windows/src")
+        target_link_libraries(test_windows_graphics_recovery PRIVATE setupapi)
+        add_test(NAME windows_graphics_recovery_unit COMMAND test_windows_graphics_recovery)
+
         add_test(
             NAME rhi_multi_backend_and_subsystems
             COMMAND "${NPL_POWERSHELL_EXE}" -NoProfile -ExecutionPolicy Bypass
@@ -104,6 +115,15 @@ if(TARGET test_world_perf_optimizations)
     target_sources(test_world_perf_optimizations PRIVATE headless_platform_stubs.cpp)
     add_executable(test_texture_upload test_texture_upload.cpp headless_platform_stubs.cpp)
     get_target_property(texture_test_libraries test_world_perf_optimizations LINK_LIBRARIES)
+    add_executable(NPLQuotationTest "${PROJECT_SOURCE_DIR}/tests/NPLQuotationTest.cpp" headless_platform_stubs.cpp)
+    target_link_libraries(NPLQuotationTest PRIVATE ${texture_test_libraries})
+    add_test(NAME npl_quotation_unit COMMAND NPLQuotationTest)
+    add_executable(ArchiveLookupTest "${PROJECT_SOURCE_DIR}/tests/ArchiveLookupTest.cpp" headless_platform_stubs.cpp)
+    target_link_libraries(ArchiveLookupTest PRIVATE ${texture_test_libraries})
+    add_test(NAME archive_lookup_unit COMMAND ArchiveLookupTest)
+    add_executable(AssetManifestIndexTest "${PROJECT_SOURCE_DIR}/tests/AssetManifestIndexTest.cpp" headless_platform_stubs.cpp)
+    target_link_libraries(AssetManifestIndexTest PRIVATE ${texture_test_libraries})
+    add_test(NAME asset_manifest_index_unit COMMAND AssetManifestIndexTest)
     target_link_libraries(test_texture_upload PRIVATE ${texture_test_libraries})
     add_test(NAME texture_upload_unit COMMAND test_texture_upload)
     add_executable(ParticleAndParaxTest "${PROJECT_SOURCE_DIR}/tests/ParticleAndParaxTest.cpp" headless_platform_stubs.cpp)
@@ -249,6 +269,14 @@ if(TARGET test_world_perf_optimizations)
             "${PROJECT_SOURCE_DIR}/Plugins/PhysicsJolt"
             "${BULLET_PHYSICS_SOURCE_DIR}/src")
         add_test(NAME physics_benchmark_seam_unit COMMAND PhysicsBenchmarkAndSeamTest)
+    endif()
+    if(WIN32 AND TARGET RenderSystemD3D12)
+        add_executable(test_d3d12_dynamic_buffer test_d3d12_dynamic_buffer.cpp headless_platform_stubs.cpp)
+        target_include_directories(test_d3d12_dynamic_buffer PRIVATE "${PROJECT_SOURCE_DIR}/RenderSystem")
+        target_link_libraries(test_d3d12_dynamic_buffer PRIVATE RenderSystemD3D12 ${texture_test_libraries} d3dcompiler)
+        add_test(NAME d3d12_dynamic_buffer_gpu COMMAND test_d3d12_dynamic_buffer)
+        add_test(NAME d3d12_device_removed_warp COMMAND test_d3d12_dynamic_buffer --test-device-removed --d3d12-warp)
+        set_tests_properties(d3d12_dynamic_buffer_gpu d3d12_device_removed_warp PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
     if(WIN32 AND TARGET RenderSystemD3D12 AND BLOCK_SKY_DXC)
         add_executable(test_block_sky_dxr test_block_sky_dxr.cpp headless_platform_stubs.cpp)

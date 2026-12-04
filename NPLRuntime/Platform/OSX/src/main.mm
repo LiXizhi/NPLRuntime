@@ -34,6 +34,8 @@ int main(int argc, const char * argv[]) {
         }
 
         [NSApplication sharedApplication];
+        if ([[[NSProcessInfo processInfo] environment][@"PARACRAFT_QA_BACKGROUND"] isEqualToString:@"1"])
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         WindowDelegate* winDelegate = [WindowDelegate sharedDelegate];
         if (!sCmdLine.empty())
             [winDelegate setInitialCommandLine:sCmdLine];

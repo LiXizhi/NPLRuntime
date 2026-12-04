@@ -233,7 +233,7 @@ HRESULT ParaEngine::CSpriteRendererOpenGL::DrawQuad(TextureEntity* pTexture, con
 
 	newSprite.color = color;
 	newSprite.transform = m_transform;
-	if (m_bIsTextMode)
+	if (m_bIsTextMode || m_bForceLinearClamp)
 	{
 		newSprite.bPointFilter = false;
 		newSprite.bClampAddress = true;

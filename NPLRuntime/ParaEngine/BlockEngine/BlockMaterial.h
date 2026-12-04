@@ -35,6 +35,9 @@ namespace ParaEngine
 		CBlockMaterial();
 		CBlockMaterial(const AssetKey& key);
 
+		enum class TextureChannel { Diffuse, Normal, Emissive };
+		// Paths resolved by the world material editor take precedence over the stored asset name.
+		const std::string& GetTexturePath(TextureChannel channel);
 		void InitParamBlock();
 		virtual  ~CBlockMaterial();
 

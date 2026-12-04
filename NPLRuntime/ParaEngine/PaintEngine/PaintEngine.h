@@ -144,6 +144,7 @@ namespace ParaEngine
 
 		virtual HRESULT drawText(SpriteFontEntity* pFont, const char* strText, int nCount, RECT* rect, DWORD dwTextFormat, DWORD textColor){ return S_OK; };
 		virtual HRESULT drawText(SpriteFontEntity* pFont, const char16_t* strText, int nCount, RECT* rect, DWORD dwTextFormat, DWORD textColor){ return S_OK; };
+		virtual HRESULT drawTextShadowed(SpriteFontEntity* pFont, const char16_t* strText, int nCount, RECT* rect, DWORD dwTextFormat, DWORD textColor, int shadowQuality, DWORD shadowColor, uint8_t unscaledShadowAlpha, bool canUseBakedShadow){ return E_FAIL; };
 	private:
 		void setAutoDestruct(bool autoDestr) { selfDestruct = autoDestr; }
 		bool autoDestruct() const { return selfDestruct; }

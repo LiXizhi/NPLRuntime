@@ -280,6 +280,11 @@ void ParaEngine::CParaEngineAppBase::InitRenderEnvironment()
 	RenderConfiguration cfg;
 	cfg.renderWindow = m_pRenderWindow;
 	cfg.preferredBackend = preferred;
+#ifdef WIN32
+	// A recovery launch must report a failed D3D11 start instead of retrying the lost D3D12 path.
+	if (preferred == ERHIBackend::D3D11 && strcmp(GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") == 0)
+		cfg.allowSoftwareFallback = false;
+#endif
 	if (m_pRenderWindow && m_pRenderWindow->GetWidth() > 0 && m_pRenderWindow->GetHeight() > 0)
 	{
 		cfg.screenWidth = m_pRenderWindow->GetWidth();
@@ -295,6 +300,9 @@ void ParaEngine::CParaEngineAppBase::InitRenderEnvironment()
 	}
 	if (!m_pRenderDevice)
 	{
+		// The Windows host shows the native startup error when the recovery attempt fails.
+		if (!cfg.allowSoftwareFallback)
+			return;
 		SAFE_DELETE(m_pRenderContext);
 		m_pRenderContext = IRenderContext::Create(ERHIBackend::Null);
 		if (m_pRenderContext)
@@ -892,6 +900,17 @@ bool ParaEngine::CParaEngineAppBase::InitCommandLineParams()
 
 void ParaEngine::CParaEngineAppBase::setIMEKeyboardState(bool bOpen, bool bMoveView, int ctrlBottom, const string& editParams)
 {
+}
+
+bool ParaEngine::CParaEngineAppBase::RenderAndCapture(const char* filename, int width, int height)
+{
+	if (!filename || !getRenderEnabled() || !m_pRenderDevice || !m_pRenderWindow)
+		return false;
+
+	Render();
+	// ReadPixels synchronizes the draw. Flush may present and release the
+	// current drawable, making a subsequent read refer to another frame.
+	return CGlobals::GetMoviePlatform()->TakeScreenShot(filename, width, height);
 }
 
 bool ParaEngine::CParaEngineAppBase::ForceRender()

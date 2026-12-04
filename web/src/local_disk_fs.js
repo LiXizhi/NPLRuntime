@@ -542,14 +542,19 @@
 
         const rawSearchRoot = getQueryParam("searchroot");
         const rawSearchPath = getQueryParam("searchpath");
-        state.searchpath = rawSearchPath;
+        const rawWorld = getQueryParam("world").replace(/\\/g, "/").replace(/^\/+/, "");
+        const effectiveSearchPath =
+            rawSearchPath && rawWorld && !/^https?:/i.test(rawWorld)
+                ? rawSearchPath + "," + rawWorld
+                : rawSearchPath;
+        state.searchpath = effectiveSearchPath;
 
         const manifestUrl =
             state.fsOrigin +
             "/fs/manifest?revisions=1&root=" +
             encodeURIComponent(rawSearchRoot) +
             "&searchpath=" +
-            encodeURIComponent(rawSearchPath);
+            encodeURIComponent(effectiveSearchPath);
 
         const t0 = performance.now();
         let manifest;

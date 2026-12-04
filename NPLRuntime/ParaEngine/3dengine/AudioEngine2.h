@@ -493,6 +493,10 @@ namespace ParaEngine
 		CAudioPlaybackHistory& SetHistoryWithCaptureEnd();
 	private:
 		IParaAudioEngine* m_pAudioEngine;
+#ifdef WIN32
+		bool m_retryDefaultDevice = false;
+		DWORD m_lastDeviceCheck = 0;
+#endif
 		bool m_bEnableAudioEngine;
 
 		typedef std::map<std::string, CAudioSource2_ptr> AudioFileMap_type;

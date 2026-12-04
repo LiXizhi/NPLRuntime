@@ -37,6 +37,7 @@ namespace ParaEngine
 		virtual bool SetRenderTargets(uint32_t count, IRHIRenderTarget* const* targets, IRHIRenderTarget* depthStencilOverride = nullptr) override;
 		virtual void BeginRenderTarget(uint32_t width, uint32_t height) override;
 		virtual void EndRenderTarget() override;
+		bool CopyActiveDepth(IRHIRenderTarget* target, const RECT& bounds) override;
 		virtual bool BlitRenderTarget(IRHIRenderTarget* src, IRHIRenderTarget* dst, const RECT* srcRect = nullptr, const RECT* dstRect = nullptr, bool linearFilter = true) override;
 		virtual bool ImportExternalFramebuffer(uintptr_t nativeFboOrTexHandle, uint32_t width, uint32_t height) override;
 
@@ -89,7 +90,7 @@ namespace ParaEngine
 		void ApplyBlendingModeChange();
 		void ApplyStencilStateChange();
 		void ApplyDrawBuffersForCurrentProgram();
-		void ApplyGLVertexDeclaration(CVertexDeclaration* pDecl, const void* streamZeroUserPtr, uint32_t streamZeroStrideOverride = 0);
+		void ApplyGLVertexDeclaration(CVertexDeclaration* pDecl, const void* streamZeroUserPtr, uint32_t streamZeroStrideOverride = 0, uint32_t lastBoundVbo = 0xFFFFFFFFu);
 
 	private:
 		mutable RHIDeviceCaps m_Caps;

@@ -1182,20 +1182,10 @@ void CBaseObject::ApplyMaterial()
 	pEffectManager->SetSamplerState(0, ESamplerStateType::ADDRESSU, D3DTADDRESS_WRAP, true);
 	pEffectManager->SetSamplerState(0, ESamplerStateType::ADDRESSV, D3DTADDRESS_WRAP, true);
 
-	auto getMaterialTexPath = [&](const char* fullKey, const char* relKey) -> const std::string& {
-		static const std::string s_empty;
-		CParameter* pFull = paramBlock->GetParameter(fullKey);
-		if (pFull && !pFull->GetValueAsConstString().empty())
-			return pFull->GetValueAsConstString();
-		CParameter* pRel = paramBlock->GetParameter(relKey);
-		if (pRel && !pRel->GetValueAsConstString().empty())
-			return pRel->GetValueAsConstString();
-		return s_empty;
-	};
 
 	TextureEntity* defaultTex = CGlobals::GetAssetManager()->GetDefaultTexture(0);
 	bool bHasDiffuseTex = false;
-	const std::string& sDiffuseFile = getMaterialTexPath("DiffuseFullPath", "Diffuse");
+	const std::string& sDiffuseFile = material->GetTexturePath(CBlockMaterial::TextureChannel::Diffuse);
 	if (!sDiffuseFile.empty())
 	{
 		auto tex = CGlobals::GetAssetManager()->GetTexture(sDiffuseFile);
@@ -1213,7 +1203,7 @@ void CBaseObject::ApplyMaterial()
 	}
 
 	bool bHasNormalTex = false;
-	const std::string& sNormalFile = getMaterialTexPath("NormalFullPath", "Normal");
+	const std::string& sNormalFile = material->GetTexturePath(CBlockMaterial::TextureChannel::Normal);
 	if (!sNormalFile.empty())
 	{
 		auto tex = CGlobals::GetAssetManager()->GetTexture(sNormalFile);
@@ -1225,10 +1215,19 @@ void CBaseObject::ApplyMaterial()
 			pEffect->setTexture(2, tex);
 		}
 	}
+	// A leather or concrete normal map changes surface orientation independently of metalness.
+	const bool independentNormal = pEffect->isParameterUsed(CEffectFile::k_material_has_normal);
+	if (independentNormal)
+	{
+		pEffect->setFloat(CEffectFile::k_material_has_normal, bHasNormalTex ? 1.f : 0.f);
+	}
 	if (!bHasNormalTex)
 	{
-		float zeroMetallic = 0.0f;
-		pEffect->setParameter(CEffectFile::k_material_metallic, &zeroMetallic, sizeof(float));
+		if (!independentNormal)
+		{
+			float zeroMetallic = 0.f;
+			pEffect->setParameter(CEffectFile::k_material_metallic, &zeroMetallic, sizeof(float));
+		}
 		if (defaultTex && defaultTex->GetTexture() != nullptr)
 		{
 			pEffect->setTexture(2, defaultTex);
@@ -1236,7 +1235,7 @@ void CBaseObject::ApplyMaterial()
 	}
 
 	bool bHasEmissiveTex = false;
-	const std::string& sEmissiveFile = getMaterialTexPath("EmissiveFullPath", "Emissive");
+	const std::string& sEmissiveFile = material->GetTexturePath(CBlockMaterial::TextureChannel::Emissive);
 	if (!sEmissiveFile.empty())
 	{
 		auto tex = CGlobals::GetAssetManager()->GetTexture(sEmissiveFile);

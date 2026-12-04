@@ -11,7 +11,7 @@ ParaEngine/
 ├── Core/              App lifecycle, assets, events, service
 ├── Framework/         Public interfaces and abstractions
 ├── NPL/               Script runtime (see npl-runtime.md)
-├── ParaScriptBindings/ Lua API surface
+├── ParaScriptBindings/ NPL API surface
 ├── 3dengine/          Scene graph, characters, viewports
 ├── 2dengine/          GUI widgets and layout
 ├── PaintEngine/       2D vector/raster painter
@@ -29,7 +29,7 @@ ParaEngine/
 ├── dirmonitor/        Directory change monitoring
 ├── math/              Math utilities
 ├── util/              Logging, mutex, timers, memory pools
-├── curllua/           curl Lua bindings (non-Emscripten)
+├── curllua/           curl NPL bindings (non-Emscripten)
 ├── OpenGLWrapper/     OpenGL-specific helpers
 ├── shaders/           .fx shader sources (embedded at build)
 └── Engine/            DirectX-only extended systems
@@ -241,7 +241,17 @@ Minecraft-style voxel block world.
 
 Script API: `ParaScriptBindings/ParaScriptingBlockWorld.cpp`
 
-Used heavily by Paracraft.
+In NPL (Neural Parallel Language), `ParaAsset.GetBlockMaterialTexture(id, channel)` reads the same texture path as the block and BMAX renderers. Supported channels are `"Diffuse"`, `"Normal"` and `"Emissive"`. An unset channel or unknown material returns an empty string. The engine prefers the path resolved by the current world’s editor and otherwise returns the stored asset name.
+
+For an existing world material, these Paracraft calls assign the surface to one face and apply its color texture to a block type. The second operation lasts for the current world session.
+
+```lua
+local game = MyCompany.Aries.Game
+game.BlockEngine:SetBlockExternalMaterial(x, y, z, 5, materialId) -- upper face
+game.block_types.replace_texture_from_material(blockId, materialId)
+```
+
+The standard material editor stores face assignments in the region and the material definitions in `blockWorld/blockMaterial.xml`. A normal texture may carry roughness in its alpha channel.
 
 ---
 
@@ -342,7 +352,7 @@ Extended systems available only with DirectX renderer:
 
 **Path:** `ParaEngine/ParaScriptBindings/`
 
-Luabind-based C++ → Lua API. Each file covers a subsystem:
+Luabind-based C++ → NPL API. Each file covers a subsystem:
 
 | File | API domain |
 |------|------------|

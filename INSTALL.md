@@ -44,7 +44,7 @@ To build 64bits version of NPLRuntime, you need to build from source code (see n
 
 Our current build target for public users is still 32bits on windows platform. 
 
-> Please note that all compiled and non-compiled NPL/lua code can be loaded by both 32bits/64bits version of NPL runtime across all supported platforms (windows/linux/mac/android/ios) etc. However, if you use any C++ plugins (such as mysql, mono, etc), they must be built for each platform and CPU architecture. 
+> Please note that all compiled and non-compiled NPL code can be loaded by both 32bits/64bits version of NPL runtime across all supported platforms (windows/linux/mac/android/ios) etc. However, if you use any C++ plugins (such as mysql, mono, etc), they must be built for each platform and CPU architecture.
 
 ### Install on Windows From Source
 ```
@@ -324,7 +324,7 @@ Like Android, one needs to put all your asset files to `NPLRuntime/Platform/iOS/
 For an example of how an asset folder looks like, please see paracraft build file [here](https://github.com/tatfook/ParacraftAssets), please switch to android, iOS, win32 branch as needed.
 
 ## Editors and Debuggers
-You can use your preferred editors that support lua syntax highlighting. 
+You can use your preferred editors that support highlighting for NPL scripts.
 NPL Runtime has a built-in web server called [[NPL Code Wiki|NPLCodeWiki]], it allows you to edit and debug via HTTP from any web browser on any platform.
 * [[NPL Code Wiki|NPLCodeWiki]]: build-in debugger and editor.
 
@@ -336,7 +336,7 @@ We have developed npl-debugger-plugins for following editors:
 We have developed several useful open-source NPL language plugins for visual studio products:
 In visual studio, select `menu::Tools::Extensions`, and search online for `npl` to install following plugins:
 * [NPL Language service for vs code](https://github.com/tatfook/vscode-npl-debug) 
-* [NPL/Lua language service for visual studio](https://visualstudiogallery.msdn.microsoft.com/7782dc20-924a-4726-8656-d876cdbb3417): used by thousands of developers worldwide.
+* [NPL language service for visual studio](https://visualstudiogallery.msdn.microsoft.com/7782dc20-924a-4726-8656-d876cdbb3417): used by thousands of developers worldwide.
    * Download [Source code](https://github.com/LiXizhi/NPL)
 * [NPL Debugger for visual studio](https://visualstudiogallery.msdn.microsoft.com/7ebe665c-4f1d-41fd-91e1-52176cf2d9db): set break points and attach to running NPL process.
    * Download [Source code](https://github.com/LiXizhi/NPL)

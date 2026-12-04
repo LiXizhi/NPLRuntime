@@ -12,36 +12,34 @@
 namespace ParaEngine
 {
 	std::vector<BlockRenderTask*> BlockRenderTask::g_renderTaskPool;
-	std::map<int, bool> BlockRenderTask::g_emptySlotIndices;
+	std::vector<BlockRenderTask*> BlockRenderTask::g_freeRenderTasks;
 	std::mutex BlockRenderTask::g_renderTaskMutex;
 
 	BlockRenderTask* BlockRenderTask::CreateTask()
 	{
-		BlockRenderTask* pResult;
+		std::lock_guard<std::mutex> lock_(g_renderTaskMutex);
+		if (!g_freeRenderTasks.empty())
 		{
-			std::lock_guard<std::mutex> lock_(g_renderTaskMutex);
-			if (g_emptySlotIndices.size() == 0)
-			{
-				BlockRenderTask* newTask = new BlockRenderTask();
-				g_renderTaskPool.push_back(newTask);
-				pResult = newTask;
-				pResult->SetInternalIndex(g_renderTaskPool.size() - 1);
-			}
-			else
-			{
-				int emptySlotIndex = g_emptySlotIndices.begin()->first;
-				pResult = g_renderTaskPool[emptySlotIndex];
-				g_emptySlotIndices.erase(g_emptySlotIndices.begin());
-			}
+			BlockRenderTask* task = g_freeRenderTasks.back();
+			g_freeRenderTasks.pop_back();
+			task->m_isAvailable = false;
+			return task;
 		}
-		return pResult;
+
+		BlockRenderTask* task = new BlockRenderTask();
+		g_renderTaskPool.push_back(task);
+		return task;
 	}
 
 	void BlockRenderTask::ReleaseTask(BlockRenderTask* pRenderTask)
 	{
-		pRenderTask->Reset();
 		std::lock_guard<std::mutex> lock_(g_renderTaskMutex);
-		g_emptySlotIndices[pRenderTask->GetInternalIndex()] = true;
+		if (!pRenderTask->m_isAvailable)
+		{
+			pRenderTask->Reset();
+			g_freeRenderTasks.push_back(pRenderTask);
+			pRenderTask->m_isAvailable = true;
+		}
 	}
 
 	BlockRenderTask::BlockRenderTask()
@@ -96,7 +94,7 @@ namespace ParaEngine
 			}
 			g_renderTaskPool.clear();
 		}
-		g_emptySlotIndices.clear();
+		std::vector<BlockRenderTask*>().swap(g_freeRenderTasks);
 	}
 
 	int32_t BlockRenderTask::GetVertexCount()

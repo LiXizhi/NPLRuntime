@@ -104,6 +104,8 @@ namespace ParaScripting
 		* @param filename: this is the file name.If this is NULL or "", it will be automatically named as jpg file under the "screen shots" directory.
 		*/
 		static bool TakeScreenShot(const char* filename);
+		/** Synchronously render and save the current camera before presentation. */
+		static bool RenderAndCapture(const char* filename, int width, int height);
 
 
 		/** 

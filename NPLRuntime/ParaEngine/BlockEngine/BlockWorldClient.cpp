@@ -64,8 +64,20 @@ namespace ParaEngine
 	int32_t BlockWorldClient::g_transparentBlockPass = 3;
 	int32_t BlockWorldClient::g_waterBlockPass = 4;
 	int32_t BlockWorldClient::g_bumpyBlockPass = 5;
+	int32_t BlockWorldClient::g_wetGlassBlockPass = 7;
 
 	int32_t BlockWorldClient::g_selectBlockPass = 1;
+
+	static bool IsBlockWetGlassActive(CEffectFile* pEffect)
+	{
+		CParameterBlock* params = pEffect ? pEffect->GetParamBlock() : nullptr;
+		if (!params || params->IsEmpty())
+			return false;
+		CParameter* weather = params->GetParameter("wetGlassWeather");
+		return weather && weather->m_type == CParameter::PARAM_VECTOR4 &&
+			weather->GetRawDataLength() >= (int)sizeof(Vector4) &&
+			((Vector4)(*weather)).x > 0.f;
+	}
 
 	inline int64_t GetBlockSparseIndex(uint16_t bx, uint16_t by, uint16_t bz)
 	{
@@ -190,6 +202,7 @@ namespace ParaEngine
 				pEffectMgr->EndEffect();
 				pEffectMgr->MapHandleToEffect(TECH_TERRAIN, nullptr);
 				pEffectMgr->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL, nullptr);
+				pEffectMgr->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL_SHADOW, nullptr);
 				pEffectMgr->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL_INSTANCED, nullptr);
 				pEffectMgr->MapHandleToEffect(TECH_CHARACTER, nullptr);
 				pEffectMgr->MapHandleToEffect(TECH_CHARACTER_SKINNED, nullptr);
@@ -557,19 +570,35 @@ namespace ParaEngine
 
 	void BlockWorldClient::Render(BlockRenderPass nRenderPass, std::vector<BlockRenderTask*>* pCurRenderQueue, int nRenderMethod)
 	{
-		if (!m_isInWorld)
-			return;
-
 		BlockRenderMethod dwRenderMethod = (nRenderMethod < 0) ? GetBlockRenderMethod() : (BlockRenderMethod)nRenderMethod;
-
-		// no need to lock
-		if (pCurRenderQueue == 0)
+		if (!pCurRenderQueue)
 			pCurRenderQueue = GetRenderQueueByPass(nRenderPass);
-
 		auto pDevice = CGlobals::GetRenderDevice();
 
 		if (nRenderPass == BlockRenderPass_ReflectedWater)
+		{
 			m_hasWaterSceneDepth = false;
+			auto* ocean = CGlobals::GetOceanManager();
+			const bool needsOceanDepth = ocean && ocean->OceanEnabled() &&
+				ocean->GetRenderTechnique() != COceanManager::OCEAN_TECH_CLOUD &&
+				!ocean->IsUnderWater();
+			if (dwRenderMethod == BLOCK_RENDER_FANCY_SHADER && m_waterDepthEnabled && m_render_target_depth_tex &&
+				(!pCurRenderQueue->empty() || needsOceanDepth))
+			{
+				// Preserve opaque depth once, before block water and global ocean replace it.
+				if (!m_waterSceneDepth)
+					m_waterSceneDepth = CGlobals::GetAssetManager()->LoadTexture("_WaterSceneDepth_R32F", "_WaterSceneDepth_R32F", TextureEntity::RenderTarget);
+				if (m_waterSceneDepth && pDevice)
+				{
+					m_waterSceneDepth->LoadAsset();
+					auto* dst = m_waterSceneDepth->GetRHIRenderTarget();
+					auto* src = m_render_target_depth_tex->GetRHIRenderTarget();
+					m_hasWaterSceneDepth = src && dst && pDevice->BlitRenderTarget(src, dst, nullptr, nullptr, false);
+				}
+			}
+		}
+		if (!m_isInWorld)
+			return;
 
 		if (pCurRenderQueue->size() > 0)
 		{
@@ -599,20 +628,6 @@ namespace ParaEngine
 						return;
 					}
 
-					// Water overwrites linear view depth in the G-buffer. Retain the opaque
-					// intersection so the composite can measure the submerged part of each ray.
-					if (nRenderPass == BlockRenderPass_ReflectedWater && m_waterDepthEnabled)
-					{
-						if (!m_waterSceneDepth)
-							m_waterSceneDepth = CGlobals::GetAssetManager()->LoadTexture("_WaterSceneDepth_R32F", "_WaterSceneDepth_R32F", TextureEntity::RenderTarget);
-						if (m_waterSceneDepth)
-						{
-							m_waterSceneDepth->LoadAsset();
-							auto* dst = m_waterSceneDepth->GetRHIRenderTarget();
-							auto* src = m_render_target_depth_tex->GetRHIRenderTarget();
-							m_hasWaterSceneDepth = src && dst && pDevice->BlitRenderTarget(src, dst, nullptr, nullptr, false);
-						}
-					}
 					pEffectManager->BeginEffect(TECH_BLOCK_FANCY, &pEffect);
 					if (pEffect == 0)
 					{
@@ -669,18 +684,10 @@ namespace ParaEngine
 				time = (int)(time * 1000) % 1000000;
 				Vector4 v4((float)time, 0.f, 0.f, 0.f);
 				pEffect->setParameter(CEffectFile::k_ConstVector1, v4.ptr());
-				const bool writeBlendCodes = m_terrainZigZagEnabled && dwRenderMethod == BLOCK_RENDER_FANCY_SHADER && nRenderPass == BlockRenderPass_Opaque;
+				const bool bFancyEffect = (dwRenderMethod == BLOCK_RENDER_FANCY_SHADER && nRenderPass != BlockRenderPass_AlphaBlended);
+				const bool bWetGlassActive = bFancyEffect && IsBlockWetGlassActive(pEffect);
+				const bool writeBlendCodes = m_terrainZigZagEnabled && bFancyEffect && nRenderPass == BlockRenderPass_Opaque;
 				int32_t curZigZagBlendCode = 0;
-
-				if (dwRenderMethod == BLOCK_RENDER_FANCY_SHADER)
-				{
-				}
-				else
-				{
-					Vector3 vDir = -CGlobals::GetScene()->GetSunLight().GetSunDirection();
-					Vector4 vDir_(vDir.x, vDir.y, vDir.z, 1.0f);
-					pEffect->setParameter(CEffectFile::k_sunVector, &vDir_);
-				}
 
 				IndexBufferDevicePtr_type pIndexBuffer = GetIndexBuffer();
 				CGlobals::GetRenderDevice()->SetIndices(pIndexBuffer);
@@ -690,6 +697,7 @@ namespace ParaEngine
 				int32 curMaterialId = -1;
 				int32 lastMaterialId = -1;
 				int32_t curPass = -1;
+				int8_t curHasNormal = -1;
 				ERSVCULL culling = RSV_CULL_CCW;
 				DeviceTexturePtr_type pCurTex0 = 0;
 				DeviceTexturePtr_type pCurTex1 = 0;
@@ -705,6 +713,18 @@ namespace ParaEngine
 					matView = pEffectManager->GetViewTransform();
 					const Matrix4& pProj = pEffectManager->GetProjTransform();
 					matViewProj = matView * pProj;
+				}
+				if (!bFancyEffect)
+				{
+					Vector3 vDir = -CGlobals::GetScene()->GetSunLight().GetSunDirection();
+					Vector4 vDir_(vDir.x, vDir.y, vDir.z, 1.0f);
+					pEffect->setParameter(CEffectFile::k_sunVector, &vDir_);
+					if (pEffect->isParameterUsed(CEffectFile::k_cameraPos))
+					{
+						const Vector3 vEye = pCamera ? pCamera->GetRenderEyePosition() : renderOfs;
+						Vector4 vEye4(vEye.x, vEye.y, vEye.z, 1.0f);
+						pEffect->setParameter(CEffectFile::k_cameraPos, &vEye4);
+					}
 				}
 
 				/** block light params and sun intensity*/
@@ -731,7 +751,7 @@ namespace ParaEngine
 						curTemplateId = pRenderTask->GetTemplateId();
 						curMaterialId = pRenderTask->GetMaterialId();
 						if (curMaterialId > 0) {
-							if (dwRenderMethod == BLOCK_RENDER_FANCY_SHADER)
+							if (bFancyEffect)
 							{
 								passId = g_materialFancyPass;
 							}
@@ -744,17 +764,18 @@ namespace ParaEngine
 							passId = g_twoTexPass;
 						else if (nRenderPass == BlockRenderPass_AlphaTest)
 						{
-							passId = g_transparentBlockPass;
+							const uint16_t id = pTemplate->GetID();
+							passId = (bWetGlassActive && (id == 95 || id == 73)) ? g_wetGlassBlockPass : g_transparentBlockPass;
 						}
 						else if (nRenderPass == BlockRenderPass_AlphaBlended || nRenderPass == BlockRenderPass_ReflectedWater)
 						{
 							passId = g_TexPass;
-							if (pTemplate->GetCategoryID() == 8 && dwRenderMethod == BLOCK_RENDER_FANCY_SHADER)
+							if (pTemplate->GetCategoryID() == 8 && bFancyEffect)
 							{
 								passId = g_waterBlockPass;
 							}
 						}
-						else if (pTemplate->GetNormalMap() && dwRenderMethod == BLOCK_RENDER_FANCY_SHADER)
+						else if (pTemplate->GetNormalMap() && bFancyEffect)
 						{
 							passId = g_bumpyBlockPass;
 						}
@@ -766,11 +787,18 @@ namespace ParaEngine
 							if (curPass > -1)
 								pEffect->EndPass();
 
-							if (pEffect->BeginPass(passId))
+							bool bPassStarted = pEffect->BeginPass(passId);
+							if (!bPassStarted && passId == g_wetGlassBlockPass)
+							{
+								passId = g_transparentBlockPass;
+								bPassStarted = pEffect->BeginPass(passId);
+							}
+							if (bPassStarted)
 							{
 								curPass = passId;
 								bHasLastMinPos = false;
 								curZigZagBlendCode = -1;
+								curHasNormal = -1;
 
 								pCurTex0 = 0;
 								pCurTex1 = 0;
@@ -826,19 +854,9 @@ namespace ParaEngine
 								CParameter* opacity = paramBlock->GetParameter("Opacity");
 								if (opacity) pEffect->setParameter(CEffectFile::k_material_opacity, opacity->GetRawData(), opacity->GetRawDataLength());
 
-								auto getMaterialTexPath = [&](const char* fullKey, const char* relKey) -> const std::string& {
-									static const std::string s_empty;
-									CParameter* pFull = paramBlock->GetParameter(fullKey);
-									if (pFull && !pFull->GetValueAsConstString().empty())
-										return pFull->GetValueAsConstString();
-									CParameter* pRel = paramBlock->GetParameter(relKey);
-									if (pRel && !pRel->GetValueAsConstString().empty())
-										return pRel->GetValueAsConstString();
-									return s_empty;
-								};
 
 								bool bHasDiffuseTex = false;
-								const std::string& sDiffuseFile = getMaterialTexPath("DiffuseFullPath", "Diffuse");
+								const std::string& sDiffuseFile = material->GetTexturePath(CBlockMaterial::TextureChannel::Diffuse);
 								if (!sDiffuseFile.empty())
 								{
 									auto tex = CGlobals::GetAssetManager()->GetTexture(sDiffuseFile);
@@ -870,7 +888,7 @@ namespace ParaEngine
 								}
 
 								bool bHasNormalTex = false;
-								const std::string& sNormalFile = getMaterialTexPath("NormalFullPath", "Normal");
+								const std::string& sNormalFile = material->GetTexturePath(CBlockMaterial::TextureChannel::Normal);
 								if (!sNormalFile.empty())
 								{
 									auto tex = CGlobals::GetAssetManager()->GetTexture(sNormalFile);
@@ -890,11 +908,22 @@ namespace ParaEngine
 										}
 									}
 								}
+								// A leather or concrete normal map changes surface orientation independently of metalness.
+								const bool independentNormal = pEffect->isParameterUsed(CEffectFile::k_material_has_normal);
+								const int8_t hasNormalFlag = bHasNormalTex ? 1 : 0;
+								if (independentNormal && curHasNormal != hasNormalFlag)
+								{
+									curHasNormal = hasNormalFlag;
+									pEffect->setFloat(CEffectFile::k_material_has_normal, bHasNormalTex ? 1.f : 0.f);
+								}
 								if (!bHasNormalTex)
 								{
-									float zeroMetallic = 0.0f;
-									pEffect->setParameter(CEffectFile::k_material_metallic, &zeroMetallic, sizeof(float));
-									if (dwRenderMethod == BLOCK_RENDER_FANCY_SHADER && defaultTex)
+									if (!independentNormal)
+									{
+										float zeroMetallic = 0.f;
+										pEffect->setParameter(CEffectFile::k_material_metallic, &zeroMetallic, sizeof(float));
+									}
+									if (bFancyEffect && defaultTex)
 									{
 										auto curTex = defaultTex->GetTexture();
 										if (curTex != nullptr && pCurTex2 != curTex)
@@ -906,7 +935,7 @@ namespace ParaEngine
 								}
 
 								bool bHasEmissiveTex = false;
-								const std::string& sEmissiveFile = getMaterialTexPath("EmissiveFullPath", "Emissive");
+								const std::string& sEmissiveFile = material->GetTexturePath(CBlockMaterial::TextureChannel::Emissive);
 								if (!sEmissiveFile.empty())
 								{
 									auto tex = CGlobals::GetAssetManager()->GetTexture(sEmissiveFile);
@@ -948,6 +977,11 @@ namespace ParaEngine
 								{
 									pCurTex0 = curTex;
 									pEffect->setTexture(0, defaultTex);
+								}
+								if (pEffect->isParameterUsed(CEffectFile::k_material_has_normal) && curHasNormal != 0)
+								{
+									curHasNormal = 0;
+									pEffect->setFloat(CEffectFile::k_material_has_normal, 0.f);
 								}
 								float zeroMetallic = 0.0f;
 								pEffect->setParameter(CEffectFile::k_material_metallic, &zeroMetallic, sizeof(float));
@@ -2155,6 +2189,7 @@ namespace ParaEngine
 				if (m_normal_mesh_effect_fancy)
 				{
 					CGlobals::GetEffectManager()->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL, m_normal_mesh_effect_fancy.get());
+					CGlobals::GetEffectManager()->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL_SHADOW, m_normal_mesh_effect_fancy.get());
 					CGlobals::GetEffectManager()->MapHandleToEffect(TECH_CHARACTER, m_normal_mesh_effect_fancy.get());
 				}
 				if (m_mesh_instanced_fancy && bCanInstanceFancy)
@@ -2298,13 +2333,20 @@ namespace ParaEngine
 		// restore effect to old one.
 		EffectManager* pEffectManager = CGlobals::GetEffectManager();
 		pEffectManager->EndEffect();
-		auto* pEffect = pEffectManager->GetEffectByName("simple_mesh_normal");
+		// The next reflection pass draws global terrain before the G-buffer is bound.
+		auto* pEffect = pEffectManager->GetEffectByName("terrain_normal");
+		if (pEffect)
+			pEffectManager->MapHandleToEffect(TECH_TERRAIN, pEffect);
+		pEffect = pEffectManager->GetEffectByName("simple_mesh_normal");
 		if (pEffect)
 		{
 			pEffect->LoadAsset();
 			pEffectManager->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL, pEffect);
 			pEffectManager->MapHandleToEffect(TECH_CHARACTER, pEffect);
 		}
+		pEffect = pEffectManager->GetEffectByName("simple_mesh_normal_shadow");
+		if (pEffect)
+			pEffectManager->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL_SHADOW, pEffect);
 		pEffect = pEffectManager->GetEffectByName("BMaxModel");
 		if (pEffect)
 		{
@@ -2345,7 +2387,7 @@ namespace ParaEngine
 
 	void BlockWorldClient::DoPostRenderingProcessing(BlockRenderPass nRenderPass)
 	{
-		if (IsInBlockWorld() && GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER)
+		if (GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER)
 		{
 			if (nRenderPass == BlockRenderPass_Opaque)
 			{
@@ -2359,7 +2401,8 @@ namespace ParaEngine
 
 				if (!m_sPostProcessorCallbackScript.empty())
 					CGlobals::GetNPLRuntime()->GetMainRuntimeState()->DoString(m_sPostProcessorCallbackScript.c_str(), (int)m_sPostProcessorCallbackScript.size());
-				RenderDynamicBlocks();
+				if (IsInBlockWorld())
+					RenderDynamicBlocks();
 				RestoreNormalShader();
 			}
 			else if (nRenderPass == BlockRenderPass_AlphaBlended)
@@ -2378,6 +2421,10 @@ namespace ParaEngine
 			RenderDevicePtr pDevice = CGlobals::GetRenderDevice();
 			if (!pDevice || !CanUseAdvancedShading())
 				return false;
+			auto* ocean = CGlobals::GetOceanManager();
+			if (ocean && ocean->OceanEnabled() && ocean->GetRenderTechnique() != COceanManager::OCEAN_TECH_CLOUD &&
+				!CGlobals::GetEffectManager()->CheckLoadEffect(TECH_OCEAN_DEFERRED))
+				return false;
 
 			if (m_block_effect_fancy == 0)
 			{
@@ -2390,12 +2437,6 @@ namespace ParaEngine
 			}
 			else if (!m_block_effect_fancy->IsValid())
 			{
-				return false;
-			}
-
-			if (!IsInBlockWorld())
-			{
-				RestoreNormalShader();
 				return false;
 			}
 
@@ -2428,6 +2469,7 @@ namespace ParaEngine
 				}
 			}
 			CGlobals::GetEffectManager()->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL, m_normal_mesh_effect_fancy.get());
+			CGlobals::GetEffectManager()->MapHandleToEffect(TECH_SIMPLE_MESH_NORMAL_SHADOW, m_normal_mesh_effect_fancy.get());
 			CGlobals::GetEffectManager()->MapHandleToEffect(TECH_CHARACTER, m_normal_mesh_effect_fancy.get());
 
 			if (pDevice->GetCaps().supportsInstancing && !CGlobals::GetSettings().IsLowEndRenderDevice())
@@ -2599,9 +2641,16 @@ namespace ParaEngine
 	Vector4 BlockWorldClient::UpdateWaterView()
 	{
 		auto* camera = CGlobals::GetScene()->GetCurrentCamera();
-		if (!m_waterDepthEnabled || !camera || !IsInBlockWorld())
+		if (!camera)
 			return Vector4(0, 0, 0, 0);
 		const Vector3 eye = camera->GetRenderEyePosition();
+		auto* ocean = CGlobals::GetOceanManager();
+		const float oceanDepth = ocean && ocean->OceanEnabled() ? (std::max)(0.f, ocean->GetWaterLevel() - eye.y) : 0.f;
+		if (!IsInBlockWorld())
+		{
+			m_deferredUnderwaterFog = oceanDepth > 0.f;
+			return Vector4(oceanDepth, static_cast<float>(CGlobals::GetGameTime()), eye.x, eye.z);
+		}
 		uint16_t x, z;
 		int16_t y;
 		BlockCommon::ConvertToBlockIndex(eye.x, eye.y, eye.z, x, y, z);
@@ -2619,7 +2668,8 @@ namespace ParaEngine
 		m_deferredUnderwaterFog = top > y;
 		const float depth = !m_deferredUnderwaterFog ? 0.f : (std::max)(0.f,
 			BlockCommon::ConvertToRealPosition(x, top - 1, z, 4).y - BlockConfig::g_blockSize * 0.2f - eye.y);
-		return Vector4(depth, static_cast<float>(CGlobals::GetGameTime()), eye.x, eye.z);
+		m_deferredUnderwaterFog = m_deferredUnderwaterFog || oceanDepth > 0.f;
+		return Vector4((std::max)(depth, oceanDepth), static_cast<float>(CGlobals::GetGameTime()), eye.x, eye.z);
 	}
 
 	bool BlockWorldClient::CanTraceBlockSky()
@@ -4147,47 +4197,11 @@ namespace ParaEngine
 			return (a->GetLightType() < b->GetLightType());
 		});
 
-		if (!m_effect_light_point)
-		{
-			m_effect_light_point = CGlobals::GetAssetManager()->LoadEffectFile("m_effect_light_point", ":IDR_FX_DEFERRED_POINT_LIGHTING");
-			if (m_effect_light_point)
-				m_effect_light_point->LoadAsset();
-		}
-		if (!m_effect_light_spot)
-		{
-			m_effect_light_spot = CGlobals::GetAssetManager()->LoadEffectFile("m_effect_light_spot", ":IDR_FX_DEFERRED_SPOT_LIGHTING");
-			if (m_effect_light_spot)
-				m_effect_light_spot->LoadAsset();
-		}
-		if (!m_effect_light_directional)
-		{
-			m_effect_light_directional = CGlobals::GetAssetManager()->LoadEffectFile("m_effect_light_directional", ":IDR_FX_DEFERRED_DIRECTIONAL_LIGHTING");
-			if (m_effect_light_directional)
-				m_effect_light_directional->LoadAsset();
-		}
-
 		const auto prevBinding = pDevice->GetCurrentRenderTargetBinding();
 		IRHIRenderTarget* rt0 = prevBinding.targets[0];
 		IRHIRenderTarget* depthStencilRT = (rt0 && rt0->GetDepthTexture()) ? rt0 : prevBinding.depthStencilOverride;
-
-		pDevice->SetTexture(0, nullptr);
-		pDevice->SetTexture(1, nullptr);
-		pDevice->SetTexture(2, nullptr);
-
-		// Bind COLOR0 = scene color RT0 and COLOR1 = _BlockInfoRT while detaching G-buffer depth/normal RTs (slots 2 & 3) so they can be sampled as SRVs.
 		IRHIRenderTarget* lightMrtTargets[2] = { rt0, blockInfoRT };
-		if (!pDevice->SetRenderTargets(2, lightMrtTargets, depthStencilRT))
-			return;
-
-		if (CGlobals::GetViewportManager() && CGlobals::GetViewportManager()->GetActiveViewPort())
-			CGlobals::GetViewportManager()->GetActiveViewPort()->ApplyViewport();
-
-		pDevice->SetRenderState(ERenderState::ZENABLE, TRUE);
-		pDevice->SetRenderState(ERenderState::ALPHATESTENABLE, FALSE);
-		pDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
-		pDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, FALSE);
-		pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ONE);
-		pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_ONE);
+		bool bMrtBound = false;
 
 		static std::vector<Vector3> s_unitSphereVerts;
 		static std::vector<uint16_t> s_sphereIndices;
@@ -4273,7 +4287,7 @@ namespace ParaEngine
 
 		for (CLightObject* lightObject : sceneState->listDeferredLightObjects)
 		{
-			if (!lightObject)
+			if (!lightObject || !lightObject->IsVisible())
 				continue;
 			auto* light_param = lightObject->GetLightParams();
 			if (!light_param)
@@ -4281,10 +4295,24 @@ namespace ParaEngine
 
 			const auto light_type = light_param->Type;
 			const auto light_range = light_param->Range;
+			const auto light_diffuse = light_param->Diffuse;
+			if (light_diffuse.r <= 1e-4f && light_diffuse.g <= 1e-4f && light_diffuse.b <= 1e-4f)
+				continue;
+
+			const auto light_specular = light_param->Specular;
+			const auto light_ambient = light_param->Ambient;
+			const auto light_position = light_param->Position;
+			const auto light_direction = lightObject->GetDirection();
+			const auto light_falloff = light_param->Falloff;
+			const auto light_attenuation0 = light_param->Attenuation0;
+			const auto light_attenuation1 = light_param->Attenuation1;
+			const auto light_attenuation2 = light_param->Attenuation2;
+			const auto light_theta = light_param->Theta;
+			const auto light_phi = light_param->Phi;
 
 			Matrix4 mxWorld;
 			lightObject->GetRenderMatrix(mxWorld);
-			if (light_type == ELightType::Point || light_type == ELightType::Spot)
+			if (light_type == ELightType::Point)
 			{
 				if (light_range <= 0.001f)
 					continue;
@@ -4303,18 +4331,84 @@ namespace ParaEngine
 				mxScaling.makeScale(Vector3(light_range, light_range, light_range));
 				mxWorld = mxScaling * mxWorld;
 			}
+			else if (light_type == ELightType::Spot)
+			{
+				if (light_range <= 0.001f || light_phi <= 0.001f)
+					continue;
+				const Vector3 renderCenter(mxWorld._41, mxWorld._42, mxWorld._43);
+				const float dirLenSq = light_direction.squaredLength();
+				const float halfPhi = 0.5f * light_phi;
+				if (dirLenSq > 1e-6f && halfPhi < 1.48f)
+				{
+					// Tight cone-enclosing oriented ellipsoid: eliminates ~75% wasted backface sky/rear pixels
+					// and culls off-frustum spotlights whose cone points away from the camera.
+					const Vector3 dir = light_direction * (1.0f / sqrtf(dirLenSq));
+					const float cosHalf = cosf(halfPhi);
+					const float sinHalf = sinf(halfPhi);
+					const float axialCenter = 0.53f * light_range;
+					const float axialSemi = 0.55f * light_range;
+					const float uRim = (cosHalf - 0.53f) / 0.55f;
+					const float rimDenom = sqrtf((std::max)(0.06f, 1.0f - uRim * uRim));
+					const float radialSemi = light_range * 1.04f * (std::max)(sinHalf / rimDenom, 0.78f * sinHalf + 0.16f);
 
-			const auto light_diffuse = light_param->Diffuse;
-			const auto light_specular = light_param->Specular;
-			const auto light_ambient = light_param->Ambient;
-			const auto light_position = light_param->Position;
-			const auto light_direction = lightObject->GetDirection();
-			const auto light_falloff = light_param->Falloff;
-			const auto light_attenuation0 = light_param->Attenuation0;
-			const auto light_attenuation1 = light_param->Attenuation1;
-			const auto light_attenuation2 = light_param->Attenuation2;
-			const auto light_theta = light_param->Theta;
-			const auto light_phi = light_param->Phi;
+					const Vector3 ref = (fabsf(dir.y) < 0.9f) ? Vector3(0.0f, 1.0f, 0.0f) : Vector3(1.0f, 0.0f, 0.0f);
+					const Vector3 axisU = ref.crossProduct(dir).normalisedCopy();
+					const Vector3 axisW = axisU.crossProduct(dir); // det[axisU; dir; axisW] == +1 preserves CW winding
+					const Vector3 center = renderCenter + dir * axialCenter;
+
+					const Vector3 ext(
+						sqrtf(radialSemi * radialSemi * (axisU.x * axisU.x + axisW.x * axisW.x) + axialSemi * axialSemi * dir.x * dir.x) * 1.03f,
+						sqrtf(radialSemi * radialSemi * (axisU.y * axisU.y + axisW.y * axisW.y) + axialSemi * axialSemi * dir.y * dir.y) * 1.03f,
+						sqrtf(radialSemi * radialSemi * (axisU.z * axisU.z + axisW.z * axisW.z) + axialSemi * axialSemi * dir.z * dir.z) * 1.03f);
+					CShapeAABB lightBox;
+					lightBox.SetMinMax(center - ext, center + ext);
+					if (pFrustum && !pFrustum->TestBox(&lightBox))
+						continue;
+					if (m_softwareOccluder.IsRenderAABBOccluded(lightBox))
+						continue;
+
+					mxWorld = Matrix4::IDENTITY;
+					mxWorld._11 = axisU.x * radialSemi; mxWorld._12 = axisU.y * radialSemi; mxWorld._13 = axisU.z * radialSemi;
+					mxWorld._21 = dir.x * axialSemi;    mxWorld._22 = dir.y * axialSemi;    mxWorld._23 = dir.z * axialSemi;
+					mxWorld._31 = axisW.x * radialSemi; mxWorld._32 = axisW.y * radialSemi; mxWorld._33 = axisW.z * radialSemi;
+					mxWorld._41 = center.x;             mxWorld._42 = center.y;             mxWorld._43 = center.z;
+				}
+				else
+				{
+					const float cullRadius = light_range * 1.04f;
+					CShapeAABB lightBox;
+					lightBox.SetMinMax(
+						renderCenter - Vector3(cullRadius, cullRadius, cullRadius),
+						renderCenter + Vector3(cullRadius, cullRadius, cullRadius));
+					if (pFrustum && !pFrustum->TestBox(&lightBox))
+						continue;
+					if (m_softwareOccluder.IsRenderAABBOccluded(lightBox))
+						continue;
+					Matrix4 mxScaling;
+					mxScaling.makeScale(Vector3(light_range, light_range, light_range));
+					mxWorld = mxScaling * mxWorld;
+				}
+			}
+
+			// Lazily bind MRTs and load only the shader effect actually needed by visible in-frustum lights.
+			if (!bMrtBound)
+			{
+				pDevice->SetTexture(0, nullptr);
+				pDevice->SetTexture(1, nullptr);
+				pDevice->SetTexture(2, nullptr);
+				if (!pDevice->SetRenderTargets(2, lightMrtTargets, depthStencilRT))
+					return;
+				if (CGlobals::GetViewportManager() && CGlobals::GetViewportManager()->GetActiveViewPort())
+					CGlobals::GetViewportManager()->GetActiveViewPort()->ApplyViewport();
+				pDevice->SetRenderState(ERenderState::ZENABLE, TRUE);
+				pDevice->SetRenderState(ERenderState::ALPHATESTENABLE, FALSE);
+				pDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
+				pDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, FALSE);
+				pDevice->SetRenderState(ERenderState::BLENDOP, D3DBLENDOP_ADD);
+				pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ONE);
+				pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_ONE);
+				bMrtBound = true;
+			}
 
 			if (static_cast<int>(light_type) != nLastType)
 			{
@@ -4325,13 +4419,36 @@ namespace ParaEngine
 					pEffectFile = nullptr;
 				}
 
-				if (light_type == ELightType::Point || light_type == ELightType::Spot)
+				if (light_type == ELightType::Point)
 				{
-					pEffectFile = (light_type == ELightType::Point) ? m_effect_light_point.get() : m_effect_light_spot.get();
+					if (!m_effect_light_point)
+					{
+						m_effect_light_point = CGlobals::GetAssetManager()->LoadEffectFile("m_effect_light_point", ":IDR_FX_DEFERRED_POINT_LIGHTING");
+						if (m_effect_light_point)
+							m_effect_light_point->LoadAsset();
+					}
+					pEffectFile = m_effect_light_point.get();
+					pDecl = CGlobals::GetEffectManager()->GetVertexDeclaration(EffectManager::S0_POS);
+				}
+				else if (light_type == ELightType::Spot)
+				{
+					if (!m_effect_light_spot)
+					{
+						m_effect_light_spot = CGlobals::GetAssetManager()->LoadEffectFile("m_effect_light_spot", ":IDR_FX_DEFERRED_SPOT_LIGHTING");
+						if (m_effect_light_spot)
+							m_effect_light_spot->LoadAsset();
+					}
+					pEffectFile = m_effect_light_spot.get();
 					pDecl = CGlobals::GetEffectManager()->GetVertexDeclaration(EffectManager::S0_POS);
 				}
 				else if (light_type == ELightType::Directional)
 				{
+					if (!m_effect_light_directional)
+					{
+						m_effect_light_directional = CGlobals::GetAssetManager()->LoadEffectFile("m_effect_light_directional", ":IDR_FX_DEFERRED_DIRECTIONAL_LIGHTING");
+						if (m_effect_light_directional)
+							m_effect_light_directional->LoadAsset();
+					}
 					pEffectFile = m_effect_light_directional.get();
 					pDecl = CGlobals::GetEffectManager()->GetVertexDeclaration(EffectManager::S0_POS_TEX0);
 				}
@@ -4422,7 +4539,9 @@ namespace ParaEngine
 			switch (light_type)
 			{
 			case ELightType::Point:
-			case ELightType::Spot:
+				pDevice->SetRenderState(ERenderState::BLENDOP, D3DBLENDOP_ADD);
+				pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ONE);
+				pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_ONE);
 				for (int pass = 0; pass < 2; ++pass)
 				{
 					if (pEffectFile->BeginPass(pass, true))
@@ -4444,7 +4563,48 @@ namespace ParaEngine
 					}
 				}
 				break;
+			case ELightType::Spot:
+				for (int pass = 0; pass < 3; ++pass)
+				{
+					if (pEffectFile->BeginPass(pass, true))
+					{
+						if (pass == 1)
+						{
+							// Pass 1 (BackFaceColor): Screen-blend chromatic tint + specular glint onto COLOR0 albedo
+							pDevice->SetRenderState(ERenderState::BLENDOP, D3DBLENDOP_ADD);
+							pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ONE);
+							pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCCOLOR);
+							pEffectFile->setTexture(1, m_render_target_depth_tex.get());
+							pEffectFile->setTexture(2, m_render_target_normal.get());
+						}
+						else if (pass == 2)
+						{
+							// Pass 2 (BackFaceTorch): MAX-blend inverse-encoded torch lightmap into COLOR1.b
+							pDevice->SetRenderState(ERenderState::BLENDOP, D3DBLENDOP_MAX);
+							pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ONE);
+							pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_ONE);
+							pEffectFile->setTexture(1, m_render_target_depth_tex.get());
+							pEffectFile->setTexture(2, m_render_target_normal.get());
+						}
+						if (bUseGpuSphereBuffers)
+						{
+							pDevice->DrawIndexedPrimitive(EPrimitiveType::TRIANGLELIST, 0, 0, m_lightSphereVertCount, 0, m_lightSpherePrimCount);
+						}
+						else
+						{
+							pDevice->DrawIndexedPrimitiveUP(EPrimitiveType::TRIANGLELIST, 0, numSphereVerts, spherePrimCount, s_sphereIndices.data(), PixelFormat::INDEX16, s_unitSphereVerts.data(), sizeof(Vector3));
+						}
+						pEffectFile->EndPass(true);
+					}
+				}
+				pDevice->SetRenderState(ERenderState::BLENDOP, D3DBLENDOP_ADD);
+				pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ONE);
+				pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_ONE);
+				break;
 			case ELightType::Directional:
+				pDevice->SetRenderState(ERenderState::BLENDOP, D3DBLENDOP_ADD);
+				pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ONE);
+				pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_ONE);
 				if (pEffectFile->BeginPass(0, true))
 				{
 					pEffectFile->setTexture(1, m_render_target_depth_tex.get());
@@ -4463,16 +4623,20 @@ namespace ParaEngine
 			pEffectFile->end(true);
 		}
 
-		pDevice->SetTexture(1, nullptr);
-		pDevice->SetTexture(2, nullptr);
+		if (bMrtBound)
+		{
+			pDevice->SetTexture(1, nullptr);
+			pDevice->SetTexture(2, nullptr);
 
-		pDevice->SetRenderTargets(rt0 ? 1u : 0u, rt0 ? &rt0 : nullptr, depthStencilRT);
-		if (CGlobals::GetViewportManager() && CGlobals::GetViewportManager()->GetActiveViewPort())
-			CGlobals::GetViewportManager()->GetActiveViewPort()->ApplyViewport();
+			pDevice->SetRenderTargets(rt0 ? 1u : 0u, rt0 ? &rt0 : nullptr, depthStencilRT);
+			if (CGlobals::GetViewportManager() && CGlobals::GetViewportManager()->GetActiveViewPort())
+				CGlobals::GetViewportManager()->GetActiveViewPort()->ApplyViewport();
 
-		pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
-		pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
-		pDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, FALSE);
+			pDevice->SetRenderState(ERenderState::BLENDOP, D3DBLENDOP_ADD);
+			pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
+			pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
+			pDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, FALSE);
+		}
 	}
 
 	int BlockWorldClient::InstallFields(CAttributeClass* pClass, bool bOverride)

@@ -378,6 +378,18 @@ bool ParaEngine::IHeadOn3D::DrawHeadOnUI(CBaseObject* pObj, int& nObjCount, Scen
 			}
 			nObjCount++;
 
+			// Honor per-slot HeadOn Z-test setting when not in the overlay Z-pass.
+			if (!pSceneState || pSceneState->GetRenderState() != RenderState_Overlay_ZPass)
+			{
+				const bool bSlotZEnable = bZEnablePass && pObj->IsHeadOnZEnabled(i);
+				EffectManager* pEffectManager = CGlobals::GetEffectManager();
+				if (pEffectManager->IsZTestEnabled() != bSlotZEnable)
+				{
+					CGlobals::GetGUI()->GetPainter()->Flush();
+					pEffectManager->EnableZTest(bSlotZEnable, true);
+				}
+			}
+
 			// retrieve UI template to pObjUIText, if not template is specified, the default one is used. 
 			if(pObjUIText == NULL)
 			{
@@ -548,8 +560,8 @@ bool ParaEngine::IHeadOn3D::DrawHeadOnUI(CBaseObject* pObj, int& nObjCount, Scen
 						}
 						if(fAlphaFade<1.f)
 						{
-							DWORD dwAlphaMask = ((DWORD)((int)((dwOldColorMask>>6)*fAlphaFade)));
-							pObjUIText->SetColorMask((dwOldColorMask&0x00ffffff)| (dwAlphaMask<<6));
+							DWORD dwAlphaMask = (DWORD)((int)(((dwOldColorMask >> 24) & 0xff) * fAlphaFade));
+							pObjUIText->SetColorMask((dwOldColorMask & 0x00ffffff) | (dwAlphaMask << 24));
 						}
 						pObjUIText->SetScaling(vOldScaling*fUIScaling);
 					}
@@ -622,15 +634,15 @@ bool ParaEngine::IHeadOn3D::BeginPaint(SceneState* pSceneState, bool b3DTextPass
 			return false;
 	}
 
-	if (pSceneState->GetRenderState() == RenderState_Overlay_ZPass)
+	if (pSceneState && pSceneState->GetRenderState() == RenderState_Overlay_ZPass)
 	{
-		pRenderDevice->SetRenderState(ERenderState::ZENABLE, TRUE);
+		CGlobals::GetEffectManager()->EnableZTest(true, true);
 		pRenderDevice->SetRenderState(ERenderState::ZFUNC, D3DCMP_GREATER);
 		pRenderDevice->SetRenderState(ERenderState::ZWRITEENABLE, FALSE);
 	}
 	else
 	{
-		pRenderDevice->SetRenderState(ERenderState::ZENABLE, bZEnablePass ? TRUE : FALSE);
+		CGlobals::GetEffectManager()->EnableZTest(bZEnablePass, true);
 		pRenderDevice->SetRenderState(ERenderState::ZWRITEENABLE, bZWriteEnable ? TRUE : FALSE);
 	}
 	
@@ -651,13 +663,13 @@ void ParaEngine::IHeadOn3D::EndPaint(SceneState* pSceneState, bool b3DTextPass)
 	}
 
 	RenderDevicePtr pRenderDevice = CGlobals::GetRenderDevice();
-	if (pSceneState->GetRenderState() == RenderState_Overlay_ZPass)
+	if (pSceneState && pSceneState->GetRenderState() == RenderState_Overlay_ZPass)
 	{
 		pRenderDevice->SetRenderState(ERenderState::ZFUNC, D3DCMP_LESSEQUAL);
 	}
 	else
 	{
-		pRenderDevice->SetRenderState(ERenderState::ZENABLE, TRUE);
+		CGlobals::GetEffectManager()->EnableZTest(true, true);
 		pRenderDevice->SetRenderState(ERenderState::ZWRITEENABLE, FALSE);
 	}
 

@@ -1072,6 +1072,12 @@ texture/aries/common/themekid/character/totem_up_32bits.png
 texture/aries/common/themekid/character/xiandou_32bits.png
 texture/aries/common/themekid/close_btn_32bits.png
 texture/aries/common/themekid/dropdown_bg.png
+texture/aries/common/themekid/checkbox2_32bits.png
+texture/aries/common/themekid/dropdown_bg_32bits.png
+texture/aries/common/themekid/dropdown_btn_32bits.png
+texture/aries/common/themekid/magic_star/attribs_32bits.png
+texture/aries/common/themekid/sliderbar_bg_32bits.png
+texture/aries/common/themekid/sliderbtn_32bits.png
 texture/aries/common/themekid/editbox_32bits.png
 texture/aries/common/themekid/equip_view/cn_collectable_32bits.png
 texture/aries/common/themekid/equip_view/cn_equip_32bits.png
@@ -1172,6 +1178,16 @@ texture/aries/dock/kids/throw_btn_32bits.png
 texture/aries/dock/kids/timer_bg_32bits.png
 texture/aries/dock/kids/timer_bg_inner_32bits.png
 texture/aries/dock/kids/up_btn_32bits.png
+texture/aries/dock/menu_bg_32bits.png
+texture/aries/dock/menu_expand_32bits.png
+texture/aries/dock/menu_expand_mouseover_32bits.png
+texture/aries/dock/menu_item_bg_32bits.png
+texture/aries/dock/menu_lvl2_bg_32bits.png
+texture/aries/dock/menu_separator_32bits.png
+texture/aries/dock/quit_32bits.png
+texture/aries/dock/switchingservers_32bits.png
+texture/aries/dock/switchuser_32bits.png
+texture/aries/dock/systemsettings_32bits.png
 texture/aries/dock/teen/magicstart_grey_32bits.png
 texture/aries/dock/unreadnum_32bits.png
 texture/aries/dock/web/channel_say_32bits.png
@@ -1201,6 +1217,7 @@ texture/aries/headon/question_mark_32bits.png
 texture/aries/headon/question_mark_grey_32bits.png
 texture/aries/inventory/rotate_left_32bits1.png
 texture/aries/inventory/rotate_right_32bits1.png
+texture/aries/inventory/smallhelp_32bits.png
 texture/aries/item/1027_savagegirlleatherweskit.png
 texture/aries/item/1029_savagegirlflaxskirt.png
 texture/aries/item/1031_savagegirlfurryboot.png

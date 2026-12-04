@@ -505,6 +505,7 @@ void CNPLScriptingState::LoadHAPI_Globals()
 			def("TakeScreenShot_Async", &ParaScripting::ParaMovie::TakeScreenShot_Async),
 			def("TakeScreenShot_Async", &ParaScripting::ParaMovie::TakeScreenShot2_Async),
 			def("TakeScreenShot_Async", &ParaScripting::ParaMovie::TakeScreenShot3_Async),
+			def("RenderAndCapture", &ParaScripting::ParaMovie::RenderAndCapture),
 			def("TakeScreenShot", &ParaScripting::ParaMovie::TakeScreenShot),
 			def("TakeScreenShot", &ParaScripting::ParaMovie::TakeScreenShot3),
             def("TakeScreenShot", &ParaScripting::ParaMovie::TakeScreenShot4),

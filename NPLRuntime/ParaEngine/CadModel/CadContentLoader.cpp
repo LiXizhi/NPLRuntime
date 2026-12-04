@@ -184,7 +184,8 @@ namespace ParaEngine
 	public:
 		CadModelCallBackData(CadModel* pAsset_) : pAsset(pAsset_) {}
 
-		CadModel* pAsset;
+		// The manifest callback can outlive both the processor and the current world.
+		asset_ptr<CadModel> pAsset;
 
 		void operator()(int nResult, AssetFileEntry* pAssetFileEntry)
 		{

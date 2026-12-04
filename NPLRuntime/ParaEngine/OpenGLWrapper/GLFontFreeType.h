@@ -32,13 +32,21 @@ namespace ParaEngine
 
 		float getOutlineSize() const { return _outlineSize; }
 
+		void setBakedShadow(uint8_t quality, uint8_t alpha, uint8_t step = 1)
+		{
+			_bakedShadowQuality = quality;
+			_bakedShadowAlpha = alpha;
+			_bakedShadowStep = step > 0 ? step : 1;
+		}
+		bool hasBakedShadow() const { return _bakedShadowQuality > 0 && _bakedShadowAlpha > 0; }
+
 		void renderCharAt(unsigned char *dest, int posX, int posY, unsigned char* bitmap, long bitmapWidth, long bitmapHeight);
 
 		FT_Encoding getEncoding() const { return _encoding; }
 
 		int* getHorizontalKerningForTextUTF16(const std::u16string& text, int &outNumLetters) const override;
 
-		unsigned char* getGlyphBitmap(char32_t theChar, long &outWidth, long &outHeight, CCRect &outRect, int &xAdvance, bool &outIsColor, bool &outOwnsBuffer);
+		unsigned char* getGlyphBitmap(char32_t theChar, long &outWidth, long &outHeight, CCRect &outRect, int &xAdvance, bool &outIsColor, bool &outOwnsBuffer, bool *outIsBakedShadow = nullptr);
 		unsigned char* getGlyphBitmap(unsigned short theChar, long &outWidth, long &outHeight, CCRect &outRect, int &xAdvance);
 		void renderColorCharAt(unsigned char *dest, int posX, int posY, const unsigned char* rgbaBitmap, long bitmapWidth, long bitmapHeight);
 
@@ -86,6 +94,9 @@ namespace ParaEngine
 		std::string _fallbackFontName;
 		bool _distanceFieldEnabled;
 		bool _bold;
+		uint8_t _bakedShadowQuality = 0;
+		uint8_t _bakedShadowAlpha = 0;
+		uint8_t _bakedShadowStep = 1;
 		float _outlineSize;
 		int _ascender;
 		int _lineHeight;

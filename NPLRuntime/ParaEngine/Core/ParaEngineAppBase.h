@@ -395,6 +395,8 @@ namespace ParaEngine
 		/** render the current frame and does not return until everything is presented to screen.
 		* this function is usually used to draw the animated loading screen. */
 		virtual bool ForceRender() override;
+		/** Draw and read a frame on the render thread before its swap-chain image is presented. */
+		bool RenderAndCapture(const char* filename, int width, int height);
 
 		/** get the NPL bin directory (main executable directory). this one ends with "/" */
 		virtual const char* GetModuleDir() override;

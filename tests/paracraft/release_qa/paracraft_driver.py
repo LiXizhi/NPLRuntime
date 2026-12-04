@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Cross-platform (Windows & macOS) zero-disruption Paracraft QA driver.
+"""Cross-platform (Windows & macOS) hybrid Paracraft QA driver.
 
-Guarantees:
-- Never hijacks OS mouse or keyboard (zero global SendInput / CGEvent).
-- Never calls BringToFront or steals foreground focus.
-- Launches an isolated background instance (SW_SHOWNOACTIVATE on Windows,
-  `open -g` on macOS) and drives everything via paracraft-cli HTTP API.
-- Captures screenshots silently from the engine's own framebuffer
-  (`take_screenshot` / `capture_camera`) and synthesizes smooth H.264 MP4
-  videos + combined chaptered montage via ffmpeg.
+Supports two execution modes:
+1. Background Zero-Disruption Mode (default):
+   - Never hijacks OS mouse or keyboard (zero global SendInput / CGEvent).
+   - Launches an isolated background instance (SW_SHOWNOACTIVATE on Windows,
+     hidden LSUIElement Cocoa window on macOS) and drives gameplay like a human
+     via `HumanInputBridge` (`ui_inspect` + `human_input`) over paracraft-cli HTTP.
+2. Unattended Foreground CUA Mode (`foreground=True` on scheduled overnight runs):
+   - Launches an isolated visible window so OS-level CGEvent / ScreenCaptureKit
+     helpers can exercise physical window/Retina/IME paths alongside CLI actions.
+
+Video encoding:
+- Uses `ffmpeg` when available on PATH, and automatically compiles/uses native
+  macOS AVFoundation Swift helpers (`encode-mp4-mac.swift` & `editor-montage.swift`)
+  when `ffmpeg` is absent.
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import shutil
 import socket
 import subprocess
@@ -30,12 +37,46 @@ import urllib.request
 from PIL import Image
 
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
 def is_windows() -> bool:
     return platform.system().lower() == "windows"
 
 
 def is_macos() -> bool:
     return platform.system().lower() == "darwin"
+
+
+def find_ffmpeg() -> str | None:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for extra in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if Path(extra).is_file():
+            return extra
+    return None
+
+
+def ensure_mac_swift_tool(swift_src: Path, bin_name: str) -> Path | None:
+    if not is_macos() or not swift_src.is_file():
+        return None
+    swiftc = shutil.which("swiftc") or "/usr/bin/swiftc"
+    if not Path(swiftc).is_file():
+        return None
+    out_bin = REPO_ROOT / "build" / "paracraft-qa" / "tools" / bin_name
+    if out_bin.is_file() and out_bin.stat().st_mtime >= swift_src.stat().st_mtime:
+        return out_bin
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [swiftc, "-O", "-parse-as-library", str(swift_src), "-o", str(out_bin)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed compiling {swift_src.name}: {proc.stderr[-600:]}")
+    return out_bin
 
 
 def find_free_port(start: int = 18099, end: int = 18199) -> int:
@@ -65,13 +106,20 @@ def http_post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) -> 
 
 
 class ParacraftClient:
-    """HTTP client for paracraft-cli with zero desktop focus disruption."""
+    """HTTP client for paracraft-cli supporting human-input simulation & framebuffer media capture."""
 
     def __init__(self, port: int = 8099, host: str = "127.0.0.1") -> None:
         self.host = host
         self.port = port
         self.base_url = f"http://{host}:{port}/ajax/paracraft_cli"
         self._proc: subprocess.Popen[Any] | None = None
+        self.world_path: str | None = None
+        self.app_bundle: Path | None = None
+        self.foreground: bool = False
+
+    @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
 
     def health(self, timeout: float = 4.0) -> dict[str, Any] | None:
         try:
@@ -97,6 +145,188 @@ class ParacraftClient:
         res = self.invoke("run_npl_code", {"code": code}, timeout=timeout)
         return res.get("result", res)
 
+    def ui_inspect(self, window: str | None = None, max_elements: int = 250, timeout: float = 20.0) -> dict[str, Any]:
+        params: dict[str, Any] = {"maxElements": max_elements}
+        if window:
+            params["window"] = window
+        return self.invoke("ui_inspect", params, timeout=timeout)
+
+    def human_input(self, steps: list[dict[str, Any]], timeout: float = 60.0) -> dict[str, Any]:
+        return self.invoke("human_input", {"steps": steps}, timeout=timeout)
+
+    @classmethod
+    def launch_macos_qa(
+        cls,
+        scripts_dir: Path,
+        engine_dir: Path,
+        round_dir: Path,
+        port: int,
+        locale: str,
+        renderer: str = "auto",
+        foreground: bool = False,
+    ) -> "ParacraftClient":
+        """Start an isolated macOS QA instance (hidden by default, visible when foreground=True)."""
+        client = cls(port)
+        client.foreground = foreground
+        with socket.socket() as sock:
+            if sock.connect_ex((client.host, client.port)) == 0:
+                raise RuntimeError(f"Port {port} is already in use; refusing to reuse another client")
+        source_app = engine_dir / "build/mac/bin/Paracraft.app"
+        app = round_dir / "Paracraft QA.app"
+        if app.exists():
+            shutil.rmtree(app, ignore_errors=True)
+        shutil.copytree(source_app, app, symlinks=True)
+        client.app_bundle = app
+        plist_path = app / "Contents/Info.plist"
+        with plist_path.open("rb") as plist_file:
+            plist = plistlib.load(plist_file)
+        plist["CFBundleIdentifier"] = "io.paracraft.qa.foreground" if foreground else "io.paracraft.qa.background"
+        if not foreground:
+            plist["LSUIElement"] = True
+        else:
+            plist.pop("LSUIElement", None)
+        with plist_path.open("wb") as plist_file:
+            plistlib.dump(plist, plist_file)
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", os.environ.get("PARACRAFT_QA_SIGN_IDENTITY") or "-", str(app)], check=True, capture_output=True)
+        exe = app / "Contents/MacOS/Paracraft"
+        profile = round_dir / "profile"
+        profile.mkdir(exist_ok=True)
+        env = {
+            **os.environ,
+            "PARACRAFT_QA_BACKGROUND": "0" if foreground else "1",
+            "ALSOFT_DRIVERS": "null",
+        }
+        with (round_dir / "native-console.log").open("wb") as log:
+            client._proc = subprocess.Popen(
+                [
+                    str(exe),
+                    f"--renderer={renderer}",
+                    f"dev={scripts_dir}",
+                    f"writablepath={profile}/",
+                    "mc=true",
+                    "isDevEnv=true",
+                    f"paracraft_qa_port={port}",
+                    "noupdate=true",
+                    "noclientupdate=true",
+                    "bootstrapper=script/apps/Aries/main_loop.lua",
+                ],
+                cwd=round_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+        try:
+            deadline = time.monotonic() + 65
+            while time.monotonic() < deadline:
+                if client._proc.poll() is not None:
+                    raise RuntimeError(f"QA process exited ({client._proc.returncode})")
+                health = client.health(timeout=1.2)
+                if health and health.get("pid") == client._proc.pid and health.get("worldEntered"):
+                    break
+                time.sleep(1.0)
+            else:
+                raise TimeoutError(f"QA process did not enter its initial world on CLI port {port}")
+            writable = client.run_npl("return ParaIO.GetWritablePath()")
+            if not isinstance(writable, str) or Path(writable).resolve() != profile.resolve():
+                raise RuntimeError(f"QA writable profile mismatch: {writable!r}")
+            # Wait briefly so FrontPage3DWorld's 650ms stageInitTimer finishes arming before Shutdown() cancels it
+            time.sleep(1.0)
+            language = "enUS" if locale == "en" else "zhCN"
+            client.run_npl(f"""
+NPL.load("(gl)script/apps/Aries/Creator/Game/Common/Translation.lua");
+commonlib.gettable("MyCompany.Aries.Game.Common.Translation").ChangeLanguage("{language}");
+local stage = commonlib.getfield("MyCompany.Aries.Creator.Game.Tasks.Community.Login.FrontPage3DWorld");
+if stage and stage.isActive then stage.Shutdown(); end
+local offline = NPL.load("(gl)script/apps/Aries/Creator/Game/Tasks/Community/Offline/CommunityOfflinePage.lua");
+if offline then offline.ClosePage(); end
+local login = NPL.load("(gl)Mod/WorldShare/cellar/MainLogin/MainLogin.lua");
+if login then login:Close(); end
+""")
+            client.disable_click_to_continue()
+            created = client.invoke("run_command", {"world": {"operation": "create", "name": "ReleaseQA"}})
+            world = created["worldPath"]
+            local_world = profile / world
+            if not local_world.resolve().is_relative_to(profile.resolve()) or not (local_world / "tag.xml").is_file():
+                raise RuntimeError(f"QA world is outside the verified profile or missing: {world!r}")
+            client.open_world(path=world)
+            client.wait_for_world(local_world)
+            client.world_path = str(local_world.resolve())
+            return client
+        except BaseException:
+            client.close()
+            raise
+
+    def disable_click_to_continue(self) -> None:
+        """Disable /clicktocontinue and unfocused rendering throttling so QA always runs at full FPS."""
+        self.run_npl("""
+local GameLogic = commonlib.getfield("MyCompany.Aries.Game.GameLogic");
+if GameLogic and GameLogic.RunCommand then
+    pcall(GameLogic.RunCommand, "/clicktocontinue off");
+elseif GameLogic and GameLogic.options and GameLogic.options.SetClickToContinue then
+    pcall(GameLogic.options.SetClickToContinue, GameLogic.options, false);
+end
+System.options.disable_click_to_continue = true;
+local att = ParaEngine.GetAttributeObject();
+if att then
+    att:SetField("Enable3DRendering", true);
+    att:SetField("AutoLowerFrameRateWhenNotFocused", false);
+    att:SetField("ToggleSoundWhenNotFocused", false);
+end
+NPL.load("(gl)script/apps/Aries/Desktop/GUIHelper/ClickToContinue.lua");
+local ctc = commonlib.getfield("MyCompany.Aries.Desktop.GUIHelper.ClickToContinue");
+if ctc then
+    if ctc.Stop then ctc.Stop(); end
+    if ctc.RemoveDelayMask then ctc.RemoveDelayMask(); end
+end
+return true;
+""")
+
+    def dismiss_startup_overlays(self) -> None:
+        self.run_npl("""
+local stage = commonlib.getfield("MyCompany.Aries.Creator.Game.Tasks.Community.Login.FrontPage3DWorld");
+if stage and stage.isActive then stage.Shutdown(); end
+local offline = NPL.load("(gl)script/apps/Aries/Creator/Game/Tasks/Community/Offline/CommunityOfflinePage.lua");
+if offline and offline.ClosePage then offline.ClosePage(); end
+local login = NPL.load("(gl)Mod/WorldShare/cellar/MainLogin/MainLogin.lua");
+if login and login.Close then login:Close(); end
+local UIWindowManager = commonlib.getfield("MyCompany.Aries.Game.mcml2.UIWindowManager");
+if UIWindowManager and UIWindowManager.Close then
+    UIWindowManager.Close("MainLogin.ShowLogin.V2");
+    UIWindowManager.Close("FrontPage3DWorld.HUD.V2");
+    UIWindowManager.Close("EscFramePage.ShowPage.V2");
+end
+local EscFramePage = commonlib.getfield("MyCompany.Aries.Creator.Game.Desktop.EscFramePage");
+if EscFramePage and EscFramePage.ClosePage then EscFramePage.ClosePage(); end
+return true;
+""")
+        self.disable_click_to_continue()
+
+    def wait_for_world(self, world: Path) -> None:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                raise RuntimeError(f"QA process exited during world load ({self._proc.returncode})")
+            health = self.health(timeout=1.2)
+            if health and health.get("worldEntered") and health.get("worldPath"):
+                if Path(health["worldPath"]).resolve() == world.resolve() and self.run_npl(
+                    "return GameLogic.is_started == true and not ParaScene.GetAttributeObject():GetField('BlockInput', true)"
+                ) is True:
+                    self.dismiss_startup_overlays()
+                    return
+            time.sleep(1.0)
+        raise TimeoutError("Disposable world did not finish loading")
+
+    def close(self) -> None:
+        if self._proc is None or self._proc.poll() is not None:
+            return
+        self._proc.terminate()
+        try:
+            self._proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait()
+
     def run_command(self, cmd: str, timeout: float = 30.0) -> dict[str, Any]:
         return self.invoke("run_command", {"command": cmd}, timeout=timeout)
 
@@ -109,7 +339,7 @@ class ParacraftClient:
         return self.invoke("open_world", params, timeout=60.0)
 
     def get_world_info(self) -> dict[str, Any]:
-        return self.invoke("get_world_info", {}, timeout=15.0)
+        return self.invoke("world_status", {}, timeout=15.0)
 
     def tail_log(self, lines: int = 30) -> str:
         res = self.invoke("tail_log", {"lines": lines}, timeout=15.0)
@@ -133,7 +363,6 @@ class ParacraftClient:
         if isinstance(b64, str) and "," in b64 and b64.startswith("data:"):
             b64 = b64.split(",", 1)[1]
         if not b64:
-            # Fallback: check if a file path was returned
             file_path = res.get("path") or res.get("filepath")
             if file_path and Path(file_path).is_file():
                 return Path(file_path).read_bytes()
@@ -168,9 +397,11 @@ class ParacraftClient:
         cover_webp: Path | None = None,
     ) -> tuple[Path, Path | None]:
         """Silently capture in-engine frames and encode to browser-playable H.264 MP4."""
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            raise RuntimeError("ffmpeg not found on PATH")
+        ffmpeg = find_ffmpeg()
+        mac_encoder = None if ffmpeg else ensure_mac_swift_tool(REPO_ROOT / "tests/paracraft/encode-mp4-mac.swift", "encode-mp4-mac")
+        if not ffmpeg and not mac_encoder:
+            raise RuntimeError("Neither ffmpeg nor macOS swiftc AVFoundation encoder is available")
+
         tmp_dir = out_mp4.parent / f".frames_{out_mp4.stem}"
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -185,7 +416,6 @@ class ParacraftClient:
                 frame_file = tmp_dir / f"frame_{idx:04d}.jpg"
                 with Image.open(BytesIO(raw)) as img:
                     rgb = img.convert("RGB")
-                    # Ensure even dimensions for H.264 yuv420p
                     w, h = rgb.size
                     ew, eh = w - (w % 2), h - (h % 2)
                     if (ew, eh) != (w, h):
@@ -202,20 +432,24 @@ class ParacraftClient:
                     img.convert("RGB").save(cover_webp, "WEBP", quality=86, method=4)
 
             out_mp4.parent.mkdir(parents=True, exist_ok=True)
-            cmd = [
-                ffmpeg,
-                "-y",
-                "-framerate", str(fps),
-                "-i", str(tmp_dir / "frame_%04d.jpg"),
-                "-c:v", "libx264",
-                "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart",
-                "-crf", "23",
-                str(out_mp4),
-            ]
+            if ffmpeg:
+                cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-framerate", str(fps),
+                    "-i", str(tmp_dir / "frame_%04d.jpg"),
+                    "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                    "-crf", "23",
+                    str(out_mp4),
+                ]
+            else:
+                assert mac_encoder is not None
+                cmd = [str(mac_encoder), "encode", str(fps), str(out_mp4), *[str(p) for p in captured_paths]]
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
-                raise RuntimeError(f"ffmpeg encode failed: {proc.stderr[-600:]}")
+                raise RuntimeError(f"MP4 encode failed: {(proc.stderr or proc.stdout)[-600:]}")
             return out_mp4, cover_webp
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -233,6 +467,7 @@ class ParacraftClient:
         client = cls(port=port)
         info = client.health(timeout=2.5)
         if info is not None:
+            client.disable_click_to_continue()
             return client
         if not launch_if_missing:
             raise RuntimeError(f"No paracraft-cli listening on 127.0.0.1:{port}")
@@ -244,10 +479,6 @@ class ParacraftClient:
             if not exe.is_file():
                 raise FileNotFoundError(f"ParaEngineClient.exe not found under {scripts_dir}/bin64 or {engine_dir}/build-win64/bin")
 
-            # Launch with SW_SHOWNOACTIVATE (4): visible to GPU compositor so
-            # TakeScreenshot renders live frames, yet NEVER steals keyboard/mouse focus!
-            # IMPORTANT: pass a raw command string so Windows CRT does not backslash-escape
-            # ParaEngine's key="value" arguments.
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             si.wShowWindow = 4  # SW_SHOWNOACTIVATE
@@ -262,48 +493,52 @@ class ParacraftClient:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-        elif is_macos():
-            app_bundle = engine_dir / "build" / "mac" / "bin" / "Paracraft.app"
-            if not app_bundle.exists():
-                app_bundle = Path("/Applications/Paracraft.app")
-            # `open -g` launches in background without activating / stealing focus
-            subprocess.Popen(
-                ["open", "-g", "-n", str(app_bundle)],
-                cwd=str(scripts_dir),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
         else:
-            raise RuntimeError(f"Unsupported OS for native launch: {platform.system()}")
+            raise RuntimeError(f"Unsupported OS for ensure_running: {platform.system()}")
 
         deadline = time.time() + wait_seconds
         while time.time() < deadline:
             info = client.health(timeout=2.5)
             if info is not None:
-                # Wait briefly for worldEntered if launching into 530
                 if info.get("worldEntered") or (deadline - time.time()) < (wait_seconds - 20):
+                    client.disable_click_to_continue()
                     return client
             time.sleep(1.5)
         raise TimeoutError(f"Timed out waiting {wait_seconds}s for paracraft-cli on port {port}")
 
 
 def probe_video_duration(mp4_path: Path) -> float:
-    ffprobe = shutil.which("ffprobe")
-    if not ffprobe:
-        return 0.0
-    proc = subprocess.run(
-        [
-            ffprobe, "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", str(mp4_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    try:
-        return float(proc.stdout.strip())
-    except ValueError:
-        return 0.0
+    ffprobe = shutil.which("ffprobe") or ("/opt/homebrew/bin/ffprobe" if Path("/opt/homebrew/bin/ffprobe").is_file() else None)
+    if ffprobe:
+        proc = subprocess.run(
+            [
+                ffprobe, "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(mp4_path),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        try:
+            return float(proc.stdout.strip())
+        except ValueError:
+            pass
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        proc = subprocess.run([ffmpeg, "-i", str(mp4_path)], capture_output=True, text=True, check=False)
+        duration = proc.stderr.partition("Duration: ")[2].partition(",")[0].split(":")
+        if len(duration) == 3:
+            try:
+                hours, minutes, seconds = map(float, duration)
+                return hours * 3600 + minutes * 60 + seconds
+            except ValueError:
+                pass
+    mac_encoder = ensure_mac_swift_tool(REPO_ROOT / "tests/paracraft/encode-mp4-mac.swift", "encode-mp4-mac")
+    if mac_encoder:
+        proc = subprocess.run([str(mac_encoder), "duration", str(mp4_path)], capture_output=True, text=True, check=False)
+        try:
+            return float(proc.stdout.strip())
+        except ValueError:
+            pass
+    return 0.0
 
 
 def build_round_montage(
@@ -311,22 +546,89 @@ def build_round_montage(
     out_mp4: Path,
     out_index_json: Path,
 ) -> dict[str, Any] | None:
-    """Cross-platform ffmpeg montage builder (replaces macOS-only editor-montage.swift)."""
-    ffmpeg = shutil.which("ffmpeg")
+    """Cross-platform montage builder (ffmpeg with automatic macOS AVFoundation Swift fallback)."""
     valid = [(cid, p, cover) for cid, p, cover in clips if p.is_file() and p.stat().st_size > 0]
-    if not ffmpeg or not valid:
+    if not valid:
         return None
 
+    ffmpeg = find_ffmpeg()
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    concat_file = out_mp4.parent / f".concat_{out_mp4.stem}.txt"
-    lines = []
-    chapters: dict[str, dict[str, Any]] = {}
+
+    if ffmpeg:
+        concat_file = out_mp4.parent / f".concat_{out_mp4.stem}.txt"
+        lines = []
+        chapters: dict[str, dict[str, Any]] = {}
+        cursor = 0.0
+        for cid, p, cover in valid:
+            dur = probe_video_duration(p)
+            posix = p.resolve().as_posix().replace("'", "'\\''")
+            lines.append(f"file '{posix}'")
+            chapters[cid] = {
+                "clip": p.name,
+                "start": round(cursor, 3),
+                "end": round(cursor + dur, 3),
+                "duration": round(dur, 3),
+                "cover": cover.name if cover and cover.is_file() else "",
+            }
+            cursor += dur
+        concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            cmd = [
+                ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-crf", "23",
+                str(out_mp4),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                return None
+            index = {
+                "video": out_mp4.name,
+                "duration": round(cursor, 3),
+                "chapters": chapters,
+            }
+            out_index_json.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return index
+        finally:
+            concat_file.unlink(missing_ok=True)
+
+    # macOS fallback when ffmpeg is absent: if 1 clip, copy directly; if >1 clips, decode frames or use editor-montage-mac
+    if len(valid) == 1:
+        cid, p, cover = valid[0]
+        shutil.copy2(p, out_mp4)
+        dur = probe_video_duration(out_mp4)
+        index = {
+            "video": out_mp4.name,
+            "duration": round(dur, 3),
+            "chapters": {
+                cid: {
+                    "clip": p.name,
+                    "start": 0.0,
+                    "end": round(dur, 3),
+                    "duration": round(dur, 3),
+                    "cover": cover.name if cover and cover.is_file() else "",
+                }
+            },
+        }
+        out_index_json.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return index
+
+    montage_bin = ensure_mac_swift_tool(REPO_ROOT / "tests/paracraft/encode-mp4-mac.swift", "encode-mp4-mac")
+    if not montage_bin:
+        return None
+    out_mp4.unlink(missing_ok=True)
+    proc = subprocess.run(
+        [str(montage_bin), "concat", str(out_mp4), *[str(p) for _, p, _ in valid]],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not out_mp4.is_file():
+        return None
+    durs = json.loads(proc.stdout) if proc.stdout.strip() else []
+    chapters = {}
     cursor = 0.0
-    for cid, p, cover in valid:
-        dur = probe_video_duration(p)
-        # Escape single quotes for ffmpeg concat demuxer
-        posix = p.resolve().as_posix().replace("'", "'\\''")
-        lines.append(f"file '{posix}'")
+    for idx, (cid, p, cover) in enumerate(valid):
+        dur = float(durs[idx]) if idx < len(durs) else probe_video_duration(p)
         chapters[cid] = {
             "clip": p.name,
             "start": round(cursor, 3),
@@ -335,23 +637,10 @@ def build_round_montage(
             "cover": cover.name if cover and cover.is_file() else "",
         }
         cursor += dur
-    concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-    try:
-        cmd = [
-            ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file),
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-crf", "23",
-            str(out_mp4),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            return None
-        index = {
-            "video": out_mp4.name,
-            "duration": round(cursor, 3),
-            "chapters": chapters,
-        }
-        out_index_json.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return index
-    finally:
-        concat_file.unlink(missing_ok=True)
+    index = {
+        "video": out_mp4.name,
+        "duration": round(cursor, 3),
+        "chapters": chapters,
+    }
+    out_index_json.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return index

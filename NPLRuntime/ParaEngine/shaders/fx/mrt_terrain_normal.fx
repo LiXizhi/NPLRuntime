@@ -18,6 +18,7 @@ float4x4 mWorldView: worldview;
 float4x4 mWorld: world;
 float4x4 mLightWorldViewProj: texworldviewproj;
 
+float4 g_fogColor : fogColor;
 float3 g_vertexOffset :posScaleOffset = float3(0,0,0);
 
 bool g_bEnableSunLight: sunlightenable;
@@ -222,7 +223,7 @@ Interpolants vertexShader_NoNormal(	float4	Pos			: POSITION,
 	// calculate light of the sun
 	if(g_bEnableSunLight)
 	{
-		o.colorDiffuse.xyz = sun_vec.y * colorDiffuse;
+		o.colorDiffuse.xyz = max(0.0, sun_vec.y) * colorDiffuse;
 		o.colorDiffuse.xyz += colorAmbient;
 	}
 	else
@@ -234,7 +235,7 @@ Interpolants vertexShader_NoNormal(	float4	Pos			: POSITION,
 	o.tex0.xy = Tex0;
     o.tex1.xy = Tex1;
 	o.tex1.z = cameraPos.z;
-	o.normal = float3(0,0,0);
+	o.normal = float3(0.5,1.0,0.5);
    
 	return o;
 }	
@@ -300,9 +301,10 @@ BlockPSOut pixelShader(Interpolants i)
 
 	output.Color = normalColor;
 	
-	output.BlockInfo = float4(1, 1, 0, 1);
-	output.Depth = float4(i.tex1.z, 0, 0, 1);
-	output.Normal = float4(i.normal.xyz, 1);
+	// Terrain layer passes add color. Store geometry once per cell.
+	output.BlockInfo = g_bIsBaseEnabled ? float4(1, 1, 0, 1) : float4(0, 0, 0, 0);
+	output.Depth = g_bIsBaseEnabled ? float4(i.tex1.z, 0, 0, 1) : float4(0, 0, 0, 0);
+	output.Normal = g_bIsBaseEnabled ? float4(i.normal.xyz, 1) : float4(0, 0, 0, 0);
 	return output;
 }
 
@@ -323,9 +325,12 @@ void vertexShader_InFog(	float4	Pos			: POSITION,
 	oPos = 	mul(Pos, mWorldViewProj);
 }
 
-float4 pixelShader_InFog() : COLOR
+BlockPSOut pixelShader_InFog()
 {
-	return float4(1.0, 1.0, 1.0, 1.);
+	// Zero depth marks a fully composed background pixel.
+	BlockPSOut output = (BlockPSOut)0;
+	output.Color = float4(g_fogColor.rgb, 1.0);
+	return output;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

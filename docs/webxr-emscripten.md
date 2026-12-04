@@ -59,7 +59,7 @@ NPLRuntime/Platform/SDL/emscripten/webxr.h            ← C declarations of the 
 NPLRuntime/Platform/SDL/emscripten/main.cpp            ← webxr_init(): per-XR-frame callback
    │  collects eye views, head pose, controller poses, buttons, axes
    ▼
-ParaEngine/Framework/Interface/IParaWebXR.h            ← attribute object "WebXR" (fields for Lua)
+ParaEngine/Framework/Interface/IParaWebXR.h            ← attribute object "WebXR" (fields for NPL)
 Platform/SDL/src/3dengine/WebXR.{h,cpp}                ← CParaWebXR: SetIsXR() starts/ends session
    │
    ▼
@@ -85,7 +85,7 @@ set_property(TARGET ${TARGET_NAME} APPEND_STRING PROPERTY LINK_FLAGS
 3. On session end, the end-callback rebinds framebuffer 0, sets layout back to
    `VIEW_LAYOUT_DEFAULT`, and resizes the canvas to the page size.
 
-### Lua / NPL access
+### NPL access
 
 The `ViewportManager` exposes a child attribute object named **`WebXR`**:
 

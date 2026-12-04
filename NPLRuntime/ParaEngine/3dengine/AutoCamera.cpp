@@ -348,7 +348,7 @@ void CAutoCamera::FollowBiped(CBaseObject* pBiped, CameraMode modeCamera, double
 		m_pTargetObject = pBiped;
 	}
 
-	if (dTransitionTime == 0)
+	if (dTransitionTime == 0 && m_pTargetObject)
 	{
 		DVector3 vEye(m_pTargetObject->GetPosition() + Vector3(1.0f, 0.55f, 1.0f));
 		DVector3 vAt(m_pTargetObject->GetPosition());

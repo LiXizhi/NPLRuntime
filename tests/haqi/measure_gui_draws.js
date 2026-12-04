@@ -47,7 +47,7 @@
         return programs.get(program);
     }
     let gui = guiKind(gl.getParameter(gl.CURRENT_PROGRAM));
-    let total = 0, hud = 0, batches = 0;
+    let total = 0, hud = 0, batches = 0, attribPointers = 0, arrayBufferBinds = 0;
     const originals = new Map();
     function observe(name, before) {
         const original = gl[name];
@@ -59,6 +59,8 @@
     }
     const samples = [];
     try {
+        if (!live) observe("bindBuffer", target => { if (target === gl.ARRAY_BUFFER) ++arrayBufferBinds; });
+        observe("vertexAttribPointer", () => { ++attribPointers; });
         observe("useProgram", program => { gui = guiKind(program); });
         for (const name of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"])
             observe(name, () => { ++total; if (gui) ++hud; if (gui === 2) ++batches; });
@@ -68,27 +70,27 @@
             const now = await new Promise(requestAnimationFrame);
             if (total > 0) {
                 if (previous !== undefined) {
-                    if (!live) samples.push({guiDraws: hud, multiTextureDraws: batches, otherDraws: total - hud, frameMs: now - previous});
+                    if (!live) samples.push({guiDraws: hud, multiTextureDraws: batches, otherDraws: total - hud, vertexAttribPointers: attribPointers, arrayBufferBinds, frameMs: now - previous});
                     if (bench) {
-                        samples.push([hud, batches, total - hud, now - previous]);
+                        samples.push([hud, batches, total - hud, now - previous, attribPointers]);
                         if (samples.length === 120) {
                             const median = i => {
                                 const values = samples.map(s => s[i]).sort((a, b) => a - b);
                                 return (values[59] + values[60]) / 2;
                             };
                             summary = "\nLast 120 frames (median)\nGUI " + median(0) + " (" + median(1) + " multi)  Other " +
-                                median(2) + "\nFrame " + median(3).toFixed(1) + " ms";
+                                median(2) + "\nAttrib pointers " + median(4) + "\nFrame " + median(3).toFixed(1) + " ms";
                             samples.length = 0;
                         }
                     }
                     if (live && overlay && now - lastDisplay >= 250) {
                         overlay.textContent = "WebGL draws / frame\nGUI    " + hud + " (" + batches + " multi-texture)\nOther  " + (total - hud) +
-                            "\nTotal  " + total + "\nFrame  " + (now - previous).toFixed(1) + " ms" + summary;
+                            "\nTotal  " + total + "\nAttrib pointers  " + attribPointers + "\nFrame  " + (now - previous).toFixed(1) + " ms" + summary;
                         lastDisplay = now;
                     }
                 }
                 previous = now;
-                total = hud = batches = 0;
+                total = hud = batches = attribPointers = arrayBufferBinds = 0;
             }
         }
     } finally {

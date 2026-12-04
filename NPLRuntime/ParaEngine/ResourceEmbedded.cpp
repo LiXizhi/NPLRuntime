@@ -19,6 +19,7 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_PARAXTEMPLATE", ParaXmodel_templates);
 	ADD_RESOURCE(":IDR_DEFAULT_CURSOR", cursor_tga);
 	ADD_RESOURCE(":IDR_PARAWORLD_ICO", paraworld_ico);
+	ADD_RESOURCE(":IDR_HAQI_ICO", haqi_ico);
 	ADD_RESOURCE(":IDR_DB_NPC_TABLE", db_create_npc_table_sql);
 	ADD_RESOURCE(":IDR_NPL_CHARACTER_EVENTS", character_script_template_txt);
 
@@ -30,7 +31,10 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_SHADER_INC_SIMPLE_MESH_NORMAL_VEGETATION", simple_mesh_normal_vegetation_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_COMMON_DEFINE", CommonDefine_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_COMMON_FUNCTION", CommonFunction_h);
+	ADD_RESOURCE(":IDR_SHADER_INC_WATER_TRANSMISSION", water_transmission_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_SCREEN_SPACE_REFLECTION", screen_space_reflection_h);
+	ADD_RESOURCE(":IDR_SHADER_INC_WET_GLASS", wet_glass_h);
+	ADD_RESOURCE(":IDR_SHADER_INC_ATMOSPHERE", atmosphere_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_FXAA", FXAA_h);
 
 	// Unified ParaRHI .fx shaders (core, GPU-skinned, instanced, Fancy MRT & post-processing)
@@ -71,6 +75,7 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_FX_OCCLUSION_TEST", occlusion_test_fx);
 	ADD_RESOURCE(":IDR_FX_OCEANWATER", ocean_water_fx);
 	ADD_RESOURCE(":IDR_FX_OCEANWATER_CLOUD", ocean_water_cloud_fx);
+	ADD_RESOURCE(":IDR_FX_MRT_OCEAN_WATER", mrt_ocean_water_fx);
 	ADD_RESOURCE(":IDR_FX_OCEANWATER_HIGH", ocean_water_high_fx);
 	ADD_RESOURCE(":IDR_FX_OCEANWATER_QUAD", ocean_water_quad_fx);
 	ADD_RESOURCE(":IDR_FX_SCREENWAVE", screenWave_fx);
@@ -79,6 +84,7 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_FX_SIMPLE_CAD_MODEL", simple_cad_model_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH", simple_mesh_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL", simple_mesh_normal_fx);
+	ADD_RESOURCE(":IDR_FX_SELECTION_OUTLINE", selection_outline_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL_BORDER", simple_mesh_normal_border_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL_INSTANCED", simple_mesh_normal_instanced_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL_LOW", simple_mesh_normal_low_fx);

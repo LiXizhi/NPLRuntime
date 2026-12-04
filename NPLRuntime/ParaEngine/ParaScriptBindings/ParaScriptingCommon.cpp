@@ -908,6 +908,18 @@ ParaScripting::ParaAssetObject ParaAsset::CreateGetBlockMaterial(int32_t materia
 {
 	return ParaAssetObject(CGlobals::GetBlockMaterialManager()->CreateGetBlockMaterialByID(materialId));
 }
+std::string ParaAsset::GetBlockMaterialTexture(int32_t materialId, const std::string& channel)
+{
+	auto* material = CGlobals::GetBlockMaterialManager()->GetBlockMaterialByID(materialId);
+	if (material)
+	{
+		using Channel = CBlockMaterial::TextureChannel;
+		if (channel == "Diffuse") return material->GetTexturePath(Channel::Diffuse);
+		if (channel == "Normal") return material->GetTexturePath(Channel::Normal);
+		if (channel == "Emissive") return material->GetTexturePath(Channel::Emissive);
+	}
+	return {};
+}
 void ParaAsset::DeleteBlockMaterial(ParaScripting::ParaAssetObject asset)
 {
 	auto mgr = CGlobals::GetBlockMaterialManager();

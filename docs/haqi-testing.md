@@ -9,6 +9,8 @@ Run commands from the NPLRuntime checkout. Pick the entry point for the behavior
 | Deployed Web game | Open the game shell on the environment under test. [Dev](https://emscripten.keepwork.com/haqi1.html) · [Production](https://webparacraft.keepwork.com/haqi1.html) |
 | Official homepage, downloads, guides and game handoff | KeepWork repository `official/open`, file `official/open/apps/haqi/haqi_web.md`. The public Haqi domain embeds this KeepWork page, which embeds the game after a click. [Repository](https://git.keepwork.com/official/open) · [Official homepage](https://haqi.keepwork.com/#official/open/apps/haqi/haqi_web) |
 
+For player-flow regression of Haqi NPL scripts, use the [Haqi script QA skill](../.agents/skills/haqi-script-qa/SKILL.md). It documents local script overlays, per-round evidence, player walkthroughs and release reporting.
+
 ## Offline town during maintenance
 
 During the 00:00–06:00 China time maintenance window, use the local test realm to enter the kids edition of Haqi Town. You need Python 3.9+, a WebGL2 browser, the sibling `../ParaEngine/paraworld` scripts and `../webparacraft` with its generated Haqi packages and matching JS/WASM. Override their locations with `--paraworld-root` and `--web-root`.

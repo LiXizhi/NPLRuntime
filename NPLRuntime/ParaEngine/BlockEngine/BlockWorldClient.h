@@ -360,6 +360,7 @@ namespace ParaEngine
 		static int32_t g_waterBlockPass;
 		static int32_t g_selectBlockPass;
 		static int32_t g_bumpyBlockPass;
+		static int32_t g_wetGlassBlockPass;
 
 		
 		bool m_isUnderLiquid;

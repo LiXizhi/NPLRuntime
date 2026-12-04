@@ -1,3 +1,6 @@
+#include "wet_glass.h"
+// x is rain strength, y is crosswind in m/s, z is animation time.
+float4 wetGlassWeather;
 // Author: ParaEngine Unified Runtime
 // Desc: Hardware GPU-skinned BMaxModel Deferred MRT G-Buffer & Shadow shader
 
@@ -17,6 +20,8 @@ float4 materialUV : materialUV;
 float4 materialBaseColor : materialBaseColor;
 float4 materialEmissiveColor : materialEmissiveColor;
 float materialMetallic : materialMetallic;
+float materialHasNormal : materialHasNormal = -1.0;
+float materialRoughness : materialRoughness;
 float materialSpecular : materialSpecular;
 
 texture tex0 : TEXTURE;
@@ -142,6 +147,54 @@ BlockPSOut MainPS(VSOut input)
 	return output;
 }
 
+struct WetGlassVSOut
+{
+	float4 pos : POSITION;
+	float4 color : TEXCOORD0;
+	float3 normal : TEXCOORD1;
+	float2 paneUV : TEXCOORD2;
+};
+
+WetGlassVSOut WetGlassVS(
+	float4 pos : POSITION,
+	float3 Norm : NORMAL,
+	half4 color : COLOR0,
+	float4 blendWeights : BLENDWEIGHT,
+	float4 blendIndices : BLENDINDICES)
+{
+	WetGlassVSOut output;
+	float4 skinnedPos;
+	float3 skinnedNorm;
+	SkinVertex(pos.xyz, Norm, blendWeights, blendIndices, skinnedPos, skinnedNorm);
+
+	output.pos = mul(skinnedPos, mWorldViewProj);
+	float4 cameraPos = mul(skinnedPos, mWorldView);
+	float3 worldNormal = normalize(mul(skinnedNorm, (float3x3)mWorld));
+	output.normal = worldNormal * 0.5 + 0.5;
+	output.color.xyz = color.rgb * colorDiffuse;
+	output.color.w = cameraPos.z;
+	output.paneUV = WetGlassPaneUVFromNormal(pos.xyz, Norm);
+	return output;
+}
+
+BlockPSOut WetGlassPS(WetGlassVSOut input)
+{
+	BlockPSOut output;
+	output.Color = float4(input.color.rgb, g_opacity);
+	if (wetGlassWeather.x > 0.0 && input.color.w < 5.0)
+	{
+		float3 n = input.normal * 2.0 - 1.0;
+		float bead = WetGlassCoverage(input.paneUV, n, wetGlassWeather.y, wetGlassWeather.z,
+			wetGlassWeather.x * (1.0 - smoothstep(1.0, 5.0, input.color.w)));
+		output.Color.rgb = lerp(output.Color.rgb, float3(0.77, 0.85, 0.92), bead * 0.65);
+		output.Color.a = max(output.Color.a, bead * 0.85);
+	}
+	output.BlockInfo = float4(1.0, BlockLightStrength.x, BlockLightStrength.y, 0.0);
+	output.Depth = float4(input.color.w, 0.0, 0.0, 0.0);
+	output.Normal = float4(input.normal.xyz, 0.0);
+	return output;
+}
+
 struct MaterialVSOut
 {
 	float4 pos : POSITION;
@@ -209,7 +262,7 @@ MaterialVSOut MaterialMainVS(
 	output.tangent = tangent;
 	output.binormal = binormal;
 
-	if (materialMetallic > 0.1)
+	if (materialHasNormal > 0.5 || (materialHasNormal < 0.0 && materialMetallic > 0.1))
 	{
 		output.normal = normal;
 	}
@@ -244,7 +297,8 @@ BlockPSOut MaterialMainPS(MaterialVSOut input)
 		o.BlockInfo.b = clamp(o.BlockInfo.b + emissiveColor.a, 0, 1.0);
 	}
 
-	if (materialMetallic > 0.1)
+	float invSpec = 1.0 - saturate(materialSpecular) * (1.0 - 0.75 * saturate(materialRoughness));
+	if (materialHasNormal > 0.5 || (materialHasNormal < 0.0 && materialMetallic > 0.1))
 	{
 		float3 normal = input.normal.xyz;
 		float3x3 tbnMatrix = float3x3(input.tangent, input.binormal, normal);
@@ -252,13 +306,13 @@ BlockPSOut MaterialMainPS(MaterialVSOut input)
 		float3 bumpNormal = mul((normalColor.xyz * 2.0 - 1.0), tbnMatrix);
 		normal = normalize(bumpNormal);
 		normal = normal * 0.5 + 0.5;
-		o.Normal = float4(normal.xyz, normalColor.w * (1 - materialSpecular));
-		o.BlockInfo.r = 50.0 / 255.0;
+		o.Normal = float4(normal.xyz, normalColor.w * invSpec);
 	}
 	else
 	{
-		o.Normal = float4(input.normal.xyz, (1 - materialSpecular));
+		o.Normal = float4(input.normal.xyz, invSpec);
 	}
+	if (materialMetallic > 0.1) o.BlockInfo.r = 50.0 / 255.0;
 	return o;
 }
 
@@ -295,6 +349,12 @@ technique SimpleMesh_vs20_ps20
 	{
 		VertexShader = compile vs_2_a MaterialMainVS();
 		PixelShader = compile ps_2_a MaterialMainPS();
+		FogEnable = false;
+	}
+	pass P2
+	{
+		VertexShader = compile vs_3_0 WetGlassVS();
+		PixelShader = compile ps_3_0 WetGlassPS();
 		FogEnable = false;
 	}
 }

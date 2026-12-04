@@ -14,6 +14,9 @@ OUTPUT:%(RelativeDir)%(Filename).fxo
 // #define DEBUG_MODE_SHOW_DEPTH
 
 #include "CommonFunction.h"
+#include "atmosphere.h"
+float CloudThickness;
+float rainStrength;
 
 float4x4 matView;
 float4x4 matViewInverse;
@@ -40,7 +43,7 @@ float	ShadowRadius;
 TODO: Disable this macro, when HDR and block level color is implemented.  */
 // #define HSV_CORRECTION_TODO_REMOVE_THIS
 
-// x>0 use sun shadow map, y>0 use water reflection. 
+// x enables sun shadows, y enables water reflection, z selects authored scene fog.
 float3 RenderOptions;
 
 float2 screenParam;
@@ -51,6 +54,7 @@ float FogStart;
 float FogEnd;
 float3 cameraPosition;
 float3 sunDirection;
+float3 sunAmbient;
 float3 SunColor;
 float3 TorchLightColor;
 float sunIntensity = 1.0; // 1 is noon. 0 is night
@@ -105,6 +109,16 @@ sampler normalSampler:register(s4) = sampler_state
     MagFilter = Linear;
     AddressU = clamp;
     AddressV = clamp;
+};
+
+// Opaque view-space depth before water replaces the visible surface.
+float HasWaterDepth;
+sampler bedDepthSampler : register(s5) = sampler_state
+{
+    MinFilter = Point;
+    MagFilter = Point;
+    AddressU = Clamp;
+    AddressV = Clamp;
 };
 
 struct VSOutput
@@ -185,6 +199,8 @@ VSOutput CompositeQuadVS(float3 iPosition:POSITION,
 
 
 #include "screen_space_reflection.h"
+#include "water_transmission.h"
+float4 WaterView = float4(0, 0, 0, 0);
 
 float4 ComputeRayTraceWaterReflection(float3 cameraSpacePosition, float3 cameraSpaceNormal)
 {
@@ -279,6 +295,25 @@ float4 DebugMode_ShowDepthPS(VSOutput input) :COLOR
 }
 #endif
 
+float3 ApplyDistanceFog(float3 color, float depth, float3 cameraEye)
+{
+	if (FogStart >= FogEnd || WaterView.x > 0.0)
+		return color;
+	if (RenderOptions.z > 0.0)
+	{
+		float haze = saturate((depth - FogStart) / (FogEnd - FogStart));
+		return haze > 0.0001 ? lerp(color, g_FogColor, haze) : color;
+	}
+
+	float haze = smoothstep(FogStart, FogEnd, length(cameraEye) * depth);
+	if (haze <= 0.0001)
+		return color;
+	float3 ray = mul(normalize(cameraEye), (float3x3)matViewInverse);
+	float height = timeMidnight > 0.0 ? -sunDirection.y : sunDirection.y;
+	float3 horizon = AtmosphereHorizon(g_FogColor, ray, sunDirection, height, CloudThickness);
+	return lerp(color, horizon, lerp(haze, haze * (2.0 - haze), rainStrength));
+}
+
 float4 Composite1PS(VSOutput input):COLOR
 {
 	float2 texCoord = input.texCoord;
@@ -349,6 +384,22 @@ float4 Composite1PS(VSOutput input):COLOR
 			}
 		}
 
+		float waterCoverage = 1.0;
+		if (RenderOptions.z > 0.0 && category_id == 8)
+		{
+			if (HasWaterDepth > 0.5 && WaterView.x <= 0.0)
+			{
+				float bedDepth = tex2D(bedDepthSampler, texCoord).r;
+				float3 worldRay = mul(input.CameraEye, (float3x3)matViewInverse);
+				if (bedDepth > 0.01)
+					waterCoverage = smoothstep(0.0, 2.0, max(bedDepth - depth, 0.0) * abs(worldRay.y));
+			}
+			float3 cameraNormal = mul(normal, (float3x3)matView);
+			float grazing = 1.0 - saturate(abs(dot(normalize(cameraNormal), normalize(input.CameraEye))));
+			float3 waterColor = lerp(color.rgb * sunAmbient, g_FogColor, pow(grazing, 5.0));
+			color.rgb = lerp(color.rgb, waterColor, waterCoverage);
+		}
+
 		if ((category_id == 8 || category_id == 9) && RenderOptions.y > 0)
 		{
 			// water blocks
@@ -362,12 +413,10 @@ float4 Composite1PS(VSOutput input):COLOR
 			float fresnel = pow(saturate(1.0 - dot(cameraSpaceViewDir, cameraSpaceNormal)), fresnelPower) * 0.98 + 0.02;
 			reflection.a *= fresnel;
 #endif
-			color.xyz = lerp(color.xyz, reflection.rgb, reflection.a);
+			color.xyz = lerp(color.xyz, reflection.rgb, reflection.a * waterCoverage);
 		}
 
-		float eyeDist = length(cameraSpacePosition);
-		if (FogStart < FogEnd)
-			color.xyz = lerp(color.xyz, g_FogColor.xyz, 1.0 - clamp((FogEnd - eyeDist) / (FogEnd - FogStart), 0.0, 1.0));
+		color.xyz = ApplyDistanceFog(color.xyz, depth, input.CameraEye);
 	}
 		
 	// Put color into gamma space for correct display
@@ -417,16 +466,14 @@ float4 CompositeLitePS(VSOutput input):COLOR
 		// compose and interpolate so that the strength of light is almost linear 
 		color.xyz = lerp(torch_light.xyz+sun_light.xyz, sun_light.xyz, sun_light_strength / (torch_light_strength + sun_light_strength+0.001));
 
-		float eyeDist = length(cameraSpacePosition);
-		if (FogStart < FogEnd)
-			color.xyz = lerp(color.xyz, g_FogColor.xyz, 1.0 - clamp((FogEnd - eyeDist) / (FogEnd - FogStart), 0.0, 1.0));
+		color.xyz = ApplyDistanceFog(color.xyz, depth, input.CameraEye);
 	}
 	return color;
 }
 
 float4 CompositeFXAA(VSOutput input) :COLOR
 {
-	return FxaaPixelShader(
+	float4 color = FxaaPixelShader(
 		input.texCoord,							// FxaaFloat2 pos,
 		FxaaFloat4(0.0f, 0.0f, 0.0f, 0.0f),		// FxaaFloat4 fxaaConsolePosPos,
 		colorSampler,							// FxaaTex tex,
@@ -444,6 +491,17 @@ float4 CompositeFXAA(VSOutput input) :COLOR
 		0.0f,									// FxaaFloat fxaaConsoleEdgeThresholdMin,
 		FxaaFloat4(0.0f, 0.0f, 0.0f, 0.0f)		// FxaaFloat fxaaConsole360ConstDir,
 		);
+	if (WaterView.x > 0.0f)
+	{
+		float depth = tex2D(depthSampler, input.texCoord).x;
+		float hitDistance = depth > 0.01f ? depth * length(input.CameraEye) : 80.0f;
+		float3 ray = mul(normalize(input.CameraEye), (float3x3)matViewInverse);
+		float path = SubmergedRayLength(hitDistance, WaterView.x, ray.y);
+		float daylight = saturate(1.0f - timeMidnight * 1.6f) * exp(-0.13f * WaterView.x);
+		float3 linearColor = pow(max(color.rgb, 0.0f), 2.2f);
+		color.rgb = pow(WaterTransmission(linearColor, path, daylight), 1.0f / 2.2f);
+	}
+	return color;
 }
 
 technique Default_Normal

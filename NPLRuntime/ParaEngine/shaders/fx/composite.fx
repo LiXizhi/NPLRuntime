@@ -82,6 +82,8 @@ float timeNoon = 1.0; // 1 is noon. 0 is night
 float timeMidnight = 0.0; // 1 is midnight.
 float DepthOfViewFactor = 0.00045f;	//aperture - bigger values for shallower depth of field
 float FogStart = 100.0;
+float UseSceneFog = 0;
+float3 sunAmbient;
 float FogEnd = 140.0;
 float CloudThickness = 0.0;
 
@@ -181,8 +183,6 @@ struct VSOutput
 //All sky shading attributes
 struct SkyStruct {
 	float3 	albedo;				//Diffuse texture aka "color texture" of the sky
-	float3 sunSpot;
-	float sunProximity;
 };
 
 // Surface shading properties
@@ -221,6 +221,7 @@ struct SurfaceStruct2
 	bool mask_sky;
 	bool mask_water;
 	bool mask_metal;
+	float3 metalTint;
 };
 
 // Lightmaps directly from C++ engine
@@ -458,100 +459,7 @@ void 	CalculateMasks(inout SurfaceStruct surface)
 	surface.mask_torch = (surface.category_id == 5);
 }
 
-// Renders daytime solar disc + multi-layer Mie corona and nighttime textured lunar disc + silver halo
-void ComputeCelestialSky(inout SurfaceStruct surface)
-{
-	if (!surface.mask_sky)
-	{
-		surface.sky.sunSpot = float3(0.0f, 0.0f, 0.0f);
-		surface.sky.sunProximity = 0.0f;
-		return;
-	}
-
-	float3 viewRayVS = normalize(surface.CameraEye);
-	float3 sunDirWS = normalize(sunDirection);
-	float3 sunDirVS = normalize(mul(sunDirWS, (float3x3)matView));
-	float cosTheta = dot(viewRayVS, sunDirVS);
-	surface.sky.sunProximity = saturate(cosTheta);
-
-	float clearSky = (1.0f - rainStrength) * (1.0f - CloudThickness * 0.85f);
-	float dayVis = saturate(1.0f - timeMidnight * 1.4f) * clearSky;
-	float moonVis = smoothstep(0.05f, 0.55f, timeMidnight) * clearSky;
-
-	float3 celestialGlow = float3(0.0f, 0.0f, 0.0f);
-
-	// 1. Daytime Sun: crisp solar disc + golden-hour Rayleigh/Mie corona
-	if (dayVis > 0.001f)
-	{
-		float horizonFactor = 1.0f - smoothstep(0.05f, 0.45f, saturate(sunDirWS.y));
-		float3 solarTint = lerp(float3(1.0f, 0.96f, 0.90f), float3(1.32f, 0.72f, 0.36f), horizonFactor);
-
-		float solarDisc = smoothstep(0.99915f, 0.99945f, cosTheta);
-		float limb = lerp(0.75f, 1.25f, smoothstep(0.99915f, 0.99995f, cosTheta));
-		celestialGlow += SunColor.rgb * solarTint * (solarDisc * limb * 48.0f * dayVis);
-
-		float innerCorona = pow(saturate(cosTheta), 160.0f) * 3.6f;
-		float midCorona   = pow(saturate(cosTheta), 28.0f) * (0.50f + 0.55f * horizonFactor);
-		float wideGlare   = pow(saturate(cosTheta), 6.0f) * (0.10f + 0.30f * horizonFactor);
-		celestialGlow += SunColor.rgb * solarTint * ((innerCorona + midCorona + wideGlare) * dayVis);
-
-		// Subtle forward-scattering boost on existing sky gradient near sun
-		surface.sky.albedo *= 1.0f + pow(saturate(cosTheta), 8.0f) * 1.8f * dayVis;
-	}
-
-	// 2. Nighttime Moon: crisp spherical lunar disc with procedural maria + silvery halo
-	if (moonVis > 0.001f)
-	{
-		float3 viewRayWS = normalize(mul(viewRayVS, (float3x3)matViewInverse));
-		float3 upRef = (abs(sunDirWS.y) > 0.98f) ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
-		float3 moonRight = normalize(cross(upRef, sunDirWS));
-		float3 moonUp    = cross(sunDirWS, moonRight);
-
-		const float moonSinRadius = 0.030f; // ~1.7 deg apparent lunar radius
-		float2 moonUV = float2(dot(viewRayWS, moonRight), dot(viewRayWS, moonUp)) / moonSinRadius;
-		float r2 = dot(moonUV, moonUV);
-
-		if (cosTheta > 0.99f && r2 < 1.05f)
-		{
-			float r = sqrt(max(r2, 0.0f));
-			float moonDisc = 1.0f - smoothstep(0.88f, 1.0f, r);
-			// Procedural lunar maria & crater shading anchored in world celestial frame
-			float maria = 0.84f
-				+ 0.16f * sin(moonUV.x * 3.6f + 0.7f) * cos(moonUV.y * 3.2f - 0.4f)
-				- 0.11f * saturate(sin(moonUV.x * 7.1f - moonUV.y * 5.7f + 1.1f));
-			float sphereLimb = sqrt(saturate(1.0f - r2 * 0.60f));
-			float3 moonSurface = float3(0.74f, 0.85f, 1.06f) * (maria * sphereLimb * 6.2f);
-			celestialGlow += moonSurface * (moonDisc * moonVis);
-		}
-
-		float lunarCorona = pow(saturate(cosTheta), 180.0f) * 1.5f + pow(saturate(cosTheta), 24.0f) * 0.20f;
-		celestialGlow += float3(0.20f, 0.34f, 0.62f) * (lunarCorona * moonVis);
-	}
-
-	surface.sky.sunSpot = celestialGlow;
-}
-
-// this is not fog, but a very low frequency scattering of fog color over the entire scene. 
-void CalculateAtmosphericScattering(inout float3 color, in SurfaceStruct surface)
-{
-	float3 fogColor = g_FogColor.rgb;
-	float fogFactor = pow(surface.depth / 1500.0f, 2.0f);
-	// only paint on non-sky area
-	fogFactor *= lerp(1.0f, 0.0f, float(surface.mask_sky));
-	//add scattered low frequency light
-	color += fogColor * fogFactor * 2.0f;
-}
-
-// apply fog effect from FogStart to cameraFarPlane
-// NOT used: really bad effect. with depth of view, distance fog is not needed. 
-void ApplyDistanceFog(inout float3 color, in SurfaceStruct surface)
-{
-	float3 fogColor = g_FogColor.rgb;
-	float fogFactor = clamp((surface.depth - FogStart) / (cameraFarPlane - 16) * 6.0, 0.0, 1.0);
-	// only paint on non-sky area
-	fogFactor *= lerp(1.0f, 0.0f, float(surface.mask_sky));
-	color = lerp(color, fogColor, fogFactor);
-}
+#include "atmosphere.h"
 
 float2 ClampViewUV(float2 coord)
 {
@@ -1492,7 +1400,41 @@ float BlockSkyOpenness(SurfaceStruct surface)
 	return lerp(1.0f, lerp(a, b, frac(y)), weight);
 }
 
-PSOut CompositePS0(VSOutput input)
+
+// Up to three trapezoidal openings in camera space. Origin/axis/rise describe
+// the sill center, horizontal unit vector and sill-to-header displacement.
+// Origin.w and Rise.w are the lower and upper half widths in world units.
+float4 WindowOrigin0;
+float4 WindowOrigin1;
+float4 WindowOrigin2;
+float4 WindowAxis0;
+float4 WindowAxis1;
+float4 WindowAxis2;
+float4 WindowRise0;
+float4 WindowRise1;
+float4 WindowRise2;
+float4 WindowLight0;
+float4 WindowLight1;
+float4 WindowLight2;
+// Rain amount, signed lateral wind, elapsed simulation seconds, local light range.
+float4 WindowWeather;
+
+float3 OpeningLight(float3 pos, float3 normal, float3 viewDir,
+                    float4 sill, float4 rise, float3 light, float3 albedo)
+{
+    float3 offset = sill.xyz + 0.55 * rise.xyz - pos;
+    float d2 = max(dot(offset, offset), 0.002);
+    float3 direction = offset * rsqrt(d2);
+    float area = (sill.w + rise.w) * length(rise.xyz);
+    float solidAngle = area / max(area + 1.8 * d2, 0.001);
+    float incidence = saturate(dot(normal, direction) * 0.78 + 0.22);
+    float highlight = saturate(dot(reflect(-viewDir, normal), direction));
+    float fresnel = 0.028 + 0.16 * pow(1.0 - saturate(dot(normal, viewDir)), 5.0);
+    return light * solidAngle * (albedo * (0.17 + 3.6 * incidence)
+                                + fresnel * pow(highlight, 10.0));
+}
+
+PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 {
 	//Initialize surface properties required for lighting calculation for any surface that is not part of the sky
 	SurfaceStruct surface = (SurfaceStruct)0;
@@ -1537,7 +1479,6 @@ PSOut CompositePS0(VSOutput input)
 	surface.albedo *= 1.0f - float(surface.mask_sky);
 	//Initialize sky surface properties (solar disc + corona by day, textured moon + halo by night)
 	surface.sky.albedo = surface.sky.albedo * float(surface.mask_sky);
-	ComputeCelestialSky(surface);
 
 	//Initialize original Lightmap values
 	RawLightmapStruct rawLightmap;
@@ -1604,7 +1545,6 @@ PSOut CompositePS0(VSOutput input)
 	float nightEyeAmount = timeMidnight*0.8;
 	DoNightEye(final.sunlight, nightEyeAmount);
 	DoNightEye(final.skylight, nightEyeAmount);
-	DoNightEye(surface.sky.albedo, nightEyeAmount);
 #endif
 
 	float3 finalComposite;
@@ -1613,11 +1553,19 @@ PSOut CompositePS0(VSOutput input)
 		+ final.torchlight   * 2.0					//Add light coming from emissive blocks
 		+ final.glow_torch   * 3.0f					// add torch, lamp, lava glow
 		;
+    if (windowLighting && !surface.mask_sky && surface.depth > 0.01 && surface.depth < WindowWeather.w) {
+        float3 pos = surface.cameraSpacePos;
+        float3 n = normalize(mul(surface.normal,(float3x3)matView));
+        float3 v = normalize(-pos);
+        float falloff = 1.0 - smoothstep(0.72 * WindowWeather.w, WindowWeather.w, length(pos));
+        finalComposite += falloff * (
+            OpeningLight(pos,n,v,WindowOrigin0,WindowRise0,WindowLight0.rgb,surface.albedo) +
+            OpeningLight(pos,n,v,WindowOrigin1,WindowRise1,WindowLight1.rgb,surface.albedo) +
+            OpeningLight(pos,n,v,WindowOrigin2,WindowRise2,WindowLight2.rgb,surface.albedo));
+    }
 	//Apply sky to final composite
-	surface.sky.albedo += surface.sky.sunSpot;
 	finalComposite += surface.sky.albedo;
 
-	CalculateAtmosphericScattering(finalComposite, surface);
 
 	// Convert final image back into gamma 0.45 space
 	finalComposite.rgb = pow(finalComposite.rgb, (1.0f / 2.2f));
@@ -1628,6 +1576,9 @@ PSOut CompositePS0(VSOutput input)
 	o.Color2 = float4(float(surface.mask_sky), surface.shadow * pow(rawLightmap.sky, 0.2f), rawLightmap.sky, 1.0);
 	return o;
 }
+
+PSOut CompositePS0(VSOutput input) { return ShadeOpaque(input, false); }
+PSOut WindowLightingPS(VSOutput input) { return ShadeOpaque(input, true); }
 
 float4 ComputeFakeSkyReflection(inout SurfaceStruct2 surface)
 {
@@ -1694,12 +1645,19 @@ void CalculateSpecularReflections(inout SurfaceStruct2 surface)
 	surface.mask_sky = surface.depth < 0.01;
 	surface.mask_water = (category_id == 8 || category_id == 9);
 	surface.mask_metal = (category_id == 50);
+	surface.metalTint = float3(1, 1, 1);
+	if (surface.mask_metal)
+		surface.metalTint = lerp(tex2D(colorSampler, surface.texCoord).rgb, float3(1, 1, 1), 0.28f);
 
 	if (RenderOptions.y > 0.5 && (surface.mask_water || surface.mask_metal))
 	{
 		// water is 1 (full), metal has a weak reflective color. 
 		float specularity = lerp(1.0, surface.specularity, surface.mask_metal);
-		float3 cameraSpaceNormal = mul(surface.normal, (float3x3)matView);
+		// The global ocean has a detail normal for highlights. Trace its smooth
+		// surface so adjacent pixels reflect contiguous parts of a nearby mesh.
+		bool globalOcean = UseSceneFog > 0.5f && category_id == 8 && WaterView.x <= 0.0f;
+		float3 reflectionNormal = globalOcean ? normalize(lerp(float3(0, 1, 0), surface.normal, 0.15f)) : surface.normal;
+		float3 cameraSpaceNormal = normalize(mul(reflectionNormal, (float3x3)matView));
 		float4 hit = float4(0,0,0,0);
 		float3 tracedColor = surface.color.rgb;
 		if (QualityLevel >= 10 && BlockReflectionEnabled > 0.5f)
@@ -1710,8 +1668,8 @@ void CalculateSpecularReflections(inout SurfaceStruct2 surface)
 				float facing = saturate(dot(-normalize(surface.cameraSpacePos), normalize(cameraSpaceNormal)));
 				float fresnel = pow(1.0f - facing, 3.0f);
 				float strength = surface.mask_water ? lerp(0.36f, 0.92f, fresnel)
-					: lerp(0.12f + 0.10f * saturate(specularity), 0.44f, fresnel);
-				tracedColor = lerp(surface.color.rgb, pow(hit.rgb, 2.2f), strength);
+					: lerp(0.20f + 0.22f * saturate(specularity), 0.70f, fresnel);
+				tracedColor = lerp(surface.color.rgb, pow(hit.rgb, 2.2f) * surface.metalTint, strength);
 				if (hit.a >= 1.0f)
 				{
 					surface.color.rgb = tracedColor;
@@ -1731,7 +1689,10 @@ void CalculateSpecularReflections(inout SurfaceStruct2 surface)
 		float3 cameraSpaceViewDir = -normalize(surface.cameraSpacePos);
 		const float fresnelPower = 3.0;
 		float fresnel = pow(saturate(1.0 - dot(cameraSpaceViewDir, cameraSpaceNormal)), fresnelPower) * 0.98 + 0.02;
-		reflectBlend *= fresnel;
+		if (globalOcean)
+			fresnel = lerp(fresnel, lerp(0.36f, 0.92f, 1.0f - saturate(dot(cameraSpaceViewDir, cameraSpaceNormal))), reflection.a);
+		reflectBlend *= surface.mask_metal ? lerp(0.42f, 0.78f, fresnel) : fresnel;
+		reflectedColor *= surface.metalTint;
 #endif
 		float3 fallback = lerp(surface.color.xyz, reflectedColor, reflectBlend);
 		surface.color.xyz = lerp(fallback, tracedColor, hit.a);
@@ -1746,7 +1707,8 @@ void CalculateSpecularHighlight(inout SurfaceStruct2 surface)
 	{
 		float3 cameraSpaceViewDir = -normalize(surface.cameraSpacePos);
 		float3 cameraSpaceNormal = normalize(mul(surface.normal, (float3x3)matView));
-		float3 celestialDirVS = normalize(mul(sunDirection, (float3x3)matView).xyz);
+		float3 bodyDirection = AtmosphereBodyDirection(sunDirection, timeMidnight > 0.0 ? -sunDirection.y : sunDirection.y);
+		float3 celestialDirVS = normalize(mul(bodyDirection, (float3x3)matView).xyz);
 		float3 halfVector = normalize(celestialDirVS + cameraSpaceViewDir);
 		float HdotN = saturate(dot(halfVector, cameraSpaceNormal));
 
@@ -1764,14 +1726,24 @@ void CalculateSpecularHighlight(inout SurfaceStruct2 surface)
 		}
 		else
 		{
-			// everything has some specular light, surface.mask_metal has more
-			float gloss = surface.specularity + 0.02; // 0.02 is base specular for all blocks.
-
-			const float fresnelPower = 6.0;
-			float fresnel = pow(saturate(1.0 - dot(cameraSpaceViewDir, cameraSpaceNormal)), fresnelPower) * 0.98 + 0.02;
-			float spec = pow(HdotN, gloss * 30); 
-			spec *= fresnel * gloss * surface.sunlightVisibility * (1.0 - rainStrength);
-			float3 specularHighlight = spec * celestialSpecColor;
+			float3 specularHighlight;
+			if (surface.mask_metal)
+			{
+				float polish = saturate(surface.specularity);
+				float lobe = pow(HdotN, lerp(20.0f, 96.0f, polish));
+				specularHighlight = surface.metalTint * celestialSpecColor * lobe * (0.30f + 0.70f * polish)
+					* saturate(dot(cameraSpaceNormal, celestialDirVS)) * surface.sunlightVisibility * (1.0f - rainStrength);
+			}
+			else
+			{
+				// everything has some specular light, surface.mask_metal has more
+				float gloss = surface.specularity + 0.02; // 0.02 is base specular for all blocks.
+				const float fresnelPower = 6.0;
+				float fresnel = pow(saturate(1.0 - dot(cameraSpaceViewDir, cameraSpaceNormal)), fresnelPower) * 0.98 + 0.02;
+				float spec = pow(HdotN, gloss * 30);
+				spec *= fresnel * gloss * surface.sunlightVisibility * (1.0 - rainStrength);
+				specularHighlight = spec * celestialSpecColor;
+			}
 
 			// For fake torch specular light, we will assume torch light and eye are on the same point, so half vector is actually viewDir.
 			if (surface.mask_metal || surface.specularity > 0.01)
@@ -1790,7 +1762,8 @@ void CalculateCrepuscularLightShafts(inout SurfaceStruct2 surface)
 	float clearSky = (1.0f - rainStrength) * (1.0f - CloudThickness * 0.9f);
 	if (clearSky <= 0.02f || LightingStrength.z <= 0) return;
 
-	float3 sunDirVS = normalize(mul(sunDirection, (float3x3)matView).xyz);
+	float3 bodyDirection = AtmosphereBodyDirection(sunDirection, timeMidnight > 0.0 ? -sunDirection.y : sunDirection.y);
+	float3 sunDirVS = normalize(mul(bodyDirection, (float3x3)matView).xyz);
 	if (sunDirVS.z <= 0.10f) return;
 
 	float3 viewRayVS = normalize(surface.CameraEye);
@@ -1855,14 +1828,7 @@ float3 DiffuseBounce(SurfaceStruct2 surface)
 	return irradiance * (1.6 / count) * (1.0 - smoothstep(24.0, 35.0, surface.depth));
 }
 
-// Linear-light absorption and in-scattering along the portion of the view ray in water.
-float3 WaterTransmission(float3 incident, float distanceInWater, float daylight)
-{
-	float3 transmission = exp(-distanceInWater * float3(0.67f, 0.32f, 0.22f));
-	float3 scattered = lerp(float3(0.0018f, 0.007f, 0.014f),
-		float3(0.009f, 0.090f, 0.126f), saturate(daylight));
-	return incident * transmission + scattered * (1.0f - transmission);
-}
+#include "water_transmission.h"
 
 // Intersecting wave fronts focus sunlight into moving lines on nearby submerged faces.
 float WaterCaustics(float2 p, float t)
@@ -1877,9 +1843,7 @@ void ShadeSubmergedView(inout SurfaceStruct2 surface, float skyLight)
 {
 	float3 ray = mul(normalize(surface.CameraEye), (float3x3)matViewInverse);
 	float hitDistance = surface.depth > 0.01f ? length(surface.cameraSpacePos) : 80.0f;
-	float waterPath = min(hitDistance, 80.0f);
-	if (ray.y > 0.001f)
-		waterPath = min(waterPath, WaterView.x / ray.y);
+	float waterPath = SubmergedRayLength(hitDistance, WaterView.x, ray.y);
 	float3 offset = ray * waterPath;
 	float belowSurface = max(0.0f, WaterView.x - offset.y);
 	float daylight = saturate(1.0f - timeMidnight * 1.6f) * (1.0f - 0.7f * CloudThickness);
@@ -2018,20 +1982,39 @@ float4 CompositePS1(VSOutput input) :COLOR
 	// float sun_light_strength = block_info.g;
 	surface.torch_light_strength = block_info.b;
 
+	float shoreCoverage = 1.0f;
+	float surfaceCoverage = 1.0f;
 	if (QualityLevel >= 3 && surface.category_id == 8 && WaterView.x <= 0 && HasWaterDepth > 0.5f)
 	{
 		// Sample at a texel center to avoid mixing sky depth into a bank silhouette.
 		float2 uv = (floor(texCoord * screenParam) + 0.5f) / screenParam;
 		float bedDepth = tex2D(compositeSampler, uv).r;
 		float path = bedDepth > 0.01f ? max(0.0f, bedDepth - surface.depth) * length(input.CameraEye) : 80.0f;
-		surface.color = WaterTransmission(surface.color, min(path, 80.0f), block_info.g * (1.0f - timeMidnight));
+		if (UseSceneFog > 0.5f)
+		{
+			float3 worldRay = mul(input.CameraEye, (float3x3)matViewInverse);
+			if (bedDepth > 0.01f)
+			{
+				float waterDepth = max(0.0f, bedDepth - surface.depth) * abs(worldRay.y);
+				shoreCoverage = smoothstep(0.0f, 2.0f, waterDepth);
+				surfaceCoverage = smoothstep(0.0f, 0.15f, waterDepth);
+			}
+		}
+		else
+			surface.color = WaterTransmission(surface.color, min(path, 80.0f), block_info.g * (1.0f - timeMidnight));
 	}
+	float3 transmittedColor = surface.color;
+	// Shore depth controls transmitted color. Light reflected at the air/water
+	// interface does not travel down to the bed and back.
+	if (UseSceneFog > 0.5f && surface.category_id == 8 && WaterView.x <= 0.0f)
+		surface.color *= lerp(float3(1, 1, 1), pow(max(sunAmbient, 0.0f), 2.2f), shoreCoverage);
 	CalculateSpecularReflections(surface);
 	ApplyWaterRipples(surface);
 	ApplyRainSurface(surface);
 	surface.color += DiffuseBounce(surface) * sqrt(saturate(surface.color));
 	CalculateSpecularHighlight(surface);
-	if (QualityLevel >= 3 && WaterView.x > 0.0f)
+	surface.color = lerp(transmittedColor, surface.color, surfaceCoverage);
+	if (WaterView.x > 0.0f)
 		ShadeSubmergedView(surface, surface.mask_sky ? 1.0f : block_info.g);
 	else
 		CalculateCrepuscularLightShafts(surface);
@@ -2293,46 +2276,6 @@ void GetBloom(float2 texcoord, inout BloomDataStruct bloomData) {
 	bloomData.bloom += bloomData.blur6 * bloomWeight[6];
 }
 
-/** blur distance scene if raining. */
-void AddRainFogScatter(float2 texcoord, inout float3 color, in BloomDataStruct bloomData)
-{
-	const float    bloomSlant = 0.0f;
-	const float bloomWeight[7] = { pow(7.0f, bloomSlant),
-		pow(6.0f, bloomSlant),
-		pow(5.0f, bloomSlant),
-		pow(4.0f, bloomSlant),
-		pow(3.0f, bloomSlant),
-		pow(2.0f, bloomSlant),
-		1.0f
-	};
-
-	float3 fogBlur = bloomData.blur0 * bloomWeight[6] +
-		bloomData.blur1 * bloomWeight[5] +
-		bloomData.blur2 * bloomWeight[4] +
-		bloomData.blur3 * bloomWeight[3] +
-		bloomData.blur4 * bloomWeight[2] +
-		bloomData.blur5 * bloomWeight[1] +
-		bloomData.blur6 * bloomWeight[0];
-
-	float fogTotalWeight = 1.0f * bloomWeight[0] +
-		1.0f * bloomWeight[1] +
-		1.0f * bloomWeight[2] +
-		1.0f * bloomWeight[3] +
-		1.0f * bloomWeight[4] +
-		1.0f * bloomWeight[5] +
-		1.0f * bloomWeight[6];
-
-	fogBlur /= fogTotalWeight;
-
-	float linearDepth = GetDepth(texcoord);
-
-	float fogDensity = 0.023f * (rainStrength);
-	float visibility = 1.0f / exp(linearDepth * fogDensity);
-	float fogFactor = 1.0f - visibility;
-	fogFactor = clamp(fogFactor, 0.0f, 1.0f);
-	color = lerp(color, fogBlur, fogFactor);
-}
-
 float3 TonemapReinhard_Good(float3 color)
 {
 	if (QualityLevel >= 5) {
@@ -2384,18 +2327,34 @@ float4 FinalPS(VSOutput input) :COLOR
 
 	// add bloom 
 	BloomDataStruct bloomData = (BloomDataStruct)0;
-	if (BloomEnabled > 0.5f || rainStrength > 0.01f)
-		GetBloom(texCoord, bloomData);
 	if (BloomEnabled > 0.5f)
+	{
+		GetBloom(texCoord, bloomData);
 		color += bloomData.bloom * (0.006f * LightingStrength.w);
+	}
 
-	if (rainStrength > 0.01f)
-		AddRainFogScatter(texCoord, color, bloomData);
-
-	// apply user defined fog
-	float eyeDist = length(input.CameraEye * GetDepth(texCoord));
-	if (FogStart < FogEnd && WaterView.x <= 0.0f)
-		color.xyz = lerp(color.xyz, pow(g_FogColor.xyz, 2.2f), 1.0 - clamp((FogEnd - eyeDist) / (FogEnd - FogStart), 0.0, 1.0));
+	float depth = GetDepth(texCoord);
+	if (depth >= 0.01f && FogStart < FogEnd && WaterView.x <= 0.0f)
+	{
+		if (UseSceneFog > 0.5f)
+		{
+			float haze = saturate((depth - FogStart) / (FogEnd - FogStart));
+			if (haze > 0.0001f)
+				color = lerp(color, pow(max(g_FogColor, 0.0f), 2.2f), haze);
+		}
+		else
+		{
+			float haze = smoothstep(FogStart, FogEnd, length(input.CameraEye) * depth);
+			if (haze > 0.0001f)
+			{
+				haze = lerp(haze, haze * (2.0f - haze), saturate(rainStrength));
+				float3 ray = mul(normalize(input.CameraEye), (float3x3)matViewInverse);
+				float solarHeight = timeMidnight > 0.0f ? -sunDirection.y : sunDirection.y;
+				float3 horizon = AtmosphereHorizon(g_FogColor, ray, sunDirection, solarHeight, sqrt(saturate(CloudThickness)));
+				color = lerp(color, pow(max(horizon, 0.0f), 2.2f), haze);
+			}
+		}
+	}
 
 	// vignette effect: darken edges
 	//Vignette(color, texCoord);
@@ -2445,6 +2404,99 @@ float4 CompositeFXAA(VSOutput input) :COLOR
 		);
 	// FXAA returns edge luminance in alpha. The final scene is opaque.
 	return float4(filtered.rgb, 1.0f);
+}
+
+
+// Find where the pixel ray crosses one finite pane. Depth excludes opaque
+// objects between the eye and the glass, including the mirror and pillars.
+void IntersectWindow(float3 ray, float4 sill, float4 rise, float4 axis,
+                     inout float nearest, inout float3 pane, inout float4 tangentFrame)
+{
+    float3 lateral = axis.xyz;
+    float3 up = rise.xyz - lateral * dot(rise.xyz, lateral);
+    float3 n = cross(lateral, up);
+    float denom = dot(ray, n);
+    if (abs(denom) > 0.0001) {
+        float t = dot(sill.xyz, n) / denom;
+        float3 delta = t * ray - sill.xyz;
+        float h = dot(delta, up) / max(dot(up, up), 0.0001);
+        float u = dot(delta - h * rise.xyz, lateral);
+        if (t > 0 && t < nearest && h > 0.015 && h < 0.988 &&
+            abs(u) < lerp(sill.w, rise.w, h) - 0.012) {
+            nearest = t;
+            pane = float3(u, h * length(up), axis.w);
+            // Local cap curvature must rotate with the pane at a side glance.
+            float3 vertical = normalize(up);
+            tangentFrame = float4(lateral.x, -lateral.y, vertical.x, -vertical.y);
+        }
+    }
+}
+
+float BeadHash(float2 cell)
+{
+    float3 p = frac(float3(cell.x, cell.y, cell.x) * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return frac((p.x + p.y) * p.z);
+}
+
+// xy gives the local curvature of a bead and z its footprint.
+// Fixed seeds keep small droplets pinned to each pane as the camera turns.
+float3 BeadLayer(float2 metric, float density, float amplitude, float seed)
+{
+    float2 grid = metric * density;
+    float2 cell = floor(grid);
+    float h = BeadHash(cell + seed);
+    float2 center = 0.22 + 0.56 * float2(h, BeadHash(cell.yx + seed + 5.1));
+    float radius = lerp(0.055, 0.19, h * h) * amplitude;
+    float2 q = (frac(grid) - center) * float2(1.08, 0.9) / max(radius, 0.001);
+    float r2 = dot(q,q);
+    float mask = 1.0 - smoothstep(0.56, 1.0, r2);
+    return float3(q * mask, mask);
+}
+
+float4 WindowGlassPS(VSOutput input) :COLOR
+{
+    float4 base = CompositeFXAA(input);
+    float depth = GetDepth(input.texCoord);
+    float nearest = depth > 0.01 ? depth + 0.004 : 10000.0;
+    float3 pane = float3(0, -1, 0);
+    float4 tangentFrame = 0;
+    IntersectWindow(input.CameraEye,WindowOrigin0,WindowRise0,WindowAxis0,nearest,pane,tangentFrame);
+    IntersectWindow(input.CameraEye,WindowOrigin1,WindowRise1,WindowAxis1,nearest,pane,tangentFrame);
+    IntersectWindow(input.CameraEye,WindowOrigin2,WindowRise2,WindowAxis2,nearest,pane,tangentFrame);
+    if (pane.y < 0) return base;
+    float t = WindowWeather.z;
+    float incidence = 1.0 - 0.23 * pane.z * clamp(WindowWeather.y / 6.0,-1.0,1.0);
+    float exposure = saturate(WindowWeather.x * incidence);
+    float along = pane.z < -0.5 ? WindowLight1.w : (pane.z > 0.5 ? WindowLight2.w : WindowLight0.w);
+    float2 uv = pane.xy + float2(2.17,5.13) * pane.z;
+    float3 bead = BeadLayer(uv, 33.0, exposure, 3.7);
+    bead += 0.53 * BeadLayer(uv + 0.46, 62.0, exposure, 8.1);
+    // Irregular, slowly sliding drops follow separate tracks. Small beads
+    // remain still while runners elongate downhill and drift with the wind.
+    float drift = clamp(along * 0.027, -0.38, 0.38);
+    float2 lane = float2((uv.x - drift * uv.y) * 24.0, uv.y * 11.0);
+    float hash = BeadHash(float2(floor(lane.x), pane.z + 11.0));
+    lane.y += t * (0.23 + 0.24 * hash) + 3.0 * hash;
+    float2 q = frac(lane) - float2(0.27 + 0.46 * hash, 0.38);
+    q.x += 0.025 * sin(lane.y * 4.5 + hash);
+    float active = smoothstep(0.30,0.80,hash) * exposure;
+    float2 cap = q * float2(8.0, 9.0);
+    float runner = (1.0-smoothstep(0.45,1.0,dot(cap,cap))) * active;
+    float tail = (1.0-smoothstep(0.006,0.028,abs(q.x))) *
+                 smoothstep(0.01,0.10,q.y) * (1.0-smoothstep(0.12,0.51,q.y)) * active;
+    bead.xy += cap * runner;
+    float mask = saturate(bead.z + runner + 0.38 * tail);
+    if (mask < 0.01) return base;
+    float2 pixel = 1.0 / screenParam;
+    float2 slope = tangentFrame.xy * bead.x + tangentFrame.zw * bead.y;
+    float2 offset = (slope * 8.0 + float2(0.0,2.0*tail))
+                    * pixel * (screenParam.y / 720.0);
+    float3 through = tex2Dlod(colorSampler,float4(saturate(input.texCoord+offset),0,0)).rgb;
+    float rim = saturate(-0.7 * slope.y - 0.38 * slope.x + 0.1);
+    float3 sky = tex2Dlod(colorSampler,float4(saturate(input.texCoord+float2(0,-0.12)),0,0)).rgb;
+    float3 lens = through * (1.0 - 0.14 * mask) + (0.13 + 0.57 * sky) * rim + 0.035 * tail;
+    return float4(lerp(base.rgb,lens,mask),base.a);
 }
 
 technique Default_Normal
@@ -2504,5 +2556,25 @@ technique Default_Normal
 		AlphaBlendEnable = false;
 		VertexShader = compile vs_3_0 CompositeQuadVS();
 		PixelShader = compile ps_3_0 CompositeFXAA();
+	}
+	pass P6
+	{
+		cullmode = none;
+		ZEnable = false;
+		ZWriteEnable = false;
+		FogEnable = False;
+		AlphaBlendEnable = false;
+		VertexShader = compile vs_3_0 CompositeQuadVS();
+		PixelShader = compile ps_3_0 WindowGlassPS();
+	}
+	pass P7
+	{
+		cullmode = none;
+		ZEnable = false;
+		ZWriteEnable = false;
+		FogEnable = False;
+		AlphaBlendEnable = false;
+		VertexShader = compile vs_3_0 CompositeQuadVS();
+		PixelShader = compile ps_3_0 WindowLightingPS();
 	}
 }

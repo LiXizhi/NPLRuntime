@@ -1403,6 +1403,12 @@ CGUIBase* CGUIContainer::GetObjectAtPoint(int x, int y)
 	CGUIBase* pDest = NULL;
 	CGUIBase* pObj;
 
+	if (m_bNeedUpdate) {
+		UpdateRects();
+	}
+	if (!m_objResource) {
+		return NULL;
+	}
 	RECT rc = m_objResource->GetDrawingRects(0);
 	if (x > rc.right || y > rc.bottom) {
 		return this;
@@ -1431,6 +1437,12 @@ CGUIBase* CGUIContainer::GetObjectAtPointRecursive(int x, int y)
 	CGUIBase* pDest = NULL;
 	CGUIBase* pObj;
 
+	if (m_bNeedUpdate) {
+		UpdateRects();
+	}
+	if (!m_objResource) {
+		return NULL;
+	}
 	RECT rc = m_objResource->GetDrawingRects(0);
 	if (x > rc.right || y > rc.bottom) {
 		return this;

@@ -2,9 +2,13 @@
 
 Guidance for AI coding agents working in `NPLRuntimeUnified` (`unified-crossplatform` branch).
 
+## Documentation terminology
+
+Use **NPL (Neural Parallel Language)** for the project’s scripting language in documentation, QA reports, UI copy, release notes, and notifications. Describe scripts, APIs, bindings, and examples as NPL. Keep executable commands, paths, and identifiers spelled as implemented.
+
 ## Overview
 
-`NPLRuntimeUnified` unifies the Windows/DirectX `dev` branch and cross-platform `cp-old` branch of **NPLRuntime / ParaEngine** (C++11–20 + Lua 5.1 / LuaJIT 2.1) into a single cross-platform codebase supporting:
+`NPLRuntimeUnified` unifies the Windows/DirectX `dev` branch and cross-platform `cp-old` branch of **NPLRuntime / ParaEngine** (C++11–20 + NPL) into a single cross-platform codebase supporting:
 - **Desktop:** Windows (`ParaEngineClient` OpenGL/DirectX), Linux/macOS (`ParaCraftSDL2`)
 - **Server:** Headless `ParaEngineServer` (`-DNPLRUNTIME_SERVER=ON`)
 - **Web (WebAssembly):** `ParaCraftSingleThread.{js,wasm}` built with **Emscripten 7.0+** (WebGL2 + SDL2 + MuJoCo + ONNX Runtime 1.27.1), mounting local Paracraft files directly from disk without `.data` bundles or external `webparacraft` repo clones.
@@ -13,6 +17,12 @@ Guidance for AI coding agents working in `NPLRuntimeUnified` (`unified-crossplat
 ## MCML2 pages and CSS
 
 For pages opened by `System.Windows.Window` or CodeBlock `window()`, see [Writing MCML2 pages with CSS](../ParaEngine/paraworld/docs/mcml-ui.md#writing-mcml2-pages-with-css) and [Vector icons and SVG animations](../ParaEngine/paraworld/docs/mcml-ui.md#vector-icons-and-svg-animations) in the sibling ParaWorld script checkout. They cover responsive Flexbox/Grid layout, state selectors, CSS & SMIL animations, inline/external `<svg>` vector rendering with GPU `CRenderTarget` atlas caching, 2D `<canvas>`, and native testing. The matching interactive showcase is `script/test/MCMLV2/h5_css_testsuite.html` in that checkout.
+
+## Autonomous QA & User Guide
+
+See [`.agents/skills/paracraft-release-qa/SKILL.md`](.agents/skills/paracraft-release-qa/SKILL.md) and [`../ParaEngine/paraworld/docs/user-guide/README.md`](../ParaEngine/paraworld/docs/user-guide/README.md).
+
+For release QA and user-guide updates, map every active source file in the workflow to at least one representative in-engine screenshot and the guide step that embeds it. Capture distinct visible states and record multi-step or animated interactions. Shared screenshots must demonstrate the named files’ contributions. Verify the images and videos in the delivered guide and report outstanding file/state coverage. See the release QA skill for the acceptance criteria.
 
 ## Haqi / 魔法哈奇
 
@@ -194,4 +204,4 @@ For a standalone mobile build or smoke test on Apple Silicon, start with [Build 
 2. **File & asset access:** Always go through `CParaFile`, `CFileUtils`, and `CParaWorldAsset` (never hardcoded OS paths) so `.pkg` archives, `searchpath` overrides, and Emscripten `MEMFS`/`IDBFS` work identically across desktop and web.
 3. **Rendering:** Use `CGlobals::GetRenderDevice()` / `RenderSystem` abstractions rather than raw DirectX or OpenGL calls in `ParaEngine/`.
 4. **Threading:** Guard Boost/OS worker-thread code with `#ifndef EMSCRIPTEN_SINGLE_THREAD` when touching runtime threading paths.
-5. **Lua 5.1 compatibility:** NPL requires strict Lua 5.1 syntax compatibility (no Lua 5.2+ `_ENV` or `goto`).
+5. **NPL syntax:** Use `getfenv` and `setfenv` for environments. NPL scripts here do not use `_ENV` or `goto`.

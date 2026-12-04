@@ -22,7 +22,6 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
-#pragma comment(lib, "windowsapp.lib")
 #endif
 
 #include "BlueTooth.h"
@@ -33,6 +32,35 @@ namespace
 	using namespace winrt::Windows::Devices::Bluetooth;
 	using namespace winrt::Windows::Devices::Bluetooth::Advertisement;
 	using namespace winrt::Windows::Devices::Bluetooth::GenericAttributeProfile;
+
+	// WinRT is optional. Only load it when a Bluetooth worker needs an apartment.
+	struct BluetoothApartment
+	{
+		HMODULE module = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+		decltype(&RoUninitialize) uninitialize = nullptr;
+		HRESULT status = E_NOTIMPL;
+
+		BluetoothApartment()
+		{
+			if (module) {
+				auto initialize = reinterpret_cast<decltype(&RoInitialize)>(GetProcAddress(module, "RoInitialize"));
+				uninitialize = reinterpret_cast<decltype(&RoUninitialize)>(GetProcAddress(module, "RoUninitialize"));
+				// The C++/WinRT projection also needs activation and language-exception support.
+				if (initialize && uninitialize && GetProcAddress(module, "RoGetActivationFactory") &&
+					GetProcAddress(module, "RoOriginateLanguageException"))
+					status = initialize(RO_INIT_MULTITHREADED);
+			}
+		}
+
+		BluetoothApartment(const BluetoothApartment&) = delete;
+		BluetoothApartment& operator=(const BluetoothApartment&) = delete;
+
+		~BluetoothApartment()
+		{
+			if (SUCCEEDED(status)) uninitialize();
+			if (module) FreeLibrary(module);
+		}
+	};
 
 	struct Advertiser {
 		std::string name;
@@ -135,7 +163,7 @@ namespace
 	// All commands and handle releases run on the same NPL worker apartment.
 	struct GattClient
 	{
-		HRESULT apartment = RoInitialize(RO_INIT_MULTITHREADED);
+		BluetoothApartment apartment;
 		BluetoothLEDevice device{nullptr};
 		using Endpoint = std::pair<std::string, std::string>;
 		std::map<Endpoint, GattCharacteristic> characteristics;
@@ -156,13 +184,12 @@ namespace
 		~GattClient()
 		{
 			try { Close(); } catch (const winrt::hresult_error&) {}
-			if (SUCCEEDED(apartment)) RoUninitialize();
 		}
 
 		void Connect(NPL::NPLObjectProxy& msg, NPL::NPLObjectProxy& result)
 		{
 			Close();
-			if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) winrt::check_hresult(apartment);
+			if (FAILED(apartment.status) && apartment.status != RPC_E_CHANGED_MODE) winrt::check_hresult(apartment.status);
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(23);
 			const auto address = ParseAddress(msg["id"]);
 			const auto type = static_cast<BluetoothAddressType>(msg["addressType"].toInt());
@@ -354,17 +381,15 @@ extern "C"
 					result["request"] = (double)msg["request"];
 					result["status"] = "unsupported";
 #if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
-					HRESULT apartment = RoInitialize(RO_INIT_MULTITHREADED);
-					try
-					{
-						if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) winrt::check_hresult(apartment);
-						CollectAdvertisements(result, msg["scanSeconds"].toInt());
+					BluetoothApartment apartment;
+					if (apartment.status != E_NOTIMPL) {
+						try {
+							if (FAILED(apartment.status) && apartment.status != RPC_E_CHANGED_MODE) winrt::check_hresult(apartment.status);
+							CollectAdvertisements(result, msg["scanSeconds"].toInt());
+						} catch (const winrt::hresult_error&) {
+							result["status"] = "unavailable";
+						}
 					}
-					catch (const winrt::hresult_error&)
-					{
-						result["status"] = "unavailable";
-					}
-					if (SUCCEEDED(apartment)) RoUninitialize();
 #endif
 					std::string reply;
 					NPL::NPLHelper::NPLTableToString("msg", result, reply);
@@ -381,7 +406,8 @@ extern "C"
 #if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
 					thread_local GattClient client;
 					try {
-						if (cmd == "gattConnect") client.Connect(msg, result);
+						if (client.apartment.status == E_NOTIMPL) result["status"] = "unsupported";
+						else if (cmd == "gattConnect") client.Connect(msg, result);
 						else if (cmd == "gattWrite") result["status"] = client.Write(msg) ? "written" : "writeFailed";
 						else if (client.session == (double)msg["request"] && client.device &&
 							cmd == "gattStatus" && client.device.ConnectionStatus() == BluetoothConnectionStatus::Connected)
