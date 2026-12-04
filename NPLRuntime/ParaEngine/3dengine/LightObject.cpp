@@ -410,6 +410,8 @@ int ParaEngine::CLightObject::GetPrimaryTechniqueHandle()
 
 int ParaEngine::CLightObject::PrepareRender(CBaseCamera* pCamera, SceneState * sceneState)
 {
+	if (!IsVisible())
+		return 0;
 	if (sceneState->GetScene()->PrepareRenderObject(this, pCamera, *sceneState))
 	{
 		if (IsDeferredLightOnly())

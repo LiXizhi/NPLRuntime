@@ -170,6 +170,7 @@ namespace ParaEngine
 			k_material_base_color,
 			k_material_has_base_color,
 			k_material_metallic,
+			k_material_has_normal,
 			k_material_specular,
 			k_material_roughness,
 			k_material_emissive_color,

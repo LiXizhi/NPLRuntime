@@ -1433,8 +1433,11 @@ bool ParaEngine::TextureEntityOpenGL::LoadImageFromString(const char* cmd)
 							m_pTextureInfo->m_height = nTextureHeight;
 						}
 						SAFE_DELETE_ARRAY(imageData);
+						// The encoded image consumes the remainder of this command.
+						return nBytesPerPixel == 4;
 					}
 				}
+				return false;
 			}
 			else
 			{

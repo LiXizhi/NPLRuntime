@@ -241,7 +241,17 @@ Minecraft-style voxel block world.
 
 Script API: `ParaScriptBindings/ParaScriptingBlockWorld.cpp`
 
-Used heavily by Paracraft.
+In NPL (Neural Parallel Language), `ParaAsset.GetBlockMaterialTexture(id, channel)` reads the same texture path as the block and BMAX renderers. Supported channels are `"Diffuse"`, `"Normal"` and `"Emissive"`. An unset channel or unknown material returns an empty string. The engine prefers the path resolved by the current world’s editor and otherwise returns the stored asset name.
+
+For an existing world material, these Paracraft calls assign the surface to one face and apply its color texture to a block type. The second operation lasts for the current world session.
+
+```lua
+local game = MyCompany.Aries.Game
+game.BlockEngine:SetBlockExternalMaterial(x, y, z, 5, materialId) -- upper face
+game.block_types.replace_texture_from_material(blockId, materialId)
+```
+
+The standard material editor stores face assignments in the region and the material definitions in `blockWorld/blockMaterial.xml`. A normal texture may carry roughness in its alpha channel.
 
 ---
 

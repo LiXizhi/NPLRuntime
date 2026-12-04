@@ -1,3 +1,6 @@
+#include "wet_glass.h"
+// x is rain strength, y is crosswind in m/s, z is animation time.
+float4 wetGlassWeather;
 // Author: LiXizhi
 // Date: 2013/10/4
 // Desc: multiple render target block rendering shaders
@@ -50,6 +53,8 @@ float4 materialUV	: materialUV;
 float4 materialBaseColor : materialBaseColor;
 float4 materialEmissiveColor : materialEmissiveColor;
 float materialMetallic : materialMetallic;
+float materialHasNormal : materialHasNormal = -1.0;
+float materialRoughness : materialRoughness;
 float materialSpecular : materialSpecular;
 
 
@@ -274,6 +279,26 @@ BlockPSOut TransparentEntityPS(BasicBlockVSOut input)
 	o.Color = albedoColor * input.color;
 	o.BlockInfo = float4(input.depth.rgb, 0);
 	o.Depth = float4(input.depth.a,0,0,1);
+	o.Normal = float4(input.normal.xyz, 1);
+	return o;
+}
+
+BlockPSOut WetGlassBlockPS(BasicBlockVSOut input)
+{
+	BlockPSOut o;
+	float4 albedoColor = tex2D(tex0Sampler, input.texcoord);
+	if (wetGlassWeather.x > 0.0 && input.depth.a < 5.0)
+	{
+		float bead = WetGlassCoverage(input.texcoord, input.normal * 2.0 - 1.0,
+			wetGlassWeather.y, wetGlassWeather.z,
+			wetGlassWeather.x * (1.0 - smoothstep(1.0, 5.0, input.depth.a)));
+		albedoColor.rgb = lerp(albedoColor.rgb, float3(0.77, 0.85, 0.92), bead * 0.65);
+		albedoColor.a = max(albedoColor.a, bead * 0.85);
+	}
+	clip(albedoColor.w - ALPHA_TESTING_REF);
+	o.Color = albedoColor * input.color;
+	o.BlockInfo = float4(input.depth.rgb, 0);
+	o.Depth = float4(input.depth.a, 0, 0, 1);
 	o.Normal = float4(input.normal.xyz, 1);
 	return o;
 }
@@ -610,17 +635,17 @@ BumpBlockVSOut MaterialMainVS(float4 position	: POSITION,
 	output.tangent = tangent;
 	output.binormal = binormal;
 
-	if (materialMetallic > 0.1)
+	if (materialHasNormal > 0.5 || (materialHasNormal < 0.0 && materialMetallic > 0.1))
 	{
-		// normal map
-
-		// block category id
-		output.depth.r = 50.0/255.0; // metal's category id is 50
 		output.normal = normal;
 	}
 	else
 	{
 		output.normal = Norm * 0.5 + 0.5;
+	}
+	if (materialMetallic > 0.1)
+	{
+		output.depth.r = 50.0 / 255.0; // metal's category id is 50
 	}
 
 	return output;
@@ -630,7 +655,7 @@ BlockPSOut MaterialMainPS(BumpBlockVSOut input)
 {
 	BlockPSOut o;
 
-	float2 uv = (input.texcoord - floor(input.texcoord / materialUV.xy)*materialUV.xy) / materialUV.xy;
+	float2 uv = input.texcoord / materialUV.xy;
 	uv.y = 1.0 - uv.y;
 
 	float4 albedoColor = tex2D(tex0Sampler, uv);
@@ -649,7 +674,8 @@ BlockPSOut MaterialMainPS(BumpBlockVSOut input)
 		o.BlockInfo.b = clamp(o.BlockInfo.b + emissiveColor.a, 0, 1.0);
 	}
 
-	if (materialMetallic > 0.1)
+	float invSpec = 1.0 - saturate(materialSpecular) * (1.0 - 0.75 * saturate(materialRoughness));
+	if (materialHasNormal > 0.5 || (materialHasNormal < 0.0 && materialMetallic > 0.1))
 	{
 		float3 normal = input.normal.xyz;
 		// tagent to world space row major matrix
@@ -660,11 +686,11 @@ BlockPSOut MaterialMainPS(BumpBlockVSOut input)
 		float3 bumpNormal = mul((normalColor.xyz * 2.0 - 1.0), tbnMatrix);
 		normal = normalize(bumpNormal);
 		normal = normal * 0.5 + 0.5;
-		o.Normal = float4(normal.xyz, normalColor.w * (1 - materialSpecular));
+		o.Normal = float4(normal.xyz, normalColor.w * invSpec);
 	}
 	else
 	{
-		o.Normal = float4(input.normal.xyz, (1 - materialSpecular));
+		o.Normal = float4(input.normal.xyz, invSpec);
 	}
 
 	return o;
@@ -743,6 +769,12 @@ technique SimpleMesh_vs30_ps30
 	{
 		VertexShader = compile vs_3_0 MaterialMainVS();
 		PixelShader = compile ps_3_0 MaterialMainPS();
+		FogEnable = false;
+	}
+	pass P7
+	{
+		VertexShader = compile vs_3_0 BasicBlockVS();
+		PixelShader = compile ps_3_0 WetGlassBlockPS();
 		FogEnable = false;
 	}
 }

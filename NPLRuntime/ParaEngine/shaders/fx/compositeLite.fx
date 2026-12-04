@@ -300,12 +300,17 @@ float3 ApplyDistanceFog(float3 color, float depth, float3 cameraEye)
 	if (FogStart >= FogEnd || WaterView.x > 0.0)
 		return color;
 	if (RenderOptions.z > 0.0)
-		return lerp(color, g_FogColor, saturate((depth - FogStart) / (FogEnd - FogStart)));
+	{
+		float haze = saturate((depth - FogStart) / (FogEnd - FogStart));
+		return haze > 0.0001 ? lerp(color, g_FogColor, haze) : color;
+	}
 
+	float haze = smoothstep(FogStart, FogEnd, length(cameraEye) * depth);
+	if (haze <= 0.0001)
+		return color;
 	float3 ray = mul(normalize(cameraEye), (float3x3)matViewInverse);
 	float height = timeMidnight > 0.0 ? -sunDirection.y : sunDirection.y;
 	float3 horizon = AtmosphereHorizon(g_FogColor, ray, sunDirection, height, CloudThickness);
-	float haze = smoothstep(FogStart, FogEnd, length(cameraEye) * depth);
 	return lerp(color, horizon, lerp(haze, haze * (2.0 - haze), rainStrength));
 }
 

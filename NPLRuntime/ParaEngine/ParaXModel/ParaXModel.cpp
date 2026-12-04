@@ -1219,6 +1219,17 @@ int CParaXModel::GetRenderPass(CParameterBlock* pMaterialParams)
 	return 0;
 }
 
+static bool IsBMaxWetGlassActive(CEffectFile* effect)
+{
+	CParameterBlock* params = effect ? effect->GetParamBlock() : nullptr;
+	if (!params || params->IsEmpty())
+		return false;
+	CParameter* weather = params->GetParameter("wetGlassWeather");
+	return weather && weather->m_type == CParameter::PARAM_VECTOR4 &&
+		weather->GetRawDataLength() >= (int)sizeof(Vector4) &&
+		((Vector4)(*weather)).x > 0.f;
+}
+
 void CParaXModel::RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMaterialParams)
 {
 	int nPasses = (int)passes.size();
@@ -1245,7 +1256,10 @@ void CParaXModel::RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMat
 		// programmable pipeline
 		if (pEffect->begin())
 		{
-			if (pEffect->BeginPass(GetRenderPass(pMaterialParams)))
+			const int basePass = GetRenderPass(pMaterialParams);
+			const bool wetGlassActive = (basePass == 0) && IsBMaxWetGlassActive(pEffect);
+			int activePass = basePass;
+			if (pEffect->BeginPass(activePass))
 			{
 				for (int nPass = 0; nPass < nPasses; nPass++)
 				{
@@ -1257,12 +1271,31 @@ void CParaXModel::RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMat
 						BMaxDrawState drawState;
 						if (p.init_bmax_FX(this, pSceneState, drawState, pMaterialParams))
 						{
+							const int desiredPass = (wetGlassActive && p.IsBMaxGlass()) ? 2 : basePass;
+							if (desiredPass != activePass)
+							{
+								pEffect->EndPass(true);
+								if (pEffect->BeginPass(desiredPass, true))
+									activePass = desiredPass;
+								else
+								{
+									pEffect->BeginPass(basePass, true);
+									activePass = basePass;
+								}
+							}
 							pEffect->CommitChanges();
 							DrawPass_BMax_VB(p, startVB);
 							p.deinit_bmax_FX(drawState);
 						}
 						startVB += p.indexCount;
 					}
+				}
+
+				if (activePass != basePass)
+				{
+					pEffect->EndPass(true);
+					pEffect->BeginPass(basePass, true);
+					activePass = basePass;
 				}
 
 				if (m_pVoxelModel)
@@ -1533,10 +1566,15 @@ void CParaXModel::RenderQueuedGlass(SceneState& scene)
 		const DWORD blend = device->GetRenderState(ERenderState::ALPHABLENDENABLE);
 		const DWORD src = device->GetRenderState(ERenderState::SRCBLEND);
 		const DWORD dst = device->GetRenderState(ERenderState::DESTBLEND);
+		const bool wetGlassActive = IsBMaxWetGlassActive(effect);
 		for (auto& batch : batches)
 		{
-			if (!effect->BeginPass(batch.effectPass, true))
-				continue;
+			const int targetPass = (wetGlassActive && batch.effectPass == 0) ? 2 : batch.effectPass;
+			if (!effect->BeginPass(targetPass, true))
+			{
+				if (targetPass == batch.effectPass || !effect->BeginPass(batch.effectPass, true))
+					continue;
+			}
 			CGlobals::GetWorldMatrixStack().push(batch.world);
 			effect->applyWorldMatrices();
 			if (batch.object)
@@ -2115,9 +2153,11 @@ void CParaXModel::RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock*
 
 	int nEffectPass = GetRenderPass(pMaterialParams);
 	const bool bForcePassSwitch = (nEffectPass != 0);
+	const bool wetGlassActive = (nEffectPass == 0) && IsBMaxWetGlassActive(pEffect);
+	int activePass = nEffectPass;
 	if (pEffect->begin())
 	{
-		if (pEffect->BeginPass(nEffectPass, bForcePassSwitch))
+		if (pEffect->BeginPass(activePass, bForcePassSwitch))
 		{
 			for (int nPass = 0; nPass < nPasses; nPass++)
 			{
@@ -2129,6 +2169,18 @@ void CParaXModel::RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock*
 					{
 						if (p.indexCount > 0)
 						{
+							const int desiredPass = (wetGlassActive && p.IsBMaxGlass()) ? 2 : nEffectPass;
+							if (desiredPass != activePass)
+							{
+								pEffect->EndPass(true);
+								if (pEffect->BeginPass(desiredPass, true))
+									activePass = desiredPass;
+								else
+								{
+									pEffect->BeginPass(nEffectPass, true);
+									activePass = nEffectPass;
+								}
+							}
 							pEffect->CommitChanges();
 							int32 vStart = p.GetVertexStart(this);
 							uint32 numVerts = (m_objNum.nVertices > (uint32)vStart) ? (m_objNum.nVertices - (uint32)vStart) : m_objNum.nVertices;
@@ -2137,6 +2189,12 @@ void CParaXModel::RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock*
 						p.deinit_bmax_FX(drawState);
 					}
 				}
+			}
+			if (activePass != nEffectPass)
+			{
+				pEffect->EndPass(true);
+				pEffect->BeginPass(nEffectPass, true);
+				activePass = nEffectPass;
 			}
 			pEffect->EndPass(bForcePassSwitch);
 			if (bForcePassSwitch && pEffect->IsInShareMode())

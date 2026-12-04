@@ -193,20 +193,24 @@ float4 AdvancedSkyPS(SkyDomeVSOut i) : COLOR0
         sky = lerp(sky, bodyColor, disc * saturate(solar + lunar));
     }
 
-    float2 baseUV = i.uv.xy * 1.8 + cloudOffset;
-    float coarse = tex2D(tex1Sampler, baseUV).r;
-    float detail = tex2D(tex1Sampler, i.uv.xy * 5.0 + cloudOffset * 2.0).r;
-    float density = coarse * 0.76 + detail * 0.24;
-    float threshold = lerp(0.92, 0.18, saturate(cloudThickness));
-    float opacity = smoothstep(threshold - 0.12, threshold + 0.15, density)
-        * smoothstep(0.0, 0.10, cloudThickness) * smoothstep(0.0, 0.08, ray.y);
-    float neighbour = tex2D(tex1Sampler, baseUV + light.xz * 0.035).r;
-    float rim = saturate(0.35 + (coarse - neighbour) * 4.0) * (1.0 - opacity);
-    float3 cloud = lerp(float3(0.09,0.13,0.19), float3(0.74,0.79,0.83), daylight);
-    cloud = cloud * (1.0 - 0.22 * density) + rim * (moon * (0.12 * lunar) + sun * daylight * 0.30);
-    float sunset = (1.0 - smoothstep(0.02, 0.38, abs(solarHeight))) * saturate(dot(ray, light));
-    cloud *= lerp(float3(1.0, 1.0, 1.0), float3(1.12, 0.79, 0.61), sunset);
-    return float4(lerp(sky, cloud * cloudColor, opacity), 1.0);
+    if (cloudThickness > 0.001 && ray.y > 0.0)
+    {
+        float2 baseUV = i.uv.xy * 1.8 + cloudOffset;
+        float coarse = tex2D(tex1Sampler, baseUV).r;
+        float detail = tex2D(tex1Sampler, i.uv.xy * 5.0 + cloudOffset * 2.0).r;
+        float density = coarse * 0.76 + detail * 0.24;
+        float threshold = lerp(0.92, 0.18, saturate(cloudThickness));
+        float opacity = smoothstep(threshold - 0.12, threshold + 0.15, density)
+            * smoothstep(0.0, 0.10, cloudThickness) * smoothstep(0.0, 0.08, ray.y);
+        float neighbour = tex2D(tex1Sampler, baseUV + light.xz * 0.035).r;
+        float rim = saturate(0.35 + (coarse - neighbour) * 4.0) * (1.0 - opacity);
+        float3 cloud = lerp(float3(0.09,0.13,0.19), float3(0.74,0.79,0.83), daylight);
+        cloud = cloud * (1.0 - 0.22 * density) + rim * (moon * (0.12 * lunar) + sun * daylight * 0.30);
+        float sunset = (1.0 - smoothstep(0.02, 0.38, abs(solarHeight))) * saturate(dot(ray, light));
+        cloud *= lerp(float3(1.0, 1.0, 1.0), float3(1.12, 0.79, 0.61), sunset);
+        sky = lerp(sky, cloud * cloudColor, opacity);
+    }
+    return float4(sky, 1.0);
 }
 
 technique SimpleMesh_vs20_ps20
