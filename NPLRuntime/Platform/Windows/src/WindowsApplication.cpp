@@ -176,13 +176,13 @@ namespace ParaEngine
 			}
 		}
 
-		int GraphicsMessage(HWND owner, const wchar_t* chinese, const wchar_t* english, UINT buttons = MB_OK)
+		void GraphicsMessage(HWND owner, const wchar_t* chinese, const wchar_t* english)
 		{
 			if (::GetEnvironmentVariableW(L"PARAENGINE_NO_CRASH_DIALOG", nullptr, 0))
-				return IDCANCEL;
+				return;
 			const bool zh = PRIMARYLANGID(::GetUserDefaultUILanguage()) == LANG_CHINESE;
-			return ::MessageBoxW(owner, zh ? chinese : english, zh ? L"图形设备" : L"Graphics device",
-				buttons | MB_ICONWARNING | MB_SETFOREGROUND);
+			::MessageBoxW(owner, zh ? chinese : english, zh ? L"图形设备" : L"Graphics device",
+				MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
 		}
 
 		std::wstring GameExecutableForRestart()
@@ -880,7 +880,7 @@ namespace ParaEngine
 			m_launchDirectory.resize(written < dirSize ? written : 0);
 		}
 		CCommandLineParams launch(sCommandLine);
-		const bool recovery = strcmp(launch.GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") == 0;
+		bool recovery = strcmp(launch.GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") == 0;
 		if (recovery && !PreviousGameExited(launch.GetAppCommandLineByParam("graphicsrecoveryparent", nullptr)))
 		{
 			GraphicsMessage(nullptr, L"上一次游戏仍在退出。请稍后重新启动客户端。",
@@ -933,9 +933,6 @@ namespace ParaEngine
 		{
 			preferred = RHIBackendRegistry::GetInstance().ResolvePreferredBackend(verifiedCmd.c_str());
 		}
-		RHIBackendRegistry::GetInstance().SetPreferredBackend(preferred);
-		m_cfg.preferredBackend = preferred;
-
 		HWND hParentWnd = nullptr;
 		const char* sParentWnd = GetAppCommandLineByParam("parentwindow", nullptr);
 		if (sParentWnd && sParentWnd[0] != '\0')
@@ -947,6 +944,25 @@ namespace ParaEngine
 				m_dwCoreUsage = (m_dwCoreUsage & ~0xfu) | PE_USAGE_WEB_BROWSER;
 			}
 		}
+
+#ifdef PARA_RHI_HAS_D3D11
+		if (preferred != ERHIBackend::Null && (m_dwCoreUsage & 0xf) == PE_USAGE_STANDALONE &&
+			!m_bIsExternalWindow && pWindow && !GetAppCommandLineByParam("appid", nullptr) &&
+			strcmp(GetAppCommandLineByParam("servermode", ""), "true") != 0 &&
+			strcmp(GetAppCommandLineByParam("i", ""), "true") != 0)
+		{
+			m_graphicsRecovery.Open(GameExecutableForRestart());
+			if (preferred == ERHIBackend::Auto && m_graphicsRecovery.PrefersD3D11())
+			{
+				recovery = true;
+				preferred = ERHIBackend::D3D11;
+				verifiedCmd = "--renderer=d3d11 " + verifiedCmd + " graphicsrecovery=d3d11";
+				OUTPUT_LOG("ParaRHI: previous graphics failure on this driver; using D3D11 compatibility mode\n");
+			}
+		}
+#endif
+		RHIBackendRegistry::GetInstance().SetPreferredBackend(preferred);
+		m_cfg.preferredBackend = preferred;
 
 		auto pWinDelegate = static_cast<RenderWindowDelegate*>(pWindow);
 		m_pRenderWindow = pWindow;
@@ -1003,9 +1019,20 @@ namespace ParaEngine
 			GraphicsMessage(GetMainWindow(), L"Direct3D 11 兼容模式启动失败。请更新显卡驱动后重新启动客户端。",
 				L"Direct3D 11 compatibility mode could not start. Update your graphics driver and restart the client.");
 			Exit(EXIT_FAILURE);
+			m_recoveryStartupFailed = true;
 			return false;
 		}
 		return initialized;
+	}
+
+	HRESULT CWindowsApplication::InitDeviceObjects()
+	{
+		if (m_pRenderDevice && (m_pRenderDevice->GetBackendType() == ERHIBackend::D3D12 ||
+			m_pRenderDevice->GetBackendType() == ERHIBackend::Vulkan))
+			m_graphicsRecovery.WatchForCrash();
+		else
+			m_graphicsRecovery.StopWatching();
+		return CParaEngineAppBase::InitDeviceObjects();
 	}
 
 	bool CWindowsApplication::HandleGraphicsDeviceLost()
@@ -1019,12 +1046,11 @@ namespace ParaEngine
 			return false;
 		}
 #ifdef PARA_RHI_HAS_D3D11
+		m_graphicsRecovery.RememberFailure();
 		if (!m_launchDirectory.empty() && strcmp(GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") != 0)
 		{
-			m_restartWithD3D11 = GraphicsMessage(GetMainWindow(),
-				L"游戏已失去与显卡的连接，画面无法继续更新。是否使用 Direct3D 11 兼容模式重新启动？选择“否”将退出游戏。",
-				L"The game lost its graphics device. Restart in Direct3D 11 compatibility mode? Choose No to exit.",
-				MB_YESNO) == IDYES;
+			m_restartWithD3D11 = true;
+			OUTPUT_LOG("ParaRHI: device lost; restarting in D3D11 compatibility mode\n");
 		}
 		else
 #endif
@@ -1038,6 +1064,7 @@ namespace ParaEngine
 
 	void CWindowsApplication::Exit(int nReturnCode /*= 0*/)
 	{
+		m_graphicsRecovery.StopWatching();
 		CParaEngineAppBase::Exit(nReturnCode);
 		auto pWinDelegate = static_cast<RenderWindowDelegate*>(m_pRenderWindow);
 		if (pWinDelegate && pWinDelegate->GetHandle())
@@ -1054,6 +1081,7 @@ namespace ParaEngine
 			return EXIT_FAILURE;
 		NextLoop(1, &CWindowsApplication::handle_mainloop_timer, this);
 		MainLoopRun();
+		m_graphicsRecovery.StopWatching();
 		FinalCleanup();
 		// Exit() destroyed our window before cleanup. The retail host checks for that window
 		// before loading the DLL. The new DLL then waits for the last process teardown.
