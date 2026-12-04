@@ -106,7 +106,7 @@ namespace ParaEngine
 		std::wstring m_launchDirectory;
 		bool m_restartWithD3D11 = false;
 		bool m_recoveryStartupFailed = false;
-		bool m_trialWithD3D11 = false;
+		bool m_trialRenderedWorld = false;
 		WindowsGraphicsRecovery m_graphicsRecovery;
 
 		HINSTANCE m_hInst;

@@ -27,6 +27,33 @@ namespace
 		return observer && observer != HostFilter && observer(&info) == EXCEPTION_EXECUTE_HANDLER;
 	}
 
+	bool CheckSuccessfulTrial(const std::filesystem::path& log)
+	{
+		using Startup = WindowsGraphicsRecovery::Startup;
+		const wchar_t client[] = L"working-client";
+		WindowsGraphicsRecovery original, earlyExit, retry, nextLaunch;
+		original.Open(client);
+		original.WatchForCrash(log.wstring(), L"D3D12");
+		const bool crashed = NotifyHost(EXCEPTION_ACCESS_VIOLATION);
+		original.StopWatching();
+		earlyExit.Open(client);
+		retry.Open(client);
+		if (!crashed || earlyExit.TakeAutomaticStartup() != Startup::Trial ||
+			retry.TakeAutomaticStartup() != Startup::Default || retry.FinishCleanTrial(true) ||
+			!earlyExit.FinishCleanTrial(false) || retry.TakeAutomaticStartup() != Startup::Trial ||
+			!retry.FinishCleanTrial(true))
+			return false;
+
+		nextLaunch.Open(client);
+		if (nextLaunch.TakeAutomaticStartup() != Startup::SuccessfulTrial ||
+			original.TakeAutomaticStartup() != Startup::SuccessfulTrial || nextLaunch.IsRunningTrial())
+			return false;
+
+		const wchar_t oldDriver[] = L"previous driver";
+		return RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\ParaEngine\\GraphicsRecovery", client,
+			REG_SZ, oldDriver, sizeof(oldDriver)) == ERROR_SUCCESS && nextLaunch.TakeAutomaticStartup() == Startup::Default;
+	}
+
 	bool CheckRecovery(const std::filesystem::path& directory)
 	{
 		using Startup = WindowsGraphicsRecovery::Startup;
@@ -58,9 +85,10 @@ namespace
 		passed = passed && otherClient.TakeAutomaticStartup() == Startup::Default;
 
 		std::ofstream(log) << "trial: entering world\n";
-		nextLaunch.WatchForCrash(log.wstring(), L"D3D11", true);
+		auto& trial = firstAction == Startup::Trial ? nextLaunch : simultaneous;
+		trial.WatchForCrash(log.wstring(), L"D3D11", true);
 		passed = passed && NotifyHost(EXCEPTION_ACCESS_VIOLATION) && forwarded == 3;
-		nextLaunch.StopWatching();
+		trial.StopWatching();
 		passed = passed && session.TakeAutomaticStartup() == Startup::Default;
 		bool originalSaved = false, trialSaved = false;
 		for (const auto& entry : std::filesystem::directory_iterator(directory))
@@ -85,6 +113,7 @@ namespace
 		const wchar_t oldDriver[] = L"previous driver";
 		const auto changed = RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\ParaEngine\\GraphicsRecovery", L"device-lost|test-client",
 			REG_SZ, oldDriver, sizeof(oldDriver));
+		passed = passed && CheckSuccessfulTrial(log);
 		passed = (SetUnhandledExceptionFilter(original) == HostFilter) && passed;
 		return passed && changed == ERROR_SUCCESS && nextLaunch.TakeAutomaticStartup() == Startup::Default;
 	}

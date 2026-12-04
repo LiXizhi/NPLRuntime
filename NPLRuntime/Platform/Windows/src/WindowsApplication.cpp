@@ -959,10 +959,12 @@ namespace ParaEngine
 				recovery = true;
 				preferred = ERHIBackend::D3D11;
 				verifiedCmd = "--renderer=d3d11 " + verifiedCmd + " graphicsrecovery=d3d11";
-				m_trialWithD3D11 = action == WindowsGraphicsRecovery::Startup::Trial;
-				OUTPUT_LOG("ParaRHI: %s\n", m_trialWithD3D11 ?
-					"unexplained access violation; trying D3D11 for this launch only" :
-					"confirmed D3D12 device loss on this driver; using D3D11 compatibility mode");
+				if (action == WindowsGraphicsRecovery::Startup::Trial)
+					OUTPUT_LOG("ParaRHI: unexplained access violation; starting a D3D11 trial\n");
+				else if (action == WindowsGraphicsRecovery::Startup::SuccessfulTrial)
+					OUTPUT_LOG("ParaRHI: using D3D11 after a successful trial on this driver\n");
+				else
+					OUTPUT_LOG("ParaRHI: confirmed D3D12 device loss on this driver; using D3D11 compatibility mode\n");
 			}
 		}
 #endif
@@ -1019,9 +1021,9 @@ namespace ParaEngine
 		}
 
 		const bool initialized = CParaEngineAppBase::InitApp(pWindow, verifiedCmd.c_str());
-		if (recovery && (!m_pRenderDevice || m_pRenderDevice->GetBackendType() != ERHIBackend::D3D11))
+		if (recovery && (!initialized || !m_pRenderDevice || m_pRenderDevice->GetBackendType() != ERHIBackend::D3D11))
 		{
-			if (m_trialWithD3D11)
+			if (m_graphicsRecovery.IsRunningTrial())
 			{
 				m_graphicsRecovery.ArchiveLog("D3D11 trial failed to initialize; next launch uses the default renderer");
 				GraphicsMessage(GetMainWindow(), L"Direct3D 11 试用启动失败。下次打开游戏时将使用默认渲染设置。",
@@ -1040,7 +1042,7 @@ namespace ParaEngine
 	bool CWindowsApplication::InitCommandLineParams()
 	{
 		const bool initialized = CParaEngineAppBase::InitCommandLineParams();
-		if (m_trialWithD3D11)
+		if (m_graphicsRecovery.IsRunningTrial())
 			m_graphicsRecovery.WatchForCrash(StringHelper::MultiByteToWideChar(
 				CLogger::GetSingleton().GetLogFile().c_str(), CP_UTF8), L"D3D11", true);
 		return initialized;
@@ -1048,12 +1050,14 @@ namespace ParaEngine
 
 	HRESULT CWindowsApplication::InitDeviceObjects()
 	{
+		if (m_graphicsRecovery.IsRunningTrial())
+			return CParaEngineAppBase::InitDeviceObjects();
 		if (m_pRenderDevice && (m_pRenderDevice->GetBackendType() == ERHIBackend::D3D12 ||
 			m_pRenderDevice->GetBackendType() == ERHIBackend::Vulkan))
 			m_graphicsRecovery.WatchForCrash(StringHelper::MultiByteToWideChar(
 				CLogger::GetSingleton().GetLogFile().c_str(), CP_UTF8),
 				m_pRenderDevice->GetBackendType() == ERHIBackend::D3D12 ? L"D3D12" : L"Vulkan");
-		else if (!m_trialWithD3D11)
+		else
 			m_graphicsRecovery.StopWatching();
 		return CParaEngineAppBase::InitDeviceObjects();
 	}
@@ -1106,6 +1110,15 @@ namespace ParaEngine
 		MainLoopRun();
 		m_graphicsRecovery.StopWatching();
 		FinalCleanup();
+		if (m_graphicsRecovery.IsRunningTrial() && GetReturnCode() == EXIT_SUCCESS)
+		{
+			if (!m_graphicsRecovery.FinishCleanTrial(m_trialRenderedWorld))
+				OUTPUT_LOG("ParaRHI: could not save D3D11 trial outcome\n");
+			else if (m_trialRenderedWorld)
+				OUTPUT_LOG("ParaRHI: D3D11 trial rendered the world and exited cleanly; remembering D3D11\n");
+			else
+				OUTPUT_LOG("ParaRHI: D3D11 trial closed before rendering a world; will try again\n");
+		}
 		// Exit() destroyed our window before cleanup. The retail host checks for that window
 		// before loading the DLL. The new DLL then waits for the last process teardown.
 		if (m_restartWithD3D11 && !RestartGameWithD3D11(m_launchDirectory))
@@ -1153,6 +1166,9 @@ namespace ParaEngine
 		}
 
 		this->DoWork();
+		// The main scene advances its frame number only when it renders with a current player.
+		if (m_graphicsRecovery.IsRunningTrial() && !m_trialRenderedWorld && m_pRootScene && m_pRootScene->GetFrameNumber() > 0)
+			m_trialRenderedWorld = true;
 
 		if (GetAppState() == PEAppState_Exiting || HasClosingRequest() || (bHasNativeWindow && pWindow->ShouldClose()))
 		{

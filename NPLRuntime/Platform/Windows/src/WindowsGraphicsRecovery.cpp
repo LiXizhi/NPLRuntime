@@ -83,6 +83,8 @@ namespace ParaEngine
 	WindowsGraphicsRecovery::~WindowsGraphicsRecovery()
 	{
 		StopWatching();
+		if (m_ownedTrialKey)
+			RegCloseKey(m_ownedTrialKey);
 		if (m_key)
 			RegCloseKey(m_key);
 	}
@@ -125,11 +127,33 @@ namespace ParaEngine
 			return Startup::Default;
 		HKEY claim = nullptr;
 		DWORD disposition = 0;
-		if (RegCreateKeyExW(m_key, m_trialClaim.c_str(), 0, nullptr, 0, KEY_QUERY_VALUE,
+		if (RegCreateKeyExW(m_key, m_trialClaim.c_str(), 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
 			nullptr, &claim, &disposition) != ERROR_SUCCESS)
 			return Startup::Default;
+		if (disposition == REG_CREATED_NEW_KEY)
+		{
+			m_ownedTrialKey = claim;
+			return Startup::Trial;
+		}
+		// An empty claim also covers a crashed trial or one made by an older client.
+		DWORD succeeded = 0, bytes = sizeof(succeeded);
+		const auto result = RegGetValueW(claim, nullptr, L"Succeeded", RRF_RT_REG_DWORD, nullptr, &succeeded, &bytes);
 		RegCloseKey(claim);
-		return disposition == REG_CREATED_NEW_KEY ? Startup::Trial : Startup::Default;
+		return result == ERROR_SUCCESS && succeeded == 1 ? Startup::SuccessfulTrial : Startup::Default;
+	}
+
+	bool WindowsGraphicsRecovery::FinishCleanTrial(bool renderedWorld)
+	{
+		if (!m_ownedTrialKey)
+			return false;
+		// A crash leaves the claim empty. Closing before world entry gives the next launch the trial.
+		const DWORD succeeded = 1;
+		const auto result = renderedWorld ?
+			RegSetValueExW(m_ownedTrialKey, L"Succeeded", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&succeeded), sizeof(succeeded)) :
+			RegDeleteKeyW(m_key, m_trialClaim.c_str());
+		RegCloseKey(m_ownedTrialKey);
+		m_ownedTrialKey = nullptr;
+		return result == ERROR_SUCCESS;
 	}
 
 	void WindowsGraphicsRecovery::RememberDeviceLoss() const
