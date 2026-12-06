@@ -25,7 +25,35 @@ set -e
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 HOST_OS="$(uname -s)"
 DEFAULT_JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+# Cap default parallel C++ workers by system RAM (~4 GB/job, min 2) to avoid
+# exhausting unified memory / swap on 16-18 GB laptops during large rebuilds.
+# Explicit JOBS=<N> overrides this default.
+MEM_GB=""
+if [ "$HOST_OS" = "Darwin" ]; then
+    MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+    if [ "${MEM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
+        MEM_GB=$((MEM_BYTES / 1073741824))
+    fi
+elif [ -r /proc/meminfo ]; then
+    MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+    if [ "${MEM_KB:-0}" -gt 0 ] 2>/dev/null; then
+        MEM_GB=$((MEM_KB / 1048576))
+    fi
+fi
+if [ -n "$MEM_GB" ] && [ "$MEM_GB" -gt 0 ] 2>/dev/null; then
+    RAM_CAP_JOBS=$((MEM_GB / 4))
+    [ "$RAM_CAP_JOBS" -lt 2 ] && RAM_CAP_JOBS=2
+    if [ "$DEFAULT_JOBS" -gt "$RAM_CAP_JOBS" ]; then
+        DEFAULT_JOBS="$RAM_CAP_JOBS"
+    fi
+fi
 JOBS="${JOBS:-$DEFAULT_JOBS}"
+case "$JOBS" in
+    ''|*[!0-9]*|0)
+        echo "[build_linux] Invalid JOBS='$JOBS', falling back to $DEFAULT_JOBS" >&2
+        JOBS="$DEFAULT_JOBS"
+        ;;
+esac
 
 ensure_cmake_and_deps() {
     if ! command -v cmake >/dev/null 2>&1; then

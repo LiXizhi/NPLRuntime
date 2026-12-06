@@ -173,6 +173,7 @@ See [`README.md`](README.md) for the full Host × Target build & run matrix acro
   ./build_linux.sh run auto 530            # Launch World 530 (auto | metal | opengl on macOS; ParaCraftSDL2 on Linux)
   ./build_linux.sh web build               # Emscripten WASM -> web/auto_generate_files/
   ```
+- **Parallel build safety (`Unix Makefiles`):** `build/mac`, `build-client`, and `build-server` use `Unix Makefiles`. **Never** pass bare `cmake --build <dir> --parallel` without an explicit integer job limit: CMake translates bare `--parallel` into unbounded `make -j`, which can spawn hundreds of concurrent `clang++`/`g++` processes and trigger system OOM. Always build via `./build_linux.sh client` / `server` (which caps default `JOBS` by CPU cores and system RAM) or pass an explicit limit such as `cmake --build build/mac --target Paracraft --parallel 4`.
 
 ### Canonical Build Directories & A/B Performance Comparisons
 
