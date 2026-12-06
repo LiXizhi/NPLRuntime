@@ -4994,6 +4994,15 @@ int CSceneObject::GetChildAttributeColumnCount()
 	return 2;
 }
 
+static HRESULT SceneObject_StepPhysics_s(CSceneObject* /*cls*/, float fDeltaTime)
+{
+	if (fDeltaTime > 0.0f)
+	{
+		CGlobals::GetPhysicsWorld()->StepSimulation((double)fDeltaTime);
+	}
+	return S_OK;
+}
+
 int CSceneObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 {
 	CBaseObject::InstallFields(pClass, bOverride);
@@ -5056,6 +5065,7 @@ int CSceneObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("PhysicsDebugDrawMode", FieldType_Int, (void*)SetPhysicsDebugDrawMode_s, (void*)GetPhysicsDebugDrawMode_s, NULL, NULL, bOverride);
 	pClass->AddField("EnableDynamicSimulation", FieldType_Bool, (void*)SetDynamicSimulationEnabled_s, (void*)IsDynamicSimulationEnabled_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsSimulationTime", FieldType_Float, (void*)SetPhysicsSimulationTime_s, (void*)GetPhysicsSimulationTime_s, NULL, NULL, bOverride);
+	pClass->AddField("StepPhysics", FieldType_Float, (void*)SceneObject_StepPhysics_s, NULL, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsRaycast", FieldType_String, NULL, (void*)PhysicsRaycast_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsContacts", FieldType_String, NULL, (void*)PhysicsContacts_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsForceZone", FieldType_String, (void*)SetPhysicsForceZone_s, (void*)GetPhysicsForceZones_s, NULL, NULL, bOverride);
