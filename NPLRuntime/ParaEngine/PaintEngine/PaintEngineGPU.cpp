@@ -169,10 +169,10 @@ CPainterState * ParaEngine::CPaintEngineGPU::createState(CPainterState *orig) co
 		s = new CPaintEngineGPUState();
 	}
 	else
+		// A save before the next draw must carry the pending blend mode into the child state.
 		s = new CPaintEngineGPUState(*static_cast<CPaintEngineGPUState *>(orig));
 
 	s->matrixChanged = false;
-	s->compositionModeChanged = false;
 	s->opacityChanged = false;
 	s->renderHintsChanged = false;
 	s->clipChanged = false;
@@ -199,8 +199,9 @@ void ParaEngine::CPaintEngineGPU::ApplyStateChanges()
 	if (!state)
 		return;
 
-	if (state->compositionModeChanged)
+	if (state->compositionModeChanged || m_compositionModeDirty)
 	{
+		m_compositionModeDirty = false;
 		state->compositionModeChanged = false;
 		ApplyCompositionMode(state->m_composition_mode);
 	}
@@ -218,13 +219,15 @@ void ParaEngine::CPaintEngineGPU::ApplyCompositionMode(CPainter::CompositionMode
 {
 	Flush();
 	auto pd3dDevice = CGlobals::GetRenderDevice();
-	if (mode == CPainter::CompositionMode_SourceBlendPremul)
+	if (mode == CPainter::CompositionMode_SourceBlendPremul ||
+		(mode == CPainter::CompositionMode_SourceBlend && GetState()->m_painter->isPremultipliedAlphaTarget()))
 	{
 		pd3dDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
 		pd3dDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
 		pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, TRUE);
 		pd3dDevice->SetRenderState(ERenderState::SRCBLENDALPHA, D3DBLEND_ONE);
 		pd3dDevice->SetRenderState(ERenderState::DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+		pd3dDevice->SetRenderState(ERenderState::BLENDOPALPHA, D3DBLENDOP_ADD);
 		return;
 	}
 	pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, FALSE);
@@ -587,7 +590,7 @@ void ParaEngine::CPaintEngineGPU::setState(CPainterState *new_state)
 	}
 		
 
-	if (old_state == s || old_state->compositionModeChanged)
+	if (old_state->m_composition_mode != s->m_composition_mode)
 		m_compositionModeDirty = true;
 
 	if (old_state == s || old_state->clipChanged) {

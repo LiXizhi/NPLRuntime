@@ -32,6 +32,7 @@
 #include "PhysicsWorld.h"
 #include "DynamicAttributeField.h"
 #include "NPL/NPLHelper.h"
+#include "BootStrapper.h"
 #include <algorithm>
 
 using namespace ParaEngine;
@@ -873,6 +874,21 @@ float g_fLastBipedFacing;
 float g_fLastBipedFacingTarget;
 Vector3 g_fLastBipedPos;
 
+// -1 until the bootstrapper has been read.
+static int s_nLegacyMovement = -1;
+
+bool CBipedObject::IsLegacyMovement()
+{
+	if (s_nLegacyMovement < 0)
+		s_nLegacyMovement = CBootStrapper::GetSingleton()->IsHaqiClient() ? 1 : 0;
+	return s_nLegacyMovement == 1;
+}
+
+void CBipedObject::SetLegacyMovement(bool bLegacy)
+{
+	s_nLegacyMovement = bLegacy ? 1 : 0;
+}
+
 void CBipedObject::ClearParkourPhysicsState()
 {
 	m_pStandingPhysicsActor = nullptr;
@@ -1313,11 +1329,14 @@ void CBipedObject::AnimateBiped(double dTimeDelta, bool bSharpTurning)
 	// animate biped according to biped state and physics
 	if (!IsControlledExternally())
 	{
-		PreAnimateParkourPhysics(dTimeDelta);
+		const bool bLegacy = IsLegacyMovement();
+		if (!bLegacy)
+			PreAnimateParkourPhysics(dTimeDelta);
 		// update action state from state manager
 		UpdateState((float)dTimeDelta);
 		AnimateMoving(dTimeDelta);       // moving or waiting - turning toward
-		PostAnimateParkourPhysics(dTimeDelta);
+		if (!bLegacy)
+			PostAnimateParkourPhysics(dTimeDelta);
 	}
 }
 
@@ -2818,7 +2837,7 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 			// compute sensor group 0. 
 			g_sensorGroups[0].ComputeSensorGroup(orig, vBipedFacing, fRadius, GetPhysicsGroupMask());
 			// Also check knee/shin height so low physics obstacles (e.g. sweeper bars at 0.35m) block walking cleanly
-			if (!g_sensorGroups[0].HasHitAnything() && fSensorHeight > 0.45f)
+			if (!g_sensorGroups[0].HasHitAnything() && fSensorHeight > 0.45f && !IsLegacyMovement())
 			{
 				Vector3 lowOrig = m_vPos;
 				lowOrig.y += 0.35f;
@@ -3079,7 +3098,7 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	{
 		dist = hit.m_fDistance;
 		// Prevent snapping feet onto the high roof (>0.55m step height) of a dynamic/kinematic obstacle when running into its side
-		if ((orig.y - dist) > (float)m_vPos.y + 0.55f && CGlobals::GetPhysicsWorld()->IsValidDynamicActor(closestShape))
+		if (!IsLegacyMovement() && (orig.y - dist) > (float)m_vPos.y + 0.55f && CGlobals::GetPhysicsWorld()->IsValidDynamicActor(closestShape))
 		{
 			dist = MAX_DIST * OBJ_UNIT;
 			closestShape = nullptr;
@@ -4225,7 +4244,7 @@ bool CBipedObject::FlyTowards(double dTimeDelta, const DVector3& vPosTarget, flo
 			// compute sensor group 0. 
 			g_sensorGroups[0].ComputeSensorGroup(orig, vBipedFacing, fRadius, GetPhysicsGroupMask());
 			// Also check knee/shin height so low physics obstacles (e.g. sweeper bars at 0.35m) block walking cleanly
-			if (!g_sensorGroups[0].HasHitAnything() && fSensorHeight > 0.45f)
+			if (!g_sensorGroups[0].HasHitAnything() && fSensorHeight > 0.45f && !IsLegacyMovement())
 			{
 				Vector3 lowOrig = m_vPos;
 				lowOrig.y += 0.35f;
@@ -4392,7 +4411,7 @@ bool CBipedObject::FlyTowards(double dTimeDelta, const DVector3& vPosTarget, flo
 	{
 		dist = hit.m_fDistance;
 		// Prevent snapping feet onto the high roof (>0.55m step height) of a dynamic/kinematic obstacle when running into its side
-		if ((orig.y - dist) > (float)m_vPos.y + 0.55f && CGlobals::GetPhysicsWorld()->IsValidDynamicActor(closestShape))
+		if (!IsLegacyMovement() && (orig.y - dist) > (float)m_vPos.y + 0.55f && CGlobals::GetPhysicsWorld()->IsValidDynamicActor(closestShape))
 		{
 			dist = MAX_DIST * OBJ_UNIT;
 			closestShape = nullptr;

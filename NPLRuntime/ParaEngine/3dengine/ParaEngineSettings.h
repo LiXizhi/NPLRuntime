@@ -174,6 +174,11 @@ namespace ParaEngine
         ATTRIBUTE_METHOD1(ParaEngineSettings, SetConsoleTextAttribute_s, int)	{cls->SetConsoleTextAttribute(p1); return S_OK;}
 
         ATTRIBUTE_METHOD1(ParaEngineSettings, GetAppCount_s, int*)	{ *p1 = cls->GetAppCount(); return S_OK; }
+        ATTRIBUTE_METHOD(ParaEngineSettings, CleanupUnresponsiveClients_s) { cls->CleanupUnresponsiveClients(); return S_OK; }
+        ATTRIBUTE_METHOD1(ParaEngineSettings, GetClientCleanupPending_s, int*) { *p1 = cls->GetClientCleanupPending(); return S_OK; }
+        ATTRIBUTE_METHOD1(ParaEngineSettings, GetClientCleanupClosed_s, int*) { *p1 = cls->GetClientCleanupClosed(); return S_OK; }
+        ATTRIBUTE_METHOD1(ParaEngineSettings, GetClientCleanupFailed_s, int*) { *p1 = cls->GetClientCleanupFailed(); return S_OK; }
+        ATTRIBUTE_METHOD1(ParaEngineSettings, GetClientCleanupLastError_s, int*) { *p1 = cls->GetClientCleanupLastError(); return S_OK; }
         ATTRIBUTE_METHOD1(ParaEngineSettings, GetProcessName_s, const char**) { *p1 = cls->GetProcessName(); return S_OK; }
 
         ATTRIBUTE_METHOD1(ParaEngineSettings, GetCoreUsage_s, int*)	{*p1 = cls->GetCoreUsage(); return S_OK;}
@@ -448,8 +453,17 @@ namespace ParaEngine
         void SetTextureLOD(int nLOD);
         int GetTextureLOD();
 
-        /* get the current number of ParaEngine app running. */
+        /** Get the number of running ParaEngine clients, including this process.
+        * Windows excludes windowless/hidden leftovers and persistently hung main
+        * windows; minimized clients still count, once per process.
+        */
         int GetAppCount();
+        // Nonblocking Windows cleanup polling; CallField explicitly, never via AppCount.
+        void CleanupUnresponsiveClients();
+        int GetClientCleanupPending();
+        int GetClientCleanupClosed();
+        int GetClientCleanupFailed();
+        int GetClientCleanupLastError();
         /** this usually returns "ParaEngineClient.exe" under win32 */
         const char* GetProcessName();
 

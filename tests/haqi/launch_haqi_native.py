@@ -131,6 +131,16 @@ def main():
                         help="Show the normal Haqi sign-in and selection screens")
     parser.add_argument("--profile-unlimited-fps", action="store_true",
                         help="Request the fastest supported frame rate for this profiling session")
+    parser.add_argument("--movement-replay", metavar="ROUTES",
+                        help="Replay these routes after login (path relative to the runtime directory)")
+    parser.add_argument("--movement-capture", metavar="ROUTES",
+                        help="Record your walk as a route into this file instead of replaying")
+    parser.add_argument("--movement-out", metavar="CSV", default="temp/movement_replay.csv",
+                        help="Replay output, relative to the runtime directory")
+    parser.add_argument("--legacy-movement", choices=("on", "off"),
+                        help="Set LegacyBipedMovement before replaying (current engine only)")
+    parser.add_argument("--extra", action="append", default=[], metavar="ARG",
+                        help="Additional engine command-line argument, such as physics=bt; repeatable")
     args = parser.parse_args()
     try:
         runtime = args.runtime_dir.resolve()
@@ -157,6 +167,14 @@ def main():
             command.append("haqi_quick_login=true")
         if args.profile_unlimited_fps:
             command.append("profile_unlimited_fps=true")
+        if args.movement_capture:
+            command.append("movement_replay_capture=" + args.movement_capture)
+        elif args.movement_replay:
+            command += ["movement_replay=" + args.movement_replay,
+                        "movement_replay_out=" + args.movement_out, "movement_replay_exit=true"]
+            if args.legacy_movement:
+                command.append("movement_replay_legacy=" + ("true" if args.legacy_movement == "on" else "false"))
+        command += args.extra
         with (runtime / "stdout.log").open("a") as output:
             process = subprocess.Popen(command, cwd=runtime, env=env, stdout=output,
                                        stderr=subprocess.STDOUT, start_new_session=True)

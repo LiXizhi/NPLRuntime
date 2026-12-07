@@ -12,6 +12,7 @@ namespace ParaEngine
 		virtual ERHIBackend GetBackendType() const override { return ERHIBackend::D3D11; }
 		virtual IRenderDevice* CreateDevice(const RenderConfiguration& cfg) override;
 		virtual bool ResetDevice(IRenderDevice* device, const RenderConfiguration& cfg) override;
+		static bool IsDeviceLost(const IRenderDevice* device);
 	};
 
 	IRenderContext* CreateRenderContextD3D11();

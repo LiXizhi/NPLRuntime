@@ -13,6 +13,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <string>
 #include <vector>
 #include <stack>
@@ -44,6 +45,8 @@ namespace ParaEngine
 		void NotifyRenderTargetDestroyed(D3D11RenderTarget* rt);
 
 		bool ResizeSwapChain(uint32_t width, uint32_t height, bool isWindowed);
+		// Set once Present or a device check reports removal, reset or hang. The device cannot recover in place.
+		bool IsDeviceLost() const { return m_deviceLost.load(); }
 
 		ID3D11Device* GetD3DDevice() const { return m_device.Get(); }
 		ID3D11DeviceContext* GetD3DContext() const { return m_context.Get(); }
@@ -122,6 +125,7 @@ namespace ParaEngine
 		virtual void Flush() override;
 
 	private:
+		bool CheckDeviceLost(HRESULT hr, const char* operation);
 		void InitCaps();
 		void ApplyPipelineStatesBeforeDraw();
 		ID3D11InputLayout* GetOrCreateInputLayout(CVertexDeclaration* decl, D3D11ShaderProgram* program);
@@ -143,6 +147,7 @@ namespace ParaEngine
 		D3D_FEATURE_LEVEL m_featureLevel;
 		bool m_isWarp;
 		bool m_isShuttingDown = false;
+		std::atomic<bool> m_deviceLost{ false };
 		std::string m_adapterName;
 		RHIDeviceCaps m_caps;
 		RHIStateTracker m_stateTracker;

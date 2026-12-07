@@ -78,6 +78,8 @@ static std::string GetUtf8CommandLineArgs(LPSTR fallbackAnsiCmdLine)
 static LONG WINAPI ParaEngineUnhandledExceptionFilter(EXCEPTION_POINTERS* pExceptionPointers)
 {
 #if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
+	if (WindowsGraphicsRecovery::HasWrittenCrashDump())
+		return EXCEPTION_EXECUTE_HANDLER;
 	return GenerateDump(pExceptionPointers);
 #else
 	(void)pExceptionPointers;

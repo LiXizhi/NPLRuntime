@@ -1,5 +1,6 @@
 #pragma once
 #include "BlockWorld.h"
+#include "DistantTerrainCache.h"
 #include "Framework/Interface/Render/IBlockSkyRayTracer.h"
 #include <chrono>
 #include <deque>
@@ -92,6 +93,8 @@ namespace ParaEngine
 		//static functions
 		//////////////////////////////////////////////////////////////////////////
 		static BlockWorldClient* GetInstance();
+		DistantTerrainCache& GetDistantTerrainCache() { return m_distantTerrain; }
+		void CacheDistantRegion(BlockRegion& region, const std::string& rawPath) override { m_distantTerrain.Save(*this, region, rawPath); }
 
 		//////////////////////////////////////////////////////////////////////////
 		//member functions
@@ -458,6 +461,7 @@ namespace ParaEngine
 		ParaIndexBuffer m_lightSphereIB;
 		uint32_t m_lightSphereVertCount = 0;
 		uint32_t m_lightSpherePrimCount = 0;
+		DistantTerrainCache m_distantTerrain;
 		CMultiFrameBlockWorldRenderer* m_pMultiFrameRenderer;
 
 		CSoftwareOcclusionBuffer m_softwareOccluder;

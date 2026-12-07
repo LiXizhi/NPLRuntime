@@ -3,6 +3,8 @@
 #include "Core/MainLoopBase.h"
 #include "Render/IRenderContext.h"
 #include "WindowsGraphicsRecovery.h"
+#include <atomic>
+#include <memory>
 
 namespace ParaEngine
 {
@@ -103,11 +105,25 @@ namespace ParaEngine
 		bool UpdateViewPort();
 		void ApplyFullscreenWindowStyle(HWND hWnd, bool bFullscreen);
 		void handle_mainloop_timer(const boost::system::error_code& err);
+		void StartWatchdog();
+		void FinishStartup(bool reachedWorld);
 		std::wstring m_launchDirectory;
-		bool m_restartWithD3D11 = false;
+		std::wstring m_restartRenderer;
+		std::wstring m_restartArguments;
+		bool m_restartGame = false;
 		bool m_recoveryStartupFailed = false;
 		bool m_trialRenderedWorld = false;
-		WindowsGraphicsRecovery m_graphicsRecovery;
+		bool m_startupPending = false;
+		struct Watch
+		{
+			std::atomic<unsigned long long> lastFrameTick{ 0 };
+			std::atomic<bool> done{ false };
+			std::atomic<bool> startup{ false };
+			std::atomic<HWND> window{ nullptr };
+		};
+		// Both are shared with a detached thread that may still be reporting when the app is destroyed.
+		std::shared_ptr<Watch> m_watch;
+		std::shared_ptr<WindowsGraphicsRecovery> m_graphicsRecovery = std::make_shared<WindowsGraphicsRecovery>();
 
 		HINSTANCE m_hInst;
 		HWND m_hExternalWnd;

@@ -2463,10 +2463,15 @@ HRESULT ParaEngine::CGUIBase::DoRender(GUIState* pGUIState, float fElapsedTime)
 				if (pRenderTarget->IsInitialized() && pRenderTarget->GetTexture() != nullptr)
 				{
 					auto oldPen = pGUIState->painter->pen();
-					pGUIState->painter->setPen(Color::White);
+					// The painter modulates alpha by opacity; scale the cached premultiplied RGB to match.
+					const uint8 opacity = static_cast<uint8>(255 * pGUIState->painter->opacity());
+					pGUIState->painter->setPen(Color(opacity, opacity, opacity));
 					QRect destRect(rect);
 					pGUIState->painter->setWorldTransform(QTransform());
-					pGUIState->painter->drawTexture(destRect, pRenderTarget->GetTexture(), QRect(0, 0, nPixelWidth, nPixelHeight));
+					{
+						CompositionModeStack composite(pGUIState->painter, CPainter::CompositionMode_SourceOver);
+						pGUIState->painter->drawTexture(destRect, pRenderTarget->GetTexture(), QRect(0, 0, nPixelWidth, nPixelHeight));
+					}
 					pGUIState->painter->setPen(oldPen);
 
 					CGUIBase* pFocus = CGUIRoot::GetInstance()->GetUIKeyFocus();
@@ -2533,6 +2538,7 @@ HRESULT ParaEngine::CGUIBase::DoSelfPaint(GUIState* pGUIState, float fElapsedTim
 						CGlobals::GetViewportManager()->GetActiveViewPort()->SetRenderTarget(pRenderTarget);
 						{
 							CPainter painter(pRenderTarget);
+							painter.setPremultipliedAlphaTarget(true);
 							pGUIState->painter = &painter;
 
 							if (m_bNeedUpdate)
@@ -2565,8 +2571,8 @@ HRESULT ParaEngine::CGUIBase::DoSelfPaint(GUIState* pGUIState, float fElapsedTim
 
 								pDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, TRUE);
 								pDevice->SetRenderState(ERenderState::SRCBLENDALPHA, D3DBLEND_ONE);
-								pDevice->SetRenderState(ERenderState::DESTBLENDALPHA, D3DBLEND_ONE);
-								pDevice->SetRenderState(ERenderState::BLENDOPALPHA, D3DBLENDOP_MAX);
+								pDevice->SetRenderState(ERenderState::DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+								pDevice->SetRenderState(ERenderState::BLENDOPALPHA, D3DBLENDOP_ADD);
 
 								bool bIsFastRender = ((CGUIType*)GetType())->IsContainer() && ((CGUIContainer*)this)->GetFastRender();
 								if (bIsFastRender)

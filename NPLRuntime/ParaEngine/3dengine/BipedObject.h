@@ -395,6 +395,12 @@ namespace ParaEngine
 
 		void ClearParkourPhysicsState();
 
+		/** Legacy movement matches the last Windows Haqi engine: no parkour platforms, impulses or force zones,
+		* no knee-height wall probe and no roof check against dynamic actors. Script-enabled WalkUpStaticSteps still applies.
+		* Defaults to on for the Haqi client and off for Paracraft. */
+		static bool IsLegacyMovement();
+		static void SetLegacyMovement(bool bLegacy);
+
 		/** set asset file name */
 		virtual void SetAssetFileName(const std::string& sFilename);
 

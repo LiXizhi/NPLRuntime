@@ -4,12 +4,20 @@
 #include <initguid.h>
 #include <devguid.h>
 #include <devpkey.h>
+#include <dbghelp.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <cwctype>
+#include <utility>
 #include <vector>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "Dbghelp.lib")
+#endif
 
 namespace ParaEngine
 {
@@ -18,6 +26,13 @@ namespace ParaEngine
 		SRWLOCK filterLock = SRWLOCK_INIT;
 		WindowsGraphicsRecovery* watchedClient = nullptr;
 		std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> previousFilter{nullptr};
+		std::atomic<bool> crashDumpWritten{false};
+
+		// Good launches on a fallback renderer before the default one is tried again. Doubles after each failed retry.
+		const unsigned retryAfterLaunches = 5;
+		const unsigned maxRetryAfterLaunches = 40;
+		const size_t keptDumps = 5;
+		const size_t keptArchives = 20;
 
 		std::wstring TrialClaimKey(std::wstring executable, const std::wstring& drivers)
 		{
@@ -56,28 +71,181 @@ namespace ParaEngine
 				identity += adapter + L"\n";
 			return identity;
 		}
+
+		unsigned long long ProcessCreationTime(HANDLE process)
+		{
+			FILETIME created, exited, kernel, user;
+			if (!GetProcessTimes(process, &created, &exited, &kernel, &user))
+				return 0;
+			return (static_cast<unsigned long long>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+		}
+
+		bool IsProcessRunning(unsigned long pid, unsigned long long created)
+		{
+			HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+			if (!process)
+				return false;
+			const bool running = ProcessCreationTime(process) == created && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+			CloseHandle(process);
+			return running;
+		}
+
+		// "<backend>:<a>:<b>" as stored before the driver identity.
+		struct Record
+		{
+			std::wstring backend;
+			unsigned a = 0;
+			unsigned b = 0;
+		};
+
+		Record ParseRecord(const std::wstring& payload)
+		{
+			Record record;
+			const size_t first = payload.find(L':');
+			record.backend = payload.substr(0, first);
+			if (first != std::wstring::npos)
+			{
+				record.a = static_cast<unsigned>(wcstoul(payload.c_str() + first + 1, nullptr, 10));
+				const size_t second = payload.find(L':', first + 1);
+				if (second != std::wstring::npos)
+					record.b = static_cast<unsigned>(wcstoul(payload.c_str() + second + 1, nullptr, 10));
+			}
+			return record;
+		}
+
+		std::wstring StepDown(const std::wstring& backend)
+		{
+			if (backend == L"D3D11")
+				return L"OpenGL";
+			if (backend == L"OpenGL")
+				return {};
+			return L"D3D11";
+		}
+
+		std::string Narrow(const std::wstring& text)
+		{
+			std::string result;
+			for (wchar_t ch : text)
+				result.push_back(ch == L'\n' ? ';' : (ch < 0x80 ? static_cast<char>(ch) : '?'));
+			return result;
+		}
+
+		// Display drivers and the system graphics runtimes they are loaded through.
+		bool IsGraphicsModule(const wchar_t* name)
+		{
+			static const wchar_t* const prefixes[] = {
+				L"nvwgf2um", L"nvd3dum", L"nvoglv", L"nvldumd", L"nvgpucomp", L"nvlddmkm",
+				L"atidxx", L"atiumd", L"aticfx", L"atioglxx", L"atio6axx", L"amdxx", L"amdvlk", L"amdihk",
+				L"igd10", L"igd11", L"igd12", L"igdumd", L"igdusc", L"igdgmm", L"igc32", L"igc64", L"ig4icd", L"ig7icd",
+				L"ig75icd", L"ig8icd", L"ig9icd", L"ig11icd", L"igxelpicd", L"igvk",
+				L"d3d11.dll", L"d3d12", L"d3d10warp", L"dxgi.dll", L"d3d9.dll", L"opengl32.dll", L"vulkan-1.dll",
+			};
+			for (const wchar_t* prefix : prefixes)
+			{
+				size_t i = 0;
+				while (prefix[i] && name[i] && std::towlower(name[i]) == prefix[i])
+					++i;
+				if (!prefix[i])
+					return true;
+			}
+			return false;
+		}
+
+		struct DumpJob
+		{
+			HANDLE file;
+			MINIDUMP_EXCEPTION_INFORMATION exception;
+			bool hasException;
+			BOOL result;
+		};
+
+		DWORD WINAPI DumpThread(LPVOID parameter)
+		{
+			auto* job = static_cast<DumpJob*>(parameter);
+			const auto type = static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
+				MiniDumpWithIndirectlyReferencedMemory);
+			job->result = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), job->file, type,
+				job->hasException ? &job->exception : nullptr, nullptr, nullptr);
+			return 0;
+		}
+
+		void KeepNewest(const std::wstring& directory, const std::wstring& pattern, size_t count)
+		{
+			std::vector<std::pair<ULONGLONG, std::wstring>> files;
+			WIN32_FIND_DATAW data;
+			HANDLE find = FindFirstFileW((directory + pattern).c_str(), &data);
+			if (find == INVALID_HANDLE_VALUE)
+				return;
+			do
+			{
+				if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+					files.emplace_back((static_cast<ULONGLONG>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime,
+						data.cFileName);
+			} while (FindNextFileW(find, &data));
+			FindClose(find);
+			if (files.size() <= count)
+				return;
+			std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+			for (size_t i = count; i < files.size(); ++i)
+				DeleteFileW((directory + files[i].second).c_str());
+		}
 	}
 
 	LONG WINAPI WindowsGraphicsRecovery::CrashFilter(EXCEPTION_POINTERS* info)
 	{
-		// Keep the original dump / WER handling. Do not take the engine logger's lock here.
+		// Keep the original dump / WER handling. Do not take the engine logger's lock or allocate here.
 		if (info && info->ExceptionRecord && TryAcquireSRWLockShared(&filterLock))
 		{
 			auto* client = watchedClient;
-			const DWORD code = info->ExceptionRecord->ExceptionCode;
-			if (client && (client->m_isTrial || code == EXCEPTION_ACCESS_VIOLATION))
+			if (client)
 			{
-				if (!client->m_isTrial)
+				const DWORD code = info->ExceptionRecord->ExceptionCode;
+				void* address = info->ExceptionRecord->ExceptionAddress;
+				wchar_t module[MAX_PATH] = L"?";
+				unsigned long offset = 0;
+				HMODULE owner = nullptr;
+				if (address && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					static_cast<LPCWSTR>(address), &owner) && owner)
+				{
+					wchar_t path[MAX_PATH];
+					const DWORD length = GetModuleFileNameW(owner, path, MAX_PATH);
+					if (length && length < MAX_PATH)
+					{
+						const wchar_t* base = wcsrchr(path, L'\\');
+						wcscpy_s(module, base ? base + 1 : path);
+					}
+					offset = static_cast<unsigned long>(static_cast<const char*>(address) - reinterpret_cast<const char*>(owner));
+				}
+				const bool graphics = IsGraphicsModule(module);
+				if (client->m_trialOnCrash && code == EXCEPTION_ACCESS_VIOLATION)
 					client->SaveDriver(client->m_executable);
-				char note[180];
-				std::snprintf(note, sizeof(note), "Unhandled Windows exception 0x%08lX, address %p, thread %lu, D3D11 trial=%d",
-					code, info->ExceptionRecord->ExceptionAddress, GetCurrentThreadId(), client->m_isTrial ? 1 : 0);
+				if (graphics && client->m_startupActive)
+					RegSetValueExW(client->m_key, client->m_pendingValue.c_str(), 0, REG_SZ,
+						reinterpret_cast<const BYTE*>(client->m_pendingStrongData.c_str()),
+						static_cast<DWORD>((client->m_pendingStrongData.size() + 1) * sizeof(wchar_t)));
+				else if (graphics && client->m_faultArmed)
+					RegSetValueExW(client->m_key, client->m_faultValue.c_str(), 0, REG_SZ,
+						reinterpret_cast<const BYTE*>(client->m_faultData.c_str()),
+						static_cast<DWORD>((client->m_faultData.size() + 1) * sizeof(wchar_t)));
+				wchar_t dump[MAX_PATH] = L"none";
+				// A synthetic exception without a context cannot be written as a dump.
+				if (info->ContextRecord && client->WriteDump(L"crash", info, GetCurrentThreadId(), 30000, dump, _countof(dump)))
+					crashDumpWritten = true;
+				char note[600];
+				std::snprintf(note, sizeof(note),
+					"Unhandled Windows exception 0x%08lX, address %p, thread %lu, D3D11 trial=%d, module=%ls+0x%lX, graphics driver=%d, dump=%ls",
+					code, address, GetCurrentThreadId(), client->m_isTrial ? 1 : 0, module, offset, graphics ? 1 : 0, dump);
 				client->ArchiveLog(note);
 			}
 			ReleaseSRWLockShared(&filterLock);
 		}
 		const auto next = previousFilter.load();
 		return next ? next(info) : EXCEPTION_CONTINUE_SEARCH;
+	}
+
+	bool WindowsGraphicsRecovery::HasWrittenCrashDump()
+	{
+		return crashDumpWritten;
 	}
 
 	WindowsGraphicsRecovery::~WindowsGraphicsRecovery()
@@ -95,7 +263,15 @@ namespace ParaEngine
 			return;
 		m_executable = executable;
 		m_drivers = DisplayDriverIdentity();
+		m_driversLine = "ParaRHI display drivers: " + Narrow(m_drivers);
 		m_deviceLossValue = L"device-lost|" + executable;
+		m_pendingPrefix = L"startup-pending|" + executable + L"|";
+		m_pendingValue = m_pendingPrefix + std::to_wstring(GetCurrentProcessId()) + L":" +
+			std::to_wstring(ProcessCreationTime(GetCurrentProcess()));
+		m_fallbackValue = L"startup-fallback|" + executable;
+		m_strikesValue = L"startup-strikes|" + executable;
+		m_retryValue = L"startup-retry|" + executable;
+		m_faultValue = L"graphics-faults|" + executable;
 		m_trialClaim = TrialClaimKey(executable, m_drivers);
 		RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\ParaEngine\\GraphicsRecovery", 0, nullptr, 0,
 			KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_CREATE_SUB_KEY, nullptr, &m_key, nullptr);
@@ -116,6 +292,184 @@ namespace ParaEngine
 		if (m_key)
 			RegSetValueExW(m_key, value.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(m_drivers.c_str()),
 				static_cast<DWORD>((m_drivers.size() + 1) * sizeof(wchar_t)));
+	}
+
+	std::wstring WindowsGraphicsRecovery::ReadBackendForDriver(const std::wstring& value) const
+	{
+		if (!m_key)
+			return {};
+		DWORD bytes = 0;
+		if (RegGetValueW(m_key, nullptr, value.c_str(), RRF_RT_REG_SZ, nullptr, nullptr, &bytes) != ERROR_SUCCESS || bytes == 0)
+			return {};
+		std::wstring stored(bytes / sizeof(wchar_t) + 1, L'\0');
+		bytes = static_cast<DWORD>(stored.size() * sizeof(wchar_t));
+		if (RegGetValueW(m_key, nullptr, value.c_str(), RRF_RT_REG_SZ, nullptr, stored.data(), &bytes) != ERROR_SUCCESS)
+			return {};
+		stored.resize(wcslen(stored.c_str()));
+		const size_t split = stored.find(L'|');
+		if (split == std::wstring::npos || stored.compare(split + 1, std::wstring::npos, m_drivers) != 0)
+			return {};
+		return stored.substr(0, split);
+	}
+
+	void WindowsGraphicsRecovery::SaveBackendForDriver(const std::wstring& value, const std::wstring& backend) const
+	{
+		if (!m_key)
+			return;
+		const std::wstring stored = backend + L"|" + m_drivers;
+		RegSetValueExW(m_key, value.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(stored.c_str()),
+			static_cast<DWORD>((stored.size() + 1) * sizeof(wchar_t)));
+	}
+
+	void WindowsGraphicsRecovery::SetStartupNote(const std::wstring& note)
+	{
+		m_startupNote = "ParaRHI startup recovery: " + Narrow(note);
+	}
+
+	std::wstring WindowsGraphicsRecovery::TakeStartupFallback(std::wstring& unfinished)
+	{
+		if (!m_key)
+			return {};
+		// Each launch owns one record, so a second open client does not count the first one's loading time.
+		std::vector<std::wstring> ended;
+		wchar_t name[2048];
+		for (DWORD i = 0;; ++i)
+		{
+			DWORD length = _countof(name);
+			const LONG result = RegEnumValueW(m_key, i, name, &length, nullptr, nullptr, nullptr, nullptr);
+			if (result == ERROR_NO_MORE_ITEMS)
+				break;
+			if (result != ERROR_SUCCESS || wcsncmp(name, m_pendingPrefix.c_str(), m_pendingPrefix.size()) != 0)
+				continue;
+			unsigned long pid = 0;
+			unsigned long long created = 0;
+			if (swscanf_s(name + m_pendingPrefix.size(), L"%lu:%llu", &pid, &created) == 2 && IsProcessRunning(pid, created))
+				continue;
+			ended.push_back(name);
+		}
+		// A trailing '!' marks graphics evidence: a driver crash or a hang the player confirmed.
+		bool evidence = false;
+		for (const auto& value : ended)
+		{
+			std::wstring backend = ReadBackendForDriver(value);
+			RegDeleteValueW(m_key, value.c_str());
+			if (!backend.empty() && backend.back() == L'!')
+			{
+				evidence = true;
+				backend.pop_back();
+			}
+			if (!backend.empty())
+				unfinished = backend;
+		}
+
+		const Record fallback = ParseRecord(ReadBackendForDriver(m_fallbackValue));
+		std::wstring reason = L"two unfinished launches";
+		if (evidence)
+			reason = L"graphics driver crash or confirmed hang";
+		if (unfinished.empty())
+		{
+			const Record faults = ParseRecord(ReadBackendForDriver(m_faultValue));
+			if (faults.backend.empty() || faults.a < 2)
+				return fallback.backend;
+			unfinished = faults.backend;
+			evidence = true;
+			reason = L"repeated device loss or driver crashes in the world";
+		}
+
+		const Record retry = ParseRecord(ReadBackendForDriver(m_retryValue));
+		if (!retry.backend.empty())
+		{
+			RegDeleteValueW(m_key, m_retryValue.c_str());
+			RegDeleteValueW(m_key, m_strikesValue.c_str());
+			RegDeleteValueW(m_key, m_faultValue.c_str());
+			const unsigned required = (std::min)((retry.a ? retry.a : retryAfterLaunches) * 2, maxRetryAfterLaunches);
+			SaveBackendForDriver(m_fallbackValue, retry.backend + L":0:" + std::to_wstring(required));
+			SetStartupNote(L"retrying " + unfinished + L" failed; back to " + retry.backend + L" for " + std::to_wstring(required) + L" launches");
+			return retry.backend;
+		}
+
+		if (!evidence)
+		{
+			const Record strikes = ParseRecord(ReadBackendForDriver(m_strikesValue));
+			const unsigned count = strikes.backend == unfinished ? strikes.a + 1 : 1;
+			if (count < 2)
+			{
+				SaveBackendForDriver(m_strikesValue, unfinished + L":" + std::to_wstring(count));
+				SetStartupNote(L"the previous " + unfinished + L" launch did not reach the world; keeping it for one more try");
+				return fallback.backend;
+			}
+		}
+		RegDeleteValueW(m_key, m_strikesValue.c_str());
+		RegDeleteValueW(m_key, m_faultValue.c_str());
+
+		const std::wstring next = StepDown(unfinished);
+		// OpenGL is the last step. Failing there returns to the default order.
+		if (next.empty())
+		{
+			RegDeleteValueW(m_key, m_fallbackValue.c_str());
+			SetStartupNote(unfinished + L" failed (" + reason + L"); returning to the default renderer");
+			return {};
+		}
+		const unsigned required = fallback.b ? fallback.b : retryAfterLaunches;
+		SaveBackendForDriver(m_fallbackValue, next + L":0:" + std::to_wstring(required));
+		SetStartupNote(unfinished + L" -> " + next + L" (" + reason + L")");
+		return next;
+	}
+
+	void WindowsGraphicsRecovery::BeginStartup(const wchar_t* backend)
+	{
+		if (!m_key || !backend)
+			return;
+		SaveBackendForDriver(m_pendingValue, backend);
+		AcquireSRWLockExclusive(&filterLock);
+		m_pendingStrongData = std::wstring(backend) + L"!|" + m_drivers;
+		m_startupActive = true;
+		ReleaseSRWLockExclusive(&filterLock);
+	}
+
+	void WindowsGraphicsRecovery::FinishStartup(bool reachedWorld, const wchar_t* backend)
+	{
+		if (!m_key)
+			return;
+		AcquireSRWLockExclusive(&filterLock);
+		m_startupActive = false;
+		ReleaseSRWLockExclusive(&filterLock);
+		RegDeleteValueW(m_key, m_pendingValue.c_str());
+		if (!reachedWorld || !backend)
+			return;
+		RegDeleteValueW(m_key, m_strikesValue.c_str());
+		RegDeleteValueW(m_key, m_retryValue.c_str());
+		const Record fallback = ParseRecord(ReadBackendForDriver(m_fallbackValue));
+		if (fallback.backend == backend)
+		{
+			const unsigned launches = fallback.a + 1;
+			const unsigned required = fallback.b ? fallback.b : retryAfterLaunches;
+			if (launches >= required)
+			{
+				// The next launch tries the default renderer. One failure there restores this fallback.
+				RegDeleteValueW(m_key, m_fallbackValue.c_str());
+				SaveBackendForDriver(m_retryValue, fallback.backend + L":" + std::to_wstring(required));
+			}
+			else
+				SaveBackendForDriver(m_fallbackValue, fallback.backend + L":" + std::to_wstring(launches) + L":" + std::to_wstring(required));
+		}
+		const Record faults = ParseRecord(ReadBackendForDriver(m_faultValue));
+		const unsigned count = faults.backend == backend ? faults.a + 1 : 1;
+		const std::wstring data = std::wstring(backend) + L":" + std::to_wstring(count) + L"|" + m_drivers;
+		AcquireSRWLockExclusive(&filterLock);
+		m_faultData = data;
+		m_faultArmed = true;
+		ReleaseSRWLockExclusive(&filterLock);
+	}
+
+	void WindowsGraphicsRecovery::RecordGraphicsFault(const wchar_t* backend, const char* diagnostic)
+	{
+		if (!m_key || !backend)
+			return;
+		const Record faults = ParseRecord(ReadBackendForDriver(m_faultValue));
+		const unsigned count = faults.backend == backend ? faults.a + 1 : 1;
+		SaveBackendForDriver(m_faultValue, std::wstring(backend) + L":" + std::to_wstring(count));
+		ArchiveEvent(std::wstring(backend) + L"-devicelost", diagnostic);
 	}
 
 	WindowsGraphicsRecovery::Startup WindowsGraphicsRecovery::TakeAutomaticStartup()
@@ -162,22 +516,120 @@ namespace ParaEngine
 		ArchiveLog("Confirmed D3D12 device loss");
 	}
 
-	void WindowsGraphicsRecovery::ArchiveLog(const char* diagnostic) const
+	void WindowsGraphicsRecovery::ArchiveTo(const std::wstring& archive, const char* diagnostic) const
 	{
-		if (m_crashLog.empty())
-			return;
-		const BOOL copied = CopyFileW(m_logFile.c_str(), m_crashLog.c_str(), TRUE);
-		// Even if the logger has not opened its file yet, preserve a diagnostic for this crash.
-		HANDLE file = CreateFileW(m_crashLog.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
-			copied ? OPEN_EXISTING : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+		const BOOL copied = CopyFileW(m_logFile.c_str(), archive.c_str(), TRUE);
+		// Even if the logger has not opened its file yet, preserve a diagnostic for this event.
+		HANDLE file = CreateFileW(archive.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+			copied ? OPEN_EXISTING : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (file != INVALID_HANDLE_VALUE)
 		{
 			DWORD written;
 			WriteFile(file, "\r\n", 2, &written, nullptr);
 			WriteFile(file, diagnostic, static_cast<DWORD>(std::strlen(diagnostic)), &written, nullptr);
 			WriteFile(file, "\r\n", 2, &written, nullptr);
+			WriteFile(file, m_driversLine.c_str(), static_cast<DWORD>(m_driversLine.size()), &written, nullptr);
+			WriteFile(file, "\r\n", 2, &written, nullptr);
 			CloseHandle(file);
 		}
+	}
+
+	void WindowsGraphicsRecovery::ArchiveLog(const char* diagnostic) const
+	{
+		if (!m_crashLog.empty())
+			ArchiveTo(m_crashLog, diagnostic);
+	}
+
+	void WindowsGraphicsRecovery::ArchiveEvent(const std::wstring& tag, const char* diagnostic) const
+	{
+		if (m_logFile.empty())
+			return;
+		FILETIME now;
+		GetSystemTimeAsFileTime(&now);
+		const uint64_t stamp = (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+		ArchiveTo(m_logFile + L".graphics-" + std::to_wstring(stamp) + L"-" + std::to_wstring(GetCurrentProcessId()) +
+			L"-" + tag + L".log", diagnostic);
+	}
+
+	bool WindowsGraphicsRecovery::WriteDump(const wchar_t* kind, EXCEPTION_POINTERS* info, DWORD threadId, DWORD timeoutMs,
+		wchar_t* name, size_t nameSize) const
+	{
+		if (m_dumpPrefix.empty())
+			return false;
+		SYSTEMTIME time;
+		GetLocalTime(&time);
+		wchar_t path[MAX_PATH * 2];
+		if (swprintf_s(path, L"%ls%04u%02u%02u-%02u%02u%02u-%lu-%ls.dmp", m_dumpPrefix.c_str(), time.wYear, time.wMonth, time.wDay,
+			time.wHour, time.wMinute, time.wSecond, GetCurrentProcessId(), kind) < 0)
+			return false;
+		HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE)
+			return false;
+		// Not on the heap: the crashing heap may be corrupt, and a timed-out writer keeps using the job.
+		auto* job = static_cast<DumpJob*>(VirtualAlloc(nullptr, sizeof(DumpJob), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+		if (!job)
+		{
+			CloseHandle(file);
+			return false;
+		}
+		job->file = file;
+		job->hasException = info != nullptr;
+		job->exception.ThreadId = threadId;
+		job->exception.ExceptionPointers = info;
+		job->exception.ClientPointers = FALSE;
+		job->result = FALSE;
+		// A separate thread has a fresh stack, which a stack overflow does not leave for MiniDumpWriteDump.
+		HANDLE thread = CreateThread(nullptr, 0, DumpThread, job, 0, nullptr);
+		if (!thread)
+			DumpThread(job);
+		else
+		{
+			const DWORD wait = WaitForSingleObject(thread, timeoutMs);
+			CloseHandle(thread);
+			if (wait != WAIT_OBJECT_0)
+				return false;
+		}
+		const bool written = job->result != FALSE;
+		CloseHandle(file);
+		VirtualFree(job, 0, MEM_RELEASE);
+		if (!written)
+		{
+			DeleteFileW(path);
+			return false;
+		}
+		const wchar_t* base = wcsrchr(path, L'\\');
+		wcsncpy_s(name, nameSize, base ? base + 1 : path, _TRUNCATE);
+		return true;
+	}
+
+	void WindowsGraphicsRecovery::PruneDiagnostics() const
+	{
+		const size_t split = m_dumpPrefix.find_last_of(L'\\');
+		if (split != std::wstring::npos)
+			KeepNewest(m_dumpPrefix.substr(0, split + 1), L"ParaEngine-*.dmp", keptDumps);
+		const size_t logSplit = m_logFile.find_last_of(L"\\/");
+		const std::wstring directory = logSplit == std::wstring::npos ? std::wstring() : m_logFile.substr(0, logSplit + 1);
+		const std::wstring logName = logSplit == std::wstring::npos ? m_logFile : m_logFile.substr(logSplit + 1);
+		KeepNewest(directory, logName + L".graphics-*.log", keptArchives);
+	}
+
+	void WindowsGraphicsRecovery::ReportHang(unsigned int seconds, bool startup, bool closedByUser)
+	{
+		AcquireSRWLockShared(&filterLock);
+		if (m_key && !m_logFile.empty())
+		{
+			if (closedByUser && startup && m_startupActive)
+				RegSetValueExW(m_key, m_pendingValue.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(m_pendingStrongData.c_str()),
+					static_cast<DWORD>((m_pendingStrongData.size() + 1) * sizeof(wchar_t)));
+			wchar_t dump[MAX_PATH] = L"none";
+			if (!closedByUser)
+				WriteDump(L"hang", nullptr, 0, 15000, dump, _countof(dump));
+			char note[400];
+			std::snprintf(note, sizeof(note), "Main thread stalled for %u s (startup=%d, closed by player=%d), dump=%ls",
+				seconds, startup ? 1 : 0, closedByUser ? 1 : 0, dump);
+			ArchiveEvent((m_backend.empty() ? std::wstring(L"Auto") : m_backend) + L"-hang", note);
+		}
+		ReleaseSRWLockShared(&filterLock);
 	}
 
 	void WindowsGraphicsRecovery::WatchForCrash(const std::wstring& logFile, const wchar_t* backend, bool trial)
@@ -189,10 +641,25 @@ namespace ParaEngine
 		const uint64_t stamp = (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
 		std::wstring archive = logFile + L".graphics-" + std::to_wstring(stamp) + L"-" +
 			std::to_wstring(GetCurrentProcessId()) + L"-" + backend + (trial ? L"-trial.log" : L".log");
+		std::wstring dumpPrefix;
+		wchar_t full[MAX_PATH * 2];
+		const DWORD length = GetFullPathNameW(logFile.c_str(), _countof(full), full, nullptr);
+		if (length && length < _countof(full))
+		{
+			std::wstring directory(full);
+			directory.resize(directory.find_last_of(L"\\/") + 1);
+			CreateDirectoryW((directory + L"temp").c_str(), nullptr);
+			CreateDirectoryW((directory + L"temp\\crashdumps").c_str(), nullptr);
+			dumpPrefix = directory + L"temp\\crashdumps\\ParaEngine-";
+		}
+		const bool firstWatch = m_logFile.empty();
 		AcquireSRWLockExclusive(&filterLock);
 		m_logFile = logFile;
 		m_crashLog = std::move(archive);
+		m_dumpPrefix = std::move(dumpPrefix);
+		m_backend = backend;
 		m_isTrial = trial;
+		m_trialOnCrash = !trial && (wcscmp(backend, L"D3D12") == 0 || wcscmp(backend, L"Vulkan") == 0);
 		if (!watchedClient)
 		{
 			watchedClient = this;
@@ -201,6 +668,13 @@ namespace ParaEngine
 				previousFilter.store(previous);
 		}
 		ReleaseSRWLockExclusive(&filterLock);
+		if (firstWatch)
+			PruneDiagnostics();
+		if (!m_startupNote.empty())
+		{
+			ArchiveEvent(m_backend + L"-fallback", m_startupNote.c_str());
+			m_startupNote.clear();
+		}
 	}
 
 	void WindowsGraphicsRecovery::StopWatching()

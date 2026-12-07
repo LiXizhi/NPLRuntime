@@ -1403,17 +1403,25 @@ namespace ParaEngine
 		return true;
 	}
 
+	bool RenderDeviceD3D11::CheckDeviceLost(HRESULT hr, const char* operation)
+	{
+		if (!m_device || IsDeviceLost())
+			return true;
+		const HRESULT reason = m_device->GetDeviceRemovedReason();
+		if ((FAILED(reason) || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+			hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR) && !m_deviceLost.exchange(true))
+		{
+			OUTPUT_LOG("ERROR: D3D11 device lost: operation=%s hr=0x%08X removedReason=0x%08X adapter='%s' WARP=%d\n",
+				operation, static_cast<unsigned int>(hr), static_cast<unsigned int>(reason), m_adapterName.c_str(), m_isWarp ? 1 : 0);
+		}
+		return IsDeviceLost();
+	}
+
 	bool RenderDeviceD3D11::CheckDeviceError(const char* /*filename*/, const char* /*func*/, int /*nLine*/)
 	{
 		if (!m_device)
 			return false;
-		HRESULT reason = m_device->GetDeviceRemovedReason();
-		if (FAILED(reason))
-		{
-			OUTPUT_LOG("ERROR: D3D11 device removed/reset (reason=0x%08X)\n", static_cast<unsigned int>(reason));
-			return false;
-		}
-		return true;
+		return !CheckDeviceLost(S_OK, "GetDeviceRemovedReason");
 	}
 
 	IRHITexture* RenderDeviceD3D11::CreateTexture(
@@ -3429,6 +3437,8 @@ namespace ParaEngine
 		if (!m_swapChain)
 			return false;
 		HRESULT hr = m_swapChain->Present(m_vsyncEnabled ? 1 : 0, 0);
+		if (FAILED(hr))
+			CheckDeviceLost(hr, "Present");
 		return SUCCEEDED(hr);
 	}
 

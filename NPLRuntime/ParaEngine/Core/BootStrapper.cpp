@@ -7,7 +7,10 @@
 // Desc: bootstrapper xml now supports new tag <ConfigFile>. We can specify a different config file other than config/config.txt to load at startup, such as safe mode. 
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include "IParaEngineApp.h"
 #include "BootStrapper.h"
+#include <algorithm>
+#include <cctype>
 
 
 using namespace ParaEngine;
@@ -48,6 +51,22 @@ void CBootStrapper::SetMainLoopFile( const string& sMainFile )
 bool ParaEngine::CBootStrapper::IsEmpty()
 {
 	return m_sMainLoopFile == DEFAULT_GAME_LOOP_FILE;
+}
+
+bool CBootStrapper::IsHaqiClient()
+{
+	string mainLoop = m_sMainLoopFile;
+	std::transform(mainLoop.begin(), mainLoop.end(), mainLoop.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+	std::replace(mainLoop.begin(), mainLoop.end(), '\\', '/');
+	if (mainLoop.find("script/apps/aries/main_loop.lua") == string::npos)
+		return false;
+	IParaEngineApp* pApp = CGlobals::GetApp();
+	if (!pApp)
+		return true;
+	// Matches main_loop.lua, which also accepts mc=true anywhere in a web-launched command line.
+	const char* mc = pApp->GetAppCommandLineByParam("mc", "");
+	const char* cmd = pApp->GetAppCommandLine();
+	return !(mc && strcmp(mc, "true") == 0) && !(cmd && strstr(cmd, "mc=true"));
 }
 
 const string& CBootStrapper::GetConfigFile()

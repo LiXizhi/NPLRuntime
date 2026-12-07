@@ -12,7 +12,7 @@ namespace
 {
 	// Region indices are six bits, each region is 512 blocks wide.
 	constexpr int WorldWidth = 64 * 512;
-	constexpr int MinCell = 4;
+	constexpr int MinCell = DistantTerrainCache::MinCell;
 	constexpr int CellsPerViewRadius = 24;
 	constexpr int BatchQuads = 256;
 	constexpr int Empty = BlockConfig::MinBlockY - 1;
@@ -30,6 +30,7 @@ namespace
 			eye *= float(BlockConfig::g_dBlockSizeInverse);
 			// Overlap one chunk at the handoff. The detailed terrain already owns the depth buffer.
 			nearRadius = (std::max)(0, world.GetRenderDist() - 16);
+			world.GetDistantTerrainCache().Trim(static_cast<int>(eye.x) >> 9, static_cast<int>(eye.z) >> 9, distance);
 		}
 
 		void Draw()
@@ -67,37 +68,27 @@ namespace
 			return true;
 		}
 
-		// Missing regions may still have the world's compact, retained column heights.
-		// Never load a region, initialize lighting or touch the detailed chunk mesh pool.
-		int Sample(int x, int z, DWORD* color = nullptr) const
+		DistantSurface Sample(int x, int z, int size) const
 		{
-			if (x < 0 || z < 0 || x >= WorldWidth || z >= WorldWidth) return Empty;
-			auto* height = world.GetHighestBlock(x, z);
-			if (!height || height->m_nMaxHeight <= Empty) return Empty;
-			int y = height->m_nMaxHeight;
-			if (auto* region = world.GetRegion(x >> 9, z >> 9))
+			if (x < 0 || z < 0 || x >= WorldWidth || z >= WorldWidth) return {};
+			auto* region = world.GetRegion(x >> 9, z >> 9);
+			if (region && !region->IsLocked())
+				return DistantTerrainCache::ReadSurface(*region, x, z);
+			if (size <= 512)
 			{
-				if (!region->IsLocked())
-				{
-					auto* block = region->GetBlock(x & 511, y, z & 511);
-					if (block && block->GetTemplate()->IsMatchAttribute(BlockTemplate::batt_invisible))
-					{
-						y = height->m_nSolidHeight;
-						block = region->GetBlock(x & 511, y, z & 511);
-					}
-					if (!block || block->GetTemplate()->IsMatchAttribute(BlockTemplate::batt_invisible)) return Empty;
-					if (color) *color = block->GetTemplate()->GetBlockColor(block->GetUserData());
-					return y;
-				}
+				const auto& tile = world.GetDistantTerrainCache().GetTile(world, x >> 9, z >> 9);
+				if (!tile.empty()) return tile[DistantTerrainCache::CellIndex(x, z, size)];
 			}
-			if (color) *color = 0xff858677; // Only the silhouette survives region eviction.
-			return y;
+			// Network worlds and regions without a saved surface can still have session heights.
+			auto* height = world.GetHighestBlock(x, z);
+			return height ? DistantSurface{height->m_nMaxHeight, 0, 0xff858677} : DistantSurface{};
 		}
 
 		void Visit(int x, int z, int size)
 		{
 			if (DistanceXZ(x, z, size) > radius || !Visible(x, z, size)) return;
-			if (size == BlockConfig::g_regionBlockDimX && !hasRetainedHeights && !world.GetRegion(x >> 9, z >> 9))
+			if (size == BlockConfig::g_regionBlockDimX && !hasRetainedHeights && !world.GetRegion(x >> 9, z >> 9) &&
+				world.GetDistantTerrainCache().GetTile(world, x >> 9, z >> 9).empty())
 				return;
 			const int half = size / 2;
 			const bool fromLeft = perspective ? eye.x < x + half : ahead.x > 0;
@@ -115,8 +106,8 @@ namespace
 				return;
 			}
 
-			DWORD material;
-			const int height = Sample(x + half, z + half, &material);
+			const auto sample = Sample(x + half, z + half, size);
+			const int height = sample.height;
 			if (height == Empty) return;
 			const int top = height + 1;
 			const Vector3 offset(x + half - eye.x, top - eye.y, z + half - eye.z);
@@ -124,7 +115,7 @@ namespace
 			if (distance + size < nearRadius || distance - size > radius) return;
 
 			const float haze = fogEnabled ? Math::Clamp((distance / radius - 0.5f) * 1.8f, 0.f, 1.f) : 0.f;
-			LinearColor tint(material);
+			LinearColor tint(sample.color);
 			auto shade = [&](float brightness) -> DWORD {
 				return (tint * (light * brightness * (1 - haze)) + fog * haze).CopyWithNewOpacity(1.f);
 			};
@@ -136,14 +127,14 @@ namespace
 			const Uint16x3 surface(x + half, height, z + half);
 
 			if (!perspective || eye.x <= x || eye.x >= x + size)
-				Side(x + (fromLeft ? -size : size), z, size, true, fromLeft, surface,
+				Side(x + (fromLeft ? -size : size), z, size, true, fromLeft, surface, sample.thickness,
 					fromLeft ? a : b, fromLeft ? d : c, shade(0.76f));
 			if (!perspective || eye.z <= z || eye.z >= z + size)
-				Side(x, z + (fromFront ? -size : size), size, false, fromFront, surface,
+				Side(x, z + (fromFront ? -size : size), size, false, fromFront, surface, sample.thickness,
 					fromFront ? a : d, fromFront ? b : c, shade(0.88f));
 		}
 
-		void Side(int x, int z, int size, bool alongZ, bool negativeSide, const Uint16x3& surface,
+		void Side(int x, int z, int size, bool alongZ, bool negativeSide, const Uint16x3& surface, int thickness,
 			const Vector3& a, const Vector3& b, DWORD color)
 		{
 			// Look up the actual neighboring leaf. At a transition its edge is two half-edges.
@@ -156,8 +147,8 @@ namespace
 					else z += half;
 				}
 				const Vector3 mid = (a + b) * 0.5f;
-				Side(x, z, half, alongZ, negativeSide, surface, a, mid, color);
-				Side(x + (alongZ ? 0 : half), z + (alongZ ? half : 0), half, alongZ, negativeSide, surface, mid, b, color);
+				Side(x, z, half, alongZ, negativeSide, surface, thickness, a, mid, color);
+				Side(x + (alongZ ? 0 : half), z + (alongZ ? half : 0), half, alongZ, negativeSide, surface, thickness, mid, b, color);
 				return;
 			}
 			while (size < WorldWidth && x >= 0 && z >= 0 && x < WorldWidth && z < WorldWidth)
@@ -169,14 +160,14 @@ namespace
 				z = pz;
 				size = parent;
 			}
-			const int neighbor = Sample(x + size / 2, z + size / 2);
+			const int neighbor = Sample(x + size / 2, z + size / 2, size).height;
 			const int top = surface.y + 1;
 			int bottom = neighbor + 1;
 			if (neighbor == Empty)
 			{
 				// At a void edge show the measured side of the column. Limit probes to the
 				// current detail level so even very tall or suspended structures are cheap.
-				bottom = surface.y;
+				bottom = top - (thickness ? (std::min)(thickness, size * 4) : 1);
 				auto* region = world.GetRegion(surface.x >> 9, surface.z >> 9);
 				if (region && !region->IsLocked())
 				{

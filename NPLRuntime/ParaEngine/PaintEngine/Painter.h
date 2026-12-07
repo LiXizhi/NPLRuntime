@@ -142,6 +142,9 @@ namespace ParaEngine
 		//
 		void setCompositionMode(CompositionMode mode);
 		CompositionMode compositionMode() const;
+		// SelfPaint stores premultiplied RGBA even when controls supply straight-alpha colors.
+		void setPremultipliedAlphaTarget(bool enabled) { m_premultipliedAlphaTarget = enabled; }
+		bool isPremultipliedAlphaTarget() const { return m_premultipliedAlphaTarget; }
 		/** number of texture between begin() end() that is not available at the time of drawing.
 		* we generally make the paint device dirty if there is painted with at least one pending asset.
 		*/
@@ -453,6 +456,7 @@ namespace ParaEngine
 		*/
 		int m_nPendingAssetCount;
 		bool m_bUse3DTransform;
+		bool m_premultipliedAlphaTarget = false;
 		/** 0 is world, 1 is view, 2 is projection. default to 0. */
 		int m_nMatrixMode;
 		/** current matrix. */

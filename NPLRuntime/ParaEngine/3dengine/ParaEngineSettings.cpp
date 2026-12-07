@@ -33,7 +33,8 @@
 
 #include "util/CommonFileDialog.h"
 #if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
-#include "util/EnumProcess.hpp"
+#include "util/ActiveAppCount.h"
+#include "util/ClientProcessCleanup.h"
 #endif
 
 #if !defined(WIN32) && !defined(__EMSCRIPTEN__)
@@ -1339,27 +1340,64 @@ void ParaEngine::ParaEngineSettings::SetCurrentLanguage(LanguageType lang)
 	m_currentLanguage = (int)lang;
 }
 
+#if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
+namespace
+{
+	ClientProcessCleanup& GetClientCleanup()
+	{
+		static ClientProcessCleanup cleanup;
+		return cleanup;
+	}
+}
+#endif
+
+void ParaEngine::ParaEngineSettings::CleanupUnresponsiveClients()
+{
+#if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
+	GetClientCleanup().Poll();
+#endif
+}
+
+int ParaEngine::ParaEngineSettings::GetClientCleanupPending()
+{
+#if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
+	return GetClientCleanup().Pending();
+#else
+	return 0;
+#endif
+}
+
+int ParaEngine::ParaEngineSettings::GetClientCleanupClosed()
+{
+#if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
+	return GetClientCleanup().GetStatus().closed;
+#else
+	return 0;
+#endif
+}
+
+int ParaEngine::ParaEngineSettings::GetClientCleanupFailed()
+{
+#if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
+	return GetClientCleanup().GetStatus().failed;
+#else
+	return 0;
+#endif
+}
+
+int ParaEngine::ParaEngineSettings::GetClientCleanupLastError()
+{
+#if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
+	return static_cast<int>(GetClientCleanup().GetStatus().lastError);
+#else
+	return 0;
+#endif
+}
+
 int ParaEngine::ParaEngineSettings::GetAppCount()
 {
 #if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
-	std::string sProcessName = GetModuleFileName();
-	if (sProcessName.empty())
-		sProcessName = "ParaEngineClient.exe";
-	CProcessIterator   itp;
-	int nCount = 0;
-	for (DWORD pid = itp.First(); pid; pid = itp.Next())   {
-		char   name[_MAX_PATH] = { 0 };
-		CProcessModuleIterator   itm(pid);
-		HMODULE   hModule = itm.First();   //   .EXE   
-		if (hModule)
-		{
-			GetModuleBaseNameA(itm.GetProcessHandle(), hModule, name, _MAX_PATH);
-
-			if (_stricmp(sProcessName.c_str(), name) == 0 || _stricmp("ParaEngineClient.exe", name) == 0)
-				nCount ++;
-		}
-	}
-	return nCount > 0 ? nCount : 1;
+	return CountActiveAppProcesses();
 #elif defined(__linux__) && !defined(ANDROID) && !defined(NPLRUNTIME_SERVER)
 	std::string selfComm;
 	{
@@ -1922,6 +1960,13 @@ int ParaEngineSettings::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("ConsoleTextAttribute", FieldType_Int, (void*)SetConsoleTextAttribute_s, NULL, NULL, NULL, bOverride);
 	pClass->AddField("CoreUsage", FieldType_Int, (void*)SetCoreUsage_s, (void*)GetCoreUsage_s, NULL, NULL, bOverride);
 	pClass->AddField("AppCount", FieldType_Int, NULL, (void*)GetAppCount_s, NULL, NULL, bOverride);
+#if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
+	pClass->AddField("CleanupUnresponsiveClients", FieldType_void, (void*)CleanupUnresponsiveClients_s, NULL, NULL, NULL, bOverride);
+	pClass->AddField("ClientCleanupPending", FieldType_Int, NULL, (void*)GetClientCleanupPending_s, NULL, NULL, bOverride);
+	pClass->AddField("ClientCleanupClosed", FieldType_Int, NULL, (void*)GetClientCleanupClosed_s, NULL, NULL, bOverride);
+	pClass->AddField("ClientCleanupFailed", FieldType_Int, NULL, (void*)GetClientCleanupFailed_s, NULL, NULL, bOverride);
+	pClass->AddField("ClientCleanupLastError", FieldType_Int, NULL, (void*)GetClientCleanupLastError_s, NULL, NULL, bOverride);
+#endif
 	pClass->AddField("ProcessName", FieldType_String, NULL, (void*)GetProcessName_s, NULL, NULL, bOverride);
 
 	pClass->AddField("ToggleSoundWhenNotFocused", FieldType_Bool, (void*)SetToggleSoundWhenNotFocused_s, (void*)GetToggleSoundWhenNotFocused_s, NULL, NULL, bOverride);
