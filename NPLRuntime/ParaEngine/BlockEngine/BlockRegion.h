@@ -299,6 +299,7 @@ namespace ParaEngine
 
 		std::thread m_thread;
 		int32 m_nEventAsyncLoadWorldFinished;
+		bool m_cacheLoadedSurface = false;
 		uint32 m_nChunksLoaded;
 
 		std::string m_sName;

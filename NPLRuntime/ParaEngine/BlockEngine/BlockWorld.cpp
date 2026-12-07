@@ -342,7 +342,7 @@ void CBlockWorld::SaveToFile(bool saveToTemp)
 					if (len >= 4)
 					{
 						std::string ext = CParaFile::GetFileExtension(itemName);
-						if (ext == "xml" || ext == "raw")
+						if (ext == "xml" || ext == "raw" || (len > 8 && itemName.compare(len - 8, 8, ".raw.lod") == 0))
 						{
 							std::string src = lastSaveDir + itemName;
 							std::string dst = gameSaveDir + itemName;

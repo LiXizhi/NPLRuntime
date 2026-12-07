@@ -77,6 +77,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <sstream>
+#include <thread>
 #include <vector>
 #include <objbase.h>
 #include <objidl.h>
@@ -226,7 +227,9 @@ namespace ParaEngine
 			return exited;
 		}
 
-		bool RestartGameWithD3D11(const std::wstring& directory)
+		// @param recovery arguments for the new process. "--renderer" options go first; name=value pairs are
+		// appended because the last occurrence of a parameter wins.
+		bool RestartGame(const std::wstring& directory, const std::wstring& renderer, const std::wstring& recovery)
 		{
 			const std::wstring exe = GameExecutableForRestart();
 			if (exe.empty() || directory.empty())
@@ -246,8 +249,8 @@ namespace ParaEngine
 				wcsstr(args, L"single=true") || wcsstr(args, L"single=%22true%22");
 			if (single && ::FindWindowW(RenderWindowWin32::ClassName, nullptr))
 				return false;
-			std::wstring command = L"\"" + exe + L"\" --renderer=d3d11 graphicsrecovery=d3d11 graphicsrecoveryparent=" +
-				std::to_wstring(::GetCurrentProcessId()) + L":" + std::to_wstring(ProcessCreationTime(::GetCurrentProcess())) + args;
+			std::wstring command = L"\"" + exe + L"\" " + renderer + args + L" " + recovery + L" graphicsrecoveryparent=" +
+				std::to_wstring(::GetCurrentProcessId()) + L":" + std::to_wstring(ProcessCreationTime(::GetCurrentProcess()));
 			STARTUPINFOW startup = {};
 			startup.cb = sizeof(startup);
 			PROCESS_INFORMATION child = {};
@@ -881,7 +884,7 @@ namespace ParaEngine
 		}
 		CCommandLineParams launch(sCommandLine);
 		bool recovery = strcmp(launch.GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") == 0;
-		if (recovery && !PreviousGameExited(launch.GetAppCommandLineByParam("graphicsrecoveryparent", nullptr)))
+		if (!PreviousGameExited(launch.GetAppCommandLineByParam("graphicsrecoveryparent", nullptr)))
 		{
 			GraphicsMessage(nullptr, L"上一次游戏仍在退出。请稍后重新启动客户端。",
 				L"The previous game is still closing. Please restart the client in a moment.");
@@ -946,14 +949,39 @@ namespace ParaEngine
 		}
 
 #ifdef PARA_RHI_HAS_D3D11
+		const bool automaticBackend = preferred == ERHIBackend::Auto;
+		if (automaticBackend && CBootStrapper::GetSingleton()->IsHaqiClient())
+		{
+			// Haqi's DX9-era content gains nothing from D3D12, and 32-bit D3D12 drivers are the least tested path.
+			preferred = ERHIBackend::D3D11;
+			OUTPUT_LOG("ParaRHI: Haqi client uses D3D11 by default; pass --renderer=d3d12 to opt in\n");
+		}
 		if (preferred != ERHIBackend::Null && (m_dwCoreUsage & 0xf) == PE_USAGE_STANDALONE &&
 			!m_bIsExternalWindow && pWindow && !GetAppCommandLineByParam("appid", nullptr) &&
 			strcmp(GetAppCommandLineByParam("servermode", ""), "true") != 0 &&
 			strcmp(GetAppCommandLineByParam("i", ""), "true") != 0)
 		{
-			m_graphicsRecovery.Open(GameExecutableForRestart());
-			const auto action = preferred == ERHIBackend::Auto ? m_graphicsRecovery.TakeAutomaticStartup() :
+			m_graphicsRecovery->Open(GameExecutableForRestart());
+			std::wstring unfinished;
+			const std::wstring startupFallback = automaticBackend ? m_graphicsRecovery->TakeStartupFallback(unfinished) : std::wstring();
+			const auto action = preferred == ERHIBackend::Auto ? m_graphicsRecovery->TakeAutomaticStartup() :
 				WindowsGraphicsRecovery::Startup::Default;
+			if (automaticBackend && action == WindowsGraphicsRecovery::Startup::Default)
+			{
+				const std::string fallbackName(startupFallback.begin(), startupFallback.end());
+				if (!unfinished.empty())
+					OUTPUT_LOG("ParaRHI: the previous %s launch did not reach the world\n", std::string(unfinished.begin(), unfinished.end()).c_str());
+				const ERHIBackend fallback = RHIBackendRegistry::ParseBackendName(fallbackName.c_str());
+				if (fallback != ERHIBackend::Auto && RHIBackendRegistry::GetInstance().HasBackend(fallback))
+				{
+					preferred = fallback;
+					OUTPUT_LOG("ParaRHI: using %s on this driver after failed launches\n", fallbackName.c_str());
+				}
+				m_startupPending = true;
+				const std::string requested = RHIBackendRegistry::GetBackendName(preferred);
+				m_graphicsRecovery->BeginStartup(std::wstring(requested.begin(), requested.end()).c_str());
+			}
+			StartWatchdog();
 			if (action != WindowsGraphicsRecovery::Startup::Default)
 			{
 				recovery = true;
@@ -1021,11 +1049,16 @@ namespace ParaEngine
 		}
 
 		const bool initialized = CParaEngineAppBase::InitApp(pWindow, verifiedCmd.c_str());
+		if (m_startupPending && initialized && m_pRenderDevice)
+		{
+			const std::string active = RHIBackendRegistry::GetBackendName(m_pRenderDevice->GetBackendType());
+			m_graphicsRecovery->BeginStartup(std::wstring(active.begin(), active.end()).c_str());
+		}
 		if (recovery && (!initialized || !m_pRenderDevice || m_pRenderDevice->GetBackendType() != ERHIBackend::D3D11))
 		{
-			if (m_graphicsRecovery.IsRunningTrial())
+			if (m_graphicsRecovery->IsRunningTrial())
 			{
-				m_graphicsRecovery.ArchiveLog("D3D11 trial failed to initialize; next launch uses the default renderer");
+				m_graphicsRecovery->ArchiveLog("D3D11 trial failed to initialize; next launch uses the default renderer");
 				GraphicsMessage(GetMainWindow(), L"Direct3D 11 试用启动失败。下次打开游戏时将使用默认渲染设置。",
 					L"The Direct3D 11 trial could not start. The next launch will use the default renderer.");
 			}
@@ -1042,23 +1075,26 @@ namespace ParaEngine
 	bool CWindowsApplication::InitCommandLineParams()
 	{
 		const bool initialized = CParaEngineAppBase::InitCommandLineParams();
-		if (m_graphicsRecovery.IsRunningTrial())
-			m_graphicsRecovery.WatchForCrash(StringHelper::MultiByteToWideChar(
+		if (m_graphicsRecovery->IsRunningTrial())
+			m_graphicsRecovery->WatchForCrash(StringHelper::MultiByteToWideChar(
 				CLogger::GetSingleton().GetLogFile().c_str(), CP_UTF8), L"D3D11", true);
+		else if (m_graphicsRecovery->IsOpen())
+		{
+			const std::string requested = RHIBackendRegistry::GetBackendName(m_cfg.preferredBackend);
+			m_graphicsRecovery->WatchForCrash(StringHelper::MultiByteToWideChar(
+				CLogger::GetSingleton().GetLogFile().c_str(), CP_UTF8), std::wstring(requested.begin(), requested.end()).c_str());
+		}
 		return initialized;
 	}
 
 	HRESULT CWindowsApplication::InitDeviceObjects()
 	{
-		if (m_graphicsRecovery.IsRunningTrial())
-			return CParaEngineAppBase::InitDeviceObjects();
-		if (m_pRenderDevice && (m_pRenderDevice->GetBackendType() == ERHIBackend::D3D12 ||
-			m_pRenderDevice->GetBackendType() == ERHIBackend::Vulkan))
-			m_graphicsRecovery.WatchForCrash(StringHelper::MultiByteToWideChar(
-				CLogger::GetSingleton().GetLogFile().c_str(), CP_UTF8),
-				m_pRenderDevice->GetBackendType() == ERHIBackend::D3D12 ? L"D3D12" : L"Vulkan");
-		else
-			m_graphicsRecovery.StopWatching();
+		if (!m_graphicsRecovery->IsRunningTrial() && m_pRenderDevice)
+		{
+			const std::string active = RHIBackendRegistry::GetBackendName(m_pRenderDevice->GetBackendType());
+			m_graphicsRecovery->WatchForCrash(StringHelper::MultiByteToWideChar(
+				CLogger::GetSingleton().GetLogFile().c_str(), CP_UTF8), std::wstring(active.begin(), active.end()).c_str());
+		}
 		return CParaEngineAppBase::InitDeviceObjects();
 	}
 
@@ -1073,10 +1109,30 @@ namespace ParaEngine
 			return false;
 		}
 #ifdef PARA_RHI_HAS_D3D11
-		m_graphicsRecovery.RememberDeviceLoss();
+		if (m_pRenderDevice && m_pRenderDevice->GetBackendType() == ERHIBackend::D3D11)
+		{
+			// A single loss is often a driver timeout, so restart on D3D11. The second loss on these drivers
+			// makes the next automatic launch use OpenGL.
+			m_graphicsRecovery->RecordGraphicsFault(L"D3D11", "Confirmed D3D11 device loss");
+			const int restarts = atoi(GetAppCommandLineByParam("graphicsrestart", "0"));
+			if (!m_launchDirectory.empty() && restarts < 2)
+			{
+				m_restartGame = true;
+				m_restartArguments = L"graphicsrestart=" + std::to_wstring(restarts + 1);
+				OUTPUT_LOG("ParaRHI: D3D11 device lost; restarting the client\n");
+			}
+			else
+				GraphicsMessage(GetMainWindow(), L"游戏已失去与显卡的连接，即将退出。请重新启动客户端。",
+					L"The game lost its graphics device and will close. Please restart the client.");
+			Exit(EXIT_FAILURE);
+			return true;
+		}
+		m_graphicsRecovery->RememberDeviceLoss();
 		if (!m_launchDirectory.empty() && strcmp(GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") != 0)
 		{
-			m_restartWithD3D11 = true;
+			m_restartGame = true;
+			m_restartRenderer = L"--renderer=d3d11";
+			m_restartArguments = L"graphicsrecovery=d3d11";
 			OUTPUT_LOG("ParaRHI: device lost; restarting in D3D11 compatibility mode\n");
 		}
 		else
@@ -1089,9 +1145,81 @@ namespace ParaEngine
 		return true;
 	}
 
+	void CWindowsApplication::StartWatchdog()
+	{
+		m_watch = std::make_shared<Watch>();
+		m_watch->lastFrameTick = ::GetTickCount64();
+		m_watch->startup = m_startupPending;
+		std::shared_ptr<Watch> watch = m_watch;
+		std::shared_ptr<WindowsGraphicsRecovery> recovery = m_graphicsRecovery;
+		std::thread([watch, recovery]() {
+			// The dump is written early. The prompt waits long enough for a synchronous world load on a slow disk.
+			const unsigned long long reportMs = 20000, promptMs = 60000;
+			bool reported = false, asked = false;
+			while (!watch->done)
+			{
+				::Sleep(1000);
+				const unsigned long long stall = ::GetTickCount64() - watch->lastFrameTick;
+				if (stall < reportMs)
+				{
+					reported = asked = false;
+					continue;
+				}
+				// A modal dialog or menu still pumps window messages, so the player can use it.
+				HWND window = watch->window;
+				DWORD_PTR result;
+				if (window && ::IsWindow(window) &&
+					::SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &result))
+					continue;
+				if (watch->done)
+					break;
+				// Do not touch the logger: the main thread may hold it.
+				const bool startup = watch->startup;
+				if (!reported)
+				{
+					reported = true;
+					recovery->ReportHang(static_cast<unsigned>(stall / 1000), startup, false);
+				}
+				if (asked || stall < promptMs || watch->done)
+					continue;
+				asked = true;
+				if (::GetEnvironmentVariableW(L"PARAENGINE_NO_CRASH_DIALOG", nullptr, 0))
+					continue;
+				const bool zh = PRIMARYLANGID(::GetUserDefaultUILanguage()) == LANG_CHINESE;
+				const wchar_t* text = startup ?
+					(zh ? L"游戏长时间没有响应。\n\n选择“是”关闭游戏，下次启动将自动切换到兼容图形模式。\n选择“否”继续等待。" :
+						L"The game has not responded for a long time.\n\nChoose Yes to close it. The next launch switches to a compatible graphics mode.\nChoose No to keep waiting.") :
+					(zh ? L"游戏长时间没有响应。\n\n选择“是”关闭游戏。\n选择“否”继续等待。" :
+						L"The game has not responded for a long time.\n\nChoose Yes to close it.\nChoose No to keep waiting.");
+				const int answer = ::MessageBoxW(nullptr, text, zh ? L"游戏没有响应" : L"Not responding",
+					MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+				const unsigned long long stalled = ::GetTickCount64() - watch->lastFrameTick;
+				if (answer == IDYES && !watch->done && stalled >= reportMs)
+				{
+					recovery->ReportHang(static_cast<unsigned>(stalled / 1000), watch->startup, true);
+					::TerminateProcess(::GetCurrentProcess(), EXIT_FAILURE);
+				}
+			}
+		}).detach();
+	}
+
+	void CWindowsApplication::FinishStartup(bool reachedWorld)
+	{
+		if (!m_startupPending)
+			return;
+		m_startupPending = false;
+		const std::string active = m_pRenderDevice ? RHIBackendRegistry::GetBackendName(m_pRenderDevice->GetBackendType()) : "";
+		const std::wstring backend(active.begin(), active.end());
+		m_graphicsRecovery->FinishStartup(reachedWorld, backend.empty() ? nullptr : backend.c_str());
+		if (m_watch)
+			m_watch->startup = false;
+	}
+
 	void CWindowsApplication::Exit(int nReturnCode /*= 0*/)
 	{
-		m_graphicsRecovery.StopWatching();
+		if (m_watch)
+			m_watch->done = true;
+		m_graphicsRecovery->StopWatching();
 		CParaEngineAppBase::Exit(nReturnCode);
 		auto pWinDelegate = static_cast<RenderWindowDelegate*>(m_pRenderWindow);
 		if (pWinDelegate && pWinDelegate->GetHandle())
@@ -1108,11 +1236,16 @@ namespace ParaEngine
 			return EXIT_FAILURE;
 		NextLoop(1, &CWindowsApplication::handle_mainloop_timer, this);
 		MainLoopRun();
-		m_graphicsRecovery.StopWatching();
+		m_graphicsRecovery->StopWatching();
+		// Closing normally before the world loads, such as at the login screen, is not a failed launch.
+		if (GetReturnCode() == EXIT_SUCCESS)
+			FinishStartup(false);
+		if (m_watch)
+			m_watch->done = true;
 		FinalCleanup();
-		if (m_graphicsRecovery.IsRunningTrial() && GetReturnCode() == EXIT_SUCCESS)
+		if (m_graphicsRecovery->IsRunningTrial() && GetReturnCode() == EXIT_SUCCESS)
 		{
-			if (!m_graphicsRecovery.FinishCleanTrial(m_trialRenderedWorld))
+			if (!m_graphicsRecovery->FinishCleanTrial(m_trialRenderedWorld))
 				OUTPUT_LOG("ParaRHI: could not save D3D11 trial outcome\n");
 			else if (m_trialRenderedWorld)
 				OUTPUT_LOG("ParaRHI: D3D11 trial rendered the world and exited cleanly; remembering D3D11\n");
@@ -1121,7 +1254,7 @@ namespace ParaEngine
 		}
 		// Exit() destroyed our window before cleanup. The retail host checks for that window
 		// before loading the DLL. The new DLL then waits for the last process teardown.
-		if (m_restartWithD3D11 && !RestartGameWithD3D11(m_launchDirectory))
+		if (m_restartGame && !RestartGame(m_launchDirectory, m_restartRenderer, m_restartArguments))
 		{
 			GraphicsMessage(nullptr, L"无法重新启动客户端。请从原来的游戏快捷方式重新打开游戏。",
 				L"The client could not restart. Open it again using the original game shortcut.");
@@ -1137,6 +1270,12 @@ namespace ParaEngine
 
 		auto pWindow = static_cast<RenderWindowDelegate*>(m_pRenderWindow);
 		const bool bHasNativeWindow = (pWindow != nullptr && pWindow->GetHandle() != nullptr);
+		if (m_watch)
+		{
+			m_watch->lastFrameTick = ::GetTickCount64();
+			if (bHasNativeWindow && !m_watch->window.load())
+				m_watch->window = pWindow->GetHandle();
+		}
 
 		if (GetAppState() == PEAppState_Exiting || HasClosingRequest() || (bHasNativeWindow && pWindow->ShouldClose()))
 		{
@@ -1159,6 +1298,10 @@ namespace ParaEngine
 		if (getRenderEnabled() && RenderContextD3D12::IsDeviceLost(m_pRenderDevice) && HandleGraphicsDeviceLost())
 			return;
 #endif
+#ifdef PARA_RHI_HAS_D3D11
+		if (getRenderEnabled() && RenderContextD3D11::IsDeviceLost(m_pRenderDevice) && HandleGraphicsDeviceLost())
+			return;
+#endif
 
 		if (bHasNativeWindow && Is3DRenderingEnabled())
 		{
@@ -1167,8 +1310,10 @@ namespace ParaEngine
 
 		this->DoWork();
 		// The main scene advances its frame number only when it renders with a current player.
-		if (m_graphicsRecovery.IsRunningTrial() && !m_trialRenderedWorld && m_pRootScene && m_pRootScene->GetFrameNumber() > 0)
+		if (m_graphicsRecovery->IsRunningTrial() && !m_trialRenderedWorld && m_pRootScene && m_pRootScene->GetFrameNumber() > 0)
 			m_trialRenderedWorld = true;
+		if (m_startupPending && m_pRootScene && m_pRootScene->GetFrameNumber() > 0)
+			FinishStartup(true);
 
 		if (GetAppState() == PEAppState_Exiting || HasClosingRequest() || (bHasNativeWindow && pWindow->ShouldClose()))
 		{

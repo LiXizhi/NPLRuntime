@@ -266,6 +266,12 @@ namespace ParaEngine
 		return rhiDevice;
 	}
 
+	bool RenderContextD3D11::IsDeviceLost(const IRenderDevice* device)
+	{
+		return device && device->GetBackendType() == ERHIBackend::D3D11 &&
+			static_cast<const RenderDeviceD3D11*>(device)->IsDeviceLost();
+	}
+
 	bool RenderContextD3D11::ResetDevice(IRenderDevice* device, const RenderConfiguration& cfg)
 	{
 		if (!device || device->GetBackendType() != ERHIBackend::D3D11)

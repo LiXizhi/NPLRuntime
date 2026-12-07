@@ -266,6 +266,7 @@ namespace ParaEngine
 		Scoped_WriteLock<BlockReadWriteLock> lock_(GetReadWriteLock());
 		Cleanup();
 		CBlockWorld::LeaveWorld();
+		m_distantTerrain.Clear();
 	}
 
 	void BlockWorldClient::DeleteAllBlocks()

@@ -5076,6 +5076,7 @@ int CSceneObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("PhysicsFeatures", FieldType_String, NULL, (void*)GetPhysicsFeatures_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsEngine", FieldType_String, (void*)SetPhysicsEngine_s, (void*)GetPhysicsEngine_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsBackendName", FieldType_String, NULL, (void*)GetPhysicsBackendName_s, NULL, NULL, bOverride);
+	pClass->AddField("LegacyBipedMovement", FieldType_Bool, (void*)SetLegacyBipedMovement_s, (void*)IsLegacyBipedMovement_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsBlockUnloadGraceFrames", FieldType_Int, (void*)SetPhysicsBlockUnloadGraceFrames_s, (void*)GetPhysicsBlockUnloadGraceFrames_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsMinY", FieldType_Float, (void*)SetPhysicsMinY_s, (void*)GetPhysicsMinY_s, NULL, NULL, bOverride);
 	pClass->AddField("LoadedPhysicsBlockCount", FieldType_Int, NULL, (void*)GetLoadedPhysicsBlockCount_s, NULL, NULL, bOverride);
@@ -5189,6 +5190,16 @@ void CSceneObject::SetPhysicsEngine(const char* sEngine)
 const char* CSceneObject::GetPhysicsBackendName()
 {
 	return CGlobals::GetPhysicsWorld()->GetActivePhysicsBackendName();
+}
+
+bool CSceneObject::IsLegacyBipedMovement()
+{
+	return CBipedObject::IsLegacyMovement();
+}
+
+void CSceneObject::SetLegacyBipedMovement(bool bLegacy)
+{
+	CBipedObject::SetLegacyMovement(bLegacy);
 }
 
 int CSceneObject::GetPhysicsBlockUnloadGraceFrames()

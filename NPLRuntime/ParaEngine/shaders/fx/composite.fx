@@ -1719,7 +1719,18 @@ void CalculateSpecularHighlight(inout SurfaceStruct2 surface)
 		{
 			// Shimmering sun & moon path on water, masked by real-time PCSS shadows
 			float waterFresnel = pow(saturate(1.0f - dot(cameraSpaceViewDir, cameraSpaceNormal)), 4.0f) * 0.85f + 0.15f;
-			float tightGlitter = pow(HdotN, 220.0f) * 2.4f;
+			float glitterPower = 220.0f;
+			if (surface.category_id == 8 && abs(surface.normal.y) > 0.7f)
+			{
+				// Project one pixel onto the mean water plane. Grazing views cover more ripples.
+				float viewHeight = max(screenParam.y * viewportScale.y, 1.0f);
+				float rayY = mul(cameraSpaceViewDir, (float3x3)matViewInverse).y;
+				float footprint = (2.0f * TanHalfFOV * surface.depth) / (viewHeight * max(abs(rayY), 0.08f));
+				float unresolved = smoothstep(0.05f, 0.25f, footprint);
+				glitterPower = lerp(220.0f, 48.0f, unresolved);
+			}
+			// Keep the integral of the cosine-power lobe constant as its peak widens.
+			float tightGlitter = pow(HdotN, glitterPower) * (2.4f * (glitterPower + 1.0f) / 221.0f);
 			float wideShimmer  = pow(HdotN, 28.0f) * 0.20f;
 			float waterVis = surface.sunlightVisibility * (1.0f - rainStrength) * (1.0f - CloudThickness * 0.85f);
 			surface.color.xyz += (tightGlitter + wideShimmer) * waterFresnel * waterVis * celestialSpecColor;
@@ -1780,17 +1791,30 @@ void CalculateCrepuscularLightShafts(inout SurfaceStruct2 surface)
 	float fSteps = (float)shaftSteps;
 	float ign = InterleavedGradientNoise(surface.texCoord * screenParam);
 
+	// Clip the ray to this viewport once. Keep the original spacing and normalization:
+	// samples beyond the viewport still count as zero light.
+	float2 fromMin = surface.texCoord - viewportOffset;
+	float2 fromMax = viewportOffset + viewportScale - surface.texCoord;
+	float2 towardMax = step(0.0f, deltaUV);
+	float2 invTravel = 1.0f / max(abs(deltaUV), 1e-8f);
+	float2 exitT = lerp(fromMin, fromMax, towardMax) * invTravel;
+	int endStep = (int)ceil(saturate(min(exitT.x, exitT.y)) * fSteps - ign);
+	int firstStep = 0;
+	// Include only strictly interior samples when a half-texel offset puts the
+	// starting pixel on or beyond the edge of a split viewport.
+	[branch] if (any(fromMin <= 0.0f) || any(fromMax <= 0.0f))
+	{
+		if (any((deltaUV == 0.0f) && ((fromMin <= 0.0f) || (fromMax <= 0.0f)))) return;
+		float2 enterT = -lerp(fromMax, fromMin, towardMax) * invTravel;
+		firstStep = (int)clamp(floor(max(enterT.x, enterT.y) * fSteps - ign) + 1.0f, 0.0f, fSteps);
+	}
 	float occlusionSum = 0.0f;
-	[loop] for (int s = 0; s < shaftSteps; s++)
+	[loop] for (int s = firstStep; s < endStep; s++)
 	{
 		float t = ((float)s + ign) / fSteps;
 		float2 sampleUV = surface.texCoord + deltaUV * t;
-		if (all(sampleUV > viewportOffset) && all(sampleUV < viewportOffset + viewportScale))
-		{
-			// ShadowMapSampler.r holds mask_sky written in CompositePS0
-			float isSky = tex2Dlod(ShadowMapSampler, float4(sampleUV, 0.0f, 0.0f)).r;
-			occlusionSum += isSky * (1.0f - t * 0.35f);
-		}
+		float isSky = tex2Dlod(ShadowMapSampler, float4(sampleUV, 0.0f, 0.0f)).r;
+		occlusionSum += isSky * (1.0f - t * 0.35f);
 	}
 	float shaftFactor = (occlusionSum / fSteps) * directionalPhase * clearSky;
 	// Stronger shafts across foreground geometry, subtle atmospheric haze on open sky
@@ -2167,6 +2191,9 @@ float3 DepthOfField(float2 pos)
 		if (cursorDepth < 0.01) cursorDepth = cameraFarPlane;
 		float blur = clamp((depth - cursorDepth) / max(depth, 0.1) * DepthOfViewFactor, -blurclamp, blurclamp);
 		float3 accumulated = GetColorTexture(pos);
+		// Skip the 32 depth/color pairs when the whole blur disk is subpixel.
+		float2 radiusPixels = abs(blur) * aspectcorrect * viewportScale * screenParam;
+		[branch] if (max(radiusPixels.x, radiusPixels.y) < 0.25f) return accumulated;
 		float totalWeight = 1.0;
 		[loop] for (int sampleIndex = 0; sampleIndex < 32; sampleIndex++) {
 			float2 offset = Disk32[sampleIndex];

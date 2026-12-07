@@ -67,6 +67,10 @@ namespace ParaEngine
 		* The default is "", where the caller can default to config/config.txt
 		*/
 		void SetConfigFile(const string& sConfigFile);
+
+		/** whether this process runs the Haqi MMO client: the Aries main loop without mc="true".
+		* Valid after the command line and bootstrapper are loaded. */
+		bool IsHaqiClient();
 	
 	private:
 		/** main game loop file, default to script/gameinterface.lua */

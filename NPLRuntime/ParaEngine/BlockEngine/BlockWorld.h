@@ -282,6 +282,7 @@ namespace ParaEngine
 		void SaveBlockMaterialData();
 		void LoadBlockMaterialData();
 		void SaveToFile(bool saveToTemp);
+		virtual void CacheDistantRegion(BlockRegion&, const std::string&) {}
 
 		/** return world info*/
 		CWorldInfo& GetWorldInfo();

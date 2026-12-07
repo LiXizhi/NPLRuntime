@@ -1528,6 +1528,7 @@ namespace ParaEngine
 			{
 				m_extendedFormat = extended;
 				SetModified(false);
+				m_pBlockWorld->CacheDistantRegion(*this, fileName);
 				GetBlockWorld()->OnSaveBlockRegion(m_regionX, m_regionZ);
 			}
 		}
@@ -1900,6 +1901,7 @@ namespace ParaEngine
 
 	void BlockRegion::LoadFromFile(const char* sFilename)
 	{
+		m_cacheLoadedSurface = !sFilename || !*sFilename;
 		CParaFile* pFile = nullptr;
 		std::string fileName = m_pBlockWorld->GetWorldInfo().GetBlockRegionFileName(m_regionX, m_regionZ, true);
 		if (sFilename != 0 && sFilename[0] != '\0')
@@ -2549,6 +2551,8 @@ namespace ParaEngine
 
 			if (m_nEventAsyncLoadWorldFinished == 1)
 			{
+				if (m_cacheLoadedSurface) m_pBlockWorld->CacheDistantRegion(*this, {});
+				m_cacheLoadedSurface = false;
 				m_nEventAsyncLoadWorldFinished = 0;
 				int nSize = m_chunkTimestamp.size();
 				for (int i = 0; i < nSize; ++i)

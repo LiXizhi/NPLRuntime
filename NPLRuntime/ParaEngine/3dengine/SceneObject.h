@@ -276,6 +276,8 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsEngine_s, const char**) { *p1 = cls->GetPhysicsEngine(); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, SetPhysicsEngine_s, const char*) { cls->SetPhysicsEngine(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsBackendName_s, const char**) { *p1 = cls->GetPhysicsBackendName(); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, IsLegacyBipedMovement_s, bool*) { *p1 = cls->IsLegacyBipedMovement(); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, SetLegacyBipedMovement_s, bool) { cls->SetLegacyBipedMovement(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsBlockUnloadGraceFrames_s, int*) { *p1 = cls->GetPhysicsBlockUnloadGraceFrames(); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, SetPhysicsBlockUnloadGraceFrames_s, int) { cls->SetPhysicsBlockUnloadGraceFrames(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, GetPhysicsMinY_s, float*) { *p1 = cls->GetPhysicsMinY(); return S_OK; }
@@ -1112,6 +1114,9 @@ namespace ParaEngine
 		const char* GetPhysicsEngine();
 		void SetPhysicsEngine(const char* sEngine);
 		const char* GetPhysicsBackendName();
+		/** @see CBipedObject::IsLegacyMovement() */
+		bool IsLegacyBipedMovement();
+		void SetLegacyBipedMovement(bool bLegacy);
 		int GetPhysicsBlockUnloadGraceFrames();
 		void SetPhysicsBlockUnloadGraceFrames(int nFrames);
 		float GetPhysicsMinY();

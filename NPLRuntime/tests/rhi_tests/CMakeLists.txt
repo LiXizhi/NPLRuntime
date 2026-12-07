@@ -30,6 +30,15 @@ endif()
 if(WIN32)
     find_program(NPL_POWERSHELL_EXE NAMES powershell pwsh REQUIRED)
 
+    add_executable(test_active_app_count test_active_app_count.cpp)
+    set_target_properties(test_active_app_count PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/client-cleanup"
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/client-cleanup/Release")
+    target_include_directories(test_active_app_count PRIVATE "${PROJECT_SOURCE_DIR}/ParaEngine")
+    target_link_libraries(test_active_app_count PRIVATE user32 advapi32)
+    add_test(NAME active_app_count_windows COMMAND test_active_app_count)
+    set_tests_properties(active_app_count_windows PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+
     add_test(
         NAME rhi_static_macro_audit
         COMMAND "${NPL_POWERSHELL_EXE}" -NoProfile -ExecutionPolicy Bypass
