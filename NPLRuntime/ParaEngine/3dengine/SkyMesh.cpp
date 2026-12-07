@@ -289,9 +289,11 @@ HRESULT ParaEngine::CSkyMesh::InitDeviceObjects()
 					}
 				}
 
-				// add the top most point
-				verts[m_nSimsky_horizonSampleCount * m_nSimsky_verticalSampleCount].p = Vector3(0, m_fSimsky_verticalRadius, 0);
-				verts[m_nSimsky_horizonSampleCount * m_nSimsky_verticalSampleCount].uv = Vector2(0.5f, 0.5f);
+				// The lower pole closes the background below the horizon for advanced fog.
+				int topPole = m_nSimsky_vertexCount - 2;
+				verts[topPole].p = Vector3(0, m_fSimsky_verticalRadius, 0);
+				verts[topPole + 1].p = Vector3(0, -m_fSimsky_verticalRadius, 0);
+				verts[topPole].uv = verts[topPole + 1].uv = Vector2(0.5f, 0.5f);
 
 				m_simsky_vb.Unlock();
 			}
@@ -305,6 +307,14 @@ HRESULT ParaEngine::CSkyMesh::InitDeviceObjects()
 			{
 				int index = 0;
 				int maxVerticalSample = m_nSimsky_verticalSampleCount - 1;
+
+				// Join the lower pole to the horizon ring. Repeating vertex 0 where
+				// the two strips meet keeps their connecting triangles degenerate.
+				for (int j = 0; j <= m_nSimsky_horizonSampleCount; ++j)
+				{
+					indices[index++] = m_nSimsky_vertexCount - 1;
+					indices[index++] = j % m_nSimsky_horizonSampleCount;
+				}
 
 				// from bottom to top: triangle strips
 				for (int i = 0; i < maxVerticalSample; i++)
@@ -322,7 +332,7 @@ HRESULT ParaEngine::CSkyMesh::InitDeviceObjects()
 				for (int i = 0; i < m_nSimsky_horizonSampleCount; i++)
 				{
 					indices[index++] = maxVerticalSample * m_nSimsky_horizonSampleCount + i;
-					indices[index++] = m_nSimsky_vertexCount - 1;
+					indices[index++] = m_nSimsky_vertexCount - 2;
 				}
 				indices[index++] = maxVerticalSample * m_nSimsky_horizonSampleCount;
 
@@ -629,7 +639,8 @@ void ParaEngine::CSkyMesh::DrawSimulatedSky(EffectManager* pEffectManager, Scene
 
 				// we don't want to render completely transparent parts
 				pEffectFile->CommitChanges();
-				CGlobals::GetRenderDevice()->DrawIndexedPrimitive( EPrimitiveType::TRIANGLESTRIP, 0, 0, m_nSimsky_vertexCount, 0, m_nSimsky_primitiveCount);
+				const int firstIndex = advanced ? 0 : 2 * (m_nSimsky_horizonSampleCount + 1);
+				pRenderDevice->DrawIndexedPrimitive(EPrimitiveType::TRIANGLESTRIP, 0, 0, m_nSimsky_vertexCount, firstIndex, m_nSimsky_primitiveCount - firstIndex);
 				pEffectFile->EndPass();
 			}
 			pEffectFile->end();
@@ -665,8 +676,8 @@ void CSkyMesh::CreateSkySimulated(int verticalSampleCount, int horizonSampleCoun
 	m_nSimsky_verticalSampleCount = verticalSampleCount;
 	m_nSimsky_horizonSampleCount = horizonSampleCount;
 
-	m_nSimsky_vertexCount = m_nSimsky_horizonSampleCount * m_nSimsky_verticalSampleCount + 1;
-	m_nSimsky_indexCount = (m_nSimsky_verticalSampleCount - 1)*(m_nSimsky_horizonSampleCount * 2 + 2) + m_nSimsky_horizonSampleCount * 2 + 1;
+	m_nSimsky_vertexCount = m_nSimsky_horizonSampleCount * m_nSimsky_verticalSampleCount + 2;
+	m_nSimsky_indexCount = m_nSimsky_verticalSampleCount * (m_nSimsky_horizonSampleCount * 2 + 2) + m_nSimsky_horizonSampleCount * 2 + 1;
 	m_nSimsky_primitiveCount = m_nSimsky_indexCount - 2;
 
 	m_vSimsky_cloudDirection = Vector2(0, 1.f);

@@ -155,6 +155,8 @@ float4 AdvancedSkyPS(SkyDomeVSOut i) : COLOR0
     float3 light = normalize(sunvector.xyz);
     float daylight = smoothstep(-0.18, 0.14, solarHeight);
     float3 horizon = AtmosphereHorizon(horizonFog, ray, light, solarHeight, cloudThickness);
+    if (ray.y <= 0.0)
+        return float4(horizon, 1.0);
     float3 zenith = lerp(float3(0.037, 0.066, 0.13), float3(0.20, 0.47, 0.76), daylight);
     float3 sky = lerp(horizon, zenith, smoothstep(0.0, 0.74, ray.y));
 
@@ -178,19 +180,18 @@ float4 AdvancedSkyPS(SkyDomeVSOut i) : COLOR0
     float3 sun = lerp(float3(1.0,0.67,0.41), float3(1.0,0.97,0.89), smoothstep(0.0,0.45,solarHeight)) * sunColor;
     float halo = pow(saturate(dot(ray,bodyDirection)), max(2.0, lerp(moonSize.y,sunSize.y,solar) * 3.0));
     sky += (sun * solar + moon * lunar) * halo * sunIntensity.y;
-    if (disc > 0.0)
+    // Add sunlight to the scattered sky so the disc stays brighter than its halo.
+    float solarDistance = separation / radius;
+    float innerGlow = exp2(-solarDistance * solarDistance);
+    sky += sun * solar * (sunIntensity.x * disc + sunIntensity.y * innerGlow);
+    if (lunar * disc > 0.0)
     {
-        float3 bodyColor = sun * sunIntensity.x;
-        if (solarHeight < 0.0)
-        {
-            // Tangent basis continuous through zenith for an upper-hemisphere light.
-            float tangentScale = bodyDirection.x / (1.0 + bodyDirection.y);
-            float3 right = float3(1.0 - bodyDirection.x * tangentScale, -bodyDirection.x, -bodyDirection.z * tangentScale);
-            float2 lunarUV = float2(dot(delta, right), dot(delta, cross(bodyDirection, right))) / radius;
-            float maria = 0.85 + 0.11 * sin(lunarUV.x * 5.4 + sin(lunarUV.y * 3.1)) * cos(lunarUV.y * 4.3);
-            bodyColor = moon * maria;
-        }
-        sky = lerp(sky, bodyColor, disc * saturate(solar + lunar));
+        // Tangent basis continuous through zenith for an upper-hemisphere light.
+        float tangentScale = bodyDirection.x / (1.0 + bodyDirection.y);
+        float3 right = float3(1.0 - bodyDirection.x * tangentScale, -bodyDirection.x, -bodyDirection.z * tangentScale);
+        float2 lunarUV = float2(dot(delta, right), dot(delta, cross(bodyDirection, right))) / radius;
+        float maria = 0.85 + 0.11 * sin(lunarUV.x * 5.4 + sin(lunarUV.y * 3.1)) * cos(lunarUV.y * 4.3);
+        sky = lerp(sky, moon * maria, disc * lunar);
     }
 
     if (cloudThickness > 0.001 && ray.y > 0.0)
@@ -210,6 +211,8 @@ float4 AdvancedSkyPS(SkyDomeVSOut i) : COLOR0
         cloud *= lerp(float3(1.0, 1.0, 1.0), float3(1.12, 0.79, 0.61), sunset);
         sky = lerp(sky, cloud * cloudColor, opacity);
     }
+    // Fade celestial highlights into the same directional fog as distant terrain.
+    sky = lerp(horizon, sky, smoothstep(0.0, 0.055, ray.y));
     return float4(sky, 1.0);
 }
 
