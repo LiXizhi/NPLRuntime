@@ -113,6 +113,9 @@ namespace ParaEngine
 		int m_YHotSpot = 0;
 		bool m_bShowCursor = true;
 #if defined(WIN32) && !defined(NPLRUNTIME_SERVER)
+		void UpdateLockedCursor();
+		RECT m_lockedCursorRect = {};
+		POINT m_cursorBeforeLock = {};
 		HCURSOR m_hCurrentCursor = NULL;
 		std::map<std::string, std::pair<HCURSOR, bool>> m_cursorCache;
 #endif

@@ -85,36 +85,71 @@ bool ParaEngine::CGUIMouseVirtual::IsLocked()
 void ParaEngine::CGUIMouseVirtual::SetLock(bool bLock)
 {
 #if defined(WIN32) && !defined(NPLRUNTIME_SERVER)
-	static POINT s_last_lock_pos = { 0, 0 };
-	HWND hWnd = CGlobals::GetAppHWND();
-	if (hWnd && ::IsWindow(hWnd))
+	if (bLock != m_bLock)
 	{
-		if (bLock && !m_bLock)
+		ShowCursor(!bLock);
+		ResetLastMouseState();
+		if (bLock)
+			UpdateLockedCursor();
+		else if (!::IsRectEmpty(&m_lockedCursorRect))
 		{
-			ShowCursor(false);
-			::GetCursorPos(&s_last_lock_pos);
-			RECT rc = { 0, 0, 0, 0 };
-			if (::GetClientRect(hWnd, &rc))
+			if (CGlobals::GetApp()->AppHasFocus())
 			{
-				POINT ptTL = { rc.left, rc.top };
-				POINT ptBR = { rc.right, rc.bottom };
-				::ClientToScreen(hWnd, &ptTL);
-				::ClientToScreen(hWnd, &ptBR);
-				RECT rcScreen = { ptTL.x, ptTL.y, ptBR.x, ptBR.y };
-				::SetCursorPos(ptTL.x + (ptBR.x - ptTL.x) / 2, ptTL.y + (ptBR.y - ptTL.y) / 2);
-				::ClipCursor(&rcScreen);
+				::ClipCursor(NULL);
+				::SetCursorPos(m_cursorBeforeLock.x, m_cursorBeforeLock.y);
 			}
-		}
-		else if (!bLock && m_bLock)
-		{
-			ShowCursor(true);
-			::ClipCursor(NULL);
-			::SetCursorPos(s_last_lock_pos.x, s_last_lock_pos.y);
+			::SetRectEmpty(&m_lockedCursorRect);
 		}
 	}
 #endif
 	m_bLock = bLock;
 }
+
+#if defined(WIN32) && !defined(NPLRUNTIME_SERVER)
+void ParaEngine::CGUIMouseVirtual::UpdateLockedCursor()
+{
+	// Sample before recentering. Queued WM_MOUSEMOVE messages also include
+	// our own warps, so their absolute positions cannot supply this delta.
+	m_dims2.x = m_dims2.y = 0;
+	HWND window = CGlobals::GetAppHWND();
+	RECT client;
+	POINT cursor;
+	if (!CGlobals::GetApp()->AppHasFocus())
+	{
+		::SetRectEmpty(&m_lockedCursorRect);
+		return;
+	}
+	if (!window || !::GetClientRect(window, &client) || ::IsRectEmpty(&client) || !::GetCursorPos(&cursor))
+		return;
+	POINT origin = {};
+	if (!::ClientToScreen(window, &origin))
+		return;
+	::OffsetRect(&client, origin.x, origin.y);
+	const LONG centerX = client.left + (client.right - client.left) / 2;
+	const LONG centerY = client.top + (client.bottom - client.top) / 2;
+	// Win32 releases the clip on focus loss, even if the game did not tick
+	// in the background. Re-anchor without turning on the first frame back.
+	RECT clip;
+	const bool recapture = !::EqualRect(&client, &m_lockedCursorRect)
+		|| (::GetClipCursor(&clip) && !::EqualRect(&client, &clip));
+	if (recapture)
+	{
+		if (::IsRectEmpty(&m_lockedCursorRect))
+			m_cursorBeforeLock = cursor;
+		if (!::ClipCursor(&client))
+			return;
+		m_lockedCursorRect = client;
+	}
+	if (cursor.x != centerX || cursor.y != centerY)
+	{
+		if (::SetCursorPos(centerX, centerY) && !recapture)
+		{
+			m_dims2.x = cursor.x - centerX;
+			m_dims2.y = cursor.y - centerY;
+		}
+	}
+}
+#endif
 
 bool ParaEngine::CGUIMouseVirtual::IsButtonDown(const EMouseButton button)
 {
@@ -190,6 +225,10 @@ void ParaEngine::CGUIMouseVirtual::Update()
 		m_lastMouseState.y = m_curMouseState.y;
 		m_dims2.x = m_dims2.y = 0;
 	}
+#if defined(WIN32) && !defined(NPLRUNTIME_SERVER)
+	if (m_bLock && !m_isTouchInputting && !HasSimulatedMouseEvent())
+		UpdateLockedCursor();
+#endif
 #ifdef __EMSCRIPTEN__
 	if (m_trackpadDrag)
 	{
