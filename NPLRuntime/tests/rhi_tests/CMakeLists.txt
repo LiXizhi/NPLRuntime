@@ -1,6 +1,12 @@
 # Automated CTest Verification Suite for ParaRHI & Unified Subsystems
 
 if(NOT EMSCRIPTEN)
+    if(TARGET assimp)
+        add_executable(FbxPolygonCornerTest "../FbxPolygonCornerTest.cpp")
+        target_link_libraries(FbxPolygonCornerTest PRIVATE assimp zlib)
+        add_test(NAME fbx_polygon_corner_unit COMMAND FbxPolygonCornerTest)
+    endif()
+
     add_executable(test_webgl_vertex_attrib_cache test_webgl_vertex_attrib_cache.cpp)
     target_include_directories(test_webgl_vertex_attrib_cache PRIVATE
         "${PROJECT_SOURCE_DIR}/RenderSystem/opengl")
