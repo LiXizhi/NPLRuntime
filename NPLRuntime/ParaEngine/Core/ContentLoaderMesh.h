@@ -1,4 +1,5 @@
 #pragma once
+#include <boost/shared_ptr.hpp>
 
 #include "MeshEntity.h"
 #include "ShapeAABB.h"
@@ -75,7 +76,7 @@ namespace ParaEngine
 		CShapeAABB	m_aabb;
 
 		/** the loader failed because the asset file the following file needs to be downloaded from the asset web server. */
-		AssetFileEntry* m_pAssetFileEntry;
+		boost::shared_ptr<AssetFileEntry> m_pAssetFileEntry;
 	private:
 		bool PopulateMesh();
 

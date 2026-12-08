@@ -1,4 +1,5 @@
 #pragma once
+#include <boost/shared_ptr.hpp>
 #include "CustomCharCommon.h"
 #include "IDataLoader.h"
 
@@ -29,7 +30,7 @@ namespace ParaEngine
 		int m_nRetryCount;
 
 		/** the loader failed because the asset file the following file needs to be downloaded from the asset web server. */
-		AssetFileEntry* m_pAssetFileEntry;
+		boost::shared_ptr<AssetFileEntry> m_pAssetFileEntry;
 	public:
 		/**
 		* @param sFileName: if this is "", m_asset->GetLocalFileName() is used.

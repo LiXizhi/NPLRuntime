@@ -67,7 +67,7 @@ namespace ParaEngine
 	// CadModelProcessor
 	//////////////////////////////////////////////////////////////////////////
 	CadModelProcessor::CadModelProcessor(asset_ptr<CadModel>& pAsset)
-		: m_pDevice(NULL), m_pData(NULL), m_bytes(0), m_pAssetFileEntry(NULL), m_modelData(NULL)
+		: m_pDevice(NULL), m_pData(NULL), m_bytes(0), m_modelData(NULL)
 	{
 		m_asset = pAsset;
 	}
@@ -200,7 +200,7 @@ namespace ParaEngine
 
 	HRESULT CadModelProcessor::Destroy()
 	{
-		if (m_pAssetFileEntry != 0)
+		if (m_pAssetFileEntry)
 		{
 			m_asset->SetState(AssetEntity::ASSET_STATE_SYNC_START);
 			return m_pAssetFileEntry->SyncFile_Async(CadModelCallBackData(m_asset.get()));
@@ -231,7 +231,7 @@ namespace ParaEngine
 			}
 			else
 			{
-				m_pAssetFileEntry = pEntry;
+				m_pAssetFileEntry = pEntry->shared_from_this();
 				return E_PENDING;
 			}
 		}

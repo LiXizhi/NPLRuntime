@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include <boost/enable_shared_from_this.hpp>
 #include <unordered_map>
 #include "UrlLoaders.h"
 #include "IAttributeFields.h"
@@ -9,7 +10,7 @@ namespace ParaEngine
 	class CUrlProcessorUserData;
 
 	/** light-weighted file record header in memory. */
-	struct AssetFileEntry
+	struct AssetFileEntry : public boost::enable_shared_from_this<AssetFileEntry>
 	{
 	public:
 		/** sync file call back function or class. */
@@ -331,7 +332,7 @@ namespace ParaEngine
 	private:
 		bool ParseAssetEntryStr(const string &sFilename, string &fileKey, string &md5, string& filesize);
 	private:
-		typedef std::unordered_map<string, AssetFileEntry*> Asset_Manifest_Map_Type;
+		typedef std::unordered_map<string, boost::shared_ptr<AssetFileEntry>> Asset_Manifest_Map_Type;
 
 		/** a mapping from asset key string to their manifest attributes
 		* such as "model/building/tree.x"  to {"3799134715,22032"}

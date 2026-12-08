@@ -18,6 +18,7 @@
 #include "ParaWorldAsset.h"
 #include "util/regularexpression.h"
 #include <fstream>
+#include <boost/make_shared.hpp>
 /** we will load these files as assets manifest file. such as "assets_manifest*.txt" */
 #define ASSETS_MANIFEST_FILE_PATTERN		"assets_manifest*.txt"
 
@@ -221,7 +222,8 @@ namespace ParaEngine
 	{
 	public:
 		CAssetFileEntryUserData(AssetFileEntry* pAssetFileEntry, URL_LOADER_CALLBACK pFuncCallback, CUrlProcessorUserData* pUserData, bool bDeleteUserData)
-			: m_pAssetFileEntry(pAssetFileEntry), m_pFuncCallback(pFuncCallback), m_pUserData(pUserData), m_bDeleteUserData(bDeleteUserData) {};
+			: m_pFuncCallback(pFuncCallback), m_pUserData(pUserData),
+			  m_pAssetFileEntry(pAssetFileEntry->weak_from_this().lock(), pAssetFileEntry), m_bDeleteUserData(bDeleteUserData) {};
 
 		virtual ~CAssetFileEntryUserData()
 		{
@@ -233,7 +235,9 @@ namespace ParaEngine
 	public:
 		URL_LOADER_CALLBACK m_pFuncCallback;
 		CUrlProcessorUserData* m_pUserData;
-		AssetFileEntry* m_pAssetFileEntry;
+		// Retain the requested manifest revision through completion, even if it is replaced.
+		// Standalone entries keep their caller-managed lifetime.
+		boost::shared_ptr<AssetFileEntry> m_pAssetFileEntry;
 		bool m_bDeleteUserData;
 	};
 }
@@ -659,11 +663,6 @@ void CAssetManifest::SetUseLocalFileFirst(bool val)
 }
 void CAssetManifest::CleanUp()
 {
-	Asset_Manifest_Map_Type::iterator itCur, itEnd = m_files.end();
-	for (itCur = m_files.begin(); itCur != itEnd; ++itCur)
-	{
-		SAFE_DELETE(itCur->second);
-	}
 	m_files.clear();
 }
 
@@ -864,13 +863,6 @@ void CAssetManifest::AddEntry(const char* filename)
 			return;
 		}
 
-		Asset_Manifest_Map_Type::iterator iter = m_files.find(fileKey);
-		if (iter != m_files.end())
-		{
-			// replace old one. 
-			SAFE_DELETE(iter->second);
-		}
-
 		// extract file extension and parent directory
 		for (int i = (int)fileKey.size() - 1; i >= 0; --i)
 		{
@@ -885,10 +877,9 @@ void CAssetManifest::AddEntry(const char* filename)
 			{
 				// also add parent directory to list, so that DoesAssetFileExist() will return true for directory entries as well. 
 				string sParentDir = fileKey.substr(0, i);
-				iter = m_files.find(sParentDir);
-				if (iter == m_files.end())
+				if (m_files.find(sParentDir) == m_files.end())
 				{
-					AssetFileEntry* pEntry = new AssetFileEntry();
+					auto pEntry = boost::make_shared<AssetFileEntry>();
 					pEntry->m_url = sParentDir;
 					pEntry->m_bIsZipFile = false;
 					m_files[sParentDir] = pEntry;
@@ -897,7 +888,7 @@ void CAssetManifest::AddEntry(const char* filename)
 			}
 		}
 
-		AssetFileEntry* pEntry = new AssetFileEntry();
+		auto pEntry = boost::make_shared<AssetFileEntry>();
 		pEntry->m_url = filename;
 		pEntry->m_localFileName.reserve(pEntry->m_localFileName.size() + 63);
 		pEntry->m_localFileName += "temp/cache/a/";
@@ -959,7 +950,7 @@ AssetFileEntry* CAssetManifest::GetFile(const string& filename, bool bUseReplace
 	Asset_Manifest_Map_Type::iterator iter = m_files.find(filename_);
 	if (iter != m_files.end())
 	{
-		return iter->second;
+		return iter->second.get();
 	}
 	return NULL;
 }

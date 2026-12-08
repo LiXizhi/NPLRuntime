@@ -13,7 +13,7 @@
 using namespace ParaEngine;
 
 ParaEngine::CTextureLoader::CTextureLoader(asset_ptr<TextureEntity>& pAsset, const char* sFileName)
-	:m_pData(NULL), m_cBytes(0), m_pAssetFileEntry(NULL), m_ppTexture(NULL), m_dwTextureFormat(PixelFormat::Unknown), m_nMipLevels(D3DX_DEFAULT), m_dwColorKey(0)
+	:m_pData(NULL), m_cBytes(0), m_ppTexture(NULL), m_dwTextureFormat(PixelFormat::Unknown), m_nMipLevels(D3DX_DEFAULT), m_dwColorKey(0)
 {
 	m_asset = pAsset;
 	if (sFileName)
@@ -108,7 +108,7 @@ public:
 
 HRESULT ParaEngine::CTextureLoader::Destroy()
 {
-	if (m_pAssetFileEntry != 0)
+	if (m_pAssetFileEntry)
 	{
 		m_asset->SetState(AssetEntity::ASSET_STATE_SYNC_START);
 
@@ -145,7 +145,7 @@ HRESULT ParaEngine::CTextureLoader::Load()
 			}
 			else
 			{
-				m_pAssetFileEntry = pEntry;
+				m_pAssetFileEntry = pEntry->shared_from_this();
 				return E_PENDING;
 			}
 		}

@@ -27,7 +27,7 @@ using namespace ParaEngine;
 //
 //////////////////////////////////////////////////////////////////////////
 ParaEngine::CCCSSkinLoader::CCCSSkinLoader(CharModelInstance* pCharModelInstance, CharTexture&  charTexture, const char* sFileName)
-	: m_pCharModelInstance(pCharModelInstance), m_nRetryCount(0), m_pAssetFileEntry(NULL)
+	: m_pCharModelInstance(pCharModelInstance), m_nRetryCount(0)
 {
 	m_layers = charTexture.components;
 
@@ -77,7 +77,7 @@ public:
 
 HRESULT ParaEngine::CCCSSkinLoader::Destroy()
 {
-	if (m_pAssetFileEntry != 0)
+	if (m_pAssetFileEntry)
 	{
 		// we need to download from the web server. 
 		return m_pAssetFileEntry->SyncFile_Async(SCCSSkinCallBackData(m_pCharModelInstance));
@@ -105,7 +105,7 @@ HRESULT ParaEngine::CCCSSkinLoader::Load()
 		{
 			if (!pEntry->DoesFileExist())
 			{
-				m_pAssetFileEntry = pEntry;
+				m_pAssetFileEntry = pEntry->shared_from_this();
 				return E_PENDING;
 			}
 		}

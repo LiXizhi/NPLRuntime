@@ -27,7 +27,7 @@ using namespace ParaEngine;
 //
 //////////////////////////////////////////////////////////////////////////
 ParaEngine::CCCSFaceLoader::CCCSFaceLoader(CharModelInstance* pCharModelInstance, CartoonFace&  faceTexture, const char* sFileName)
-	: m_pCharModelInstance(pCharModelInstance), m_nRetryCount(0), m_pAssetFileEntry(NULL)
+	: m_pCharModelInstance(pCharModelInstance), m_nRetryCount(0)
 {
 	faceTexture.GetFaceComponents(m_layers);
 	if (sFileName)
@@ -75,7 +75,7 @@ public:
 
 HRESULT ParaEngine::CCCSFaceLoader::Destroy()
 {
-	if (m_pAssetFileEntry != 0)
+	if (m_pAssetFileEntry)
 	{
 		// we need to download from the web server. 
 		return m_pAssetFileEntry->SyncFile_Async(SCCSFaceCallBackData(m_pCharModelInstance));
@@ -102,7 +102,7 @@ HRESULT ParaEngine::CCCSFaceLoader::Load()
 		{
 			if (!pEntry->DoesFileExist())
 			{
-				m_pAssetFileEntry = pEntry;
+				m_pAssetFileEntry = pEntry->shared_from_this();
 				return E_PENDING;
 			}
 		}

@@ -72,7 +72,7 @@ HRESULT ParaEngine::CMeshLoader::Load()
 //
 //////////////////////////////////////////////////////////////////////////
 ParaEngine::CMeshProcessor::CMeshProcessor(asset_ptr<MeshEntity>& pAsset)
-	:m_cBytes(0), m_pData(NULL), m_pDevice(NULL), m_pParamBlock(NULL), m_nTechniqueHandle(-1), m_pAssetFileEntry(NULL)
+	:m_cBytes(0), m_pData(NULL), m_pDevice(NULL), m_pParamBlock(NULL), m_nTechniqueHandle(-1)
 {
 	m_asset = pAsset;
 	m_aabb.SetInvalid();
@@ -202,7 +202,7 @@ public:
 
 HRESULT ParaEngine::CMeshProcessor::Destroy()
 {
-	if (m_pAssetFileEntry != 0)
+	if (m_pAssetFileEntry)
 	{
 		m_asset->SetState(AssetEntity::ASSET_STATE_SYNC_START);
 
@@ -272,7 +272,7 @@ HRESULT ParaEngine::CMeshProcessor::CopyToResource()
 			}
 			else
 			{
-				m_pAssetFileEntry = pEntry;
+				m_pAssetFileEntry = pEntry->shared_from_this();
 				return E_PENDING;
 			}
 		}
@@ -298,7 +298,7 @@ HRESULT ParaEngine::CMeshProcessor::CopyToResource()
 							}
 							else
 							{
-								m_pAssetFileEntry = pEntry;
+								m_pAssetFileEntry = pEntry->shared_from_this();
 								return E_PENDING;
 							}
 						}

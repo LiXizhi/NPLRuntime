@@ -1,5 +1,6 @@
 
 #pragma once
+#include <boost/shared_ptr.hpp>
 #include <string>
 #include "ParaEngine.h"
 #include "IDataLoader.h"
@@ -53,7 +54,7 @@ namespace ParaEngine
 		IRenderDevice* m_pDevice;
 		char* m_pData;
 		int m_bytes;
-		AssetFileEntry* m_pAssetFileEntry;
+		boost::shared_ptr<AssetFileEntry> m_pAssetFileEntry;
 		CadModelData* m_modelData;
 
 		HRESULT CreateGridData();

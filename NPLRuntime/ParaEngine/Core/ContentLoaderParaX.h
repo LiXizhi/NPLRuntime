@@ -1,4 +1,5 @@
 #pragma once
+#include <boost/shared_ptr.hpp>
 #include "IDataLoader.h"
 
 namespace ParaEngine
@@ -83,7 +84,7 @@ namespace ParaEngine
 		std::vector<MeshLOD> m_MeshLODs;
 
 		/** the loader failed because the asset file the following file needs to be downloaded from the asset web server. */
-		AssetFileEntry* m_pAssetFileEntry;
+		boost::shared_ptr<AssetFileEntry> m_pAssetFileEntry;
 		int m_nTechniqueHandle;
 	};
 }
