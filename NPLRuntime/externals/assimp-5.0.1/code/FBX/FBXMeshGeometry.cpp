@@ -415,6 +415,46 @@ void MeshGeometry::ReadVertexData(const std::string& type, int index, const Scop
 }
 
 // ------------------------------------------------------------------------------------------------
+// Some exporters include loose edges in PolygonVertexIndex but only write
+// ByPolygonVertex attributes for polygon faces. Keep the geometry and insert
+// missing values for point and line corners at their actual positions.
+template <typename T>
+static bool ExpandPolygonCornerData(std::vector<T>& data, size_t vertexCount,
+        const std::vector<unsigned int>& faceSizes, const T& missingValue) {
+    if (data.size() == vertexCount) {
+        return true;
+    }
+    if (data.empty() || data.size() > vertexCount) {
+        return false;
+    }
+
+    size_t polygonCorners = 0, otherCorners = 0;
+    for (unsigned int size : faceSizes) {
+        if (size >= 3) {
+            polygonCorners += size;
+        } else {
+            otherCorners += size;
+        }
+    }
+    if (polygonCorners != data.size() || otherCorners != vertexCount - polygonCorners) {
+        return false;
+    }
+
+    std::vector<T> expanded;
+    expanded.reserve(vertexCount);
+    auto src = data.begin();
+    for (unsigned int size : faceSizes) {
+        if (size >= 3) {
+            expanded.insert(expanded.end(), src, src + size);
+            src += size;
+        } else {
+            expanded.insert(expanded.end(), size, missingValue);
+        }
+    }
+    data.swap(expanded);
+    return true;
+}
+
 // Lengthy utility function to read and resolve a FBX vertex data array - that is, the
 // output is in polygon vertex order. This logic is used for reading normals, UVs, colors,
 // tangents ..
@@ -425,6 +465,7 @@ void ResolveVertexDataArray(std::vector<T>& data_out, const Scope& source,
     const char* dataElementName,
     const char* indexDataElementName,
     size_t vertex_count,
+    const std::vector<unsigned int>& faceSizes,
     const std::vector<unsigned int>& mapping_counts,
     const std::vector<unsigned int>& mapping_offsets,
     const std::vector<unsigned int>& mappings)
@@ -480,7 +521,7 @@ void ResolveVertexDataArray(std::vector<T>& data_out, const Scope& source,
 		std::vector<T> tempData;
 		ParseVectorDataArray(tempData, GetRequiredElement(source, dataElementName));
 
-		if (tempData.size() != vertex_count) {
+        if (!ExpandPolygonCornerData(tempData, vertex_count, faceSizes, T())) {
             FBXImporter::LogError(Formatter::format("length of input data unexpected for ByPolygon mapping: ")
 				<< tempData.size() << ", expected " << vertex_count
             );
@@ -498,7 +539,7 @@ void ResolveVertexDataArray(std::vector<T>& data_out, const Scope& source,
         std::vector<int> uvIndices;
         ParseVectorDataArray(uvIndices,GetRequiredElement(source,indexDataElementName));
 
-        if (uvIndices.size() != vertex_count) {
+        if (!ExpandPolygonCornerData(uvIndices, vertex_count, faceSizes, -1)) {
             FBXImporter::LogError("length of input data unexpected for ByPolygonVertex mapping");
             return;
         }
@@ -532,6 +573,7 @@ void MeshGeometry::ReadVertexDataNormals(std::vector<aiVector3D>& normals_out, c
         "Normals",
         "NormalsIndex",
         m_vertices.size(),
+        m_faces,
         m_mapping_counts,
         m_mapping_offsets,
         m_mappings);
@@ -546,6 +588,7 @@ void MeshGeometry::ReadVertexDataUV(std::vector<aiVector2D>& uv_out, const Scope
         "UV",
         "UVIndex",
         m_vertices.size(),
+        m_faces,
         m_mapping_counts,
         m_mapping_offsets,
         m_mappings);
@@ -560,6 +603,7 @@ void MeshGeometry::ReadVertexDataColors(std::vector<aiColor4D>& colors_out, cons
         "Colors",
         "ColorIndex",
         m_vertices.size(),
+        m_faces,
         m_mapping_counts,
         m_mapping_offsets,
         m_mappings);
@@ -579,6 +623,7 @@ void MeshGeometry::ReadVertexDataTangents(std::vector<aiVector3D>& tangents_out,
         str,
         strIdx,
         m_vertices.size(),
+        m_faces,
         m_mapping_counts,
         m_mapping_offsets,
         m_mappings);
@@ -598,6 +643,7 @@ void MeshGeometry::ReadVertexDataBinormals(std::vector<aiVector3D>& binormals_ou
         str,
         strIdx,
         m_vertices.size(),
+        m_faces,
         m_mapping_counts,
         m_mapping_offsets,
         m_mappings);
