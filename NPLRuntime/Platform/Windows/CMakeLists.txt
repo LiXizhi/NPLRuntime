@@ -64,6 +64,31 @@ else()
 	endif()
 endif()
 
+# Compile built-in effects with the same parser and reflection used for custom effects.
+if (TARGET parafxc AND NOT CMAKE_CROSSCOMPILING AND (NPLRUNTIME_ENABLE_D3D11 OR NPLRUNTIME_ENABLE_D3D12))
+    set(fx_dir "${PROJECT_SOURCE_DIR}/ParaEngine/shaders/fx")
+    file(GLOB fx_sources CONFIGURE_DEPENDS "${fx_dir}/*.fx")
+    file(GLOB fx_includes CONFIGURE_DEPENDS "${fx_dir}/*.h")
+    if (CMAKE_VERSION VERSION_LESS 3.20)
+        set(pfx_config "${CMAKE_CFG_INTDIR}")
+    else()
+        set(pfx_config "$<CONFIG>")
+    endif()
+    set(pfx_dir "${CMAKE_CURRENT_BINARY_DIR}/effects/${pfx_config}")
+    set(pfx_rc "${pfx_dir}/BuiltinD3DEffects.rc")
+    set(pfx_files)
+    foreach(fx IN LISTS fx_sources)
+        get_filename_component(stem "${fx}" NAME_WLE)
+        list(APPEND pfx_files "${pfx_dir}/${stem}.pfxz")
+    endforeach()
+    add_custom_command(OUTPUT "${pfx_rc}" ${pfx_files}
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${pfx_dir}"
+        COMMAND parafxc --windows-resources "${pfx_rc}" ${fx_sources}
+        DEPENDS parafxc ${fx_sources} ${fx_includes}
+        COMMENT "Precompiling built-in D3D effects" VERBATIM)
+    target_sources(WindowsApplication PRIVATE "${pfx_rc}")
+endif()
+
 target_compile_definitions(WindowsApplication PRIVATE 
     PLATFORM_WINDOWS
     USE_WINDOWS_SSPI

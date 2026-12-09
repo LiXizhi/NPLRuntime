@@ -53,6 +53,9 @@
 #include "OSWindows.h"
 #include "GuiConsole.h"
 #include "RHIBackendRegistry.h"
+#include "FxCompiler.h"
+#include "IO/ParaFile.h"
+#include "IO/FileUtils.h"
 
 #if defined(PARA_RHI_HAS_VULKAN) && __has_include("RenderContextVulkan.h")
 #include "RenderContextVulkan.h"
@@ -96,6 +99,49 @@ namespace ParaEngine
 {
 	namespace
 	{
+		constexpr int kMaxEffectCacheBytes = 32 * 1024 * 1024;
+
+		std::string EffectCachePath(const std::string& key)
+		{
+			return CParaFile::GetWritablePath() + "temp/shader_cache/" + key;
+		}
+
+		bool ReadEffectCache(const std::string& key, std::vector<uint8_t>& bytes)
+		{
+			const auto path = EffectCachePath(key);
+			if (!CParaFile::DoesFileExist(path.c_str()))
+				return false;
+			const int size = CParaFile::GetFileSize(path.c_str());
+			if (size <= 0 || size > kMaxEffectCacheBytes)
+				return false;
+			auto file = CFileUtils::OpenFile(path.c_str(), true, false);
+			if (!file.IsValid())
+				return false;
+			bytes.resize(size);
+			const int count = CFileUtils::ReadBytes(file, bytes.data(), size);
+			CFileUtils::CloseFile(file);
+			return count == size;
+		}
+
+		void WriteEffectCache(const std::string& key, const std::vector<uint8_t>& bytes)
+		{
+			if (bytes.empty() || bytes.size() > kMaxEffectCacheBytes)
+				return;
+			const auto path = EffectCachePath(key);
+			// Publish only closed, complete files, even when two clients compile at once.
+			const auto temp = path + "." + std::to_string(GetCurrentProcessId()) + "." +
+				std::to_string(GetCurrentThreadId()) + ".tmp";
+			CParaFile file;
+			if (!file.CreateNewFile(temp.c_str()))
+				return;
+			const int size = static_cast<int>(bytes.size());
+			const int written = file.write(bytes.data(), size);
+			file.close();
+			if (written != size || CParaFile::GetFileSize(temp.c_str()) != size ||
+				!CParaFile::MoveFile(temp.c_str(), path.c_str()))
+				CFileUtils::DeleteFile(temp.c_str());
+		}
+
 		HKEY ResolveRootHKey(const std::string& rootKey)
 		{
 			if (rootKey == "HKCR" || rootKey == "HKEY_CLASSES_ROOT")
@@ -1048,6 +1094,8 @@ namespace ParaEngine
 			RedirectIOToConsole();
 		}
 
+		static const CFxCompiler::WindowsEffectCacheIO effectCache{ ReadEffectCache, WriteEffectCache };
+		CFxCompiler::SetWindowsEffectCache(&effectCache);
 		const bool initialized = CParaEngineAppBase::InitApp(pWindow, verifiedCmd.c_str());
 		if (m_startupPending && initialized && m_pRenderDevice)
 		{
