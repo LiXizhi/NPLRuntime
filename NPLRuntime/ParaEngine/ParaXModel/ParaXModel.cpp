@@ -2554,6 +2554,10 @@ void CParaXModel::drawModel(SceneState* pSceneState, CParameterBlock* pMaterialP
 			{
 				if (nPrevTechHandle != TECH_CHARACTER_SKINNED)
 				{
+					// The skinning variant changes the vertex layout, but the model owns its texture filter.
+					DWORD minFilter = D3DTEXF_LINEAR, magFilter = D3DTEXF_LINEAR;
+					pEffectMgr->GetSamplerState(0, ESamplerStateType::MINFILTER, &minFilter);
+					pEffectMgr->GetSamplerState(0, ESamplerStateType::MAGFILTER, &magFilter);
 					if (pEffectMgr->BeginEffect(TECH_CHARACTER_SKINNED, &(pSceneState->m_pCurrentEffect)) &&
 						pEffectMgr->GetCurrentEffectFile() != 0)
 					{
@@ -2568,6 +2572,8 @@ void CParaXModel::drawModel(SceneState* pSceneState, CParameterBlock* pMaterialP
 						pEffectMgr->BeginEffect(nPrevTechHandle, &(pSceneState->m_pCurrentEffect));
 						ensureShadowPassStateIfActive();
 					}
+					pEffectMgr->SetSamplerState(0, ESamplerStateType::MINFILTER, minFilter);
+					pEffectMgr->SetSamplerState(0, ESamplerStateType::MAGFILTER, magFilter);
 				}
 				else
 				{
