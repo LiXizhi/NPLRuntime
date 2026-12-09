@@ -792,7 +792,25 @@ if (input) {
     });
 
     input.addEventListener("input", function (event) {
-        if (!isTouchOrMobileMode() || isImeComposing || (event && event.isComposing)) return;
+        if (isImeComposing || (event && event.isComposing)) return;
+        if (!isTouchOrMobileMode()) {
+            if (justFinishedComposition) {
+                input.value = "";
+                return;
+            }
+            const inputType = (event && event.inputType) || "";
+            const data = (event && typeof event.data === "string") ? event.data : "";
+            // On desktop, normal ASCII keypresses arrive via SDL_TEXTINPUT and IME via compositionend;
+            // forward direct non-ASCII insertions (emoji picker, dictation, insertText) that bypass both.
+            if (data && /[^\x00-\x7F]/.test(data) && inputType !== "insertFromPaste") {
+                const cleanText = data.replace(/[\r\n]+/g, "");
+                if (cleanText !== "") {
+                    sendParaTextInput(cleanText);
+                }
+            }
+            input.value = "";
+            return;
+        }
         if (justFinishedComposition) {
             resetMobileInputSentinel();
             return;

@@ -14,6 +14,7 @@
 #include "AsyncLoader.h"
 
 #ifdef __EMSCRIPTEN__
+#include <cctype>
 #include <emscripten.h>
 #include <emscripten/fetch.h>
 #include <emscripten/val.h>
@@ -216,6 +217,52 @@ HRESULT ParaEngine::CUrlProcessor::Destroy()
 }
 
 #ifdef __EMSCRIPTEN__
+static bool isForbiddenBrowserRequestHeader(const std::string& headerName)
+{
+	std::string lower;
+	lower.reserve(headerName.size());
+	for (unsigned char ch : headerName)
+	{
+		lower.push_back(static_cast<char>(std::tolower(ch)));
+	}
+	if (lower.rfind("proxy-", 0) == 0 || lower.rfind("sec-", 0) == 0)
+		return true;
+	return lower == "origin"
+		|| lower == "host"
+		|| lower == "referer"
+		|| lower == "user-agent"
+		|| lower == "content-length"
+		|| lower == "connection"
+		|| lower == "accept-encoding"
+		|| lower == "accept-charset"
+		|| lower == "cookie"
+		|| lower == "cookie2"
+		|| lower == "date"
+		|| lower == "dnt"
+		|| lower == "expect"
+		|| lower == "keep-alive"
+		|| lower == "te"
+		|| lower == "trailer"
+		|| lower == "transfer-encoding"
+		|| lower == "upgrade"
+		|| lower == "via";
+}
+
+static std::vector<const char*> buildSafeEmscriptenFetchHeaders(const std::vector<std::string>& rawHeaders)
+{
+	std::vector<const char*> out;
+	out.reserve(rawHeaders.size() + 1);
+	for (size_t i = 0; i + 1 < rawHeaders.size(); i += 2)
+	{
+		if (isForbiddenBrowserRequestHeader(rawHeaders[i]))
+			continue;
+		out.push_back(rawHeaders[i].c_str());
+		out.push_back(rawHeaders[i + 1].c_str());
+	}
+	out.push_back(0);
+	return out;
+}
+
 static emscripten::val JSFetch(ParaEngine::CUrlProcessor* self, std::function<void()> callback) {
 	emscripten::val fetch = emscripten::val::global("jsfetch");
 	emscripten::val options = emscripten::val::object();
@@ -224,6 +271,8 @@ static emscripten::val JSFetch(ParaEngine::CUrlProcessor* self, std::function<vo
 	{
 		auto& key = self->m_request_headers[i];
 		auto& value = self->m_request_headers[i + 1];
+		if (isForbiddenBrowserRequestHeader(key))
+			continue;
 		headers.set(emscripten::val(key), emscripten::val(value));
 	}
 	options.set(emscripten::val("headers"), headers);
@@ -292,10 +341,7 @@ bool ParaEngine::CUrlProcessor::AsyncProcess(std::function<void()> callback)
 		JSFetch(this, callback);
 		return true;
 	}
-	std::vector<const char*> request_headers;
-	int request_headers_size = (int)m_request_headers.size();
-	for (int i = 0; i < request_headers_size; i++) request_headers.push_back(m_request_headers[i].c_str());
-	request_headers.push_back(0);
+	std::vector<const char*> request_headers = buildSafeEmscriptenFetchHeaders(m_request_headers);
 
 	m_async_callback = callback;
 	auto fetch_finished_callback = [](emscripten_fetch_t *fetch) {
@@ -377,10 +423,7 @@ bool ParaEngine::CUrlProcessor::AsyncProcess(std::function<void()> callback)
 void ParaEngine::CUrlProcessor::EmscriptenFetch()
 {
 #ifdef __EMSCRIPTEN__
-	std::vector<const char*> request_headers;
-	int request_headers_size = m_request_headers.size();
-	for (int i = 0; i < request_headers_size; i++) request_headers.push_back(m_request_headers[i].c_str());
-	request_headers.push_back(0);
+	std::vector<const char*> request_headers = buildSafeEmscriptenFetchHeaders(m_request_headers);
 
     emscripten_fetch_attr_t attr;
     emscripten_fetch_attr_init(&attr);
@@ -430,10 +473,7 @@ void ParaEngine::CUrlProcessor::EmscriptenFetch2()
 		while (!m_fetch_finish) emscripten_sleep(100);
 		return;
 	}
-	std::vector<const char*> request_headers;
-	int request_headers_size = (int)m_request_headers.size();
-	for (int i = 0; i < request_headers_size; i++) request_headers.push_back(m_request_headers[i].c_str());
-	request_headers.push_back(0);
+	std::vector<const char*> request_headers = buildSafeEmscriptenFetchHeaders(m_request_headers);
 
     emscripten_fetch_attr_t attr;
     emscripten_fetch_attr_init(&attr);
