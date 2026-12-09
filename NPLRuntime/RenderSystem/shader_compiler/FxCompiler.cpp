@@ -19,7 +19,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <atomic>
 #include <windows.h>
+#include <wincrypt.h>
+#include <zlib.h>
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
 #include <d3d12shader.h>
@@ -92,10 +95,15 @@ namespace ParaEngine
 				pos += 4;
 				return true;
 			}
+			// Validate on-disk counts before allocating, including on 32-bit clients.
+			bool ReadCount(uint32_t& count, size_t minRecordBytes)
+			{
+				return ReadU32(count) && count <= (size - pos) / minRecordBytes;
+			}
 			bool ReadStr(std::string& s)
 			{
 				uint32_t len = 0;
-				if (!ReadU32(len) || pos + len > size) return false;
+				if (!ReadU32(len) || len > size - pos) return false;
 				s.assign(reinterpret_cast<const char*>(ptr + pos), len);
 				pos += len;
 				return true;
@@ -146,14 +154,14 @@ namespace ParaEngine
 			st.valid = (valid != 0);
 			st.target = static_cast<EShaderTarget>(tgt);
 			uint32_t bcLen = 0;
-			if (!r.ReadU32(bcLen) || r.pos + bcLen > r.size)
+			if (!r.ReadU32(bcLen) || bcLen > r.size - r.pos)
 				return false;
 			st.bytecode.assign(r.ptr + r.pos, r.ptr + r.pos + bcLen);
 			r.pos += bcLen;
 			if (!r.ReadU32(st.cbufferSize))
 				return false;
 			uint32_t memCount = 0;
-			if (!r.ReadU32(memCount))
+			if (!r.ReadCount(memCount, 19))
 				return false;
 			st.cbufferMembers.resize(memCount);
 			for (uint32_t i = 0; i < memCount; ++i)
@@ -164,7 +172,7 @@ namespace ParaEngine
 					return false;
 			}
 			uint32_t texCount = 0;
-			if (!r.ReadU32(texCount)) return false;
+			if (!r.ReadCount(texCount, 12)) return false;
 			st.textures.resize(texCount);
 			for (uint32_t i = 0; i < texCount; ++i)
 			{
@@ -172,7 +180,7 @@ namespace ParaEngine
 					return false;
 			}
 			uint32_t sampCount = 0;
-			if (!r.ReadU32(sampCount)) return false;
+			if (!r.ReadCount(sampCount, 12)) return false;
 			st.samplers.resize(sampCount);
 			for (uint32_t i = 0; i < sampCount; ++i)
 			{
@@ -753,7 +761,12 @@ namespace ParaEngine
 						{
 							if (entry.is_directory(ec))
 							{
-								fs::path dllPath = entry.path() / L"x64" / L"dxcompiler.dll";
+#ifdef _WIN64
+								constexpr auto architecture = L"x64";
+#else
+								constexpr auto architecture = L"x86";
+#endif
+								fs::path dllPath = entry.path() / architecture / L"dxcompiler.dll";
 								if (fs::exists(dllPath, ec))
 									candidates.push_back(dllPath);
 							}
@@ -1912,7 +1925,7 @@ namespace ParaEngine
 		target = static_cast<EShaderTarget>(tgt);
 
 		uint32_t paramCount = 0;
-		if (!r.ReadU32(paramCount)) return false;
+		if (!r.ReadCount(paramCount, 27)) return false;
 		params.resize(paramCount);
 		for (uint32_t i = 0; i < paramCount; ++i)
 		{
@@ -1920,7 +1933,7 @@ namespace ParaEngine
 			uint32_t regU = 0, elemU = 0, defCount = 0;
 			uint8_t bBool = 0, bInt = 0, bDef = 0;
 			if (!r.ReadStr(p.name) || !r.ReadStr(p.semantic) || !r.ReadStr(p.typeName) ||
-				!r.ReadU32(regU) || !r.ReadU32(elemU) || !r.ReadU8(bBool) || !r.ReadU8(bInt) || !r.ReadU8(bDef) || !r.ReadU32(defCount))
+				!r.ReadU32(regU) || !r.ReadU32(elemU) || !r.ReadU8(bBool) || !r.ReadU8(bInt) || !r.ReadU8(bDef) || !r.ReadCount(defCount, 4))
 				return false;
 			p.registerIndex = static_cast<int>(regU);
 			p.elementCount = static_cast<int>(elemU);
@@ -1935,7 +1948,7 @@ namespace ParaEngine
 		}
 
 		uint32_t sampCount = 0;
-		if (!r.ReadU32(sampCount)) return false;
+		if (!r.ReadCount(sampCount, 45)) return false;
 		samplers.resize(sampCount);
 		for (uint32_t i = 0; i < sampCount; ++i)
 		{
@@ -1958,13 +1971,13 @@ namespace ParaEngine
 		}
 
 		uint32_t techCount = 0;
-		if (!r.ReadU32(techCount)) return false;
+		if (!r.ReadCount(techCount, 8)) return false;
 		techniques.resize(techCount);
 		for (uint32_t tIdx = 0; tIdx < techCount; ++tIdx)
 		{
 			auto& t = techniques[tIdx];
 			uint32_t passCount = 0;
-			if (!r.ReadStr(t.name) || !r.ReadU32(passCount))
+			if (!r.ReadStr(t.name) || !r.ReadCount(passCount, 69))
 				return false;
 			t.passes.resize(passCount);
 			for (uint32_t pIdx = 0; pIdx < passCount; ++pIdx)
@@ -1975,7 +1988,7 @@ namespace ParaEngine
 					return false;
 				pass.stateOnly = (stOnly != 0);
 				uint32_t rsCount = 0;
-				if (!r.ReadU32(rsCount)) return false;
+				if (!r.ReadCount(rsCount, 6)) return false;
 				pass.renderStates.resize(rsCount);
 				for (uint32_t k = 0; k < rsCount; ++k)
 				{
@@ -1989,6 +2002,94 @@ namespace ParaEngine
 		return true;
 	}
 
+#ifdef _WIN32
+	std::string CFxCompiler::WindowsEffectResourceName(const std::string& expandedSource)
+	{
+		BYTE digest[32];
+		DWORD size = sizeof(digest);
+		if (expandedSource.size() > MAXDWORD || !CryptHashCertificate2(L"SHA256", 0, nullptr,
+			reinterpret_cast<const BYTE*>(expandedSource.data()), static_cast<DWORD>(expandedSource.size()), digest, &size))
+			return {};
+		constexpr char hex[] = "0123456789ABCDEF";
+		std::string name = "PFX_";
+		for (BYTE b : digest)
+		{
+			name += hex[b >> 4];
+			name += hex[b & 15];
+		}
+		return name;
+	}
+
+	static bool LoadWindowsEffect(const std::string& name, EShaderTarget target, FxCompiledEffect& effect)
+	{
+		// The engine can live in either the client EXE or ParaEngineClient.dll.
+		HMODULE module = nullptr;
+		if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCSTR>(&LoadWindowsEffect), &module))
+			return false;
+		HRSRC resource = FindResourceA(module, name.c_str(), MAKEINTRESOURCEA(10)); // RT_RCDATA
+		if (!resource)
+			return false;
+		const auto* data = static_cast<const Bytef*>(LockResource(LoadResource(module, resource)));
+		const DWORD size = SizeofResource(module, resource);
+		if (!data || size <= sizeof(uint32_t))
+			return false;
+		uint32_t pfxSize;
+		std::memcpy(&pfxSize, data, sizeof(pfxSize));
+		std::vector<uint8_t> pfx(pfxSize);
+		uLongf length = pfxSize;
+		if (uncompress(pfx.data(), &length, data + sizeof(pfxSize), size - sizeof(pfxSize)) != Z_OK || length != pfxSize)
+			return false;
+		return CFxCompiler::ExtractTargetFromPFX(pfx.data(), pfx.size(), target, effect)
+			&& effect.target == target;
+	}
+
+	static std::atomic<const CFxCompiler::WindowsEffectCacheIO*> g_effectCache{ nullptr };
+
+	void CFxCompiler::SetWindowsEffectCache(const WindowsEffectCacheIO* cache)
+	{
+		g_effectCache.store(cache);
+	}
+
+	// Keep one entry per source/target. The expanded-source SHA-256 is stored with
+	// the PFX so editing any nested include invalidates just its dependents.
+	static bool ReadCachedEffect(const CFxCompiler::WindowsEffectCacheIO& cache, const std::string& key,
+		const std::string& fingerprint, EShaderTarget target, FxCompiledEffect& effect)
+	{
+		std::vector<uint8_t> bytes;
+		if (!cache.read(key, bytes) || bytes.size() <= fingerprint.size() + sizeof(uint32_t))
+			return false;
+		const size_t payloadSize = bytes.size() - fingerprint.size() - sizeof(uint32_t);
+		uint32_t checksum;
+		std::memcpy(&checksum, bytes.data() + payloadSize + fingerprint.size(), sizeof(checksum));
+		if (std::memcmp(bytes.data() + payloadSize, fingerprint.data(), fingerprint.size()) != 0 ||
+			crc32(0, bytes.data(), static_cast<uInt>(payloadSize + fingerprint.size())) != checksum)
+			return false;
+		FxCompiledEffect cached;
+		if (!cached.DeserializeFromPFX(bytes.data(), payloadSize) || cached.target != target || cached.techniques.empty())
+			return false;
+		effect = std::move(cached);
+		return true;
+	}
+
+	static void WriteCachedEffect(const CFxCompiler::WindowsEffectCacheIO& cache, const std::string& key,
+		const std::string& fingerprint, const FxCompiledEffect& effect)
+	{
+		// DXC can temporarily fall back to DXBC. Don't pin that result to a DXIL key.
+		for (const auto& tech : effect.techniques)
+			for (const auto& pass : tech.passes)
+				if ((pass.vs.valid && pass.vs.target != effect.target) || (pass.ps.valid && pass.ps.target != effect.target))
+					return;
+
+		std::vector<uint8_t> bytes;
+		if (!effect.SerializeToPFX(bytes))
+			return;
+		bytes.insert(bytes.end(), fingerprint.begin(), fingerprint.end());
+		WriteU32(bytes, crc32(0, bytes.data(), static_cast<uInt>(bytes.size())));
+		cache.write(key, bytes);
+	}
+#endif
+
 	bool CFxCompiler::Compile(
 		const std::string& rawSource,
 		const std::string& sourceName,
@@ -1998,6 +2099,43 @@ namespace ParaEngine
 		FxIncludeCallback includeResolver)
 	{
 		FxParsedDocument doc;
+#ifdef _WIN32
+		if (target == EShaderTarget::DXIL_SM60 || target == EShaderTarget::DXBC_SM50 ||
+			target == EShaderTarget::DXBC_SM40 || target == EShaderTarget::DXBC_SM40_93)
+		{
+			const auto expanded = CFxParserV2::ResolveIncludes(rawSource, sourceName, includeResolver);
+			const auto fingerprint = WindowsEffectResourceName(expanded);
+			if (!fingerprint.empty() && LoadWindowsEffect(fingerprint, target, outEffect))
+			{
+				outEffect.sourceName = sourceName;
+				outError.clear();
+				return true;
+			}
+			const auto* cache = g_effectCache.load();
+			std::string key;
+			if (cache && !fingerprint.empty() && !sourceName.empty())
+			{
+				key = WindowsEffectResourceName(sourceName);
+				if (!key.empty())
+				{
+					// Bump the version when changing compiler flags or the cache format.
+					key += "_" + std::to_string(static_cast<int>(target)) + "_v1.pfxc";
+					if (ReadCachedEffect(*cache, key, fingerprint, target, outEffect))
+					{
+						outEffect.sourceName = sourceName;
+						outError.clear();
+						return true;
+					}
+				}
+			}
+			if (!CFxParserV2::Parse(expanded, sourceName, doc, outError) ||
+				!CompileParsed(doc, target, outEffect, outError))
+				return false;
+			if (!key.empty() && outEffect.techniques.size() == doc.techniques.size())
+				WriteCachedEffect(*cache, key, fingerprint, outEffect);
+			return true;
+		}
+#endif
 		if (!CFxParserV2::Parse(rawSource, sourceName, doc, outError, includeResolver))
 			return false;
 		return CompileParsed(doc, target, outEffect, outError);

@@ -88,5 +88,9 @@ namespace ParaEngine
 		// for external unknown effect. 
 		TECH_UNKNOWN,
 		TECH_OCEAN_DEFERRED,
+		/// curved foam wake trails for watercraft on water surfaces
+		TECH_WATER_WAKE,
+		/// water-surface AR guide splines, directional chevrons, and glowing zone rings
+		TECH_WATER_OVERLAY,
 	};
 }

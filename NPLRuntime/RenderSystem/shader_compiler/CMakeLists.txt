@@ -29,10 +29,10 @@ target_link_libraries(RenderSystemShaderCompiler PUBLIC
 )
 
 if (WIN32)
-    target_link_libraries(RenderSystemShaderCompiler PUBLIC dxguid)
+    target_link_libraries(RenderSystemShaderCompiler PUBLIC dxguid crypt32 zlib)
 endif()
 
-if (NOT ANDROID AND NOT IOS AND NOT HARMONY_OS AND NOT EMSCRIPTEN AND NOT PARAENGINE_CLIENT_DLL)
+if (NOT ANDROID AND NOT IOS AND NOT HARMONY_OS AND NOT EMSCRIPTEN AND (WIN32 OR NOT PARAENGINE_CLIENT_DLL))
     add_executable(parafxc
         parafxc_main.cpp
     )

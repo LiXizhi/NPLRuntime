@@ -5,9 +5,15 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <cstring>
+#include <zlib.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace ParaEngine;
@@ -51,6 +57,60 @@ namespace
 			return false;
 		};
 	}
+
+#ifdef _WIN32
+	// Each PE resource holds one complete PFX, prefixed by its uncompressed size.
+	bool WriteCompressedEffect(const fs::path& path, const std::vector<uint8_t>& bytes)
+	{
+		if (bytes.empty() || bytes.size() > UINT32_MAX)
+			return false;
+		const uint32_t size = static_cast<uint32_t>(bytes.size());
+		uLongf length = compressBound(size);
+		std::vector<uint8_t> compressed(sizeof(size) + length);
+		std::memcpy(compressed.data(), &size, sizeof(size));
+		if (compress2(compressed.data() + sizeof(size), &length, bytes.data(), size, Z_BEST_COMPRESSION) != Z_OK)
+			return false;
+		compressed.resize(sizeof(size) + length);
+		return WriteBytesToFile(path, compressed);
+	}
+
+	bool WriteWindowsResources(const fs::path& rcPath, int count, char** inputs)
+	{
+		const std::vector<EShaderTarget> targets = { EShaderTarget::DXIL_SM60, EShaderTarget::DXBC_SM50,
+			EShaderTarget::DXBC_SM40, EShaderTarget::DXBC_SM40_93 };
+		std::ostringstream rc;
+		rc << "#include <winres.h>\n";
+		std::set<std::string> resourceNames;
+		for (int i = 0; i < count; ++i)
+		{
+			fs::path fx = inputs[i];
+			std::string source;
+			if (!ReadFileToString(fx, source))
+			{
+				std::cerr << "[parafxc] Cannot read " << fx << "\n";
+				return false;
+			}
+			const auto filename = fx.filename().string();
+			const auto expanded = CFxParserV2::ResolveIncludes(source, filename, MakeDiskIncludeResolver(fx.parent_path()));
+			const auto key = CFxCompiler::WindowsEffectResourceName(expanded);
+			const auto pfx = rcPath.parent_path() / fx.filename().replace_extension(".pfxz");
+			std::vector<uint8_t> bytes;
+			std::string error;
+			if (key.empty() || !CFxCompiler::CompileMultiTargetPFX(expanded, filename, targets, bytes, error)
+				|| !WriteCompressedEffect(pfx, bytes))
+			{
+				std::cerr << "[parafxc] Failed to pack " << fx << ": " << error << "\n";
+				return false;
+			}
+			if (resourceNames.insert(key).second)
+				rc << key << " RCDATA \"" << pfx.generic_string() << "\"\n";
+		}
+		std::ofstream output(rcPath, std::ios::binary);
+		output << rc.str();
+		output.close();
+		return output.good();
+	}
+#endif
 
 	const char* TargetName(EShaderTarget t)
 	{
@@ -213,12 +273,19 @@ int main(int argc, char** argv)
 	if (argc < 2)
 	{
 		std::cout << "Usage:\n"
+#ifdef _WIN32
+			<< "  parafxc --windows-resources <output.rc> <input.fx>...\n"
+#endif
 			<< "  parafxc --verify-dir <shaders/fx>\n"
 			<< "  parafxc <input.fx> -o <output.pfx>\n";
 		return 1;
 	}
 
 	std::string arg1 = argv[1];
+#ifdef _WIN32
+	if (arg1 == "--windows-resources" && argc >= 4)
+		return WriteWindowsResources(fs::path(argv[2]), argc - 3, argv + 3) ? 0 : 1;
+#endif
 	if (arg1 == "--verify-dir" && argc >= 3)
 	{
 		return VerifyDirectory(fs::path(argv[2]));

@@ -435,6 +435,12 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(CBaseObject, GetRenderDistance_s, float*) { *p1 = cls->GetRenderDistance(); return S_OK; }
 		ATTRIBUTE_METHOD1(CBaseObject, SetRenderDistance_s, float) { cls->SetRenderDistance(p1); return S_OK; }
 
+		ATTRIBUTE_METHOD1(CBaseObject, GetParticleEmissionScale_s, float*) { *p1 = cls->GetParticleEmissionScale(); return S_OK; }
+		ATTRIBUTE_METHOD1(CBaseObject, SetParticleEmissionScale_s, float) { cls->SetParticleEmissionScale(p1); return S_OK; }
+
+		ATTRIBUTE_METHOD1(CBaseObject, GetParticleVelocityScale_s, float*) { *p1 = cls->GetParticleVelocityScale(); return S_OK; }
+		ATTRIBUTE_METHOD1(CBaseObject, SetParticleVelocityScale_s, float) { cls->SetParticleVelocityScale(p1); return S_OK; }
+
 		ATTRIBUTE_METHOD1(CBaseObject, GetAnimation_s, int*) { *p1 = cls->GetAnimation(); return S_OK; }
 		ATTRIBUTE_METHOD1(CBaseObject, SetAnimation_s, int) { cls->SetAnimation(p1); return S_OK; }
 
@@ -1297,6 +1303,11 @@ namespace ParaEngine
 		virtual void SetMaterialId(int materialId);
 		virtual int GetMaterialId();
 		virtual void ApplyMaterial();
+
+		inline float GetParticleEmissionScale() const { return m_fParticleEmissionScale; }
+		inline void SetParticleEmissionScale(float fScale) { m_fParticleEmissionScale = fScale < 0.0f ? 0.0f : fScale; }
+		inline float GetParticleVelocityScale() const { return m_fParticleVelocityScale; }
+		inline void SetParticleVelocityScale(float fScale) { m_fParticleVelocityScale = fScale < 0.0f ? 0.0f : fScale; }
 	protected:
 		/** the ID of the object. default to 0. it is regenerated automatically when GetID() is called and that the id is 0. */
 		int m_nID;
@@ -1345,6 +1356,10 @@ namespace ParaEngine
 		/** we will not render this object if the object's position to camera eye position is further than this value.
 		If this is 0 of negative, the global view clipping rule is applied. default to 0.f */
 		float m_fRenderDistance;
+
+		/** dynamic runtime multiplier for ParaX particle emission rate and initial speed (default 1.0) */
+		float m_fParticleEmissionScale;
+		float m_fParticleVelocityScale;
 
 		/** effect param block that should be applied to m_nTechniqueHandle */
 		CParameterBlock* m_pEffectParamBlock;

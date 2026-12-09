@@ -402,8 +402,13 @@ float4 Composite1PS(VSOutput input):COLOR
 
 		if ((category_id == 8 || category_id == 9) && RenderOptions.y > 0)
 		{
-			// water blocks
-			float3 cameraSpaceNormal = mul(normal, (float3x3)matView);
+			// water blocks: smoothly damp high-frequency normal jitter with distance for crisp reflections
+			float waterDist = length(cameraSpacePosition);
+			float distSmooth = saturate((waterDist - 12.0) / 42.0);
+			float3 smoothNormal = (category_id == 8 && normal.y > 0.65)
+				? normalize(lerp(float3(0, 1, 0), normal, lerp(0.32, 0.06, distSmooth)))
+				: normal;
+			float3 cameraSpaceNormal = mul(smoothNormal, (float3x3)matView);
 			float4 reflection = ComputeRayTraceWaterReflection(cameraSpacePosition, cameraSpaceNormal);
 
 #define USE_WATER_REFLECTION_FRESNEL_EFFECT
