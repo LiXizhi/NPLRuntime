@@ -263,6 +263,17 @@ static std::vector<const char*> buildSafeEmscriptenFetchHeaders(const std::vecto
 	return out;
 }
 
+static std::string GetFetchMethod(NPL::NPLObjectProxy* options, const std::string& body)
+{
+	if (options)
+	{
+		auto method = options->GetField("CURLOPT_CUSTOMREQUEST");
+		if (method.GetType() == NPL::NPLObjectBase::NPLObjectType_String)
+			return method.c_str();
+	}
+	return body.empty() ? "GET" : "POST";
+}
+
 static emscripten::val JSFetch(ParaEngine::CUrlProcessor* self, std::function<void()> callback) {
 	emscripten::val fetch = emscripten::val::global("jsfetch");
 	emscripten::val options = emscripten::val::object();
@@ -277,10 +288,7 @@ static emscripten::val JSFetch(ParaEngine::CUrlProcessor* self, std::function<vo
 	}
 	options.set(emscripten::val("headers"), headers);
 
-	std::string method = "GET";
-	if (self->m_options && self->m_options->GetField("CURLOPT_CUSTOMREQUEST")->isString()) method = self->m_options->GetField("CURLOPT_CUSTOMREQUEST").c_str();
-	else if (!self->m_sRequestData.empty()) method = "POST";
-	else method = "GET";
+	const auto method = GetFetchMethod(self->m_options.get(), self->m_sRequestData);
 	options.set(emscripten::val("method"), emscripten::val(method));
 	if (method != "GET" && method != "HEAD" && !self->m_sRequestData.empty())
 	{
@@ -394,10 +402,7 @@ bool ParaEngine::CUrlProcessor::AsyncProcess(std::function<void()> callback)
 
     emscripten_fetch_attr_t attr;
     emscripten_fetch_attr_init(&attr);
-	std::string method = "GET";
-	if (m_options && m_options->GetField("CURLOPT_CUSTOMREQUEST")->isString()) method = m_options->GetField("CURLOPT_CUSTOMREQUEST").c_str();
-	else if (!m_sRequestData.empty()) method = "POST";
-	else method = "GET";
+	const auto method = GetFetchMethod(m_options.get(), m_sRequestData);
     strncpy(attr.requestMethod, method.c_str(), sizeof(attr.requestMethod) - 1);
 	attr.requestMethod[sizeof(attr.requestMethod) - 1] = '\0';
     attr.userData = this;
@@ -427,10 +432,7 @@ void ParaEngine::CUrlProcessor::EmscriptenFetch()
 
     emscripten_fetch_attr_t attr;
     emscripten_fetch_attr_init(&attr);
-	std::string method = "GET";
-	if (m_options && m_options->GetField("CURLOPT_CUSTOMREQUEST")->isString()) method = m_options->GetField("CURLOPT_CUSTOMREQUEST").c_str();
-	else if (!m_sRequestData.empty()) method = "POST";
-	else method = "GET";
+	const auto method = GetFetchMethod(m_options.get(), m_sRequestData);
     strcpy(attr.requestMethod, method.c_str());
     attr.attributes = EMSCRIPTEN_FETCH_LOAD_TO_MEMORY | EMSCRIPTEN_FETCH_SYNCHRONOUS;
 	attr.requestData = m_sRequestData.c_str();
@@ -477,10 +479,7 @@ void ParaEngine::CUrlProcessor::EmscriptenFetch2()
 
     emscripten_fetch_attr_t attr;
     emscripten_fetch_attr_init(&attr);
-	std::string method = "GET";
-	if (m_options && m_options->GetField("CURLOPT_CUSTOMREQUEST")->isString()) method = m_options->GetField("CURLOPT_CUSTOMREQUEST").c_str();
-	else if (!m_sRequestData.empty()) method = "POST";
-	else method = "GET";
+	const auto method = GetFetchMethod(m_options.get(), m_sRequestData);
     strncpy(attr.requestMethod, method.c_str(), sizeof(attr.requestMethod) - 1);
 	attr.requestMethod[sizeof(attr.requestMethod) - 1] = '\0';
     attr.userData = this;

@@ -21,6 +21,7 @@ public:
     {
         m_socket = 0;
         m_connecting = false;
+        m_connected = false;
         m_connection = nullptr;
     }
 
@@ -64,8 +65,7 @@ public:
     {
         if (m_socket == 0)
             return false;
-        emscripten_websocket_send_binary(m_socket, (void *)(data.data()), data.size());
-        return true;
+        return emscripten_websocket_send_binary(m_socket, (void *)(data.data()), data.size()) == EMSCRIPTEN_RESULT_SUCCESS;
     }
 
     bool SendText(const std::string &data)
