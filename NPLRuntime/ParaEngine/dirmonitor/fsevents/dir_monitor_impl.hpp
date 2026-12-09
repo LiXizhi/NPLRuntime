@@ -20,6 +20,7 @@
 #include <deque>
 #include <boost/thread.hpp>
 #include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
 
 namespace boost {
 namespace asio {
@@ -29,15 +30,17 @@ class dir_monitor_impl
 public:
     dir_monitor_impl()
         : run_(true)
-        , work_thread_(&boost::asio::dir_monitor_impl::work_thread, this)
+        , queue_(dispatch_queue_create("org.paracraft.directory-monitor", DISPATCH_QUEUE_SERIAL))
         , fsevents_(nullptr)
     {}
 
     ~dir_monitor_impl()
     {
-        stop_work_thread();
-        work_thread_.join();
+        destroy();
         stop_fsevents();
+        // Finish callbacks that still reference this monitor before releasing it.
+        dispatch_sync_f(queue_, nullptr, [](void*) {});
+        dispatch_release(queue_);
     }
 
     void add_directory(boost::filesystem::path dirname)
@@ -93,13 +96,15 @@ public:
     }
 
 private:
-    CFArrayRef make_array(boost::unordered_set<std::string> in)
+    CFArrayRef make_array(const boost::unordered_set<std::string>& in)
     {
         CFMutableArrayRef arr = CFArrayCreateMutable(kCFAllocatorDefault, in.size(), &kCFTypeArrayCallBacks);
-        for (auto str : in) {
+        for (const auto& str : in) {
             CFStringRef cfstr = CFStringCreateWithCString(kCFAllocatorDefault, str.c_str(), kCFStringEncodingUTF8);
-            CFArrayAppendValue(arr, cfstr);
-            // @todo CFRelease(cfstr); ??
+            if (cfstr) {
+                CFArrayAppendValue(arr, cfstr);
+                CFRelease(cfstr);
+            }
         }
         return arr;
     }
@@ -112,16 +117,17 @@ private:
         }
 
         FSEventStreamContext context = {0, this, NULL, NULL, NULL};
+        CFArrayRef paths = make_array(dirs_);
         fsevents_ =
             FSEventStreamCreate(
                 kCFAllocatorDefault,
                 &boost::asio::dir_monitor_impl::fsevents_callback,
                 &context,
-                make_array(dirs_),
+                paths,
                 kFSEventStreamEventIdSinceNow, /* only new modifications */
                 (CFTimeInterval)5.0, /* 5 seconds latency interval */
                 kFSEventStreamCreateFlagFileEvents);
-        FSEventStreamRetain(fsevents_);
+        CFRelease(paths);
 
         if (!fsevents_)
         {
@@ -129,13 +135,8 @@ private:
             boost::throw_exception(e);
         }
 
-        while (!runloop_) {
-            boost::this_thread::yield();
-        }
-
-        FSEventStreamScheduleWithRunLoop(fsevents_, runloop_, kCFRunLoopDefaultMode);
+        FSEventStreamSetDispatchQueue(fsevents_, queue_);
         FSEventStreamStart(fsevents_);
-        runloop_cond_.notify_all();
         FSEventStreamFlushAsync(fsevents_);
     }
 
@@ -144,9 +145,9 @@ private:
         if (fsevents_)
         {
             FSEventStreamStop(fsevents_);
-            // FSEventStreamUnscheduleFromRunLoop(fsevents_, runloop_, kCFRunLoopDefaultMode);
             FSEventStreamInvalidate(fsevents_);
             FSEventStreamRelease(fsevents_);
+            fsevents_ = nullptr;
         }
     }
 
@@ -191,41 +192,8 @@ private:
        }
     }
 
-    void work_thread()
-    {
-        runloop_ = CFRunLoopGetCurrent();
-
-        while (running())
-        {
-            boost::unique_lock<boost::mutex> lock(runloop_mutex_);
-            runloop_cond_.wait(lock);
-            CFRunLoopRun();
-        }
-    }
-
-    bool running()
-    {
-        boost::unique_lock<boost::mutex> lock(work_thread_mutex_);
-        return run_;
-    }
-
-    void stop_work_thread()
-    {
-        // Access to run_ is sychronized with running().
-        boost::mutex::scoped_lock lock(work_thread_mutex_);
-        run_ = false;
-        CFRunLoopStop(runloop_); // exits the thread
-        runloop_cond_.notify_all();
-    }
-
     bool run_;
-    CFRunLoopRef runloop_;
-    boost::mutex runloop_mutex_;
-    boost::condition_variable runloop_cond_;
-
-    boost::mutex work_thread_mutex_;
-    boost::thread work_thread_;
-
+    dispatch_queue_t queue_;
     FSEventStreamRef fsevents_;
 
     boost::mutex dirs_mutex_;
