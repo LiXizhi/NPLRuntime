@@ -12,7 +12,7 @@ from ui_surface_inventory import DEFAULT_PARAWORLD_ROOT, scan_paraworld_ui_pages
 def audit(root, locale, extra_sources, video_topics=()):
     guide = root / "docs/user-guide"
     tracks = json.loads((guide / "_cdn_manifest.json").read_text())["tracks"]
-    media = {item["url"]: item for item in tracks.get(locale, {}).values()}
+    media = {item["url"]: item for track in ("common", locale) for item in tracks.get(track, {}).values()}
     sources = set(extra_sources)
     for page in scan_paraworld_ui_pages(root):
         sources.add(page["ui_path"])
