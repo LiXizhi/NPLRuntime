@@ -103,6 +103,8 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_FX_TERRAIN_NORMAL_DEPTH_SHADOWMAP", terrain_normal_depth_shadowmap_fx);
 	ADD_RESOURCE(":IDR_FX_UNLIT_TEXTURE", unlit_texture_fx);
 	ADD_RESOURCE(":IDR_FX_WATER_RIPPLE", water_ripples_fx);
+	ADD_RESOURCE(":IDR_FX_WATER_WAKE", water_wake_fx);
+	ADD_RESOURCE(":IDR_FX_WATER_OVERLAY", water_ar_overlay_fx);
 #endif
 }
 

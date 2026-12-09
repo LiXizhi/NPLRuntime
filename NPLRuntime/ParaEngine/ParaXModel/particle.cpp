@@ -433,8 +433,15 @@ void ParticleSystem::update(SceneState* pSceneState, float dt)
 		instancePS->m_lastTime = mtime;
 
 		// 2. Continuous emission rate (skipping continuous spawn on extreme frame stalls > 0.1s)
+		float emissionScale = 1.0f;
+		float velocityScale = 1.0f;
+		if (CBaseObject* ownerObj = pSceneState ? pSceneState->GetCurrentSceneObject() : nullptr)
+		{
+			emissionScale = ownerObj->GetParticleEmissionScale();
+			velocityScale = ownerObj->GetParticleVelocityScale();
+		}
 		int rateToSpawn = 0;
-		float frate = rate.used || !rate.data.empty() ? rate.getValue(manim, mtime) : 0.0f;
+		float frate = rate.used || !rate.data.empty() ? rate.getValue(manim, mtime) * emissionScale : 0.0f;
 		if (frate > 0.0f && dt <= 0.1f)
 		{
 			float ftospawn = (dt * frate) + instancePS->m_rem;
@@ -466,9 +473,11 @@ void ParticleSystem::update(SceneState* pSceneState, float dt)
 				if (particles.size() >= MAX_PARTICLES)
 					break;
 				particles.push_back(emitter->newParticle(manim, mtime));
+				Particle& p = particles.back();
+				if (velocityScale != 1.0f)
+					p.speed *= velocityScale;
 				if (instancePS->m_bUseAbsCord)
 				{
-					Particle& p = particles.back();
 					p.pos = p.pos * mWorld;
 					if (billboard)
 						instancePS->m_positionSum += p.pos;

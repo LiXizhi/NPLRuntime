@@ -1653,10 +1653,13 @@ void CalculateSpecularReflections(inout SurfaceStruct2 surface)
 	{
 		// water is 1 (full), metal has a weak reflective color. 
 		float specularity = lerp(1.0, surface.specularity, surface.mask_metal);
-		// The global ocean has a detail normal for highlights. Trace its smooth
-		// surface so adjacent pixels reflect contiguous parts of a nearby mesh.
+		// Smooth water reflection normal so adjacent pixels trace coherent reflections instead of speckling.
 		bool globalOcean = UseSceneFog > 0.5f && category_id == 8 && WaterView.x <= 0.0f;
-		float3 reflectionNormal = globalOcean ? normalize(lerp(float3(0, 1, 0), surface.normal, 0.15f)) : surface.normal;
+		float3 reflectionNormal = surface.normal;
+		if (globalOcean)
+			reflectionNormal = normalize(lerp(float3(0, 1, 0), surface.normal, 0.15f));
+		else if (category_id == 8 && surface.normal.y > 0.65f)
+			reflectionNormal = normalize(lerp(float3(0, 1, 0), surface.normal, 0.28f));
 		float3 cameraSpaceNormal = normalize(mul(reflectionNormal, (float3x3)matView));
 		float4 hit = float4(0,0,0,0);
 		float3 tracedColor = surface.color.rgb;
@@ -2008,36 +2011,70 @@ float4 CompositePS1(VSOutput input) :COLOR
 
 	float shoreCoverage = 1.0f;
 	float surfaceCoverage = 1.0f;
+	float shoreFoam = 0.0f;
 	if (QualityLevel >= 3 && surface.category_id == 8 && WaterView.x <= 0 && HasWaterDepth > 0.5f)
 	{
 		// Sample at a texel center to avoid mixing sky depth into a bank silhouette.
 		float2 uv = (floor(texCoord * screenParam) + 0.5f) / screenParam;
 		float bedDepth = tex2D(compositeSampler, uv).r;
 		float path = bedDepth > 0.01f ? max(0.0f, bedDepth - surface.depth) * length(input.CameraEye) : 80.0f;
+		float3 worldRay = mul(input.CameraEye, (float3x3)matViewInverse);
+		float waterDepth = bedDepth > 0.01f ? max(0.0f, bedDepth - surface.depth) * abs(worldRay.y) : 80.0f;
 		if (UseSceneFog > 0.5f)
 		{
-			float3 worldRay = mul(input.CameraEye, (float3x3)matViewInverse);
 			if (bedDepth > 0.01f)
 			{
-				float waterDepth = max(0.0f, bedDepth - surface.depth) * abs(worldRay.y);
 				shoreCoverage = smoothstep(0.0f, 2.0f, waterDepth);
 				surfaceCoverage = smoothstep(0.0f, 0.15f, waterDepth);
 			}
 		}
 		else
 			surface.color = WaterTransmission(surface.color, min(path, 80.0f), block_info.g * (1.0f - timeMidnight));
+
+		if (bedDepth > 0.01f && surface.normal.y > 0.55f && waterDepth < 1.25f)
+		{
+			float viewDist = length(surface.cameraSpacePos);
+			float foamDistFade = saturate(1.0f - (viewDist - 35.0f) / 135.0f);
+			if (foamDistFade > 0.01f)
+			{
+				float3 renderPos = mul(float4(surface.cameraSpacePos, 1.0f), matViewInverse).xyz;
+				float2 wp = renderPos.xz + WaterView.zw;
+				float t = WaterView.y;
+				float lap = sin(waterDepth * 9.5f - t * 2.4f + sin(wp.x * 0.55f + wp.y * 0.43f) * 1.4f) * 0.5f + 0.5f;
+				float grain = sin(wp.x * 2.7f + t * 0.7f) * cos(wp.y * 2.9f - t * 0.6f) * 0.5f + 0.5f;
+				float grain2 = sin((wp.x + wp.y) * 5.3f - t * 1.1f) * 0.5f + 0.5f;
+				float organic = lerp(grain, grain2, 0.45f);
+				float contactEdge = (1.0f - smoothstep(0.02f, 0.36f, waterDepth)) * (0.58f + 0.42f * organic);
+				float lapBand = (1.0f - smoothstep(0.15f, 1.15f, waterDepth)) * smoothstep(0.45f, 0.92f, lap * (0.65f + 0.35f * organic)) * 0.52f;
+				shoreFoam = saturate(contactEdge + lapBand) * foamDistFade * 0.62f;
+			}
+		}
 	}
 	float3 transmittedColor = surface.color;
 	// Shore depth controls transmitted color. Light reflected at the air/water
 	// interface does not travel down to the bed and back.
 	if (UseSceneFog > 0.5f && surface.category_id == 8 && WaterView.x <= 0.0f)
 		surface.color *= lerp(float3(1, 1, 1), pow(max(sunAmbient, 0.0f), 2.2f), shoreCoverage);
+	// Smoothly filter sub-pixel wave normal aliasing at distance so coastal water stays crisp and silky
+	if (surface.category_id == 8 && surface.normal.y > 0.65f)
+	{
+		float waterDist = length(surface.cameraSpacePos);
+		float distSmooth = saturate((waterDist - 12.0f) / 44.0f);
+		float keepBump = lerp(0.50f, 0.06f, distSmooth);
+		surface.normal = normalize(lerp(float3(0.0f, 1.0f, 0.0f), surface.normal, keepBump));
+	}
 	CalculateSpecularReflections(surface);
 	ApplyWaterRipples(surface);
 	ApplyRainSurface(surface);
 	surface.color += DiffuseBounce(surface) * sqrt(saturate(surface.color));
 	CalculateSpecularHighlight(surface);
 	surface.color = lerp(transmittedColor, surface.color, surfaceCoverage);
+	if (shoreFoam > 0.001f)
+	{
+		float foamLit = 0.32f + 0.68f * saturate(block_info.g * (1.0f - timeMidnight) + surface.torch_light_strength);
+		float3 foamColor = float3(0.84f, 0.93f, 0.96f) * foamLit;
+		surface.color = lerp(surface.color, foamColor, shoreFoam);
+	}
 	if (WaterView.x > 0.0f)
 		ShadeSubmergedView(surface, surface.mask_sky ? 1.0f : block_info.g);
 	else

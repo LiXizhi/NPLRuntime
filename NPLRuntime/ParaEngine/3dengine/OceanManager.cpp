@@ -19,6 +19,7 @@
 #include "SortedFaceGroups.h"
 #include "SunLight.h"
 #include "BlockEngine/BlockWorldClient.h"
+#include "json/json.h"
 #include "2dengine/GUIRoot.h"
 #include "PaintEngine/Painter.h"
 #include <time.h>
@@ -58,7 +59,7 @@
 #define DEFAULT_RIPPLE_MAX_RADIUS 1.5f
 
 /** max number of ripples on the surface */
-#define MAX_RIPPLE_COUNT	10
+#define MAX_RIPPLE_COUNT	64
 
 /// define this to start testing everything about ocean rendering.
 //#define WATER_RENDER_ENABLE_ALL
@@ -376,6 +377,8 @@ namespace ParaEngine
 
 	void COceanManager::Cleanup()
 	{
+		m_waterWake.ClearAll();
+		m_waterOverlay.ClearAll();
 		DeleteDeviceObjects();
 		CleanupTerrainCache();
 		DeleteGrid();
@@ -1948,7 +1951,11 @@ namespace ParaEngine
 	void COceanManager::Render(SceneState* pSceneState)
 	{
 		if(!m_bIsCreated)
+		{
+			if (!pSceneState->IsDeferredShading() || !OceanEnabled())
+				RenderSurfaceEffects(pSceneState);
 			return;
+		}
 		auto pd3dDevice = CGlobals::GetRenderDevice();
 		if (!pd3dDevice)
 			return;
@@ -2026,15 +2033,22 @@ namespace ParaEngine
 			}
 
 		}
-		if (!pSceneState->IsDeferredShading())
+		if (!pSceneState->IsDeferredShading() || !OceanEnabled())
 			RenderSurfaceEffects(pSceneState);
 	}
 
 	void COceanManager::RenderSurfaceEffects(SceneState* pSceneState)
 	{
-		if (!m_bIsCreated || (OceanEnabled() ? m_dwTechnique == OCEAN_TECH_CLOUD : !BlockWorldClient::GetInstance()->IsInBlockWorld()))
+		const bool bBlockWorld = BlockWorldClient::GetInstance()->IsInBlockWorld();
+		const bool bOceanActive = OceanEnabled() && m_dwTechnique != OCEAN_TECH_CLOUD;
+		if (bOceanActive || bBlockWorld)
+		{
+			m_waterOverlay.Render((float)pSceneState->dTimeDelta);
+			m_waterWake.Render((float)pSceneState->dTimeDelta);
+			RenderRipples((float)pSceneState->dTimeDelta);
+		}
+		if (!m_bIsCreated || (OceanEnabled() ? m_dwTechnique == OCEAN_TECH_CLOUD : !bBlockWorld))
 			return;
-		RenderRipples((float)pSceneState->dTimeDelta);
 		if (m_useScreenSpaceFog)
 			RenderUnderwaterEffect(pSceneState);
 	}
@@ -2171,10 +2185,21 @@ namespace ParaEngine
 		if (!pd3dDevice)
 			return;
 
+		if (!m_pRippleTexture)
+		{
+			m_pRippleTexture = CGlobals::GetAssetManager()->LoadTexture("", "Texture/ripple.dds", TextureEntity::StaticTexture);
+		}
+		if (!m_pRippleTexture)
+			return;
+
+		CGlobals::GetWorldMatrixStack().push(Matrix4::IDENTITY);
 		CGlobals::GetEffectManager()->BeginEffect(TECH_WATER_RIPPLE);
 		CEffectFile* pEffectFile = CGlobals::GetEffectManager()->GetCurrentEffectFile();
 		if(pEffectFile==0)
+		{
+			CGlobals::GetWorldMatrixStack().pop();
 			return;
+		}
 
 		DynamicVertexBufferEntity* pBufEntity = CGlobals::GetAssetManager()->GetDynamicBuffer(DVB_XYZ_TEX1_DIF);
 		pd3dDevice->SetStreamSource(0, pBufEntity->GetBuffer(), 0, pBufEntity->m_nUnitSize);
@@ -2256,7 +2281,11 @@ namespace ParaEngine
 						if(pEffectFile->BeginPass(i))
 						{
 							pEffectFile->setTexture(0, m_pRippleTexture.get());
-							pd3dDevice->DrawPrimitive(EPrimitiveType::TRIANGLELIST, pBufEntity->m_dwBase, nLockedNum);
+							pEffectFile->CommitChanges();
+							if (pBufEntity->IsMemoryBuffer())
+								pd3dDevice->DrawPrimitiveUP(EPrimitiveType::TRIANGLELIST, (uint32)nLockedNum, pBufEntity->GetBaseVertexPointer(), pBufEntity->m_nUnitSize);
+							else
+								pd3dDevice->DrawPrimitive(EPrimitiveType::TRIANGLELIST, pBufEntity->m_dwBase, nLockedNum);
 							pEffectFile->EndPass();
 						}
 					}
@@ -2271,6 +2300,8 @@ namespace ParaEngine
 			else 
 				break;
 		}
+		CGlobals::GetEffectManager()->EndEffect();
+		CGlobals::GetWorldMatrixStack().pop();
 	}
 
 	float COceanManager::GetWindSpeed()
@@ -2318,6 +2349,12 @@ namespace ParaEngine
 		pClass->AddField("EnableCharacterReflection", FieldType_Bool, (void*)EnableCharacterReflection_s, (void*)IsCharacterReflectionEnabled_s, NULL, NULL, bOverride);
 		pClass->AddField("IsAnimateFFT", FieldType_Bool, (void*)SetAnimateFFT_s, (void*)IsAnimateFFT_s, NULL, NULL, bOverride);
 		pClass->AddField("CleanupTerrainCache", FieldType_void, (void*)CleanupTerrainCache_s, NULL, NULL, NULL, bOverride);
+		pClass->AddField("UpdateWakeTrail", FieldType_String, (void*)UpdateWakeTrail_s, NULL, NULL, "update watercraft foam wake trail from JSON", bOverride);
+		pClass->AddField("ClearWakeTrail", FieldType_String, (void*)ClearWakeTrail_s, NULL, NULL, "clear watercraft wake trail by id or empty for all", bOverride);
+		pClass->AddField("SetWaterSpline", FieldType_String, (void*)SetWaterSpline_s, NULL, NULL, "set water-surface AR course spline from JSON", bOverride);
+		pClass->AddField("SetWaterRing", FieldType_String, (void*)SetWaterRing_s, NULL, NULL, "set water-surface glowing zone ring from JSON", bOverride);
+		pClass->AddField("ClearWaterOverlays", FieldType_String, (void*)ClearWaterOverlays_s, NULL, NULL, "clear water-surface AR overlays by id or empty for all", bOverride);
+		pClass->AddField("AddRippleEx", FieldType_String, (void*)AddRippleEx_s, NULL, NULL, "add custom water ripple from JSON", bOverride);
 		return S_OK;
 	}
 
@@ -2351,6 +2388,52 @@ namespace ParaEngine
 	void COceanManager::SetAnimateFFT( bool bEnable )
 	{
 		m_bAnimateFFT = bEnable;
+	}
+
+	void COceanManager::UpdateWakeTrail(const char* sJson)
+	{
+		m_waterWake.UpdateFromJson(sJson);
+	}
+
+	void COceanManager::ClearWakeTrail(const char* sId)
+	{
+		m_waterWake.ClearEmitter(sId);
+	}
+
+	void COceanManager::SetWaterSpline(const char* sJson)
+	{
+		m_waterOverlay.SetSplineFromJson(sJson);
+	}
+
+	void COceanManager::SetWaterRing(const char* sJson)
+	{
+		m_waterOverlay.SetRingFromJson(sJson);
+	}
+
+	void COceanManager::ClearWaterOverlays(const char* sId)
+	{
+		m_waterOverlay.ClearOverlay(sId);
+	}
+
+	void COceanManager::AddRippleEx(const char* sJson)
+	{
+		if (!sJson || sJson[0] == '\0')
+			return;
+		Json::Value root;
+		Json::Reader reader;
+		if (!reader.parse(sJson, root) || !root.isObject())
+			return;
+		if (((int)m_rippleList.m_ripples.size()) >= m_nMaxRippleNumber)
+			m_rippleList.m_ripples.erase(m_rippleList.m_ripples.begin());
+		RippleItem item;
+		item.vPos = Vector3(
+			(float)root.get("x", 0.0).asDouble(),
+			(float)root.get("y", (double)m_fGlobalWaterLevel).asDouble(),
+			(float)root.get("z", 0.0).asDouble());
+		item.fSpeed = (float)root.get("speed", (double)DEFAULT_RIPPLE_SPEED).asDouble();
+		item.fMaxRadius = (float)root.get("radius", (double)DEFAULT_RIPPLE_MAX_RADIUS).asDouble();
+		item.fCurrentRadius = (float)root.get("startRadius", 0.15).asDouble();
+		m_rippleList.m_ripples.push_back(item);
 	}
 }
 

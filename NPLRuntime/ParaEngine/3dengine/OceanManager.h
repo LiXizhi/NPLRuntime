@@ -1,6 +1,8 @@
 #pragma once
 #include "IAttributeFields.h"
 #include "terrain/TTerrain.h"
+#include "WaterWakeTrail.h"
+#include "WaterOverlayRenderer.h"
 #include <list>
 namespace ParaEngine
 {
@@ -171,6 +173,13 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(COceanManager, SetAnimateFFT_s, bool)	{cls->SetAnimateFFT(p1); return S_OK;}
 
 		ATTRIBUTE_METHOD(COceanManager, CleanupTerrainCache_s)	{cls->CleanupTerrainCache(); return S_OK;}
+
+		ATTRIBUTE_METHOD1(COceanManager, UpdateWakeTrail_s, const char*)	{cls->UpdateWakeTrail(p1); return S_OK;}
+		ATTRIBUTE_METHOD1(COceanManager, ClearWakeTrail_s, const char*)		{cls->ClearWakeTrail(p1); return S_OK;}
+		ATTRIBUTE_METHOD1(COceanManager, SetWaterSpline_s, const char*)		{cls->SetWaterSpline(p1); return S_OK;}
+		ATTRIBUTE_METHOD1(COceanManager, SetWaterRing_s, const char*)		{cls->SetWaterRing(p1); return S_OK;}
+		ATTRIBUTE_METHOD1(COceanManager, ClearWaterOverlays_s, const char*)	{cls->ClearWaterOverlays(p1); return S_OK;}
+		ATTRIBUTE_METHOD1(COceanManager, AddRippleEx_s, const char*)		{cls->AddRippleEx(p1); return S_OK;}
 
 		/**
 		* a color to be multiplied to the sky, giving it a special color hue
@@ -555,12 +564,21 @@ namespace ParaEngine
 		/** Set whether we shall animate FFT, animating FFT will consume quite a lot of CPU per frame. */
 		void SetAnimateFFT(bool bEnable);
 
+		void UpdateWakeTrail(const char* sJson);
+		void ClearWakeTrail(const char* sId);
+		void SetWaterSpline(const char* sJson);
+		void SetWaterRing(const char* sJson);
+		void ClearWaterOverlays(const char* sId);
+		void AddRippleEx(const char* sJson);
+
 	friend class CSceneObject;
 
 	private:
 		bool m_useScreenSpaceFog;
 
 		LinearColor m_CustomUnderWaterColor;
+		CWaterWakeTrailManager m_waterWake;
+		CWaterOverlayRenderer m_waterOverlay;
 	public:
 		void EnableScreenSpaceFog(bool value){
 			m_useScreenSpaceFog = value;

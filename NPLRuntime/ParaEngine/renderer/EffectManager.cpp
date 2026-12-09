@@ -1656,6 +1656,8 @@ bool EffectManager::BeginEffectShader(int nHandle, CEffectFile** pOutEffect)
 	}
 	case TECH_PARTICLES:
 	case TECH_WATER_RIPPLE:
+	case TECH_WATER_WAKE:
+	case TECH_WATER_OVERLAY:
 	{
 		pDecl = GetVertexDeclaration(S0_POS_TEX0_COLOR);
 		if(pDecl == 0)
@@ -1932,6 +1934,8 @@ void EffectManager::EndEffect()
 		}
 		case TECH_PARTICLES:
 		case TECH_WATER_RIPPLE:
+		case TECH_WATER_WAKE:
+		case TECH_WATER_OVERLAY:
 			SetCullingMode(true);
 			pd3dDevice->SetRenderState(ERenderState::ZWRITEENABLE, TRUE);
 			break;
@@ -2097,6 +2101,12 @@ void EffectManager::SetDefaultEffectMapping(int nLevel)
 		pEffect = GetEffectByName("waterripple");
 		MapHandleToEffect(TECH_WATER_RIPPLE, pEffect);
 
+		pEffect = GetEffectByName("waterwake");
+		MapHandleToEffect(TECH_WATER_WAKE, pEffect);
+
+		pEffect = GetEffectByName("wateroverlay");
+		MapHandleToEffect(TECH_WATER_OVERLAY, pEffect);
+
 		pEffect = GetEffectByName("simple_particle");
 		MapHandleToEffect(TECH_PARTICLES, pEffect);
 
@@ -2195,6 +2205,12 @@ void EffectManager::SetDefaultEffectMapping(int nLevel)
 
 		pEffect = GetEffectByName("waterripple");
 		MapHandleToEffect(TECH_WATER_RIPPLE, pEffect);
+
+		pEffect = GetEffectByName("waterwake");
+		MapHandleToEffect(TECH_WATER_WAKE, pEffect);
+
+		pEffect = GetEffectByName("wateroverlay");
+		MapHandleToEffect(TECH_WATER_OVERLAY, pEffect);
 		
 		pEffect = GetEffectByName("simple_particle");
 		MapHandleToEffect(TECH_PARTICLES, pEffect);
@@ -2395,6 +2411,18 @@ CEffectFile* EffectManager::GetEffectByName( const string& sName )
 		pEffect = GetByName("waterripple");
 		if(pEffect == 0)
 			pEffect = CGlobals::GetAssetManager()->LoadEffectFile("waterripple", ":IDR_FX_WATER_RIPPLE");
+	}
+	else if (sName == "waterwake")
+	{
+		pEffect = GetByName("waterwake");
+		if(pEffect == 0)
+			pEffect = CGlobals::GetAssetManager()->LoadEffectFile("waterwake", ":IDR_FX_WATER_WAKE");
+	}
+	else if (sName == "wateroverlay")
+	{
+		pEffect = GetByName("wateroverlay");
+		if(pEffect == 0)
+			pEffect = CGlobals::GetAssetManager()->LoadEffectFile("wateroverlay", ":IDR_FX_WATER_OVERLAY");
 	}
 	else if (sName == "fullscreen_glow")
 	{

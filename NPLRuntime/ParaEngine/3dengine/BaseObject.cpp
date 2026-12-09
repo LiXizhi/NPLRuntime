@@ -36,7 +36,7 @@ int ParaEngine::CBaseObject::g_nObjectSelectionEffect = ParaEngine::RenderSelect
 //-------------------------------------------------------------------
 CBaseObject::CBaseObject()
 	:m_tileContainer(NULL), m_nTechniqueHandle(-1), m_objType(_undefined), m_bGeometryDirty(false), m_bEnableLOD(true),
-	m_dwAttribute(0), m_pEffectParamBlock(NULL), m_nFrameNumber(0), m_nID(0), m_nSelectGroupIndex(-1), m_nRenderImportance(0), m_fRenderDistance(0.f), m_fRenderOrder(0.f), m_nMaterialId(-1)
+	m_dwAttribute(0), m_pEffectParamBlock(NULL), m_nFrameNumber(0), m_nID(0), m_nSelectGroupIndex(-1), m_nRenderImportance(0), m_fRenderDistance(0.f), m_fParticleEmissionScale(1.f), m_fParticleVelocityScale(1.f), m_fRenderOrder(0.f), m_nMaterialId(-1)
 {
 }
 //-----------------------------------------------------------------------------
@@ -1305,6 +1305,8 @@ int CBaseObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("ObjectToCameraDistance", FieldType_Float, (void*)SetObjectToCameraDistance_s, (void*)GetObjectToCameraDistance_s, NULL, "", bOverride);
 	pClass->AddField("RenderImportance", FieldType_Int, (void*)SetRenderImportance_s, (void*)GetRenderImportance_s, NULL, "", bOverride);
 	pClass->AddField("RenderDistance", FieldType_Float, (void*)SetRenderDistance_s, (void*)GetRenderDistance_s, NULL, "", bOverride);
+	pClass->AddField("ParticleEmissionScale", FieldType_Float, (void*)SetParticleEmissionScale_s, (void*)GetParticleEmissionScale_s, NULL, "runtime multiplier for attached ParaX particle emission rate", bOverride);
+	pClass->AddField("ParticleVelocityScale", FieldType_Float, (void*)SetParticleVelocityScale_s, (void*)GetParticleVelocityScale_s, NULL, "runtime multiplier for attached ParaX particle initial velocity", bOverride);
 	pClass->AddField("reset", FieldType_void, (void*)Reset_s, NULL, NULL, "reset object", bOverride);
 	pClass->AddField("ChildCount", FieldType_Int, NULL, (void*)GetChildCount_s, NULL, "", bOverride);
 	pClass->AddField("normal", FieldType_Vector3, (void*)SetNormal_s, (void*)GetNormal_s, NULL, "global position of the character", bOverride);
