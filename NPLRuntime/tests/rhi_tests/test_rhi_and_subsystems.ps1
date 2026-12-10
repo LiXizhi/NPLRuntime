@@ -5,6 +5,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $env:PARAENGINE_NO_CRASH_DIALOG = "1"
+$env:PARA_RENDERER = "auto"
 
 $clientExe = Join-Path $BinDir "ParaEngineClient.exe"
 if (-not (Test-Path $clientExe)) {
@@ -175,6 +176,9 @@ NPL.this(safe_main_loop)
 '@
 
 $backends = @(
+    @{ Tag = "edu_431";     Renderer = "auto";   Extra = "channelId=431";          Expect = "Backend: D3D11"; Subsys = "0" },
+    @{ Tag = "edu_ai5";     Renderer = "auto";   Extra = "channelId=shenzhen_ai5"; Expect = "Backend: D3D11"; Subsys = "0" },
+    @{ Tag = "edu_opt_in";  Renderer = "d3d12";  Extra = "channelId=431";          Expect = "Backend: D3D12"; Subsys = "0" },
     @{ Tag = "d3d11";      Renderer = "d3d11";  Extra = "";             Expect = "Backend: D3D11";        Subsys = "0" },
     @{ Tag = "d3d12";      Renderer = "d3d12";  Extra = "";             Expect = "Backend: D3D12";        Subsys = "1" },
     @{ Tag = "d3d12_warp"; Renderer = "d3d12";  Extra = "--d3d12-warp"; Expect = "Backend: D3D12 (WARP)"; Subsys = "0" },

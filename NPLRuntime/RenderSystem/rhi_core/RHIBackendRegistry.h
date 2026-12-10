@@ -13,6 +13,7 @@ namespace ParaEngine
 		const char* name = "Null";
 		RHIBackendFactoryFn factory = nullptr;
 		int priority = 0; // Higher priority is preferred when ERHIBackend::Auto is selected
+		bool allowAutomaticSelection = true;
 	};
 
 	/**
@@ -24,8 +25,8 @@ namespace ParaEngine
 	public:
 		static RHIBackendRegistry& GetInstance();
 
-		void RegisterBackend(ERHIBackend backend, const char* name, RHIBackendFactoryFn factory, int priority);
-		bool HasBackend(ERHIBackend backend) const;
+		void RegisterBackend(ERHIBackend backend, const char* name, RHIBackendFactoryFn factory, int priority, bool allowAutomaticSelection = true);
+		bool HasBackend(ERHIBackend backend, bool automaticOnly = false) const;
 		const std::vector<RHIBackendEntry>& GetEntries() const { return m_entries; }
 
 		void SetPreferredBackend(ERHIBackend backend) { m_preferredBackend = backend; }
