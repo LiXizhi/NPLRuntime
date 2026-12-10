@@ -1492,6 +1492,9 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	shading.direct = lerp(CloudThickness, 1.0, directSunShading);
 	shading.sunlightVisibility = CalculateSunlightVisibility(surface, shading);
 	shading.sunlightVisibility *= ContactVisibility(surface);
+	// Deferred point lights and emissive blocks share the local lightmap.
+	float localShadowFill = smoothstep(0.0f, 1.0f, torch_light_strength);
+	shading.sunlightVisibility = lerp(shading.sunlightVisibility, 1.0f, localShadowFill);
 	if (surface.category_id == 255) {
 		// Soften cast shadows on character faces/bodies so shadowed skin stays clean and readable
 		shading.sunlightVisibility = lerp(0.50f, 1.0f, shading.sunlightVisibility);
@@ -1807,7 +1810,8 @@ void CalculateCrepuscularLightShafts(inout SurfaceStruct2 surface)
 	// starting pixel on or beyond the edge of a split viewport.
 	[branch] if (any(fromMin <= 0.0f) || any(fromMax <= 0.0f))
 	{
-		if (any((deltaUV == 0.0f) && ((fromMin <= 0.0f) || (fromMax <= 0.0f)))) return;
+		if ((deltaUV.x == 0.0f && (fromMin.x <= 0.0f || fromMax.x <= 0.0f)) ||
+			(deltaUV.y == 0.0f && (fromMin.y <= 0.0f || fromMax.y <= 0.0f))) return;
 		float2 enterT = -lerp(fromMax, fromMin, towardMax) * invTravel;
 		firstStep = (int)clamp(floor(max(enterT.x, enterT.y) * fSteps - ign) + 1.0f, 0.0f, fSteps);
 	}

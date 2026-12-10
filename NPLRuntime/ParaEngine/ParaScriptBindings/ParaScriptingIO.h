@@ -176,8 +176,8 @@ namespace ParaScripting
 		void WriteDouble(double value);
 		double ReadDouble();
 
-		/** integer is 32 bits*/
-		void WriteInt(int value);
+		/** Write the low 32 bits of an NPL number, including unsigned DWORD literals. */
+		void WriteInt(double value);
 		int ReadInt();
 
 		/** integer is 16 bits signed int*/

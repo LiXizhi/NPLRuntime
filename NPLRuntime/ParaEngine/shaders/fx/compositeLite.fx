@@ -247,7 +247,7 @@ float 	CalculateDirectLighting(float3 normal, int category_id)
 
 // compute sun shading
 // @return shadow: 1 is no shadow, 0 is full shadow(dark)
-float ComputeSunShading(float directSunLight, float sun_light_strength, float4 vWorldPosition, float depth)
+float ComputeSunShading(float directSunLight, float sun_light_strength, float localLight, float4 vWorldPosition, float depth)
 {
 	// 1 is no shadow, 0 is full shadow(dark)
 	float shadow = 1;
@@ -270,7 +270,7 @@ float ComputeSunShading(float directSunLight, float sun_light_strength, float4 v
 				shadow = lerp(shadow * 0.25, 1.0, calculatefadeShadowFactor(depth, ShadowRadius));
 			}
 			// this final step is important to obtain the final sun's shading
-			shadow = directSunLight * shadow;
+			shadow = directSunLight * lerp(shadow, 1.0f, smoothstep(0.0f, 1.0f, localLight));
 		}
 		else
 		{
@@ -353,7 +353,7 @@ float4 Composite1PS(VSOutput input):COLOR
 		vWorldPosition = mul(vWorldPosition, matViewInverse);
 
 		// 1 is no shadow, 0 is full shadow(dark)
-		float shadow = ComputeSunShading(directSunLight, sun_light_strength, vWorldPosition, depth);
+		float shadow = ComputeSunShading(directSunLight, sun_light_strength, block_info.b, vWorldPosition, depth);
 		
 		
 		// other blocks
@@ -460,7 +460,7 @@ float4 CompositeLitePS(VSOutput input):COLOR
 		vWorldPosition = mul(vWorldPosition, matViewInverse);
 
 		// 1 is no shadow, 0 is full shadow(dark)
-		float shadow = ComputeSunShading(directSunLight, sun_light_strength, vWorldPosition, depth);
+		float shadow = ComputeSunShading(directSunLight, sun_light_strength, block_info.b, vWorldPosition, depth);
 
 		// other blocks
 		float3 sun_light = color.xyz * SunColor.rgb * sun_light_strength;

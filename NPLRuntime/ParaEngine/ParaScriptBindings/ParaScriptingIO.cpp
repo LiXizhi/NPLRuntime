@@ -24,6 +24,7 @@
 #include "NPLWriter.h"
 #include "NPLHelper.h"
 
+#include <cmath>
 #include <vector>
 #include <time.h>
 
@@ -1456,13 +1457,23 @@ namespace ParaScripting
 		return 0;
 	}
 
-	void ParaFileObject::WriteInt(int data)
+	void ParaFileObject::WriteInt(double value)
 	{
-		if (IsValid())
-		{
-			int32 data_ = (int32)data;
-			m_pFile->write(&data_, 4);
-		}
+		if (!IsValid())
+			return;
+
+		// NPL also passes unsigned DWORDs here (ParaX vertex colors and named-bone flags).
+		// Accept the number before luabind narrows it to a platform-dependent signed int.
+		const double modulus = 4294967296.0;
+		double word = std::trunc(value);
+		if (!std::isfinite(word))
+			word = 0;
+		else if (word <= -modulus || word >= modulus)
+			word = std::fmod(word, modulus);
+		if (word < 0)
+			word += modulus;
+		const uint32 bits = static_cast<uint32>(word);
+		m_pFile->write(&bits, sizeof(bits));
 	}
 	int ParaFileObject::ReadInt()
 	{
