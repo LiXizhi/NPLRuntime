@@ -1,6 +1,12 @@
 # Automated CTest Verification Suite for ParaRHI & Unified Subsystems
 
 if(NOT EMSCRIPTEN)
+    if(TARGET RenderSystemRHICore)
+        add_executable(test_backend_fallback test_backend_fallback.cpp)
+        target_link_libraries(test_backend_fallback PRIVATE RenderSystemRHICore)
+        add_test(NAME rhi_backend_fallback_unit COMMAND test_backend_fallback)
+    endif()
+
     if(TARGET assimp)
         add_executable(FbxPolygonCornerTest "../FbxPolygonCornerTest.cpp")
         target_link_libraries(FbxPolygonCornerTest PRIVATE assimp zlib)

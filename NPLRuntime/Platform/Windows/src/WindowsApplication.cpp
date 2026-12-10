@@ -942,24 +942,6 @@ namespace ParaEngine
 			m_hInst = g_hAppInstance ? g_hAppInstance : ::GetModuleHandleW(nullptr);
 		}
 
-#ifdef PARA_WIN_HAS_D3D12_CTX
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D12, "D3D12", CreateRenderContextD3D12, 100);
-#endif
-#ifdef PARA_WIN_HAS_VULKAN_CTX
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::Vulkan, "Vulkan", CreateRenderContextVulkan, 95);
-#endif
-#ifdef PARA_RHI_HAS_D3D11
-		// Legacy Windows 7 drivers can initialize Vulkan and then crash while drawing the world.
-		const int d3d11Priority = IsWindows8OrGreater() ? 90 : 110;
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D11, "D3D11", CreateRenderContextD3D11, d3d11Priority);
-#endif
-#ifdef PARA_WIN_HAS_WEBGPU_CTX
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::WebGPU, "WebGPU", CreateRenderContextWebGPU, 60);
-#endif
-#ifdef PARA_RHI_HAS_OPENGL
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::OpenGL, "OpenGL", CreateRenderContextWGL, 50);
-#endif
-
 		// Locate working directory first so ParaEngine.sig, VerifyCommandLine, and config/config.txt resolve relative paths properly
 		FindParaEngineDirectory();
 		std::string verifiedCmd;
@@ -982,6 +964,29 @@ namespace ParaEngine
 		{
 			preferred = RHIBackendRegistry::GetInstance().ResolvePreferredBackend(verifiedCmd.c_str());
 		}
+		// Match System.options.isEducatePlatform after config.txt has supplied the launch channel.
+		const char* channel = GetAppCommandLineByParam("channelId", "");
+		const bool educationAuto = preferred == ERHIBackend::Auto &&
+			(strcmp(channel, "431") == 0 || strcmp(channel, "shenzhen_ai5") == 0);
+
+#ifdef PARA_WIN_HAS_D3D12_CTX
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D12, "D3D12", CreateRenderContextD3D12, 100, !educationAuto);
+#endif
+#ifdef PARA_WIN_HAS_VULKAN_CTX
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::Vulkan, "Vulkan", CreateRenderContextVulkan, 95, !educationAuto);
+#endif
+#ifdef PARA_RHI_HAS_D3D11
+		// Legacy Windows 7 drivers can initialize Vulkan and then crash while drawing the world.
+		const int d3d11Priority = IsWindows8OrGreater() ? 90 : 110;
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D11, "D3D11", CreateRenderContextD3D11, d3d11Priority);
+#endif
+#ifdef PARA_WIN_HAS_WEBGPU_CTX
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::WebGPU, "WebGPU", CreateRenderContextWebGPU, 60, !educationAuto);
+#endif
+#ifdef PARA_RHI_HAS_OPENGL
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::OpenGL, "OpenGL", CreateRenderContextWGL, 50);
+#endif
+
 		HWND hParentWnd = nullptr;
 		const char* sParentWnd = GetAppCommandLineByParam("parentwindow", nullptr);
 		if (sParentWnd && sParentWnd[0] != '\0')
@@ -996,7 +1001,12 @@ namespace ParaEngine
 
 #ifdef PARA_RHI_HAS_D3D11
 		const bool automaticBackend = preferred == ERHIBackend::Auto;
-		if (automaticBackend && CBootStrapper::GetSingleton()->IsHaqiClient())
+		if (educationAuto)
+		{
+			preferred = ERHIBackend::D3D11;
+			OUTPUT_LOG("ParaRHI: education channel %s defaults to D3D11 with OpenGL fallback\n", channel);
+		}
+		else if (automaticBackend && CBootStrapper::GetSingleton()->IsHaqiClient())
 		{
 			// Haqi's DX9-era content gains nothing from D3D12, and 32-bit D3D12 drivers are the least tested path.
 			preferred = ERHIBackend::D3D11;
@@ -1018,7 +1028,7 @@ namespace ParaEngine
 				if (!unfinished.empty())
 					OUTPUT_LOG("ParaRHI: the previous %s launch did not reach the world\n", std::string(unfinished.begin(), unfinished.end()).c_str());
 				const ERHIBackend fallback = RHIBackendRegistry::ParseBackendName(fallbackName.c_str());
-				if (fallback != ERHIBackend::Auto && RHIBackendRegistry::GetInstance().HasBackend(fallback))
+				if (fallback != ERHIBackend::Auto && RHIBackendRegistry::GetInstance().HasBackend(fallback, true))
 				{
 					preferred = fallback;
 					OUTPUT_LOG("ParaRHI: using %s on this driver after failed launches\n", fallbackName.c_str());
@@ -1097,6 +1107,14 @@ namespace ParaEngine
 		static const CFxCompiler::WindowsEffectCacheIO effectCache{ ReadEffectCache, WriteEffectCache };
 		CFxCompiler::SetWindowsEffectCache(&effectCache);
 		const bool initialized = CParaEngineAppBase::InitApp(pWindow, verifiedCmd.c_str());
+		if (educationAuto && (!m_pRenderDevice || m_pRenderDevice->GetBackendType() == ERHIBackend::Null))
+		{
+			GraphicsMessage(GetMainWindow(), L"无法启动兼容图形模式。请更新显卡驱动后重试。",
+				L"Compatible graphics could not start. Update the graphics driver and try again.");
+			Exit(EXIT_FAILURE);
+			m_recoveryStartupFailed = true;
+			return false;
+		}
 		if (m_startupPending && initialized && m_pRenderDevice)
 		{
 			const std::string active = RHIBackendRegistry::GetBackendName(m_pRenderDevice->GetBackendType());

@@ -127,8 +127,8 @@ namespace ParaEngine
 				// 2. Try all registered backends in descending priority order
 				for (const auto& e : entries)
 				{
-					if (e.backend == target)
-						continue; // already tried
+					if (e.backend == target || !e.allowAutomaticSelection)
+						continue;
 					if (IRenderDevice* dev = tryEntry(e))
 						return dev;
 				}
@@ -160,7 +160,7 @@ namespace ParaEngine
 		RegisterBackend(ERHIBackend::Null, "Null", &CreateRenderContextNull, -100);
 	}
 
-	void RHIBackendRegistry::RegisterBackend(ERHIBackend backend, const char* name, RHIBackendFactoryFn factory, int priority)
+	void RHIBackendRegistry::RegisterBackend(ERHIBackend backend, const char* name, RHIBackendFactoryFn factory, int priority, bool allowAutomaticSelection)
 	{
 		if (!factory)
 			return;
@@ -172,6 +172,7 @@ namespace ParaEngine
 				e.name = name;
 				e.factory = factory;
 				e.priority = priority;
+				e.allowAutomaticSelection = allowAutomaticSelection;
 				std::sort(m_entries.begin(), m_entries.end(),
 					[](const RHIBackendEntry& a, const RHIBackendEntry& b) { return a.priority > b.priority; });
 				return;
@@ -183,17 +184,18 @@ namespace ParaEngine
 		entry.name = name;
 		entry.factory = factory;
 		entry.priority = priority;
+		entry.allowAutomaticSelection = allowAutomaticSelection;
 		m_entries.push_back(entry);
 
 		std::sort(m_entries.begin(), m_entries.end(),
 			[](const RHIBackendEntry& a, const RHIBackendEntry& b) { return a.priority > b.priority; });
 	}
 
-	bool RHIBackendRegistry::HasBackend(ERHIBackend backend) const
+	bool RHIBackendRegistry::HasBackend(ERHIBackend backend, bool automaticOnly) const
 	{
 		for (const auto& e : m_entries)
 		{
-			if (e.backend == backend && e.factory != nullptr)
+			if (e.backend == backend && e.factory && (!automaticOnly || e.allowAutomaticSelection))
 				return true;
 		}
 		return false;
