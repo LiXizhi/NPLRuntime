@@ -665,6 +665,10 @@ namespace ParaScripting
 		// add headers
 		if (type(urlParams) == LUA_TTABLE)
 		{
+			auto progress = urlParams["progress"];
+			if (type(progress) == LUA_TBOOLEAN)
+				pProcessor->SetEnableProgressUpdate(object_cast<bool>(progress));
+
 			auto request_timeout = urlParams["request_timeout"];
 			if (type(request_timeout) == LUA_TNUMBER)
 			{

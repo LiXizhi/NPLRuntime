@@ -120,11 +120,19 @@ int ParaEngine::CUrlLoader::GetEstimatedSizeInBytes()
 // CUrlProcessor
 //
 //////////////////////////////////////////////////////////////////////////
+// Existing desktop callbacks use the same script for progress and completion.
+// Buffered web downloads historically dispatched only the final callback.
+#ifdef __EMSCRIPTEN__
+static constexpr bool legacyDownloadProgress = false;
+#else
+static constexpr bool legacyDownloadProgress = true;
+#endif
+
 ParaEngine::CUrlProcessor::CUrlProcessor()
 	:m_nTimeOutTime(DEFAULT_TIME_OUT), m_nStartTime(0), m_responseCode(0), m_nLastProgressTime(0),
 	m_pUserData(0), m_returnCode(CURLE_OK), m_type(URL_REQUEST_HTTP_AUTO),
 	m_nPriority(0), m_nStatus(URL_REQUEST_UNSTARTED), m_pfuncCallBack(0), m_nBytesReceived(0), m_pUploadContext(NULL),
-	m_nTotalBytes(0), m_nUserDataType(0), m_pFile(NULL), m_pThreadLocalData(NULL), m_bForbidReuse(false), m_bEnableProgressUpdate(true), m_bIsSyncCallbackMode(false),
+	m_nTotalBytes(0), m_nUserDataType(0), m_pFile(NULL), m_pThreadLocalData(NULL), m_bForbidReuse(false), m_bEnableProgressUpdate(legacyDownloadProgress), m_bIsSyncCallbackMode(false),
 	m_needResumeDownload(false), m_lastDownloadSize(0), m_bEnableDataStreaming(false)
 {
 #ifndef __EMSCRIPTEN__
@@ -138,7 +146,7 @@ ParaEngine::CUrlProcessor::CUrlProcessor(const string& url, const string& npl_ca
 	:m_nTimeOutTime(DEFAULT_TIME_OUT), m_nStartTime(0), m_responseCode(0), m_nLastProgressTime(0),
 	m_pUserData(0), m_returnCode(CURLE_OK), m_type(URL_REQUEST_HTTP_AUTO),
 	m_nPriority(0), m_nStatus(URL_REQUEST_UNSTARTED), m_pfuncCallBack(0), m_nBytesReceived(0), m_pUploadContext(NULL),
-	m_nTotalBytes(0), m_nUserDataType(0), m_pFile(NULL), m_pThreadLocalData(NULL), m_bForbidReuse(false), m_bEnableProgressUpdate(true), m_bIsSyncCallbackMode(false),
+	m_nTotalBytes(0), m_nUserDataType(0), m_pFile(NULL), m_pThreadLocalData(NULL), m_bForbidReuse(false), m_bEnableProgressUpdate(legacyDownloadProgress), m_bIsSyncCallbackMode(false),
 	m_needResumeDownload(false), m_lastDownloadSize(0), m_bEnableDataStreaming(false)
 {
 #ifndef __EMSCRIPTEN__
@@ -384,22 +392,6 @@ bool ParaEngine::CUrlProcessor::AsyncProcess(std::function<void()> callback)
 		if (cb) cb();
 	};
 	
-	auto fetch_onprogress_callback = [](emscripten_fetch_t *fetch) {
-		auto self = (ParaEngine::CUrlProcessor*)(fetch->userData);
-		if (self->m_fetch_response_header.empty() && fetch->readyState >= 2) {
-			size_t headersLengthBytes = emscripten_fetch_get_response_headers_length(fetch);
-			if (headersLengthBytes > 0) {
-				std::vector<char> headerBuf(headersLengthBytes + 1, 0);
-				size_t written = emscripten_fetch_get_response_headers(fetch, headerBuf.data(), headersLengthBytes + 1);
-				self->m_fetch_response_header.assign(headerBuf.data(), written <= headersLengthBytes ? written : strlen(headerBuf.data()));
-				self->write_header_callback((void*)self->m_fetch_response_header.data(), self->m_fetch_response_header.size(), 1);
-			}
-		}
-		if (fetch->numBytes > 0 && fetch->data != nullptr) {
-			self->m_fetch_response_data.insert(self->m_fetch_response_data.end(), fetch->data + fetch->dataOffset, fetch->data + fetch->dataOffset + fetch->numBytes);
-		}
-	};
-
     emscripten_fetch_attr_t attr;
     emscripten_fetch_attr_init(&attr);
 	const auto method = GetFetchMethod(m_options.get(), m_sRequestData);
@@ -415,10 +407,13 @@ bool ParaEngine::CUrlProcessor::AsyncProcess(std::function<void()> callback)
 	attr.requestHeaders = request_headers.data();
 	attr.onsuccess = fetch_finished_callback;
 	attr.onerror = fetch_finished_callback;
-	if (IsEnableDataStreaming()) {
-		attr.attributes = attr.attributes | EMSCRIPTEN_FETCH_STREAM_DATA;
-		attr.onprogress = fetch_onprogress_callback;
-	} 
+	if (IsEnableProgressUpdate() && !m_sSaveToFileName.empty() && !m_sNPLCallback.empty()) {
+		attr.onprogress = [](emscripten_fetch_t *fetch) {
+			auto self = static_cast<CUrlProcessor*>(fetch->userData);
+			// Buffered fetches report cumulative bytes in dataOffset during progress.
+			self->progress_callback(fetch->totalBytes, fetch->dataOffset, 0, 0);
+		};
+	}
 
 	emscripten_fetch(&attr, m_url.c_str());
 	return true;
