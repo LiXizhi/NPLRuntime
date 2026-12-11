@@ -859,6 +859,26 @@ class EmscriptenBlueTooth {
         EmscriptenInstance.OnMsg("BlueTooth", EmscriptenBlueTooth.OnEmscriptenInstanceMsg);
         EmscriptenInstance.OnMsg("BluetoothDiscovery", EmscriptenBlueTooth.Discover);
         EmscriptenInstance.OnMsg("BluetoothGatt", msg => EmscriptenBlueTooth.HandleGatt(msg));
+        if (window.addEventListener && typeof document !== "undefined") {
+            const release = () => {
+                if (this.gattSession) this.gattSession.joystickPointer = null;
+                this.ReleaseJoystick(this.gattSession);
+            };
+            const releasePointer = event => {
+                if (event.pointerId === this.gattSession?.joystickPointer) release();
+            };
+            window.addEventListener("pointerdown", event => {
+                if (this.gattSession?.bumiVelocity && event.target === Module.canvas && event.isPrimary && event.button === 0) {
+                    this.gattSession.joystickPointer = event.pointerId;
+                }
+            }, true);
+            for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+                window.addEventListener(type, releasePointer, true);
+            }
+            window.addEventListener("blur", release);
+            window.addEventListener("pagehide", release);
+            document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
+        }
     }
 
     static selectedDevices = new Map();
@@ -895,11 +915,58 @@ class EmscriptenBlueTooth {
         try {
             await ch.startNotifications();
             return this.gattSession === session;
-        } catch {
+        } catch (error) {
             ch.removeEventListener("characteristicvaluechanged", listener);
             session.subscriptions.delete(ch);
-            return false;
+            throw error;
         }
+    }
+
+    // Some NTXB firmwares expose duplicate CCCDs. Chromium rejects this subscription,
+    // while the local Windows host can subscribe to both on the existing connection.
+    static async ReadLocalBumi(session, service, characteristic, notifyCharacteristic, hex) {
+        const suffix = "-8a56-11f0-a62c-00155dff3a7e";
+        const query = { "55aa052205": "battery", "55aa053105": "status" }[hex.toLowerCase()];
+        if (location.hostname !== "127.0.0.1" || !query || !/^NTXB[A-Za-z0-9_-]{1,60}$/.test(session.device.name) ||
+            service !== "061e8f00" + suffix || characteristic !== "061e8f02" + suffix || notifyCharacteristic !== "061e8f01" + suffix) return false;
+        if (session.cancelReading) return false;
+        const controller = new AbortController();
+        session.readController = controller;
+        const timer = setTimeout(() => controller.abort(), 6000);
+        try {
+            const response = await fetch("/npl/webparacraft/local-api/bumi-reading", {
+                method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
+                headers: { "X-Bumi-Device": session.device.name, "X-Bumi-Reading": query }, signal: controller.signal
+            });
+            if (!response.ok) return false;
+            const frame = await response.text();
+            if (controller.signal.aborted || this.gattSession !== session || !session.device.gatt.connected ||
+                !/^(?:[0-9a-f]{2}){6,255}$/.test(frame)) return false;
+            this.GattReply(session, "notification", { service, characteristic: notifyCharacteristic, hex: frame });
+            return true;
+        } finally {
+            clearTimeout(timer);
+            session.readController = null;
+        }
+    }
+
+    static WriteBytes(target, bytes) {
+        return target.properties.write ? target.writeValueWithResponse(bytes) : target.writeValueWithoutResponse(bytes);
+    }
+
+    static ReleaseJoystick(session) {
+        const stick = session?.joystick;
+        if (!stick?.held) return;
+        stick.held = false;
+        // A hidden tab can suspend the Lua tick and its write callback. Stop at the GATT writer as well.
+        if (stick.motion) {
+            stick.zero = stick.motion.catch(() => {}).then(() => {
+                if (this.gattSession !== session || !session.device.gatt.connected) throw new Error("Disconnected");
+                return this.WriteBytes(stick.target, Uint8Array.of(0x55, 0xaa, 8, 0x13, 0, 0, 0, 8));
+            });
+            stick.zero.catch(() => {}); // The matching Lua zero write receives this result.
+        }
+        EmscriptenInstance.SendMsg("BumiJoystickReleased", { id: session.device.id, token: stick.token });
     }
 
     static async WriteGatt(current, { request, service, characteristic, operation, hex, allowWithoutResponse, notifyCharacteristic }) {
@@ -909,12 +976,36 @@ class EmscriptenBlueTooth {
             (target.properties.write || (allowWithoutResponse === true && target.properties.writeWithoutResponse)) &&
             typeof hex === "string" && hex.length <= 1024 && /^(?:[0-9a-f]{2})+$/i.test(hex)) {
             current.writing = true;
+            current.cancelReading = false;
             try {
-                const ready = !notifyCharacteristic || await this.SubscribeGatt(current, service, notifyCharacteristic);
+                let ready = true;
+                if (notifyCharacteristic) {
+                    try {
+                        ready = await this.SubscribeGatt(current, service, notifyCharacteristic);
+                    } catch (error) {
+                        ready = false;
+                        if (error.name === "NotSupportedError" && this.gattSession === current &&
+                            await this.ReadLocalBumi(current, service, characteristic, notifyCharacteristic, hex)) status = "written";
+                    }
+                }
                 if (ready && this.gattSession === current) {
                     const bytes = Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16));
-                    if (target.properties.write) await target.writeValueWithResponse(bytes);
-                    else await target.writeValueWithoutResponse(bytes);
+                    const stick = current.joystick;
+                    const velocity = stick && target === current.bumiVelocity && /^55aa0813[0-9a-f]{6}08$/i.test(hex);
+                    if (velocity && hex.toLowerCase() === "55aa081300000008") {
+                        stick.motion = null;
+                        await (stick.zero || this.WriteBytes(target, bytes));
+                    } else if (velocity) {
+                        if (!stick.held || document.hidden || !document.hasFocus()) throw new Error("Joystick released");
+                        stick.target = target;
+                        stick.motion = this.WriteBytes(target, bytes);
+                        await stick.motion;
+                    } else {
+                        // Other operations (including emergency stop) can proceed once the browser stop settles.
+                        if (stick?.zero) await stick.zero.catch(() => {});
+                        if (this.gattSession !== current) throw new Error("Disconnected");
+                        await this.WriteBytes(target, bytes);
+                    }
                     status = "written";
                 }
             } catch {
@@ -930,6 +1021,23 @@ class EmscriptenBlueTooth {
         const { cmd, request, id } = message;
         const current = this.gattSession;
         if (cmd === "gattWrite") return this.WriteGatt(current, message);
+        if (cmd === "beginBumiJoystick" || cmd === "endBumiJoystick") {
+            if (current && current.device.id === id) {
+                if (cmd === "beginBumiJoystick") {
+                    current.joystick = { token: message.token, held: true };
+                    if (current.joystickPointer == null) this.ReleaseJoystick(current);
+                }
+                else if (current.joystick?.token === message.token) current.joystick.held = false;
+            }
+            return;
+        }
+        if (cmd === "cancelBumiReading") {
+            if (current && current.device.id === id) {
+                current.cancelReading = true;
+                current.readController?.abort();
+            }
+            return;
+        }
         if (cmd === "gattDisconnect") {
             if (current && current.request === request) this.ReleaseGatt(current);
             this.GattReply({ request }, "disconnected");
@@ -969,6 +1077,8 @@ class EmscriptenBlueTooth {
                         for (const ch of await service.getCharacteristics()) {
                             const p = ch.properties;
                             session.characteristics.set(service.uuid + "/" + ch.uuid, ch);
+                            if (service.uuid === "061e8f00-8a56-11f0-a62c-00155dff3a7e" &&
+                                ch.uuid === "061e8f02-8a56-11f0-a62c-00155dff3a7e") session.bumiVelocity = ch;
                             const flags = [p.broadcast, p.read, p.writeWithoutResponse, p.write, p.notify, p.indicate, p.authenticatedSignedWrites, p.reliableWrite || p.writableAuxiliaries];
                             row.characteristics.push({ uuid: ch.uuid, properties: flags.reduce((bits, set, i) => set ? bits | (1 << i) : bits, 0) });
                         }
