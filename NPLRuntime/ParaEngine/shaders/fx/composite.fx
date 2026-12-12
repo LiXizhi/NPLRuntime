@@ -2656,6 +2656,54 @@ void Vignette(inout float3 color, float2 pos)
 	color.rgb *= 1.0 - dist;
 }
 
+// A finite low cloud bank, independent of the high clouds painted on the dome.
+// Integrate only the part of the camera ray in front of the visible surface.
+float4 CloudLayer;  // base, thickness and density in block space, wrapped wind offset
+float4 CloudOrigin; // render origin relative to block Y=0, inverse block size
+sampler cloudSampler : register(s10) = sampler_state
+{
+	MinFilter = Linear; MagFilter = Linear; MipFilter = Linear;
+	AddressU = Wrap; AddressV = Wrap;
+};
+float3 ApplyDistantClouds(float3 color, float3 cameraEye, float viewZ)
+{
+	float3 eye = (CloudOrigin.xyz + cameraPosition) * CloudOrigin.w;
+	float3 ray = mul(normalize(cameraEye), (float3x3)matViewInverse);
+	float limit = viewZ > 0.01 ? viewZ * length(cameraEye) * CloudOrigin.w : 4096.0;
+	float slope = abs(ray.y) > 0.00001 ? ray.y : (ray.y < 0 ? -0.00001 : 0.00001);
+	float2 ends = (CloudLayer.x + float2(0, CloudLayer.y) - eye.y) / slope;
+	float entry = max(0.0, min(ends.x, ends.y));
+	float exitZ = min(max(ends.x, ends.y), 4096.0);
+	[branch] if (entry >= min(exitZ, limit)) return color;
+
+	// Bound grazing rays and keep sample positions stable as the silhouette moves.
+	float stepSize = min(exitZ - entry, 12.0 * CloudLayer.y) * 0.25;
+	// A grazing ray covers more of the atlas per sample. Filter the detail
+	// instead of drawing narrow, flickering bands near the horizon.
+	float lod = clamp(log2(max(1.0, stepSize * 0.12)), 1.0, 3.0);
+	float mass = 0.0;
+	float light = 0.0;
+	[unroll] for (int j = 0; j < 4; ++j)
+	{
+		float start = entry + j * stepSize;
+		float3 pointWS = eye + ray * (start + stepSize * 0.5);
+		float h = saturate((pointWS.y - CloudLayer.x) / CloudLayer.y);
+		float2 uv = pointWS.xz / 512.0 + float2(CloudLayer.w, 0.0);
+		float coarse = tex2Dlod(cloudSampler, float4(uv, 0, lod)).r;
+		float detail = tex2Dlod(cloudSampler, float4(uv * 4.0 + h * 0.07, 0, lod + 1.0)).r;
+		float cover = smoothstep(0.23, 0.72, coarse * 0.75 + detail * 0.25);
+		float weight = cover * (4.0 * h * (1.0 - h)) * clamp(limit - start, 0.0, stepSize);
+		mass += weight;
+		light += weight * (0.70 + 0.36 * h - 0.15 * cover);
+	}
+	float opacity = 1.0 - exp(-mass * CloudLayer.z / CloudLayer.y);
+	opacity *= 1.0 - smoothstep(2048.0, 4096.0, entry);
+	float solar = timeMidnight > 0.0 ? -sunDirection.y : sunDirection.y;
+	float3 horizon = AtmosphereHorizon(g_FogColor, ray, sunDirection, solar, sqrt(saturate(CloudThickness)));
+	float3 cloud = lerp(horizon, float3(0.93, 0.96, 1.0), 0.5 * smoothstep(-0.18, 0.2, solar));
+	return lerp(color, pow(max(cloud, 0.0), 2.2) * light / max(0.0001, mass), opacity);
+}
+
 float4 FinalPS(VSOutput input) :COLOR
 {
 	float2 texCoord = input.texCoord;
@@ -2683,7 +2731,9 @@ float4 FinalPS(VSOutput input) :COLOR
 	}
 
 	float depth = GetDepth(texCoord);
-	if (depth >= 0.01f && !farAt(texCoord,depth) && FogStart < FogEnd && WaterView.x <= 0.0f)
+	float farZ = farDepthAt(texCoord);
+	bool useFar = distantWins(farZ, depth, texCoord * screenParam, DistantBand);
+	if (depth >= 0.01f && !useFar && FogStart < FogEnd && WaterView.x <= 0.0f)
 	{
 		if (UseSceneFog > 0.5f)
 		{
@@ -2710,6 +2760,9 @@ float4 FinalPS(VSOutput input) :COLOR
 		}
 	}
 
+	[branch] if (CloudLayer.z > 0 && WaterView.x <= 0)
+		color = ApplyDistantClouds(color, input.CameraEye, useFar ? farZ : depth);
+
 	// vignette effect: darken edges
 	//Vignette(color, texCoord);
 
@@ -2730,13 +2783,13 @@ float4 FinalPS(VSOutput input) :COLOR
 		color = saturate(color * (1.0f - 0.18f * PhotoGrade.z) + 0.13f * PhotoGrade.z);
 	}
 
-	float outAlpha = (TransparentSky > 0.5f && GetDepth(texCoord) < 0.01f) ? 0.0f : 1.0f;
+	float outAlpha = (TransparentSky > 0.5f && depth < 0.01f && farZ < 0.01f) ? 0.0f : 1.0f;
 	return float4(color, outAlpha);
 }
 
 float4 CompositeFXAA(VSOutput input) :COLOR
 {
-	if (TransparentSky > 0.5f && GetDepth(input.texCoord) < 0.01f)
+	if (TransparentSky > 0.5f && visibleDepth(input.texCoord) < 0.01f)
 		return float4(0.0f, 0.0f, 0.0f, 0.0f);
 
 	float4 filtered = FxaaPixelShader(

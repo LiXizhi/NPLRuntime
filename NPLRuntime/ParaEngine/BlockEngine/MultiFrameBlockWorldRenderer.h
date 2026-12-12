@@ -5,6 +5,7 @@
 #include "IAttributeFields.h"
 #include "math/ShapeSphere.h"
 #include "BaseCamera.h"
+#include "Framework/Interface/Render/IGPUPassTimer.h"
 
 namespace ParaEngine
 {
@@ -71,6 +72,12 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetTerrainDepthView_s, int*) { *p1 = cls->m_depthView; return S_OK; }
 		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, SetTerrainDepthView_s, int) { cls->m_depthView = p1; return S_OK; }
 		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetTerrainCPUTime_s, float*) { *p1 = cls->m_terrainCPUms; return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetGPUTiming_s, bool*) { *p1 = bool(cls->m_gpuTimes); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, SetGPUTiming_s, bool) { cls->SetGPUTiming(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetGPUSample_s, int*) { *p1 = cls->m_gpuTimes ? cls->m_gpuTimes->sample : 0; return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetTerrainGPUTime_s, float*) { *p1 = cls->m_gpuTimes ? cls->m_gpuTimes->ms[0] : -1.f; return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetImpostorGPUTime_s, float*) { *p1 = cls->m_gpuTimes ? cls->m_gpuTimes->ms[1] : -1.f; return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetCompositeGPUTime_s, float*) { *p1 = cls->m_gpuTimes ? cls->m_gpuTimes->ms[2] : -1.f; return S_OK; }
 		std::shared_ptr<DistantImpostorRenderer> m_impostors;
 		int DistantStat(int index) const;
 		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantRenderFileReads_s, int*) { *p1 = cls->DistantStat(6); return S_OK; }
@@ -133,8 +140,10 @@ namespace ParaEngine
 
 		bool DrawInternal(int nMaxChunks);
 		bool UsesLiveTerrain() const { return m_realTime && m_bDrawToSkybox && !m_bUseMyCamera && !m_bDebugImage; }
-		bool DrawLiveTerrain(bool realDepth = false, bool separateTarget = false, bool overlapOnly = false);
+		bool DrawLiveTerrain(bool realDepth = false, bool separateTarget = false, bool overlapOnly = false, IGPUPassTimer* timer = nullptr);
 		bool DrawLayeredTerrain();
+		void SetGPUTiming(bool enabled) { m_gpuTimes = enabled ? std::make_shared<GPUPassTimes>() : nullptr; }
+		std::shared_ptr<GPUPassTimes> m_gpuTimes;
 		// 0 = inactive, 1 = sky fallback, 2 = sampled far layer, 3 = forward.
 		int m_terrainPath = 0, m_depthView = 0;
 		float m_terrainCPUms = 0.f;

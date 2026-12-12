@@ -61,19 +61,21 @@ namespace ParaEngine
 		void SetMaxBytesToUploadPerTick(int val);
 
 	protected:
+#ifndef EMSCRIPTEN_SINGLE_THREAD
 		void ChunkBuildThreadProc();
+#endif
 	protected:
 		// weak references, no need to release them.
 		// chunks that need to be rebuild. 
 		std::vector<RenderableChunk*> m_pendingChunks;
 		// chunks that needing uploading to device
 		std::vector<RenderableChunk*> m_pendingUploadChunks;
+		// Both queues and the worker's wait predicate share this mutex.
 		std::mutex m_mutex;
-		std::mutex m_queueMutex;
 #ifndef EMSCRIPTEN_SINGLE_THREAD
 		std::thread m_chunk_build_thread;
-#endif
 		std::condition_variable m_chunk_request_signal;
+#endif
 		bool m_bChunkThreadStarted;
 		CBlockWorld* m_pBlockWorld;
 		int m_nMaxPendingChunks;

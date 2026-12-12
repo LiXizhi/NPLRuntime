@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <memory>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -18,16 +20,18 @@ namespace ParaEngine
 	class BlockReadWriteLock
 	{
 	public:
-		BlockReadWriteLock();
+		explicit BlockReadWriteLock(bool worldLock = false);
+		~BlockReadWriteLock();
 
 	public:
 		/** recursive calls is possible and will be regarded as new readers at minimum cost. */
-		void BeginRead();
+		// Optional diagnostic job names must have static storage duration.
+		void BeginRead(const char* job = "read");
 		void EndRead();
 
 		/* recursive calls with same id is supported. internally it uses a counter. 
 		@param nWriterThreadId: usually thread id. if 0, it will be a hash value of the current thread id. */
-		void BeginWrite(size_t nWriterThreadId = 0);
+		void BeginWrite(size_t nWriterThreadId = 0, const char* job = "write");
 		void EndWrite();
 
 		size_t  GetCurrentThreadId();
@@ -62,9 +66,9 @@ namespace ParaEngine
 		// not useful, only used for debugging purposes
 		uint32 m_nWaitingReaders;
 		// number of writers waiting. this variable in introduced, because we wants to favor writer over reader. 
-		uint32 m_nWaitingWriters;
+		std::atomic<uint32> m_nWaitingWriters;
 		// the current writer id: 0 means no writer. main thread has id==1, the light thread id is 2, IO thread id is 3. 
-		size_t m_activeWriterId;
+		std::atomic<size_t> m_activeWriterId;
 		
 		// we will allow recursive write lock on the same thread. 
 		uint32 m_writelock_recursive_depth;
@@ -76,6 +80,8 @@ namespace ParaEngine
 
 		// represent this object
 		std::mutex m_mutex;
+		struct Trace;
+		std::unique_ptr<Trace> m_trace;
 	};
 
 	/* this is the reverse of Scoped_Writelock. It allows a writer thread to temporary unlock. */
@@ -124,10 +130,10 @@ namespace ParaEngine
 	{
 	public:
 		// Constructor acquires the lock.
-		Scoped_ReadLock(Mutex& m)
-			: mutex_(m)
+		Scoped_ReadLock(Mutex& m, const char* job = "read")
+			: mutex_(m), job_(job)
 		{
-			mutex_.BeginRead();
+			mutex_.BeginRead(job_);
 			locked_ = true;
 		}
 
@@ -143,7 +149,7 @@ namespace ParaEngine
 		{
 			if (!locked_)
 			{
-				mutex_.BeginRead();
+				mutex_.BeginRead(job_);
 				locked_ = true;
 			}
 		}
@@ -173,6 +179,7 @@ namespace ParaEngine
 	private:
 		// The underlying mutex.
 		Mutex& mutex_;
+		const char* job_;
 
 		// Whether the mutex is currently locked or unlocked.
 		bool locked_;
@@ -184,10 +191,10 @@ namespace ParaEngine
 	{
 	public:
 		// Constructor acquires the lock.
-		Scoped_WriteLock(Mutex& m)
-			: mutex_(m)
+		Scoped_WriteLock(Mutex& m, const char* job = "write")
+			: mutex_(m), job_(job)
 		{
-			mutex_.BeginWrite();
+			mutex_.BeginWrite(0, job_);
 			locked_ = true;
 		}
 
@@ -203,7 +210,7 @@ namespace ParaEngine
 		{
 			if (!locked_)
 			{
-				mutex_.BeginWrite();
+				mutex_.BeginWrite(0, job_);
 				locked_ = true;
 			}
 		}
@@ -233,6 +240,7 @@ namespace ParaEngine
 	private:
 		// The underlying mutex.
 		Mutex& mutex_;
+		const char* job_;
 
 		// Whether the mutex is currently locked or unlocked.
 		bool locked_;

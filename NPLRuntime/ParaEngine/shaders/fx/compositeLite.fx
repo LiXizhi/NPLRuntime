@@ -15,6 +15,7 @@ OUTPUT:%(RelativeDir)%(Filename).fxo
 
 #include "CommonFunction.h"
 #include "atmosphere.h"
+#include "distant_depth.h"
 float CloudThickness;
 float rainStrength;
 
@@ -329,7 +330,8 @@ float4 Composite1PS(VSOutput input):COLOR
 #endif
 
 	float depth = tex2D(depthSampler, texCoord).x;
-	[branch] if (depth <= 0.01f) return float4(color.rgb, 1.0f);
+	[branch] if (depth <= 0.01f || distantWins(liteFarDepth(texCoord), depth, texCoord * screenParam, DistantBand))
+		return float4(color.rgb, 1.0f);
 
 	// r:category id,  g: sun light value, b: torch light value
 	float4 block_info = tex2D(matInfoSampler, texCoord);
@@ -444,7 +446,8 @@ float4 CompositeLitePS(VSOutput input):COLOR
 	float4 color = tex2D(colorSampler, texCoord);
 	
 	float depth = tex2D(depthSampler, texCoord).x;
-	[branch] if (depth <= 0.01f) return color;
+	[branch] if (depth <= 0.01f || distantWins(liteFarDepth(texCoord), depth, texCoord * screenParam, DistantBand))
+		return color;
 
 	// r:category id,  g: sun light value, b: torch light value
 	float4 block_info = tex2D(matInfoSampler, texCoord);
@@ -509,7 +512,8 @@ float4 CompositeFXAA(VSOutput input) :COLOR
 	if (WaterView.x > 0.0f)
 	{
 		float depth = tex2D(depthSampler, input.texCoord).x;
-		if (depth<=0.01) depth=liteFarDepth(input.texCoord);
+		float farZ = liteFarDepth(input.texCoord);
+		if (distantWins(farZ, depth, input.texCoord * screenParam, DistantBand)) depth = farZ;
 		float hitDistance = depth > 0.01f ? depth * length(input.CameraEye) : 80.0f;
 		float3 ray = mul(normalize(input.CameraEye), (float3x3)matViewInverse);
 		float path = SubmergedRayLength(hitDistance, WaterView.x, ray.y);

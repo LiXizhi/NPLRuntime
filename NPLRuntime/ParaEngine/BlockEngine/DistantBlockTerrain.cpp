@@ -645,7 +645,7 @@ namespace
 	};
 }
 
-bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separateTarget, bool overlapOnly)
+bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separateTarget, bool overlapOnly, IGPUPassTimer* timer)
 {
 	auto* scene = CGlobals::GetScene();
 	auto* camera = scene->GetCurrentCamera();
@@ -718,7 +718,7 @@ bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separat
             const auto& direct = scene->GetSunLight().GetSunDiffuse();
             const auto& ambient = scene->GetSunLight().GetSunAmbient();
             effect->SetVector4("sunColor",Vector4(direct.r,direct.g,direct.b,0));
-            effect->SetVector4("skyAmbient",Vector4(ambient.r,ambient.g,ambient.b,0));
+            effect->SetVector4("skyAmbient",Vector4(ambient.r,ambient.g,ambient.b,1.f/blockSize));
 			effect->SetVector4("terrainSun", Vector4(sun.x,sun.y,sun.z,Math::Clamp(m_pWorld->GetSunIntensity(),0.f,1.f)));
 			effect->SetVector4("terrainFog", Vector4(fog.r,fog.g,fog.b,scene->IsFogEnabled() ? 1.f/radius : 0.f));
 #ifdef EMSCRIPTEN_SINGLE_THREAD
@@ -782,8 +782,10 @@ bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separat
 		device->SetStreamSource(0, nullptr, 0, 0);
 #endif
 		effect->EndPass();
+		if (timer) timer->MarkPassEnd();
 		if (realDepth && !overlapOnly)
 			m_impostors->Draw(*camera, *effect, view, FarProjection(*camera, proj, farDistance), radius, separateTarget);
+		if (timer) timer->MarkPassEnd();
 	}
 	effect->end();
 	effects->EndEffect();
@@ -871,13 +873,15 @@ bool CMultiFrameBlockWorldRenderer::DrawLayeredTerrain()
 	if (!depth || depth->GetFormat()!=PixelFormat::R32F || !depth->GetColorTexture() || !m_farColor->GetColorTexture()) return false;
 	DistantPipelineState saved(device);
 	IRHIRenderTarget* layers[]={m_farColor,depth};
+	auto* timer = m_gpuTimes ? dynamic_cast<IGPUPassTimer*>(device) : nullptr;
+	if (timer && !timer->BeginPassTiming(m_gpuTimes)) timer = nullptr;
 	device->SetTexture(9,nullptr);
 	bool ok=device->PushRenderTargets(2,layers,m_farColor);
 	if (ok) {
 		device->SetViewport(vp);
 		device->SetClearColor(Color4f(0,0,0,0));
 		device->SetClearDepth(1.f);
-		ok=device->Clear(true,true,false) && DrawLiveTerrain(true,true);
+		ok=device->Clear(true,true,false) && DrawLiveTerrain(true,true,false,timer);
 	}
 	device->PopRenderTarget();
 	device->SetViewport(vp);
@@ -917,6 +921,7 @@ bool CMultiFrameBlockWorldRenderer::DrawLayeredTerrain()
 	} else ok=false;
 	device->PopRenderTarget();
 	device->SetViewport(vp);
+	if (ok && timer) timer->MarkPassEnd();
 	return ok;
 #endif
 }

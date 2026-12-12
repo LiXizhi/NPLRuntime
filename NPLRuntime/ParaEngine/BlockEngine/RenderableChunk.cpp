@@ -699,14 +699,14 @@ namespace ParaEngine
 
 	void RenderableChunk::SetChunkBuildState(RenderableChunk::ChunkBuildState val)
 	{
-		m_chunkBuildState = val;
-		if (m_chunkBuildState == ChunkBuild_Ready)
+		if (val == ChunkBuild_Ready)
 			SetDelayedRebuildTick(0);
+		m_chunkBuildState = val;
 	}
 
 	void RenderableChunk::WaitUntilChunkReady()
 	{
-		while (m_chunkBuildState == ChunkBuild_Rebuilding || m_chunkBuildState == ChunkBuild_RequestRebuild)
+		while (IsBuildingBuffer())
 		{
 			SLEEP(1);
 		}
@@ -971,12 +971,14 @@ namespace ParaEngine
 
 	bool RenderableChunk::IsBuildingBuffer() const
 	{
-		return m_chunkBuildState == ChunkBuild_Rebuilding || m_chunkBuildState == ChunkBuild_RequestRebuild;
+		const auto state = GetChunkBuildState();
+		return state == ChunkBuild_Rebuilding || state == ChunkBuild_RequestRebuild;
 	}
 
 	bool RenderableChunk::IsReadyOrEmpty() const
 	{
-		return m_chunkBuildState == ChunkBuild_Ready || m_chunkBuildState == ChunkBuild_empty;
+		const auto state = GetChunkBuildState();
+		return state == ChunkBuild_Ready || state == ChunkBuild_empty;
 	}
 
 	Int16x3 RenderableChunk::GetChunkPosWs()

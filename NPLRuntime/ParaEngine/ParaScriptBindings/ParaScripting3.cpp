@@ -41,6 +41,15 @@ extern "C"
 namespace ParaScripting
 {
 
+// Named render targets are resolved on every pass so a resized or replaced
+// texture is never retained by NPL. Keep the temporary asset off the VM heap.
+static void SetTextureByKey(ParaParamBlock& params, int slot, const char* key, int surfaceType)
+{
+	if (slot < 0 || slot >= 16 || !key || !*key || (surfaceType != 0 && surfaceType != 1))
+		return;
+	params.SetTextureObj(slot, ParaAsset::LoadTexture(key, key, surfaceType));
+}
+
 void CNPLScriptingState::LoadHAPI_SceneManager()
 {
 	using namespace luabind;
@@ -263,6 +272,7 @@ void CNPLScriptingState::LoadHAPI_ResourceManager()
 				.def("SetTexture", &ParaParamBlock::SetTexture)
 				.def("SetTexture", &ParaParamBlock::SetTexture_)
 				.def("SetTextureObj", &ParaParamBlock::SetTextureObj)
+				.def("SetTextureByKey", &SetTextureByKey)
 				.def("Clear", &ParaParamBlock::Clear),
 
 				// function declarations
