@@ -8,6 +8,7 @@
 #include "MultiFrameBlockWorldRenderer.h"
 #include "ParaWorldAsset.h"
 #include "SceneObject.h"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -33,6 +34,22 @@ struct Vertex
 struct Instance
 {
     Vector4 position, rotation, color;
+};
+constexpr unsigned MaxInstances = 65536;
+struct InstanceBatch
+{
+    std::vector<Instance> rows;
+    unsigned offset = 0, capacity = 0, used = 0;
+    bool Fits(size_t resident) const
+    {
+        return rows.size() <= capacity && offset + capacity <= resident;
+    }
+    void Pack(unsigned &next)
+    {
+        offset = next;
+        capacity = (std::min)(unsigned(rows.size()), MaxInstances - next);
+        next += capacity;
+    }
 };
 struct Mesh
 {
@@ -98,7 +115,7 @@ struct Asset
     Images images;
     Mesh mesh;
     IRHITexture *textures[2] = {};
-    std::vector<Instance> cards, geometry;
+    InstanceBatch cards, geometry;
     bool Ready() const
     {
         return textures[0] && uploadMap == 2;
@@ -162,6 +179,7 @@ struct Placed
     uint32_t tint;
     std::shared_ptr<Asset> asset;
     bool card = false;
+    unsigned slot = ~0u;
 };
 // PIMP v1 uses little-endian 32-bit floats and unsigned integers, with no alignment padding.
 constexpr size_t RecordBytes = 32;
@@ -291,18 +309,80 @@ struct DistantImpostorRenderer::State
     std::map<int, std::vector<Placed>> regions, pendingRegions;
     std::map<std::string, std::shared_ptr<Asset>> assets;
     IRHIBuffer *stream = nullptr;
+    struct CameraPose
+    {
+        Vector3 eye, ahead, right, up;
+        bool operator==(const CameraPose &other) const
+        {
+            return eye == other.eye && ahead == other.ahead && right == other.right && up == other.up;
+        }
+    } pendingPose{};
+    unsigned pendingSamples = 0;
     struct ViewKey
     {
-        Vector3 ahead, right;
+        CameraPose pose;
         Matrix4 proj;
-        Vector3 eye, origin;
+        Vector3 origin;
         float radius, nearFar, pixels;
-        int quality, perspective;
+        int quality;
+        bool perspective;
     } previous{};
     NearModels previousNear;
     bool rebuild = true;
     unsigned uploadedInstances = 0;
     std::vector<Instance> streamContents;
+    // Keep physical ranges when culling shrinks an earlier batch. Only reuse
+    // a packed layout once every slot in it has actually been written.
+    void LayoutBatches()
+    {
+        uploadedInstances = 0;
+        if (!rebuild && std::all_of(assets.begin(), assets.end(), [&](const auto &entry) {
+                return entry.second->geometry.Fits(streamContents.size()) &&
+                       entry.second->cards.Fits(streamContents.size());
+            }))
+            return;
+        unsigned next = 0;
+        for (auto &entry : assets)
+            entry.second->geometry.Pack(next);
+        for (auto &entry : assets)
+            entry.second->cards.Pack(next);
+    }
+    // Progress is a logical prefix across draws. The mirror is indexed by
+    // physical slot and must only change after a successful GPU update.
+    void UploadBatch(const InstanceBatch &batch, unsigned start, unsigned count)
+    {
+        if (uploadedInstances < start || uploadedInstances >= start + count)
+            return;
+        unsigned first = uploadedInstances - start, end = count;
+        const unsigned known = batch.offset < streamContents.size()
+            ? (std::min)(count, unsigned(streamContents.size()) - batch.offset) : 0;
+        const auto *source = batch.rows.data();
+        if (first < known)
+        {
+            const auto *resident = streamContents.data() + batch.offset;
+            if (!memcmp(resident + first, source + first, (known - first) * sizeof(Instance)))
+                first = known;
+            else
+            {
+                while (first < known && !memcmp(resident + first, source + first, sizeof(Instance)))
+                    ++first;
+                if (known == end)
+                    while (end > first && !memcmp(resident + end - 1, source + end - 1, sizeof(Instance)))
+                        --end;
+            }
+        }
+        uploadedInstances = start + first;
+        // One contiguous update per batch, even if there are holes inside.
+        const unsigned n = (std::min)(end - first, unsigned((UploadBudget - upload) / sizeof(Instance)));
+        const unsigned slot = batch.offset + first, bytes = n * sizeof(Instance);
+        if (!n || !stream->UpdateData(slot * sizeof(Instance), bytes, source + first))
+            return;
+        upload += bytes;
+        if (streamContents.size() < slot + n)
+            streamContents.resize(slot + n);
+        memcpy(streamContents.data() + slot, source + first, bytes);
+        uploadedInstances = start + (first + n == end ? count : first + n);
+    }
     Mesh quad;
     int atlasUpload = 0;
     int clock = 0, frames = 0, slow = 0, fast = 0, quality = 0, changes = 0, views = 0, visible = 0, draws = 0,
@@ -862,14 +942,15 @@ void DistantImpostorRenderer::Draw(CBaseCamera &camera, CEffectFile &fx, const M
     };
     collect(scene->GetSceneState()->listPRSolidObject);
     collect(scene->GetSceneState()->listPRSmallObject);
-    State::ViewKey key{ahead,     right,           proj, eye, origin, radius, camera.GetFarPlane(), pixels,
-                       s.quality, int(perspective)};
+    State::ViewKey key{{eye, ahead, right, up}, proj, origin, radius, camera.GetFarPlane(), pixels,
+                       s.quality, perspective};
     const auto &prev = s.previous;
     // The conservative sphere margin covers sub-pixel camera jitter. Accumulate movement
     // from the last cull, and always update the actual shader matrices for this frame.
     const bool changedView = s.rebuild ||
-        (eye - prev.eye).squaredLength() > .0004f || (ahead - prev.ahead).squaredLength() > 1.e-8f ||
-        (right - prev.right).squaredLength() > 1.e-8f || origin != prev.origin || proj != prev.proj ||
+        (eye - prev.pose.eye).squaredLength() > .0004f || (ahead - prev.pose.ahead).squaredLength() > 1.e-8f ||
+        (right - prev.pose.right).squaredLength() > 1.e-8f || (up - prev.pose.up).squaredLength() > 1.e-8f ||
+        origin != prev.origin || proj != prev.proj ||
         radius != prev.radius || pixels != prev.pixels || perspective != prev.perspective ||
         s.quality != prev.quality || key.nearFar != prev.nearFar;
     bool changed = changedView || nearModels != s.previousNear;
@@ -877,28 +958,45 @@ void DistantImpostorRenderer::Draw(CBaseCamera &camera, CEffectFile &fx, const M
     {
         auto &a = *entry.second;
         const bool mesh = a.mesh.vertices != nullptr;
-        changed |= mesh != a.hadMesh || a.Ready() != a.wasReady;
+        const bool ready = a.Ready();
+        changed |= mesh != a.hadMesh || ready != a.wasReady;
         a.hadMesh = mesh;
-        a.wasReady = a.Ready();
+        a.wasReady = ready;
         if (a.wanted)
             a.lastUsed = s.clock;
+    }
+    // A turn can end just inside the jitter tolerance with one sphere across a frustum edge.
+    // Wait for three identical samples before resolving that last motion, then reuse the exact cull.
+    if (changed || key.pose == prev.pose)
+        s.pendingSamples = 0;
+    else if (!s.pendingSamples || !(key.pose == s.pendingPose))
+    {
+        s.pendingPose = key.pose;
+        s.pendingSamples = 1;
+    }
+    else if (++s.pendingSamples >= 3)
+    {
+        s.pendingSamples = 0;
+        changed = true;
     }
     if (changed)
     {
         for (auto &entry : s.assets)
         {
             entry.second->wanted = false;
-            entry.second->cards.clear();
-            entry.second->geometry.clear();
+            entry.second->cards.used = entry.second->geometry.used = 0;
         }
+        // Rows depend only on immutable placement data and the render origin.
+        // Visibility, near-model suppression and card hysteresis still run each cull.
+        const bool reuse = !s.rebuild && origin == prev.origin;
+        bool rowsChanged = !reuse;
         s.previous = key;
-        s.previousNear = nearModels;
-        s.rebuild = false;
-        s.uploadedInstances = 0;
         for (auto &region : s.regions)
             for (auto &i : region.second)
             {
                 auto &a = *i.asset;
+                const unsigned oldSlot = i.slot;
+                i.slot = ~0u; // A culled placement must not reclaim another row on re-entry.
                 const Vector3 delta = i.center - eye;
                 const float z = delta.dotProduct(ahead), depth = perspective ? (std::max)(.01f, z) : 1.f;
                 if (z + i.radius <= 0 || delta.squaredLength() > (radius + i.radius) * (radius + i.radius) ||
@@ -910,27 +1008,55 @@ void DistantImpostorRenderer::Draw(CBaseCamera &camera, CEffectFile &fx, const M
                 if (!a.mesh.vertices)
                     continue;
                 const float si = i.sine, co = i.cosine;
-                const auto c = a.center;
-                const Vector3 pivot = i.center - Vector3(c.x * co + c.z * si, c.y, c.z * co - c.x * si) * i.scale;
-                if (!nearModels.empty() && z + i.radius < camera.GetFarPlane() &&
-                    nearModels.count({a.entity.get(), posKey(pivot)}))
-                    continue;
+                if (!nearModels.empty() && z + i.radius < key.nearFar)
+                {
+                    const auto c = a.center;
+                    const Vector3 pivot = i.center - Vector3(c.x * co + c.z * si, c.y, c.z * co - c.x * si) * i.scale;
+                    if (nearModels.count({a.entity.get(), posKey(pivot)}))
+                        continue;
+                }
                 const float diameter = pixels * i.radius / depth;
                 if (s.quality >= 2 && diameter < .75f)
                     continue;
-                i.card = a.Ready() && (perspective ? delta.y <= 0 : ahead.y <= 0) && diameter < (i.card ? 88.f : 64.f);
+                const bool oldCard = i.card;
+                i.card = a.wasReady && (perspective ? delta.y <= 0 : ahead.y <= 0) && diameter < (oldCard ? 88.f : 64.f);
                 auto &batch = i.card ? a.cards : a.geometry;
+                i.slot = batch.used++;
+                if (reuse && oldCard == i.card && oldSlot == i.slot)
+                    continue;
+                rowsChanged = true;
                 const auto p = i.center - origin;
-                batch.push_back({Vector4(p.x, p.y, p.z, i.radius), Vector4(si, co, i.scale, 0),
-                                 Vector4(float((i.tint >> 16) & 255) / 255, float((i.tint >> 8) & 255) / 255,
-                                         float(i.tint & 255) / 255, 1)});
+                const Instance row{Vector4(p.x, p.y, p.z, i.radius), Vector4(si, co, i.scale, 0),
+                                   Vector4(float((i.tint >> 16) & 255) / 255, float((i.tint >> 8) & 255) / 255,
+                                           float(i.tint & 255) / 255, 1)};
+                if (i.slot < batch.rows.size())
+                    batch.rows[i.slot] = row;
+                else
+                    batch.rows.push_back(row);
             }
+        s.previousNear = std::move(nearModels);
+        for (auto &entry : s.assets)
+            for (auto *batch : {&entry.second->geometry, &entry.second->cards})
+                if (batch->rows.size() != batch->used)
+                {
+                    batch->rows.resize(batch->used);
+                    rowsChanged = true;
+                }
+        if (rowsChanged)
+            s.LayoutBatches();
+        s.rebuild = false;
     }
-    constexpr unsigned MaxInstances = 65536;
     // A stable view reuses the already uploaded instance ranges. Every draw has a distinct
     // stream offset, even on drivers that submit both assets after the frame ends.
     if (!s.stream)
-        s.stream = d->CreateBuffer(MaxInstances * sizeof(Instance), false, ERHIBufferUsage::Dynamic);
+    {
+        // This resident stream is updated by range, never mapped. Dynamic would
+        // discard and copy 3 MiB per write on D3D11 and retain a second copy on D3D12.
+        const auto backend = d->GetBackendType();
+        const auto usage = backend == ERHIBackend::D3D11 || backend == ERHIBackend::D3D12
+            ? ERHIBufferUsage::WriteOnly : ERHIBufferUsage::Dynamic;
+        s.stream = d->CreateBuffer(MaxInstances * sizeof(Instance), false, usage);
+    }
     if (!s.quad.vertices)
         s.quad.Create(d,
                       {{{-1, 1, 0}, {0, 0, 1}, {0, 0}},
@@ -943,8 +1069,13 @@ void DistantImpostorRenderer::Draw(CBaseCamera &camera, CEffectFile &fx, const M
     unsigned batchStart = 0;
     for (int cards = 0; cards < 2; ++cards)
     {
-        if (!fx.BeginPass(4 + cards * 2 + int(layered)))
+        // A warm atlas often leaves the entire fallback pass empty.
+        if (std::none_of(s.assets.begin(), s.assets.end(), [cards](const auto &entry) {
+                return !(cards ? entry.second->cards : entry.second->geometry).rows.empty();
+            }))
             continue;
+        if (!fx.BeginPass(4 + cards * 2 + int(layered)))
+            break; // A skipped pass would invalidate the logical upload prefix.
         auto effects = CGlobals::GetEffectManager();
         effects->SetVertexDeclaration(EffectManager::S0_POS_NORM_TEX0_INSTANCED);
         fx.SetMatrix("farWVP", view * proj);
@@ -957,7 +1088,7 @@ void DistantImpostorRenderer::Draw(CBaseCamera &camera, CEffectFile &fx, const M
         {
             auto &a = *pair.second;
             auto &batch = cards ? a.cards : a.geometry;
-            if (batch.empty())
+            if (batch.rows.empty())
                 continue;
             auto &mesh = cards ? s.quad : a.mesh;
             if (cards)
@@ -968,38 +1099,13 @@ void DistantImpostorRenderer::Draw(CBaseCamera &camera, CEffectFile &fx, const M
             fx.CommitChanges();
             d->SetStreamSource(0, mesh.vertices, 0, sizeof(Vertex));
             d->SetIndices(mesh.indices);
-            const unsigned count = (std::min)(unsigned(batch.size()), MaxInstances - batchStart);
-            const unsigned first = (std::max)(batchStart, s.uploadedInstances);
-            if (first < batchStart + count)
-            {
-                const unsigned remaining = batchStart + count - first;
-                const Instance *source = batch.data() + first - batchStart;
-                if (first == s.uploadedInstances && first + remaining <= s.streamContents.size() &&
-                    !memcmp(s.streamContents.data() + first, source, remaining * sizeof(Instance)))
-                {
-                    s.uploadedInstances = first + remaining;
-                }
-                else
-                {
-                    const unsigned uploadCount =
-                        (std::min)(remaining, unsigned((UploadBudget - s.upload) / sizeof(Instance)));
-                    const unsigned bytes = uploadCount * sizeof(Instance);
-                    if (bytes && first == s.uploadedInstances &&
-                        s.stream->UpdateData(first * sizeof(Instance), bytes, source))
-                    {
-                        s.upload += bytes;
-                        s.uploadedInstances = first + uploadCount;
-                        if (s.streamContents.size() < s.uploadedInstances)
-                            s.streamContents.resize(s.uploadedInstances);
-                        memcpy(s.streamContents.data() + first, source, bytes);
-                    }
-                }
-            }
+            const unsigned count = (std::min)(unsigned(batch.rows.size()), batch.capacity);
+            s.UploadBatch(batch, batchStart, count);
             const unsigned n =
                 s.uploadedInstances > batchStart ? (std::min)(count, s.uploadedInstances - batchStart) : 0;
             if (n)
             {
-                d->SetStreamSource(1, s.stream, batchStart * sizeof(Instance), sizeof(Instance));
+                d->SetStreamSource(1, s.stream, batch.offset * sizeof(Instance), sizeof(Instance));
                 d->SetStreamSourceFreq(1, 0x80000001u);
                 d->SetStreamSourceFreq(0, 0x40000000u | n);
                 if (d->DrawIndexedInstanced(EPrimitiveType::TRIANGLELIST, 0, 0, mesh.triangles, n))

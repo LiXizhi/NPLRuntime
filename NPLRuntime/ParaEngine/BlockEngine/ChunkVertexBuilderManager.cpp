@@ -42,9 +42,12 @@ ChunkVertexBuilderManager& ParaEngine::ChunkVertexBuilderManager::GetInstance()
 bool ParaEngine::ChunkVertexBuilderManager::AddChunk(RenderableChunk* pChunk)
 {
 	std::unique_lock<std::mutex> Lock_(m_mutex);
-	if ((int)m_pendingChunks.size() >= m_nMaxPendingChunks || (int)m_pendingUploadChunks.size() >= m_nMaxUploadingChunks)
+	if (!m_bChunkThreadStarted || (int)m_pendingChunks.size() >= m_nMaxPendingChunks || (int)m_pendingUploadChunks.size() >= m_nMaxUploadingChunks)
 		return false;
-	if (pChunk && !pChunk->IsBuildingBuffer())
+	// An upload deferred by the frame budget still owns the builder buffer.
+	// A reused chunk may already be dirty again when the old upload retires.
+	if (pChunk && !pChunk->IsBuildingBuffer() &&
+		std::find(m_pendingUploadChunks.begin(), m_pendingUploadChunks.end(), pChunk) == m_pendingUploadChunks.end())
 	{
 		bool bLastReadyOrEmpty = pChunk->IsReadyOrEmpty();
 		pChunk->SetChunkBuildState(RenderableChunk::ChunkBuild_RequestRebuild);
@@ -54,7 +57,9 @@ bool ParaEngine::ChunkVertexBuilderManager::AddChunk(RenderableChunk* pChunk)
 			pChunk->IsDirtyByBlockChange(pChunk->IsDirtyByBlockChange() || pChunk->GetIsDirtyByBlockChange());
 		m_pendingChunks.push_back(pChunk);
 		Lock_.unlock();
+#ifndef EMSCRIPTEN_SINGLE_THREAD
 		m_chunk_request_signal.notify_one();
+#endif
 		return true;
 	}
 	return false;
@@ -62,54 +67,47 @@ bool ParaEngine::ChunkVertexBuilderManager::AddChunk(RenderableChunk* pChunk)
 
 void ParaEngine::ChunkVertexBuilderManager::RemovePendingChunks(std::set<RenderableChunk*>* pExcludeList)
 {
-	std::unique_lock<std::mutex> Lock_(m_mutex);
-	if (!m_pendingChunks.empty())
+	std::lock_guard<std::mutex> Lock_(m_mutex);
+	for (auto it = m_pendingChunks.begin(); it != m_pendingChunks.end();)
 	{
-		if (pExcludeList)
+		auto* chunk = *it;
+		const auto state = chunk->GetChunkBuildState();
+		if (state == RenderableChunk::ChunkBuild_Rebuilding || (pExcludeList && pExcludeList->count(chunk)))
 		{
-			for (auto it = m_pendingChunks.begin(); it != m_pendingChunks.end();)
-			{
-				if (pExcludeList->find(*it) == pExcludeList->end())
-					it = m_pendingChunks.erase(it);
-				else
-					it++;
-			}
+			++it;
+			continue;
 		}
-		else
-		{
-			m_pendingChunks.clear();
-		}
+		// A cancelled request has no worker left to retire its building flag.
+		if (state == RenderableChunk::ChunkBuild_RequestRebuild)
+			chunk->SetChunkBuildState(chunk->IsDirty() ? RenderableChunk::ChunkBuild_empty : RenderableChunk::ChunkBuild_Ready);
+		it = m_pendingChunks.erase(it);
 	}
 }
 
 void ParaEngine::ChunkVertexBuilderManager::Cleanup()
 {
 	{
-		std::unique_lock<std::mutex> Lock_(m_mutex);
-		m_pendingUploadChunks.clear();
-		m_pendingChunks.clear();
+		std::lock_guard<std::mutex> Lock_(m_mutex);
+		m_bChunkThreadStarted = false;
 	}
 #ifndef EMSCRIPTEN_SINGLE_THREAD
-	if (m_pBlockWorld && m_bChunkThreadStarted && m_chunk_build_thread.joinable())
+	if (m_chunk_build_thread.joinable())
 	{
-		if (!m_pBlockWorld->GetReadWriteLock().HasWriterLock())
-		{
-			m_bChunkThreadStarted = false;
-			m_chunk_request_signal.notify_one();
-			m_chunk_build_thread.join();
-		}
-		else
-		{
-			PE_ASSERT(m_pBlockWorld->GetReadWriteLock().IsCurrentThreadHasWriterLock());
-			Scoped_WriterUnlock<> unlock_(m_pBlockWorld->GetReadWriteLock());
-			m_bChunkThreadStarted = false;
-			m_chunk_request_signal.notify_one();
-			m_chunk_build_thread.join();
-		}
+		m_chunk_request_signal.notify_one();
+		// An in-flight build may need to reacquire the world lock after a yield.
+		Scoped_WriterUnlock<> unlock_(m_pBlockWorld->GetReadWriteLock());
+		m_chunk_build_thread.join();
 	}
-#else
-		m_bChunkThreadStarted = false;
-#endif	
+#endif
+	// The last build can publish an upload until join returns.
+	std::lock_guard<std::mutex> Lock_(m_mutex);
+	for (auto* chunk : m_pendingChunks)
+		chunk->SetChunkBuildState(RenderableChunk::ChunkBuild_empty);
+	for (auto* chunk : m_pendingUploadChunks)
+		chunk->SetChunkBuildState(RenderableChunk::ChunkBuild_empty);
+	m_pendingUploadChunks.clear();
+	m_pendingChunks.clear();
+	m_pBlockWorld = nullptr;
 }
 
 void ParaEngine::ChunkVertexBuilderManager::UploadPendingChunksToDevice()
@@ -230,9 +228,9 @@ int ParaEngine::ChunkVertexBuilderManager::GetPendingChunksCount()
 
 void ParaEngine::ChunkVertexBuilderManager::StartChunkBuildThread(CBlockWorld* pBlockWorld)
 {
+	std::lock_guard<std::mutex> Lock_(m_mutex);
 	if (!m_bChunkThreadStarted)
 	{
-		Cleanup();
 		m_pBlockWorld = pBlockWorld;
 		m_bChunkThreadStarted = true;
 #ifndef EMSCRIPTEN_SINGLE_THREAD
@@ -249,7 +247,7 @@ int ParaEngine::ChunkVertexBuilderManager::ProcessOneChunk(Scoped_ReadLock<Block
 	RenderableChunk* pChunkToBuild = NULL;
 	{
 		std::lock_guard<std::mutex> Lock_(m_mutex);
-		if (m_pendingChunks.size() == 0)
+		if (!m_bChunkThreadStarted || m_pendingChunks.empty())
 			return 0;
 		for (auto itCur = m_pendingChunks.begin(); itCur != m_pendingChunks.end();)
 		{
@@ -293,39 +291,28 @@ int ParaEngine::ChunkVertexBuilderManager::ProcessOneChunk(Scoped_ReadLock<Block
 	return 0;
 }
 
+#ifndef EMSCRIPTEN_SINGLE_THREAD
 void ParaEngine::ChunkVertexBuilderManager::ChunkBuildThreadProc()
 {
-	Scoped_ReadLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock());
-	while (m_bChunkThreadStarted && m_pBlockWorld->IsInBlockWorld())
+	for (;;)
 	{
-		if (ProcessOneChunk(lock_) == 0)
 		{
-
-			if (m_pendingChunks.empty())
-			{
-				lock_.unlock();
-				{
-					std::unique_lock<std::mutex> QueueLock_(m_queueMutex);
-					if (m_pendingChunks.empty())
-					{
-#ifndef EMSCRIPTEN_SINGLE_THREAD
-						m_chunk_request_signal.wait(QueueLock_);
-#else
-						return;
-#endif
-					}
-				}
-				lock_.lock();
-			}
+			std::unique_lock<std::mutex> queueLock(m_mutex);
+			m_chunk_request_signal.wait(queueLock, [this] {
+				return !m_bChunkThreadStarted || !m_pendingChunks.empty();
+			});
+			if (!m_bChunkThreadStarted)
+				return;
 		}
-	}
-	lock_.unlock();
-	{
-		std::unique_lock<std::mutex> Lock_(m_mutex);
-		m_pendingUploadChunks.clear();
-		m_pendingChunks.clear();
+		// ProcessOneChunk takes world then queue. Never wait for either work
+		// or the world lock while holding the other lock.
+		Scoped_ReadLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
+		if (!m_pBlockWorld->IsInBlockWorld())
+			return;
+		ProcessOneChunk(lock_);
 	}
 }
+#endif
 
 int ParaEngine::ChunkVertexBuilderManager::GetMaxChunksToUploadPerTick() const
 {

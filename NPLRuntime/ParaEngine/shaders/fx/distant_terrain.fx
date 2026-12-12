@@ -4,7 +4,7 @@ float4x4 farWV;
 float4 heightParams; // local scale, absolute y offset, eye altitude, fog base
 float4 terrainSun;   // world direction to sun, daylight
 float4 sunColor;
-float4 skyAmbient;
+float4 skyAmbient;  // sky colour, blocks per world unit
 float4 terrainFog;   // horizon color, inverse visibility distance
 float4 projectionZ;  // coefficients of the active near projection, mapped to window depth
 float4 sampleParams; // pixel dimensions of the layer, diagnostic mode, near depth available
@@ -24,6 +24,19 @@ TerrainVertex terrainVS(float4 pos:POSITION, float4 color:COLOR0) {
     o.color=color;
     return o;
 }
+// Map colours and atlas albedo arrive in display space. Convert the light
+// multiplier too, so the composite's later gamma decode applies light once.
+float3 distantLight(float3 normal, float dist) {
+    float hemi=saturate(normal.y*0.5+0.5);
+    float3 ambient=lerp(float3(0.09,0.08,0.07),max(skyAmbient.rgb,0.13),hemi);
+    float direct=saturate(dot(normal,terrainSun.xyz));
+    // At distance the sunlit tops of individual steps become subpixel strips.
+    // Blend toward diffuse skylight, preserving orientation and emissive colour.
+    float soften=smoothstep(72.0,420.0,dist*skyAmbient.w);
+    float3 indirect=ambient+terrainSun.w*float3(0.10,0.14,0.20)*soften;
+    float3 light=indirect+sunColor.rgb*(terrainSun.w*direct*(1.0-0.55*soften));
+    return sqrt(saturate(light));
+}
 float4 terrainPS(TerrainVertex i):COLOR0 {
     float3 normal=cross(ddx(i.localPos),ddy(i.localPos));
     normal*=rsqrt(max(dot(normal,normal),1.e-10));
@@ -31,11 +44,8 @@ float4 terrainPS(TerrainVertex i):COLOR0 {
     float3 viewNormal=cross(ddx(i.viewPos),ddy(i.viewPos));
     normal*=dot(viewNormal,-i.viewPos)>=0 ? 1 : -1;
     float daylight=terrainSun.w;
-    float hemi=saturate(normal.y*0.5+0.5);
-    float3 ambient=lerp(float3(0.09,0.08,0.07),max(skyAmbient.rgb,0.13),hemi);
-    float3 diffuse=ambient+sunColor.rgb*(daylight*saturate(dot(normal,terrainSun.xyz)));
-    float3 surface=i.color.rgb*diffuse + float3(1,0.75,0.43)*i.color.a*(1-0.7*daylight);
     float dist=length(i.viewPos);
+    float3 surface=i.color.rgb*distantLight(normal,dist) + float3(1,0.75,0.43)*i.color.a*(1-0.7*daylight);
     float x=clamp((i.localPos.y-heightParams.z)*0.004,-12.0,12.0);
     float integral=abs(x)<0.001 ? 1.0-0.5*x : (1.0-exp(-x))/x;
     float density=exp(clamp((heightParams.w-heightParams.z)*0.004,-8.0,8.0));
@@ -64,12 +74,13 @@ void resolvePS(Screen i,out float4 color:COLOR0,out float depth:DEPTH) {
         color=float4(value>0 ? saturate(log2(1+value)/14.0).xxx : float3(0,0,0),1);
         depth=0; return;
     }
-    clip(z-0.0001);
+    // Keep the resolve and all depth consumers consistent, even when equal
+    // window depths outside the blend band would both pass LessEqual.
+    if (!distantWins(z,n,i.uv*sampleParams.xy,handoff)) discard;
     color=tex2D(farColorSampler,i.uv);
     depth=saturate((z*projectionZ.x+projectionZ.y)/(z*projectionZ.z+projectionZ.w));
     // Near-only and far-only silhouettes retain all their covered pixels.
     if(n>0 && abs(z-n)<handoff.z && n>=handoff.x-handoff.y && n<=handoff.x) {
-        if (!distantWins(z,n,i.uv*sampleParams.xy,handoff)) discard;
         depth=saturate(((n-handoff.z)*projectionZ.x+projectionZ.y)/((n-handoff.z)*projectionZ.z+projectionZ.w));
     }
 }
@@ -120,10 +131,11 @@ float4 proxyShade(ProxyVertex i, uniform bool card) {
         if(n.z<0)n.xy=(1-abs(n.yx))*float2(n.x<0?-1:1,n.y<0?-1:1);
         n=proxyRotate(normalize(n),i.rotation);emissive=material.a;
     }
-    float3 light=lerp(float3(.09,.08,.07),max(skyAmbient.rgb,.13),saturate(n.y*.5+.5))+sunColor.rgb*terrainSun.w*saturate(dot(n,terrainSun.xyz));
+    float dist=length(i.viewPos);
+    float3 light=distantLight(n,dist);
     float x=clamp((i.uvz.z-heightParams.z)*.004,-12,12);
     float integral=abs(x)<.001?1-.5*x:(1-exp(-x))/x;
-    float tau=length(i.viewPos)*terrainFog.w*(.24+.42*exp(clamp((heightParams.w-heightParams.z)*.004,-8,8))*integral);
+    float tau=dist*terrainFog.w*(.24+.42*exp(clamp((heightParams.w-heightParams.z)*.004,-8,8))*integral);
     return float4(lerp(albedo*(light+emissive),terrainFog.rgb,1-exp(-min(tau,12))),1);
 }
 ProxyVertex proxyMeshVS(ProxyIn i){return proxyVS(i,false);}

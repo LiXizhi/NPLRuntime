@@ -47,6 +47,7 @@
 #include "2dengine/GUIHighlight.h"
 #include "3dengine/AudioEngine2.h"
 #include "WindowsApplication.h"
+#include "Core/FrameStageTrace.h"
 #include "RenderWindowDelegate.h"
 #include "DynamicAttributeField.h"
 #include "ParaEngineInfo.h"
@@ -1376,6 +1377,7 @@ namespace ParaEngine
 			std::chrono::duration_cast<TimerTick>(deadline - std::chrono::steady_clock::now()));
 		LARGE_INTEGER due;
 		due.QuadPart = -remaining.count();
+		FrameStageTrace::Mark("afterPresent");
 		if (!::SetWaitableTimer(m_frameTimer.get(), &due, 0, nullptr, nullptr, FALSE))
 		{
 			m_frameTimer.reset();
@@ -1385,6 +1387,7 @@ namespace ParaEngine
 		// does not need a thread-pool callback to post a second wakeup through IOCP.
 		HANDLE events[] = {m_frameStop.get(), m_frameTimer.get()};
 		const DWORD wake = ::WaitForMultipleObjects(2, events, FALSE, INFINITE);
+		FrameStageTrace::Mark("timer", remaining.count() / 10000.0);
 		if (wake == WAIT_OBJECT_0)
 			return true;
 		if (wake != WAIT_OBJECT_0 + 1)
@@ -1403,6 +1406,7 @@ namespace ParaEngine
 			return;
 #ifdef _WIN64
 		const auto frameStart = std::chrono::steady_clock::now();
+		FrameStageTrace::Mark("dispatch");
 #endif
 
 		auto pWindow = static_cast<RenderWindowDelegate*>(m_pRenderWindow);
@@ -1428,6 +1432,7 @@ namespace ParaEngine
 		{
 			pWindow->PollEvents();
 		}
+		FrameStageTrace::Mark("events");
 
 		if (GetAppState() == PEAppState_Exiting || HasClosingRequest() || (bHasNativeWindow && pWindow->ShouldClose()))
 		{
@@ -1449,6 +1454,7 @@ namespace ParaEngine
 			UpdateScreenDevice();
 		}
 
+		FrameStageTrace::Mark("screen");
 		this->DoWork();
 		// The main scene advances its frame number only when it renders with a current player.
 		if (m_graphicsRecovery->IsRunningTrial() && !m_trialRenderedWorld && m_pRootScene && m_pRootScene->GetFrameNumber() > 0)

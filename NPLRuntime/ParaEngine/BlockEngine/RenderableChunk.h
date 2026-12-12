@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include <atomic>
 #include <unordered_map>
 #include "BlockRenderTask.h"
 #include "BlockCommon.h"
@@ -251,7 +252,7 @@ namespace ParaEngine
 		CBlockWorld* m_pWorld;
 		int16_t m_regionX, m_regionZ;
 		int32_t m_packedChunkID;
-		bool m_isDirty;
+		std::atomic<bool> m_isDirty;
 		int32 m_nRenderFrameCount;
 		int32 m_nLastVertexBufferBytes;
 		/** how many render ticks that this chunk has been delayed from buffer rebuilding. 
@@ -262,7 +263,7 @@ namespace ParaEngine
 		/** each chunk has a unique view index, the smaller the closer to the current view center. */
 		int m_nViewIndex;
 		
-		ChunkBuildState m_chunkBuildState;
+		std::atomic<ChunkBuildState> m_chunkBuildState;
 		
 		/** this determined how the vertex buffer format is.
 		* this is -1, pWorld->GetBlockRenderMethod() is used. otherwise it is one of the BlockRenderMethod enumeration

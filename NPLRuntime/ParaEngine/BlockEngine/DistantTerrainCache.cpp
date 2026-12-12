@@ -964,7 +964,6 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
             }
             if (!slot.data)
                 continue;
-            visibleData.emplace(key, slot.data);
             for (int p = 0; p < 64; ++p)
             {
                 int x = area.x + (p % 8) * 64, z = area.z + (p / 8) * 64;
@@ -994,7 +993,8 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
             else
                 ++it;
         }
-        // Retained borders stay available while their neighbour faces away from the camera.
+        // Snapshot each retained region just once, including borders outside the frustum.
+        visibleData.reserve(s.regions.size());
         for (const auto &e : s.regions)
             if (e.second.data)
                 visibleData.emplace(e.first, e.second.data);
@@ -1022,7 +1022,7 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
     for (const auto &c : patches)
     {
         int regionKey = (c.x >> 9) + (c.z >> 9) * 64, patchKey = (c.x >> 6) + (c.z >> 6) * 512;
-        auto data = visibleData.at(regionKey);
+        const auto &data = visibleData.at(regionKey);
         auto &p = s.patches[patchKey];
         p.last = s.frame;
         int px = c.x & 511, pz = c.z & 511, pi = px / 64 + (pz / 64) * 8;
@@ -1033,6 +1033,7 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
                      pz == 0 && rz > 0 ? regionKey - 64 : -1, pz == 448 && rz < 63 ? regionKey + 64 : -1};
         for (int i = 0; i < 4; ++i)
         {
+            if (ids[i] < 0) continue;
             auto found = visibleData.find(ids[i]);
             if (found != visibleData.end())
                 neighbors[i] = found->second;

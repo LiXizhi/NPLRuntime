@@ -572,11 +572,28 @@ void lj_gc_freeall(global_State *g)
 
 /* -- Collector ----------------------------------------------------------- */
 
+#if defined(_WIN64) && defined(_MSC_VER) && defined(LUA_BUILD_AS_DLL)
+/* Optional NPL frame diagnostics. Only the registering thread is traced.
+** The callback must not allocate, log or re-enter the VM during marking.
+*/
+typedef void (*NPLAtomicTrace)(unsigned, unsigned);
+static __declspec(thread) NPLAtomicTrace npl_atomic_trace;
+LUA_API void npl_set_atomic_trace(NPLAtomicTrace trace)
+{
+  npl_atomic_trace = trace;
+}
+#define NPL_ATOMIC_MARK(i) \
+  do { if (npl_atomic_trace) npl_atomic_trace((i), g->gc.total >> 10); } while (0)
+#else
+#define NPL_ATOMIC_MARK(i) ((void)0)
+#endif
+
 /* Atomic part of the GC cycle, transitioning from mark to sweep phase. */
 static void atomic(global_State *g, lua_State *L)
 {
   size_t udsize;
 
+  NPL_ATOMIC_MARK(0);
   gc_mark_uv(g);  /* Need to remark open upvalues (the thread may be dead). */
   gc_propagate_gray(g);  /* Propagate any left-overs. */
 
@@ -588,15 +605,19 @@ static void atomic(global_State *g, lua_State *L)
   gc_mark_gcroot(g);  /* Mark GC roots (again). */
   gc_propagate_gray(g);  /* Propagate all of the above. */
 
+  NPL_ATOMIC_MARK(1);
   setgcrefr(g->gc.gray, g->gc.grayagain);  /* Empty the 2nd chance list. */
   setgcrefnull(g->gc.grayagain);
   gc_propagate_gray(g);  /* Propagate it. */
 
+  NPL_ATOMIC_MARK(2);
   udsize = lj_gc_separateudata(g, 0);  /* Separate userdata to be finalized. */
+  NPL_ATOMIC_MARK(3);
   gc_mark_mmudata(g);  /* Mark them. */
   udsize += gc_propagate_gray(g);  /* And propagate the marks. */
 
   /* All marking done, clear weak tables. */
+  NPL_ATOMIC_MARK(4);
   gc_clearweak(gcref(g->gc.weak));
 
   /* Prepare for sweep phase. */
@@ -604,7 +625,9 @@ static void atomic(global_State *g, lua_State *L)
   g->strempty.marked = g->gc.currentwhite;
   setmref(g->gc.sweep, &g->gc.root);
   g->gc.estimate = g->gc.total - (MSize)udsize;  /* Initial estimate. */
+  NPL_ATOMIC_MARK(5);
 }
+#undef NPL_ATOMIC_MARK
 
 /* GC state machine. Returns a cost estimate for each step performed. */
 static size_t gc_onestep(lua_State *L)
