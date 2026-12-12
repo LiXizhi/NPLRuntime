@@ -840,10 +840,10 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
     }
     Vector3 eye = camera.GetEyePosition();
     eye.y -= world.GetVerticalOffset();
-    eye *= float(BlockConfig::g_dBlockSizeInverse);
+    eye *= float(world.GetCoordinates().inverse);
     auto *scene = CGlobals::GetScene();
     auto origin = scene->GetRenderOrigin();
-    const float scale = BlockConfig::g_blockSize;
+    const float scale = world.GetCoordinates().BlockSize();
     auto visible = [&](int x, int z, int size, int minY, int maxY) {
         const auto &f = *camera.GetFrustum();
         for (int i = 0; i < 5; ++i)

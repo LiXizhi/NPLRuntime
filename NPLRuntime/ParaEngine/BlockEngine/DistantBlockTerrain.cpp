@@ -72,7 +72,7 @@ class ForwardTerrainSnapshot
     }
     bool Matches(BlockWorldClient &world, int radius, bool lowDetail) const
     {
-        if (distance != radius || reduced != lowDetail || scale != BlockConfig::g_blockSize ||
+        if (distance != radius || reduced != lowDetail || scale != world.GetCoordinates().BlockSize() ||
             offset != world.GetVerticalOffset() || generation != world.GetDistantTerrainCache().ForwardGeneration())
             return false;
         for (const auto &stamp : regions)
@@ -96,7 +96,7 @@ class ForwardTerrainSnapshot
         distance = radius;
         reduced = lowDetail;
         offset = world.GetVerticalOffset();
-        scale = BlockConfig::g_blockSize;
+        scale = world.GetCoordinates().BlockSize();
         origin = CGlobals::GetScene()->GetRenderOrigin();
         eye = camera.GetEyePosition();
         generation = world.GetDistantTerrainCache().ForwardGeneration();
@@ -285,7 +285,7 @@ namespace
 			light(0.25f + 0.75f * Math::Clamp(world.GetSunIntensity(), 0.f, 1.f))
 		{
 			eye.y -= world.GetVerticalOffset();
-			eye *= float(BlockCoordinates::Scene().inverse);
+			eye *= float(world.GetCoordinates().inverse);
 			// Overlap one chunk at the handoff. The detailed terrain already owns the depth buffer.
 			nearRadius = shaderShading ? 0 : (std::max)(0, world.GetRenderDist() - 16);
 			if (shaderShading) { light = 1; fogEnabled = false; }
@@ -334,7 +334,7 @@ namespace
 		bool Visible(int x, int z, int size) const
 		{
 			const auto& frustum = *camera.GetFrustum();
-			const float scale = BlockCoordinates::Scene().BlockSize();
+			const float scale = world.GetCoordinates().BlockSize();
 			// Keep the scene's near and side planes. Its far plane belongs to the detailed renderer.
 			for (int i = 0; i < 5; ++i)
 			{
@@ -424,7 +424,8 @@ namespace
                 return (tint * (light * brightness * (1 - haze)) + fog * haze).CopyWithNewOpacity(1.f);
 			};
 			const Vector3 a = BlockCommon::ConvertToRealPosition(x, top, z, 7) - origin;
-			const float width = size * BlockCoordinates::Scene().BlockSize();
+			const float blockSize = world.GetCoordinates().BlockSize();
+			const float width = size * blockSize;
 			const Vector3 b(a.x + width, a.y, a.z), c(b.x, a.y, a.z + width), d(a.x, a.y, c.z);
             if (overlap) {
                 const float zView = offset.dotProduct(ahead);
@@ -437,7 +438,7 @@ namespace
             // A bridge deck and the ground under it are two independent visible surfaces.
             // Emit the observed lower runs even when no adjacent column extends down to them.
             for (size_t layer=1; layer<stack.size() && stack[layer].height!=Empty; ++layer) {
-                const float dy=(height-stack[layer].height)*BlockConfig::g_blockSize;
+                const float dy=(height-stack[layer].height)*blockSize;
                 const Vector3 down(0,dy,0);
                 Quad(a-down,b-down,c-down,d-down,stack[layer].color);
             }
@@ -503,7 +504,7 @@ namespace
 				}
 			}
 			if (bottom >= top) return;
-			const Vector3 drop(0, (top - bottom) * BlockCoordinates::Scene().BlockSize(), 0);
+			const Vector3 drop(0, (top - bottom) * world.GetCoordinates().BlockSize(), 0);
 			Quad(a, b, b - drop, a - drop, color);
 		}
 
@@ -618,11 +619,11 @@ namespace
 		return fx && fx->IsValid() ? fx : nullptr;
 	}
 	// Only replace the depth coefficients. Stereo projection offsets, FOV and ortho size belong to the viewport.
-	Matrix4 FarProjection(CBaseCamera& camera, const Matrix4& active, float radius)
+	Matrix4 FarProjection(CBaseCamera& camera, const Matrix4& active, float farDistance)
 	{
 		Matrix4 p = active, depth;
 		const float nearZ = (std::max)(0.05f, camera.GetNearPlane());
-		const float farZ = (std::max)(nearZ + 1.f, radius + 64.f * BlockConfig::g_blockSize);
+		const float farZ = (std::max)(nearZ + 1.f, farDistance);
 		if (camera.IsPerspectiveView()) ParaMatrixPerspectiveFovLH(&depth, 1.f, 1.f, nearZ, farZ);
 		else ParaMatrixOrthoLH(&depth, 1.f, 1.f, nearZ, farZ);
 		p._33 = depth._33; p._43 = depth._43;
@@ -669,8 +670,10 @@ bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separat
 		const auto view = effects->GetViewTransform();
 		const auto proj = effects->GetProjTransform();
 		const int distance = m_impostors->EffectiveDistance(m_nRenderDistance);
-		const float radius = distance * BlockConfig::g_blockSize;
-		auto matrix = view * (realDepth && !overlapOnly ? FarProjection(*camera, proj, radius) : proj);
+		const float blockSize = m_pWorld->GetCoordinates().BlockSize();
+		const float radius = distance * blockSize;
+		const float farDistance = radius + 64.f * blockSize;
+		auto matrix = view * (realDepth && !overlapOnly ? FarProjection(*camera, proj, farDistance) : proj);
 #ifdef EMSCRIPTEN_SINGLE_THREAD
         bool useMesh = false;
         if (realDepth)
@@ -708,8 +711,7 @@ bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separat
             if (overlapOnly) {
                 const auto vp = device->GetViewport();
                 effect->SetVector4("sampleParams",Vector4(float(vp.Width),float(vp.Height),0,0));
-                const float scale = BlockConfig::g_blockSize;
-                effect->SetVector4("handoff",Vector4(m_pWorld->GetRenderDist()*scale,24.f*scale,0,0));
+                effect->SetVector4("handoff",Vector4(m_pWorld->GetRenderDist()*blockSize,24.f*blockSize,0,0));
             }
 			auto sun = -scene->GetSunLight().GetSunDirection();
 			auto fog = scene->GetFogColor();
@@ -722,7 +724,7 @@ bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separat
 #ifdef EMSCRIPTEN_SINGLE_THREAD
 			effect->SetVector4("heightParams", Vector4(1,useMesh ? m_forwardMesh->active->origin.y : scene->GetRenderOrigin().y,camera->GetEyePosition().y,m_pWorld->GetVerticalOffset()));
 #else
-			effect->SetVector4("heightParams", Vector4(BlockConfig::g_blockSize,m_pWorld->GetVerticalOffset(),camera->GetEyePosition().y,m_pWorld->GetVerticalOffset()));
+			effect->SetVector4("heightParams", Vector4(blockSize,m_pWorld->GetVerticalOffset(),camera->GetEyePosition().y,m_pWorld->GetVerticalOffset()));
 #endif
 		} else {
 			matrix._13=matrix._14; matrix._23=matrix._24; matrix._33=matrix._34; matrix._43=matrix._44;
@@ -756,17 +758,16 @@ bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separat
 #else
 		auto draws = m_pWorld->GetDistantTerrainCache().Prepare(*m_pWorld, *camera, distance, realDepth, m_impostors->ReducedDetail());
 		const Vector3 origin = scene->GetRenderOrigin();
-		const float scale = BlockConfig::g_blockSize;
 		int lastX = -1, lastZ = -1;
 		for (const auto& draw : draws)
 		{
 			if (draw.x != lastX || draw.z != lastZ)
 			{
 				Matrix4 local = Matrix4::IDENTITY;
-				local._11 = local._22 = local._33 = scale;
-				local._41 = draw.x * scale - origin.x;
+				local._11 = local._22 = local._33 = blockSize;
+				local._41 = draw.x * blockSize - origin.x;
 				local._42 = m_pWorld->GetVerticalOffset() - origin.y;
-				local._43 = draw.z * scale - origin.z;
+				local._43 = draw.z * blockSize - origin.z;
 				const Matrix4 transform = local * matrix;
 				if (realDepth) {
 					effect->SetMatrix("farWVP", transform);
@@ -782,7 +783,7 @@ bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separat
 #endif
 		effect->EndPass();
 		if (realDepth && !overlapOnly)
-			m_impostors->Draw(*camera, *effect, view, FarProjection(*camera, proj, radius), radius, separateTarget);
+			m_impostors->Draw(*camera, *effect, view, FarProjection(*camera, proj, farDistance), radius, separateTarget);
 	}
 	effect->end();
 	effects->EndEffect();
@@ -899,7 +900,7 @@ bool CMultiFrameBlockWorldRenderer::DrawLayeredTerrain()
 			if (!device->GetCaps().clipSpaceZeroToOne) {p._33=(p._33+p._34)*0.5f;p._43=(p._43+p._44)*0.5f;}
 			fx->SetVector4("projectionZ",Vector4(p._33,p._43,p._34,p._44));
 			fx->SetVector4("sampleParams",Vector4(float(w),float(h),float(m_depthView),nearDepth ? 1.f : 0.f));
-			const float scale=BlockConfig::g_blockSize;
+			const float scale=m_pWorld->GetCoordinates().BlockSize();
 			fx->SetVector4("handoff",Vector4(m_pWorld->GetRenderDist()*scale,24.f*scale,1.5f*scale,scale));
 			fx->setTexture(0,m_farColor->GetColorTexture());
 			fx->setTexture(1,depth->GetColorTexture());
