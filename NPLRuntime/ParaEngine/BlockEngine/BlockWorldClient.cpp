@@ -804,6 +804,11 @@ namespace ParaEngine
 								curHasNormal = -1;
 
 								pCurTex0 = 0;
+#ifdef __EMSCRIPTEN__
+								// Streaming can leave the first block texture unavailable. Do not
+								// sample the color attachment left in slot 0 by the previous pass.
+								pDevice->SetTexture(0, nullptr);
+#endif
 								pCurTex1 = 0;
 								pCurTex2 = 0;
 								lastMaterialId = -1;
