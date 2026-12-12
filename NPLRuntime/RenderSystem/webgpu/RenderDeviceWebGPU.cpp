@@ -2633,6 +2633,14 @@ namespace ParaEngine
 		{
 			m_activeRTWidth = (std::max)(1u, m_boundRTs[0]->GetWidth());
 			m_activeRTHeight = (std::max)(1u, m_boundRTs[0]->GetHeight());
+			// Post-processing can inherit the scene depth target while binding
+			// quarter-resolution scattering or the 1x1 exposure meter. WebGPU
+			// rejects the whole command buffer for mismatched attachment sizes.
+			// Resolve this once so the render pass and pipeline use the same
+			// target-local depth (or no depth for color-only passes).
+			if (m_boundDepthOverride && (m_boundDepthOverride->GetWidth() != m_activeRTWidth ||
+				m_boundDepthOverride->GetHeight() != m_activeRTHeight))
+				m_boundDepthOverride = nullptr;
 		}
 		else
 		{

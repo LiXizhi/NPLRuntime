@@ -574,11 +574,13 @@ namespace ParaEngine
 				const bool supportsFloatCB = owner ? owner->SupportsFloatColorBuffer() : false;
 				const bool supportsFloatLinear = owner ? owner->SupportsFloatLinearFilter() : false;
 
-				// On GLES 3.0 / WebGL 2.0, if 32-bit float color rendering or linear filtering is unavailable,
-				// transparently promote 32-bit float RTs to 16-bit half-float (which is core linear-filterable in ES 3.0).
+				// The MRT depth channel is a color attachment. With blending enabled
+				// one unblendable R32F attachment invalidates the entire character
+				// draw, even when the color output itself is RGBA8. Half floats
+				// support both blending and linear filtering on GLES 3 / WebGL 2.
 				PixelFormat effectiveColorFormat = colorFormat;
 #if defined(PARAENGINE_MOBILE) || defined(__EMSCRIPTEN__)
-				if (!supportsFloatCB || !supportsFloatLinear)
+				if (!supportsFloatCB || !supportsFloatLinear || !owner->SupportsFloatBlend())
 				{
 					if (effectiveColorFormat == PixelFormat::R32F)
 						effectiveColorFormat = PixelFormat::R16F;
@@ -1210,6 +1212,7 @@ namespace ParaEngine
 		m_Caps.maxVertexUniformVectors = static_cast<uint32_t>(maxVsComps > 0 ? (maxVsComps / 4) : 256);
 		m_SupportsFloatColorBuffer = (m_Caps.featureLevel >= 300);
 		m_SupportsHalfFloatColorBuffer = (m_Caps.featureLevel >= 300);
+		m_SupportsFloatBlend = (m_Caps.featureLevel >= 300);
 		m_SupportsFloatLinearFilter = (m_Caps.featureLevel >= 300);
 		m_Caps.supportsFloatRenderTargets = (m_Caps.featureLevel >= 300);
 		m_Caps.supportsDepthTextures = (m_Caps.featureLevel >= 300);
@@ -1226,6 +1229,7 @@ namespace ParaEngine
 			{
 				if (emscripten_webgl_enable_extension(wglCtx, "EXT_color_buffer_float"))
 					m_SupportsFloatColorBuffer = true;
+				m_SupportsFloatBlend = emscripten_webgl_enable_extension(wglCtx, "EXT_float_blend");
 				if (emscripten_webgl_enable_extension(wglCtx, "EXT_color_buffer_half_float"))
 					m_SupportsHalfFloatColorBuffer = true;
 				if (emscripten_webgl_enable_extension(wglCtx, "OES_texture_float_linear"))
@@ -1278,6 +1282,9 @@ namespace ParaEngine
 			m_SupportsFloatColorBuffer = true;
 		if (m_SupportsFloatColorBuffer || hasGLExt("GL_EXT_color_buffer_half_float") || hasGLExt("EXT_color_buffer_half_float"))
 			m_SupportsHalfFloatColorBuffer = true;
+#ifndef __EMSCRIPTEN__
+		m_SupportsFloatBlend = hasGLExt("GL_EXT_float_blend");
+#endif
 		if (hasGLExt("GL_OES_texture_float_linear") || hasGLExt("OES_texture_float_linear"))
 			m_SupportsFloatLinearFilter = true;
 

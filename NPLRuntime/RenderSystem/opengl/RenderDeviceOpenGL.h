@@ -84,6 +84,7 @@ namespace ParaEngine
 
 		bool SupportsFloatColorBuffer() const { if (!m_CapsInitialized) InitCaps(); return m_SupportsFloatColorBuffer; }
 		bool SupportsHalfFloatColorBuffer() const { if (!m_CapsInitialized) InitCaps(); return m_SupportsHalfFloatColorBuffer; }
+		bool SupportsFloatBlend() const { if (!m_CapsInitialized) InitCaps(); return m_SupportsFloatBlend; }
 		bool SupportsFloatLinearFilter() const { if (!m_CapsInitialized) InitCaps(); return m_SupportsFloatLinearFilter; }
 
 	protected:
@@ -98,6 +99,7 @@ namespace ParaEngine
 		mutable bool m_CapsInitialized = false;
 		mutable bool m_SupportsFloatColorBuffer = false;
 		mutable bool m_SupportsHalfFloatColorBuffer = false;
+		mutable bool m_SupportsFloatBlend = false;
 		mutable bool m_SupportsFloatLinearFilter = false;
 
 		RHIStateTracker m_StateTracker;
