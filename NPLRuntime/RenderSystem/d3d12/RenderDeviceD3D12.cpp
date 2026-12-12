@@ -607,6 +607,11 @@ namespace ParaEngine
 			m_gpuVA = m_resource->GetGPUVirtualAddress();
 		}
 
+		D3D12Buffer(RenderDeviceD3D12* owner, ID3D12Resource* page, D3D12_GPU_VIRTUAL_ADDRESS address,
+			uint32_t size, bool index)
+			: m_owner(owner), m_resource(page), m_byteSize(size), m_isIndexBuffer(index),
+			  m_keepCpuCopy(false), m_immutable(true), m_gpuVA(address) {}
+
 		virtual ~D3D12Buffer() override
 		{
 			m_owner->NotifyBufferDestroyed(this);
@@ -621,7 +626,7 @@ namespace ParaEngine
 
 		virtual void* Map(uint32_t offset, uint32_t size, ERHIMapMode mode) override
 		{
-			if (m_mapSize != 0 || offset >= m_byteSize)
+			if (m_immutable || m_mapSize != 0 || offset >= m_byteSize)
 				return nullptr;
 			const uint32_t available = m_byteSize - offset;
 			m_mapSize = size == 0 ? available : (std::min)(size, available);
@@ -646,7 +651,7 @@ namespace ParaEngine
 
 		virtual bool UpdateData(uint32_t offset, uint32_t size, const void* data) override
 		{
-			if (!data || m_mapSize || !size || offset >= m_byteSize || size > m_byteSize - offset)
+			if (m_immutable || !data || m_mapSize || !size || offset >= m_byteSize || size > m_byteSize - offset)
 				return false;
 			if (!UploadRegionToDefaultBuffer(offset, size, data))
 				return false;
@@ -692,6 +697,7 @@ namespace ParaEngine
 		uint32_t m_byteSize;
 		bool m_isIndexBuffer;
 		bool m_keepCpuCopy;
+		bool m_immutable = false;
 		D3D12_GPU_VIRTUAL_ADDRESS m_gpuVA = 0;
 		D3D12_RESOURCE_STATES m_state = D3D12_RESOURCE_STATE_COMMON;
 		uint32_t m_mapOffset = 0;
@@ -1415,6 +1421,8 @@ namespace ParaEngine
 			m_occlusionReadback->Unmap(0, nullptr);
 			m_occlusionMappedPtr = nullptr;
 		}
+		if (m_immutablePage.resource)
+			m_immutablePage.resource->Unmap(0, nullptr);
 
 		for (uint32_t f = 0; f < FRAME_COUNT; ++f)
 		{
@@ -1702,6 +1710,9 @@ namespace ParaEngine
 			m_defaultAttrVBV.SizeInBytes = sizeof(defAttr);
 			m_defaultAttrVBV.StrideInBytes = sizeof(defAttr);
 		}
+
+		// Prime the first small static geometry page before gameplay. Allocation failure is optional.
+		CreateUploadPage(ImmutablePageBytes, m_immutablePage);
 
 		// Occlusion query heap + persistent readback buffer
 		D3D12_QUERY_HEAP_DESC qhd = {};
@@ -2155,38 +2166,68 @@ namespace ParaEngine
 		uint64_t prevCap = pages.empty() ? (4ULL * 1024ULL * 1024ULL) : (pages.back().capacity * 2ULL);
 		uint64_t newCap = (std::max)(AlignUpU64(byteSize, 65536ULL), prevCap);
 
+		UploadPage page;
+		if (!CreateUploadPage(newCap, page))
+			return false;
+		page.offset = byteSize;
+		outCpuPtr = page.cpuBase;
+		outGpuVA = page.gpuBase;
+		outResource = page.resource.Get();
+		outOffset = 0;
+		pages.push_back(std::move(page));
+		return true;
+	}
+
+	bool RenderDeviceD3D12::CreateUploadPage(uint64_t capacity, UploadPage& page)
+	{
 		D3D12_HEAP_PROPERTIES hp = {};
 		hp.Type = D3D12_HEAP_TYPE_UPLOAD;
 		D3D12_RESOURCE_DESC rd = {};
 		rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-		rd.Width = newCap;
+		rd.Width = capacity;
 		rd.Height = 1;
 		rd.DepthOrArraySize = 1;
 		rd.MipLevels = 1;
 		rd.SampleDesc.Count = 1;
 		rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
-		UploadPage page;
-		if (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&page.resource))) || !page.resource)
+		ComPtr<ID3D12Resource> resource;
+		if (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&resource))))
 			return false;
 
 		void* mapped = nullptr;
 		D3D12_RANGE rr = { 0, 0 };
-		if (FAILED(page.resource->Map(0, &rr, &mapped)) || !mapped)
+		if (FAILED(resource->Map(0, &rr, &mapped)) || !mapped)
 			return false;
 
+		if (page.resource)
+			page.resource->Unmap(0, nullptr);
+		page.resource = std::move(resource);
 		page.cpuBase = static_cast<uint8_t*>(mapped);
 		page.gpuBase = page.resource->GetGPUVirtualAddress();
-		page.capacity = newCap;
-		page.offset = byteSize;
-
-		outCpuPtr = page.cpuBase;
-		outGpuVA = page.gpuBase;
-		outResource = page.resource.Get();
-		outOffset = 0;
-
-		pages.push_back(std::move(page));
+		page.capacity = capacity;
+		page.offset = 0;
 		return true;
+	}
+
+	IRHIBuffer* RenderDeviceD3D12::TryCreateImmutableBuffer(uint32_t bytes, bool index, const void* data)
+	{
+		// Larger geometry benefits from device-local bandwidth. Small proxy VB/IBs can be
+		// read directly without recording a copy or waiting for a command allocator fence.
+		if (!bytes || bytes > ImmutablePageBytes / 4 || !data || IsDeviceLost() || !m_immutablePage.resource)
+			return nullptr;
+		auto& page = m_immutablePage;
+		uint64_t offset = AlignUpU64(page.offset, 16);
+		if (offset + bytes > page.capacity)
+		{
+			// Never wrap live ranges. Each buffer owns its old page through deferred GPU release.
+			if (!CreateUploadPage(ImmutablePageBytes, page))
+				return nullptr;
+			offset = 0;
+		}
+		std::memcpy(page.cpuBase + offset, data, bytes);
+		page.offset = offset + bytes;
+		return new D3D12Buffer(this, page.resource.Get(), page.gpuBase + offset, bytes, index);
 	}
 
 	void RenderDeviceD3D12::TransitionResource(ID3D12Resource* resource, D3D12_RESOURCE_STATES& ioCurrentState, D3D12_RESOURCE_STATES targetState)
@@ -2259,6 +2300,77 @@ namespace ParaEngine
 	bool RenderDeviceD3D12::CheckDeviceError(const char* /*filename*/, const char* /*func*/, int /*nLine*/)
 	{
 		return m_device && !IsDeviceLost() && CheckResult(m_device->GetDeviceRemovedReason(), "GetDeviceRemovedReason");
+	}
+
+	class D3D12PreparedTexture final : public IPreparedTexture
+	{
+	public:
+		D3D12PreparedTexture(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, PixelFormat format)
+			: m_device(device), m_desc(desc), m_format(format) {}
+
+		void Allocate() override
+		{
+			D3D12_HEAP_PROPERTIES heap = {};
+			heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+			m_result = m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &m_desc,
+				InitialState, nullptr, IID_PPV_ARGS(&m_resource));
+		}
+
+		IRHITexture* Finish(IRenderDevice& device) override
+		{
+			auto* owner = dynamic_cast<RenderDeviceD3D12*>(&device);
+			if (!owner || owner->GetD3D12Device() != m_device.Get() || owner->IsDeviceLost() ||
+				!owner->CheckResult(m_result, "CreateCommittedResource(background texture)") || !m_resource)
+				return nullptr;
+			return owner->WrapColorTexture(m_resource.Get(), m_desc, m_format, false, InitialState, true);
+		}
+
+	private:
+		static constexpr auto InitialState = static_cast<D3D12_RESOURCE_STATES>(
+			int(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) | int(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+		ComPtr<ID3D12Device> m_device;
+		D3D12_RESOURCE_DESC m_desc;
+		PixelFormat m_format;
+		ComPtr<ID3D12Resource> m_resource;
+		HRESULT m_result = E_PENDING;
+	};
+
+	std::unique_ptr<IPreparedTexture> RenderDeviceD3D12::PrepareSampledTexture(uint32_t width, uint32_t height,
+		PixelFormat format, uint32_t mipLevels)
+	{
+		if (!m_device || IsDeviceLost() || !width || !height || !mipLevels || mipLevels > UINT16_MAX ||
+			(format != PixelFormat::A8B8G8R8 && format != PixelFormat::A8R8G8B8))
+			return nullptr;
+		D3D12_RESOURCE_DESC desc = {};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		desc.Width = width;
+		desc.Height = height;
+		desc.DepthOrArraySize = 1;
+		desc.MipLevels = static_cast<UINT16>(mipLevels);
+		desc.SampleDesc.Count = 1;
+		uint32_t bytesPerBlock;
+		bool compressed;
+		desc.Format = MapColorPixelFormatToDXGI(format, bytesPerBlock, compressed);
+		return std::make_unique<D3D12PreparedTexture>(m_device.Get(), desc, format);
+	}
+
+	D3D12Texture* RenderDeviceD3D12::WrapColorTexture(ID3D12Resource* resource,
+		const D3D12_RESOURCE_DESC& desc, PixelFormat format, bool expanded, D3D12_RESOURCE_STATES state, bool requireView)
+	{
+		const uint32_t slot = m_cpuSrvAlloc.Allocate();
+		if (requireView && slot == UINT32_MAX)
+			return nullptr;
+		if (slot != UINT32_MAX)
+		{
+			D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+			srv.Format = desc.Format;
+			srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			srv.Texture2D.MipLevels = desc.MipLevels;
+			m_device->CreateShaderResourceView(resource, &srv, m_cpuSrvAlloc.GetHandle(slot));
+		}
+		return new D3D12Texture(this, static_cast<uint32_t>(desc.Width), desc.Height, format,
+			desc.Format, desc.MipLevels, expanded, resource, state, slot);
 	}
 
 	IRHITexture* RenderDeviceD3D12::CreateTexture(
@@ -2381,18 +2493,7 @@ namespace ParaEngine
 		if (!CheckResult(hr, "CreateCommittedResource(texture)") || !tex)
 			return nullptr;
 
-		uint32_t srvSlot = m_cpuSrvAlloc.Allocate();
-		if (srvSlot != UINT32_MAX)
-		{
-			D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
-			sd.Format = dxgiFormat;
-			sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-			sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			sd.Texture2D.MipLevels = numMips;
-			m_device->CreateShaderResourceView(tex.Get(), &sd, m_cpuSrvAlloc.GetHandle(srvSlot));
-		}
-
-		auto* texObj = new D3D12Texture(this, width, height, format, dxgiFormat, numMips, expandedToRGBA8, tex.Get(), initState, srvSlot);
+		auto* texObj = WrapColorTexture(tex.Get(), td, format, expandedToRGBA8, initState);
 
 		if (hasInitMips)
 		{

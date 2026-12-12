@@ -113,6 +113,9 @@ sampler normalSampler:register(s4) = sampler_state
 
 // Opaque view-space depth before water replaces the visible surface.
 float HasWaterDepth;
+float4 DistantBand;
+sampler distantDepthSampler:register(s9) = sampler_state {MinFilter=Point;MagFilter=Point;MipFilter=None;};
+float liteFarDepth(float2 uv) {return DistantBand.w>0.5 ? tex2D(distantDepthSampler,uv).r : 0;}
 sampler bedDepthSampler : register(s5) = sampler_state
 {
     MinFilter = Point;
@@ -390,6 +393,7 @@ float4 Composite1PS(VSOutput input):COLOR
 			if (HasWaterDepth > 0.5 && WaterView.x <= 0.0)
 			{
 				float bedDepth = tex2D(bedDepthSampler, texCoord).r;
+				if (bedDepth<=0.01) bedDepth=liteFarDepth(texCoord);
 				float3 worldRay = mul(input.CameraEye, (float3x3)matViewInverse);
 				if (bedDepth > 0.01)
 					waterCoverage = smoothstep(0.0, 2.0, max(bedDepth - depth, 0.0) * abs(worldRay.y));
@@ -499,6 +503,7 @@ float4 CompositeFXAA(VSOutput input) :COLOR
 	if (WaterView.x > 0.0f)
 	{
 		float depth = tex2D(depthSampler, input.texCoord).x;
+		if (depth<=0.01) depth=liteFarDepth(input.texCoord);
 		float hitDistance = depth > 0.01f ? depth * length(input.CameraEye) : 80.0f;
 		float3 ray = mul(normalize(input.CameraEye), (float3x3)matViewInverse);
 		float path = SubmergedRayLength(hitDistance, WaterView.x, ray.y);

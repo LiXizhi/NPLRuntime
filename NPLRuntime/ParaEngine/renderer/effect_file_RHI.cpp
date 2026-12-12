@@ -97,6 +97,8 @@ namespace ParaEngine
 				{ "simple_mesh_normal_border", ":IDR_FX_SIMPLE_MESH_NORMAL_BORDER" },
 				{ "simple_mesh_normal_low", ":IDR_FX_SIMPLE_MESH_NORMAL_LOW" },
 				{ "water_ripples", ":IDR_FX_WATER_RIPPLE" },
+				{ "water_wake", ":IDR_FX_WATER_WAKE" },
+				{ "water_ar_overlay", ":IDR_FX_WATER_OVERLAY" },
 				{ "ocean_water_high", ":IDR_FX_OCEANWATER_HIGH" },
 				{ "simple_mesh_normal_instanced", ":IDR_FX_SIMPLE_MESH_NORMAL_INSTANCED" },
 				{ "simple_mesh_normal_unlit", ":IDR_FX_SIMPLE_MESH_NORMAL_UNLIT" },
@@ -188,6 +190,9 @@ namespace ParaEngine
 					incLower = incLower.substr(slash + 1);
 
 				if (incLower == "wet_glass.h" && TryReadParaFile(":IDR_SHADER_INC_WET_GLASS", outContent))
+					return true;
+
+				if (incLower == "distant_depth.h" && TryReadParaFile(":IDR_SHADER_INC_DISTANT_DEPTH", outContent))
 					return true;
 
 				if (incLower == "atmosphere.h" && TryReadParaFile(":IDR_SHADER_INC_ATMOSPHERE", outContent))

@@ -11,6 +11,7 @@
 #include "ParaScriptingNPL.h"
 #include "ParaScriptingCommon.h"
 #include "ParaScriptingTerrain.h"
+#include "BlockEngine/DistantImpostorRenderer.h"
 #include "ParaScriptingScene.h"
 
 using namespace ParaEngine;
@@ -105,6 +106,7 @@ void CNPLScriptingState::LoadHAPI_SceneManager()
 				def("GetAttributeObject", &ParaTerrain::GetAttributeObject),
 				def("GetAttributeObjectAt", &ParaTerrain::GetAttributeObjectAt),
 				def("GetBlockAttributeObject", &ParaTerrain::GetBlockAttributeObject),
+				def("PublishDistantImpostorRegion", &DistantImpostorRenderer::PublishPackedRegion),
 								
 				def("EnterBlockWorld",&ParaTerrain::EnterBlockWorld),
 				def("LeaveBlockWorld",&ParaTerrain::LeaveBlockWorld),

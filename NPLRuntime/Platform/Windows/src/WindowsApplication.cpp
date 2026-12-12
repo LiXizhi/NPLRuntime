@@ -1293,6 +1293,10 @@ namespace ParaEngine
 			pWinDelegate->ForceQuit();
 		}
 		MainLoopStop();
+#ifdef _WIN64
+		if (m_frameStop)
+			::SetEvent(m_frameStop.get());
+#endif
 	}
 
 	int CWindowsApplication::Run(HINSTANCE hInstance)
@@ -1300,8 +1304,16 @@ namespace ParaEngine
 		(void)hInstance;
 		if (m_recoveryStartupFailed)
 			return EXIT_FAILURE;
+#ifdef _WIN64
+		if (m_frameStop)
+			m_frameTimer.reset(::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+				TIMER_MODIFY_STATE | SYNCHRONIZE));
+#endif
 		NextLoop(1, &CWindowsApplication::handle_mainloop_timer, this);
 		MainLoopRun();
+#ifdef _WIN64
+		UpdateFrameThreadPriority(false);
+#endif
 		m_graphicsRecovery->StopWatching();
 		// Closing normally before the world loads, such as at the login screen, is not a failed launch.
 		if (GetReturnCode() == EXIT_SUCCESS)
@@ -1329,13 +1341,76 @@ namespace ParaEngine
 		return GetReturnCode();
 	}
 
+#ifdef _WIN64
+	void CWindowsApplication::UpdateFrameThreadPriority(bool foreground)
+	{
+		if (foreground == m_frameThreadPriorityRaised)
+			return;
+
+		// Under CPU saturation the frame timer can expire well before this thread runs again.
+		constexpr int foregroundPriority = THREAD_PRIORITY_HIGHEST;
+		// Only change the default priority, and restore a priority we still own.
+		HANDLE thread = ::GetCurrentThread();
+		const int priority = ::GetThreadPriority(thread);
+		if (foreground)
+		{
+			if (priority == THREAD_PRIORITY_NORMAL)
+				m_frameThreadPriorityRaised = ::SetThreadPriority(thread, foregroundPriority) != FALSE;
+		}
+		else
+		{
+			if (priority == foregroundPriority)
+				::SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+			m_frameThreadPriorityRaised = false;
+		}
+	}
+
+	bool CWindowsApplication::ScheduleFrameAt(std::chrono::steady_clock::time_point deadline)
+	{
+		if (!m_frameTimer)
+			return false;
+
+		using TimerTick = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
+		// Ordinary frames still yield for at least a millisecond when rendering uses the full budget.
+		const auto remaining = (std::max)(TimerTick(std::chrono::milliseconds(1)),
+			std::chrono::duration_cast<TimerTick>(deadline - std::chrono::steady_clock::now()));
+		LARGE_INTEGER due;
+		due.QuadPart = -remaining.count();
+		if (!::SetWaitableTimer(m_frameTimer.get(), &due, 0, nullptr, nullptr, FALSE))
+		{
+			m_frameTimer.reset();
+			return false;
+		}
+		// This context drives the frame loop. Wait on its owner thread so a due frame
+		// does not need a thread-pool callback to post a second wakeup through IOCP.
+		HANDLE events[] = {m_frameStop.get(), m_frameTimer.get()};
+		const DWORD wake = ::WaitForMultipleObjects(2, events, FALSE, INFINITE);
+		if (wake == WAIT_OBJECT_0)
+			return true;
+		if (wake != WAIT_OBJECT_0 + 1)
+		{
+			m_frameTimer.reset();
+			return false;
+		}
+		boost::asio::post(GetMainLoopContext(), [this]() { handle_mainloop_timer({}); });
+		return true;
+	}
+#endif
+
 	void CWindowsApplication::handle_mainloop_timer(const boost::system::error_code& err)
 	{
 		if (err)
 			return;
+#ifdef _WIN64
+		const auto frameStart = std::chrono::steady_clock::now();
+#endif
 
 		auto pWindow = static_cast<RenderWindowDelegate*>(m_pRenderWindow);
 		const bool bHasNativeWindow = (pWindow != nullptr && pWindow->GetHandle() != nullptr);
+#ifdef _WIN64
+		UpdateFrameThreadPriority(bHasNativeWindow && !m_bIsExternalWindow && IsAppActive() &&
+			getRenderEnabled() && !m_profileUnlimitedFPS && GetRefreshTimer() > 0.f && GetRefreshTimer() <= 0.1f);
+#endif
 		if (m_watch)
 		{
 			m_watch->lastFrameTick = ::GetTickCount64();
@@ -1402,6 +1477,15 @@ namespace ParaEngine
 		}
 		else
 		{
+#ifdef _WIN64
+			// Pace frame starts. Rendering and Present consume part of the configured interval.
+			// Keep the existing event-pump polling policy for intervals longer than its 100 ms limit.
+			const float interval = GetRefreshTimer();
+			const auto period = std::chrono::duration<double>(interval);
+			if (interval <= 0.1f &&
+				ScheduleFrameAt(frameStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(period)))
+				return;
+#endif
 			double fNextInterval = 0.01;
 			CalculateRenderTime(&fNextInterval);
 			nextWaitMs = std::clamp(static_cast<int>(fNextInterval * 1000.0), 1, 100);

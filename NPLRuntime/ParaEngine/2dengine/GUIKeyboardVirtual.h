@@ -20,6 +20,9 @@ namespace ParaEngine
 		virtual bool IsKeyPressed(const EVirtualKey& key);
 		virtual void SetKeyPressed(const EVirtualKey& key, bool bPressed);
 		virtual void Reset();
+#ifdef WIN32
+		static void OnKeyboardFocusGained();
+#endif
 		
 		/** push a standard key event to the buffer for processing in the next frame move. */
 		virtual void PushKeyEvent(const DeviceKeyEvent& msg);
@@ -58,6 +61,9 @@ namespace ParaEngine
 		DeviceKeyEvent	m_buffered_key_msgs[SAMPLE_BUFFER_SIZE / 2];
 		int					m_buffered_key_msgs_count;
 
+#if defined(WIN32) && !defined(PLATFORM_SDL2) && !defined(NPLRUNTIME_SERVER)
+		uint64_t m_lockKeyGeneration = 0;
+#endif
 		static CGUIBase *		m_objCaptured;
 	};
 }

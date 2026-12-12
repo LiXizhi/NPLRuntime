@@ -217,6 +217,8 @@ void ParaEngine::ChunkVertexBuilderManager::UploadPendingChunksToDevice()
 	if (nChunkCount > 0)
 		OUTPUT_LOG("UploadPendingChunksToDevice: %d uploaded. Used time:%d us\n", (int)nChunkCount, (int)(GetTimeUS() - nFromTime));
 #endif
+	m_lastUploadBytes = nByteCount;
+	m_lastUploadCount = nChunkCount;
 }
 
 int ParaEngine::ChunkVertexBuilderManager::GetPendingChunksCount()

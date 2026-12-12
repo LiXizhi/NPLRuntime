@@ -20,6 +20,9 @@
 #include "BlockLightGridBase.h"
 #include "TextureEntity.h"
 #include "BlockWorld.h"
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+#include "BlockWorldClient.h"
+#endif
 #include "SceneObject.h"
 #include "BipedObject.h"
 #include "BlockMaterialManager.h"
@@ -574,6 +577,10 @@ void CBlockWorld::UnloadRegion(BlockRegion* pRegion, bool bAutoSave)
 			Scoped_WriteLock<BlockReadWriteLock> Lock_(GetReadWriteLock());
 			if (bAutoSave)
 			{
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+				if (auto* client = dynamic_cast<BlockWorldClient*>(this))
+					client->GetDistantTerrainCache().InvalidateForwardMesh();
+#endif
 				for (int z = 0; z < 32; ++z)
 					for (int x = 0; x < 32; ++x)
 					{

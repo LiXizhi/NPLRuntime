@@ -38,6 +38,7 @@
 #include "ChunkVertexBuilderManager.h"
 #include "BipedObject.h"
 #include "MultiFrameBlockWorldRenderer.h"
+#include "DistantImpostorRenderer.h"
 #include "BlockWorldClient.h"
 
 #include "ParaScriptingCommon.h"
@@ -266,6 +267,7 @@ namespace ParaEngine
 		Scoped_WriteLock<BlockReadWriteLock> lock_(GetReadWriteLock());
 		Cleanup();
 		CBlockWorld::LeaveWorld();
+		m_pMultiFrameRenderer->m_impostors->Reset();
 		m_distantTerrain.Clear();
 	}
 
@@ -2002,6 +2004,7 @@ namespace ParaEngine
 	}
 	void BlockWorldClient::DeleteDeviceObjects()
 	{
+		m_distantTerrain.ReleaseGraphics();
 		m_sharedIndexBuffer.ReleaseBuffer();
 		m_lightSphereVB.ReleaseBuffer();
 		m_lightSphereIB.ReleaseBuffer();
@@ -2016,6 +2019,7 @@ namespace ParaEngine
 
 	void BlockWorldClient::RendererRecreated()
 	{
+		m_distantTerrain.ReleaseGraphics();
 		m_sharedIndexBuffer.RendererRecreated();
 		m_lightSphereVB.RendererRecreated();
 		m_lightSphereIB.RendererRecreated();
@@ -4682,3 +4686,23 @@ namespace ParaEngine
 	}
 
 } // namespace ParaEngine
+
+bool ParaEngine::BlockWorldClient::CoversDistantPatch(int x,int z,int lowY,int highY)
+{
+    Scoped_ReadLock<BlockReadWriteLock> lock(GetReadWriteLock());
+    auto* region=GetRegion(x>>9,z>>9);
+    if(!region || region->IsLocked()) return false;
+    std::vector<Uint16x3> occupied;
+    region->GetOccupiedSections(x>>4,BlockConfig::SectionY(lowY),z>>4,(x+63)>>4,
+        BlockConfig::SectionY(highY),(z+63)>>4,occupied);
+    if(occupied.empty()) return false;
+    for(const auto& pos:occupied) {
+        auto found=m_renderChunksByPosition.find(GetBlockSparseIndex(pos.x,pos.y,pos.z));
+        if(found==m_renderChunksByPosition.end()) return false;
+        auto* chunk=found->second;
+        int index=chunk->GetViewIndex();
+        if(index<0 || size_t(index)>=m_visibleChunks.size() || m_visibleChunks[index]!=chunk ||
+           chunk->IsDirty() || !chunk->IsReadyOrEmpty() || !chunk->GetTotalFaceCount()) return false;
+    }
+    return true;
+}

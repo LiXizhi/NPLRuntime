@@ -428,6 +428,20 @@ float4  GetNormal(float2 texCoord) {
 }
 
 /* linear depth in camera space. [0, cameraFarPlane] */
+#include "distant_depth.h"
+float4 DistantBand; // w = layer valid in this view
+sampler distantDepthSampler:register(s9) = sampler_state {MinFilter=Point;MagFilter=Point;MipFilter=None;};
+float farDepthAt(float2 uv) {
+	return DistantBand.w>0.5 ? tex2Dlod(distantDepthSampler,float4(uv,0,0)).r : 0;
+}
+bool farAt(float2 uv,float nearZ) {
+	return distantWins(farDepthAt(uv),nearZ,uv*screenParam,DistantBand);
+}
+float visibleDepth(float2 uv) {
+	float n=tex2Dlod(depthSampler,float4(uv,0,0)).r;
+	float z=farDepthAt(uv);
+	return distantWins(z,n,uv*screenParam,DistantBand) ? z : n;
+}
 float  GetDepth(float2 texCoord) {
 	return tex2D(depthSampler, texCoord).x;
 }
@@ -1446,6 +1460,12 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	surface.albedo = DecodeSurfaceAlbedo(surface.albedo);
 	surface.normal = GetNormal(texCoord).xyz;
 	surface.depth = GetDepth(texCoord);
+	if (farAt(texCoord,surface.depth)) {
+		PSOut farResult;
+		farResult.Color=float4(rawColorSRGB,1);
+		farResult.Color2=float4(0,0,0,1);
+		return farResult;
+	}
 	surface.CameraEye = input.CameraEye;
 	surface.cameraSpacePos = input.CameraEye * surface.depth;
 	// r:category id,  g: sun light value, b: torch light value, a: natural terrain zig-zag blend code
@@ -2005,6 +2025,15 @@ float4 CompositePS1(VSOutput input) :COLOR
 	surface.normal = normal_.xyz;
 	surface.specularity = 1.0 - normal_.w;
 	surface.depth = GetDepth(texCoord);
+	if (farAt(texCoord,surface.depth))
+    {
+        if (WaterView.x<=0) return float4(surface.color,1);
+        surface.depth = farDepthAt(texCoord);
+        surface.CameraEye = input.CameraEye;
+        surface.cameraSpacePos = input.CameraEye * surface.depth;
+        ShadeSubmergedView(surface,1.0);
+        return float4(surface.color,1);
+    }
 	surface.CameraEye = input.CameraEye;
 	surface.cameraSpacePos = input.CameraEye * surface.depth;
 	// r:category id,  g: sun light value, b: torch light value
@@ -2021,6 +2050,7 @@ float4 CompositePS1(VSOutput input) :COLOR
 		// Sample at a texel center to avoid mixing sky depth into a bank silhouette.
 		float2 uv = (floor(texCoord * screenParam) + 0.5f) / screenParam;
 		float bedDepth = tex2D(compositeSampler, uv).r;
+		if (bedDepth<0.01) bedDepth=farDepthAt(uv);
 		float path = bedDepth > 0.01f ? max(0.0f, bedDepth - surface.depth) * length(input.CameraEye) : 80.0f;
 		float3 worldRay = mul(input.CameraEye, (float3x3)matViewInverse);
 		float waterDepth = bedDepth > 0.01f ? max(0.0f, bedDepth - surface.depth) * abs(worldRay.y) : 80.0f;
@@ -2213,14 +2243,14 @@ float3 DepthOfField(float2 pos)
 	float cursorDepth = centerDepthSmooth;
 	if (cursorDepth == 0.0) {
 		// just in case it is first person view. 
-		cursorDepth = tex2D(depthSampler, viewportOffset + viewportScale * 0.5).x;
+		cursorDepth = visibleDepth(viewportOffset + viewportScale * 0.5);
 	}
 
 	float blurclamp = MaxDOFBlur;
 
 	float2 aspectcorrect = float2(1.0, ViewAspect) * 1.5;
 
-	float depth = tex2D(depthSampler, pos).x;
+	float depth = visibleDepth(pos);
 	// depth += float(isHand) * 0.36f;
 
 	float factor = (depth - cursorDepth) / cameraFarPlane;
@@ -2239,7 +2269,7 @@ float3 DepthOfField(float2 pos)
 		[loop] for (int sampleIndex = 0; sampleIndex < 32; sampleIndex++) {
 			float2 offset = Disk32[sampleIndex];
 			float2 coord = ClampViewUV(pos + offset * aspectcorrect * blur * viewportScale);
-			float neighborDepth = tex2Dlod(depthSampler, float4(coord, 0, 0)).r;
+			float neighborDepth = visibleDepth(coord);
 			if (neighborDepth < 0.01) neighborDepth = cameraFarPlane;
 			float weight = exp(-abs(neighborDepth - depth) / max(0.25, depth * 0.05));
 			accumulated += tex2Dlod(compositeSampler, float4(coord, 0, 0)).rgb * weight;
@@ -2402,7 +2432,7 @@ float4 FinalPS(VSOutput input) :COLOR
 	}
 
 	float depth = GetDepth(texCoord);
-	if (depth >= 0.01f && FogStart < FogEnd && WaterView.x <= 0.0f)
+	if (depth >= 0.01f && !farAt(texCoord,depth) && FogStart < FogEnd && WaterView.x <= 0.0f)
 	{
 		if (UseSceneFog > 0.5f)
 		{

@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <vector>
 #include <array>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <unordered_map>
@@ -174,6 +175,15 @@ namespace ParaEngine
 		bool IsModified();
 		/** set modified. */
 		void SetModified(bool bModified = true);
+		uint64_t DistantSource() const { return m_sectionCacheGeneration; }
+        uint64_t DistantRevision(int x, int z) const {
+            return m_distantRevisions[((x & 511) >> 6) + (((z & 511) >> 6) * 8)].load(std::memory_order_relaxed);
+        }
+		std::array<uint64_t,64> DistantRevisions() const {
+            std::array<uint64_t,64> result;
+            for(size_t i=0;i<result.size();++i) result[i]=m_distantRevisions[i].load(std::memory_order_relaxed);
+            return result;
+        }
 
 		uint32 GetChunksLoaded() const;
 		void SetChunksLoaded(uint32 val);
@@ -260,6 +270,7 @@ namespace ParaEngine
 		std::unordered_map<uint32_t, BlockChunkPtr> m_chunks;
 		mutable std::mutex m_sectionsMutex;
 		uint64_t m_sectionCacheGeneration;
+		std::array<std::atomic<uint64_t>, 64> m_distantRevisions{};
 		std::map<int16_t, std::array<uint32_t, 32>> m_occupiedRows;
 		std::array<std::vector<int16_t>, 1024> m_columnSections;
 

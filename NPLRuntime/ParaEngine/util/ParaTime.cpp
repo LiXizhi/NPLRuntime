@@ -15,8 +15,6 @@
 
 using namespace ParaEngine;
 
-static bool initialized=false;
-static int queryCount=0;
 
 int64 ParaEngine::GetTimeMS( void )
 {
@@ -24,8 +22,25 @@ int64 ParaEngine::GetTimeMS( void )
 }
 
 
-#ifdef WIN32
-// win32 implementation
+#if defined(_WIN64)
+int64 ParaEngine::GetTimeUS()
+{
+    // QPC is synchronized across cores on supported Win64 systems. Read it on the
+    // calling core so that reading the frame clock cannot migrate the render thread.
+    static const int64 frequency = []() {
+        LARGE_INTEGER value;
+        QueryPerformanceFrequency(&value);
+        return value.QuadPart;
+    }();
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    const int64 seconds = counter.QuadPart / frequency;
+    const int64 remainder = counter.QuadPart % frequency;
+    return seconds * 1000000 + remainder * 1000000 / frequency;
+}
+#elif defined(WIN32)
+// Legacy 32-bit Windows clock.
+static bool initialized=false;
 static DWORD g_ProcMask;
 static DWORD g_SysMask;
 static HANDLE g_Thread;
@@ -42,11 +57,7 @@ int64 ParaEngine::GetTimeUS( void )
 		HANDLE mProc = GetCurrentProcess();
 
 		// Get the current Affinity
-#if _MSC_VER >= 1400 && defined (_M_X64)
-		GetProcessAffinityMask(mProc, (PDWORD_PTR)&g_ProcMask, (PDWORD_PTR)&g_SysMask);
-#else
 		GetProcessAffinityMask(mProc, &g_ProcMask, &g_SysMask);
-#endif
 		g_Thread = GetCurrentThread();
 
 		QueryPerformanceFrequency( &g_yo );
@@ -89,6 +100,7 @@ int64 ParaEngine::GetTimeUS( void )
 #include <sys/time.h>
 #include <unistd.h>
 
+static bool initialized=false;
 static timeval tp;
 static int64 initialTime;
 

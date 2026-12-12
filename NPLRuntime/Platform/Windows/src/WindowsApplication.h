@@ -105,6 +105,14 @@ namespace ParaEngine
 		bool UpdateViewPort();
 		void ApplyFullscreenWindowStyle(HWND hWnd, bool bFullscreen);
 		void handle_mainloop_timer(const boost::system::error_code& err);
+#ifdef _WIN64
+		bool ScheduleFrameAt(std::chrono::steady_clock::time_point deadline);
+		void UpdateFrameThreadPriority(bool foreground);
+		bool m_frameThreadPriorityRaised = false;
+		using KernelHandle = std::unique_ptr<void, decltype(&::CloseHandle)>;
+		KernelHandle m_frameTimer{nullptr, &::CloseHandle};
+		KernelHandle m_frameStop{::CreateEventW(nullptr, TRUE, FALSE, nullptr), &::CloseHandle};
+#endif
 		void StartWatchdog();
 		void FinishStartup(bool reachedWorld);
 		std::wstring m_launchDirectory;
