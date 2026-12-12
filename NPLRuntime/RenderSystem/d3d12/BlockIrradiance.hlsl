@@ -26,11 +26,13 @@ void main(uint3 cell : SV_DispatchThreadID)
     uint address = (pixel.x + 256 * pixel.y) * 8;
     float3 center = float3(cell) + 0.5;
     float4 sum = 0;
-    for (uint i = 0; i < 12; ++i)
+    // Even the first update covers the sphere. Taking every fourth ray
+    // from a golden-angle sequence aliases into near-parallel bands.
+    const uint rayCount = 20;
+    for (uint i = 0; i < rayCount; ++i)
     {
-        uint k = i * 4 + phase;
-        float y = (k + 0.5) / 24.0 - 1;
-        float a = k * 2.39996323;
+        float y = (i + (phase + 0.5) * 0.25) * (2.0 / rayCount) - 1;
+        float a = i * 2.39996323 + phase * 1.57079633;
         float3 dir = float3(cos(a), 0, sin(a)) * sqrt(1-y*y) + float3(0,y,0);
         RayDesc ray = {center, 0.01, dir, 9.0};
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
@@ -47,13 +49,23 @@ void main(uint3 cell : SV_DispatchThreadID)
         float emission = saturate(q.CommittedInstanceContributionToHitGroupIndex()/15.0);
         float direct = saturate(dot(n,sun.xyz)) * sun.w;
         if (direct > 0) direct *= Unoccluded(hit, sun.xyz);
-        float sky = Unoccluded(hit, normalize(float3(0.11,1,0.17)+0.6*n)) * sun.w;
-        float3 source = direct*float3(1,0.93,0.8) + sky*float3(0.09,0.12,0.18)
-            + emission*emission*float3(1.6,1.13,0.72);
-        sum.rgb += albedo * source * (0.56 / (1 + 0.095*t*t));
+        // Vary the sky connection across the strata. Keep it above the
+        // hit plane so a ceiling cannot collect sky through its own roof.
+        float sky = 0;
+        if (n.y >= 0 && sun.w > 0)
+        {
+            float3 lateral = float3(dir.z,0,-dir.x);
+            float3 skyDir = normalize(float3(0,1,0) + 0.75*n + 0.7*lateral);
+            sky = Unoccluded(hit,skyDir) * sun.w;
+        }
+        float3 source = direct*float3(1.35,1.25,1.07) + sky*float3(0.32,0.38,0.48)
+            + emission*emission*float3(1.45,1.05,0.68);
+        // The subtended solid angle already accounts for distance.
+        // Taper only far hits to bound the influence of the volume edge.
+        sum.rgb += albedo * source * (0.78 * (1 - smoothstep(3.0,9.0,t)));
         sum.a += saturate(t*0.65);
     }
-    sum /= 12;
+    sum /= rayCount;
     if (phase != 0)
     {
         uint2 old = atlas.Load2(address);

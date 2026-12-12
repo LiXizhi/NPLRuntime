@@ -10,7 +10,7 @@
 #endif
 #include <windows.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_5.h>
 #include <wrl/client.h>
 
 #include <cstring>
@@ -273,6 +273,14 @@ namespace ParaEngine
 		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 		scDesc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
 		scDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+		// DXGI requires opt-in at creation even when only the profiling path
+		// requests unsynchronized windowed presentation.
+		ComPtr<IDXGIFactory5> factory5;
+		BOOL allowTearing = FALSE;
+		if (SUCCEEDED(factory.As(&factory5)) &&
+			SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing))) &&
+			allowTearing)
+			scDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
 		DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsDesc = {};
 		fsDesc.Windowed = cfg.isWindowed ? TRUE : FALSE;
@@ -285,6 +293,11 @@ namespace ParaEngine
 			&fsDesc,
 			nullptr,
 			&swapChain1);
+		if (FAILED(hr) && (scDesc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))
+		{
+			scDesc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+			hr = factory->CreateSwapChainForHwnd(cmdQueue.Get(), hWnd, &scDesc, &fsDesc, nullptr, &swapChain1);
+		}
 		if (FAILED(hr) || !swapChain1)
 		{
 			OUTPUT_LOG("ERROR: CreateSwapChainForHwnd failed for D3D12 (hr=0x%08X)\n", static_cast<unsigned int>(hr));

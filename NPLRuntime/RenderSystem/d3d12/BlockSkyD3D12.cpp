@@ -208,7 +208,7 @@ namespace ParaEngine
 	bool RenderDeviceD3D12::TraceBlockIrradiance(IRHITexture* atlas, const float* sun, unsigned phase)
 	{
 #ifdef PE_BLOCK_SKY_DXR
-		if (!SupportsBlockIrradiance() || !m_blockTLAS || !atlas || atlas->GetWidth() != AtlasWidth ||
+		if (!sun || phase >= 4 || !SupportsBlockIrradiance() || !m_blockTLAS || !atlas || atlas->GetWidth() != AtlasWidth ||
 			atlas->GetHeight() != AtlasHeight || atlas->GetFormat() != PixelFormat::A16B16G16R16F) return false;
 		auto* cmd = EnsureRecording();
 		if (!cmd) return false;

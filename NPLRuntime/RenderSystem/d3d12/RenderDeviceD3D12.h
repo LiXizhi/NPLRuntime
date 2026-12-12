@@ -13,7 +13,7 @@
 #endif
 #include <windows.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_5.h>
 #include <wrl/client.h>
 
 #include <atomic>
@@ -178,6 +178,7 @@ namespace ParaEngine
 		virtual bool BeginScene() override;
 		virtual bool EndScene() override;
 		virtual bool Present() override;
+		void SetProfilingPresentation(bool enabled) override { m_profilePresentation = enabled; }
 		virtual void Flush() override;
 
 	private:
@@ -360,6 +361,8 @@ namespace ParaEngine
 
 		ParaViewport m_currentViewport = {};
 		bool m_vsyncEnabled = false;
+		bool m_profilePresentation = false;
+		UINT m_swapChainFlags = 0;
 		bool m_isShuttingDown = false;
 	};
 }

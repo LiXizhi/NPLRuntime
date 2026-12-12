@@ -690,8 +690,9 @@ namespace ParaEngine
 				pEffect->setParameter(CEffectFile::k_ConstVector1, v4.ptr());
 				const bool bFancyEffect = (dwRenderMethod == BLOCK_RENDER_FANCY_SHADER && nRenderPass != BlockRenderPass_AlphaBlended);
 				const bool bWetGlassActive = bFancyEffect && IsBlockWetGlassActive(pEffect);
-				const bool writeBlendCodes = m_terrainZigZagEnabled && bFancyEffect && nRenderPass == BlockRenderPass_Opaque;
-				int32_t curZigZagBlendCode = 0;
+				const bool writeSurfaceCodes = bFancyEffect && nRenderPass == BlockRenderPass_Opaque;
+				int32_t finishCode = 0;
+				int32_t curSurfaceCode = 0;
 
 				IndexBufferDevicePtr_type pIndexBuffer = GetIndexBuffer();
 				CGlobals::GetRenderDevice()->SetIndices(pIndexBuffer);
@@ -754,6 +755,23 @@ namespace ParaEngine
 					{
 						curTemplateId = pRenderTask->GetTemplateId();
 						curMaterialId = pRenderTask->GetMaterialId();
+						// Reuse the MRT terrain byte on non-terrain blocks. Keep custom
+						// materials in charge of their own finish (mrt_blocks.fx).
+						finishCode = 0;
+						if (writeSurfaceCodes && curMaterialId <= 0 && pTemplate->GetCategoryID() == 0)
+						{
+							switch (curTemplateId)
+							{
+							case 81: case 138: case 139: case 140: // planks
+							case 98: case 126: case 99: case 128:  // logs
+							case 160: case 183: case 184: case 185: // slabs
+							case 112: case 172: case 173: case 188: // stairs
+								finishCode = 248;
+								break;
+							case 143: finishCode = 249; break; // iron
+							case 142: finishCode = 250; break; // gold
+							}
+						}
 						if (curMaterialId > 0) {
 							if (bFancyEffect)
 							{
@@ -801,7 +819,7 @@ namespace ParaEngine
 							{
 								curPass = passId;
 								bHasLastMinPos = false;
-								curZigZagBlendCode = -1;
+								curSurfaceCode = -1;
 								curHasNormal = -1;
 
 								pCurTex0 = 0;
@@ -1099,12 +1117,13 @@ namespace ParaEngine
 						pEffect->setParameter(CEffectFile::k_worldPos, &vWorldPos);
 					}
 
-					if (writeBlendCodes)
+					if (writeSurfaceCodes)
 					{
-						const int32_t blendCode = (int32_t)ComputeTerrainZigZagBlendCode(pTemplate, curMaterialId, pRenderTask->GetUserData());
-						if (blendCode != curZigZagBlendCode)
+						const int32_t blendCode = finishCode || !m_terrainZigZagEnabled ? finishCode :
+							ComputeTerrainZigZagBlendCode(pTemplate, curMaterialId, pRenderTask->GetUserData());
+						if (blendCode != curSurfaceCode)
 						{
-							curZigZagBlendCode = blendCode;
+							curSurfaceCode = blendCode;
 							v4.z = (float)blendCode / 255.0f;
 							pEffect->setParameter(CEffectFile::k_ConstVector1, v4.ptr());
 						}
@@ -3366,7 +3385,7 @@ namespace ParaEngine
 			return 0;
 		}
 
-		// Encode (priorityTier << 4) | subTypeId in [1..254] (0 = straight/excluded, 255 = legacy uninitialized).
+		// Encode (priorityTier << 4) | subTypeId in [1..127]. 0 = excluded, 128..250 = material, 255 = legacy.
 		switch (pTemplate->GetID())
 		{
 		// Tier 7: Lush surface cover (grass, snow, mycelium)

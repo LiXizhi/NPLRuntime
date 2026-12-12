@@ -172,6 +172,9 @@ BlockPSOut BasicBlockPS(BasicBlockVSOut input)
 	float4 albedoColor = tex2D(tex0Sampler,input.texcoord);
 	o.Color = albedoColor * input.color;
 	o.BlockInfo = float4(input.depth.rgb, g_parameter0.z);
+	// Classify the standard iron/gold templates for both SSR and DXR.
+	if (g_parameter0.z >= 248.5 / 255.0 && g_parameter0.z <= 250.5 / 255.0)
+		o.BlockInfo.r = 50.0 / 255.0;
 	o.Depth = float4(input.depth.a,0,0,1);
 	o.Normal = float4(input.normal.xyz, 1.0);
 	return o;
@@ -537,6 +540,9 @@ BlockPSOut BumpBlockPS(BumpBlockVSOut input)
 	float4 albedoColor = tex2D(tex0Sampler, input.texcoord);
 	o.Color = albedoColor * input.color;
 	o.BlockInfo = float4(input.depth.rgb, g_parameter0.z);
+	// Classify the standard iron/gold templates for both SSR and DXR.
+	if (g_parameter0.z >= 248.5 / 255.0 && g_parameter0.z <= 250.5 / 255.0)
+		o.BlockInfo.r = 50.0 / 255.0;
 	o.Depth = float4(input.depth.a, 0, 0, 1);
 
 	float3 normal = input.normal.xyz;
@@ -662,7 +668,11 @@ BlockPSOut MaterialMainPS(BumpBlockVSOut input)
 	albedoColor = albedoColor * materialBaseColor;
 	
 	o.Color = albedoColor * input.color;
-	o.BlockInfo = float4(input.depth.rgb, g_parameter0.z);
+	// Material faces never use terrain blending. Reserve bytes 128..247
+	// for 8 metallic levels x 15 roughness levels (see SurfaceFinish).
+	float finish = 128.0 + 15.0 * floor(saturate(materialMetallic) * 7.0 + 0.5)
+		+ floor(saturate(materialRoughness) * 14.0 + 0.5);
+	o.BlockInfo = float4(input.depth.rgb, finish / 255.0);
 	o.Depth = float4(input.depth.a, 0, 0, 1);
 
 	if (materialEmissiveColor.a > 0)

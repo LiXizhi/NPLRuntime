@@ -7,6 +7,7 @@
 #include <d3dcompiler.h>
 #include <d3d12shader.h>
 #include <dxcapi.h>
+#include <DirectXPackedVector.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1766,6 +1767,7 @@ namespace ParaEngine
 
 		DXGI_SWAP_CHAIN_DESC1 scDesc = {};
 		m_swapChain->GetDesc1(&scDesc);
+		m_swapChainFlags = scDesc.Flags;
 		m_backBufferWidth = scDesc.Width > 0 ? scDesc.Width : width;
 		m_backBufferHeight = scDesc.Height > 0 ? scDesc.Height : height;
 		m_renderTargetWidth = m_backBufferWidth;
@@ -1850,7 +1852,7 @@ namespace ParaEngine
 		ReleaseBackBufferViews();
 
 		m_swapChain->SetFullscreenState(isWindowed ? FALSE : TRUE, nullptr);
-		HRESULT hr = m_swapChain->ResizeBuffers(FRAME_COUNT, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
+		HRESULT hr = m_swapChain->ResizeBuffers(FRAME_COUNT, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, m_swapChainFlags);
 		if (!CheckResult(hr, "ResizeBuffers"))
 		{
 			OUTPUT_LOG("ERROR: D3D12 ResizeBuffers(%ux%u) failed (hr=0x%08X)\n", width, height, static_cast<unsigned int>(hr));
@@ -3360,7 +3362,17 @@ namespace ParaEngine
 		{
 			const uint8_t* srcRow = src + static_cast<size_t>(y) * fp.Footprint.RowPitch;
 			uint8_t* dstRow = dst + static_cast<size_t>(y) * static_cast<size_t>(td.Width) * 4u;
-			if (isBGRA)
+			if (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+			{
+				// ReadTexturePixels callers allocate four bytes per pixel. Convert
+				// linear HDR previews to RGBA8 instead of copying half a row.
+				using namespace DirectX::PackedVector;
+				const auto* rgba = reinterpret_cast<const XMHALF4*>(srcRow);
+				auto* unorm = reinterpret_cast<XMUBYTEN4*>(dstRow);
+				for (UINT64 x = 0; x < td.Width; ++x)
+					XMStoreUByteN4(unorm + x, XMLoadHalf4(rgba + x));
+			}
+			else if (isBGRA)
 			{
 				for (UINT64 x = 0; x < td.Width; ++x)
 				{
@@ -4487,7 +4499,14 @@ namespace ParaEngine
 		if (!SubmitRecordedCommands())
 			return false;
 
-		const bool presented = CheckResult(m_swapChain->Present(m_vsyncEnabled ? 1 : 0, 0), "Present");
+		UINT flags = 0;
+		if (m_profilePresentation && !m_vsyncEnabled && (m_swapChainFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))
+		{
+			BOOL fullscreen = FALSE;
+			if (SUCCEEDED(m_swapChain->GetFullscreenState(&fullscreen, nullptr)) && !fullscreen)
+				flags = DXGI_PRESENT_ALLOW_TEARING;
+		}
+		const bool presented = CheckResult(m_swapChain->Present(m_vsyncEnabled ? 1 : 0, flags), "Present");
 		if (!SignalFrameFence())
 			return false;
 

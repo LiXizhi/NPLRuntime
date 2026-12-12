@@ -126,16 +126,23 @@ float calculatePCSSShadowFactor(
 		float penumbraRatio = smoothstep(0.0f, 0.060f, blockerDistance);
 		float filterRadius = lerp(0.82f, maxFilterTexels, penumbraRatio) * invShadowMapSize;
 
-		// Step 3: Golden-Angle Vogel disk PCF
+		// Rotate a precomputed Vogel disk. Only the angle of the kernel
+		// varies per receiver, so the loop needs no per-tap trigonometry.
+#define PCSS_TAP(i) (float2(cos((i)*2.3999632f),sin((i)*2.3999632f))*sqrt((i)+0.5f))
+		static const float2 taps[16] = {
+			PCSS_TAP(0), PCSS_TAP(1), PCSS_TAP(2), PCSS_TAP(3),
+			PCSS_TAP(4), PCSS_TAP(5), PCSS_TAP(6), PCSS_TAP(7),
+			PCSS_TAP(8), PCSS_TAP(9), PCSS_TAP(10), PCSS_TAP(11),
+			PCSS_TAP(12), PCSS_TAP(13), PCSS_TAP(14), PCSS_TAP(15)
+		};
+#undef PCSS_TAP
 		int pcfCount = (qualityLevel >= 5.0f) ? 16 : 12;
 		float fCount = (float)pcfCount;
+		float2 axis = float2(cosA,sinA) * (filterRadius * rsqrt(fCount));
 		float visibility = 0.0f;
-		[loop] for (int k = 0; k < 16; k++)
+		[loop] for (int k = 0; k < pcfCount; ++k)
 		{
-			if (k >= pcfCount) break;
-			float r = sqrt(((float)k + 0.5f) / fCount);
-			float theta = (float)k * 2.3999632f + rotAngle;
-			float2 offset = float2(cos(theta), sin(theta)) * (r * filterRadius);
+			float2 offset = axis*taps[k].x + float2(-axis.y,axis.x)*taps[k].y;
 			float d = tex2Dlod(s, float4(uv + offset, 0.0f, 0.0f)).r;
 			visibility += (d >= shadowTestDepth) ? 1.0f : 0.0f;
 		}

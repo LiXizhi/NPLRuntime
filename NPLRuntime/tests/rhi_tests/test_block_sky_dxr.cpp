@@ -113,9 +113,10 @@ int main()
 	auto trace = [&](const std::vector<BlockSkySpan>& spans) {
 		return tracer->TraceBlockSky(spans, texture) && device->ReadTexturePixels(texture, pixels.data());
 	};
-	auto sample = [&](int x, int y, int z) {
-		return pixels[(z + 32 * (y / 8)) * Sky::AtlasWidth + x + 32 * (y % 8)];
+	auto atlasIndex = [](int x, int y, int z) {
+		return (z + 32 * (y / 8)) * Sky::AtlasWidth + x + 32 * (y % 8);
 	};
+	auto sample = [&](int x, int y, int z) { return pixels[atlasIndex(x,y,z)]; };
 	std::vector<BlockSkySpan> roof;
 	for (int z = 8; z < 32; ++z) roof.push_back({8, 16, (uint8_t)z, 16, 0xff00ff});
 	if (!trace(roof) || !TestReflectionReprojection(*device, *tracer)) return 1;
@@ -128,8 +129,21 @@ int main()
 		PixelFormat::A16B16G16R16F, PixelFormat::Unknown));
 	const float sun[] = {0,1,0,1};
 	if (!gi || tracer->TraceBlockIrradiance(texture, sun, 0)) return 1;
+	auto* diffuse = gi->GetColorTexture();
+	if (tracer->TraceBlockIrradiance(diffuse, nullptr, 0) ||
+		tracer->TraceBlockIrradiance(diffuse, sun, 4)) return 1;
 	for (unsigned phase = 0; phase < 4; ++phase)
-		if (!tracer->TraceBlockIrradiance(gi->GetColorTexture(), sun, phase)) return 1;
+		if (!tracer->TraceBlockIrradiance(diffuse, sun, phase)) return 1;
+	std::vector<uint32_t> probes(Sky::AtlasWidth * Sky::AtlasHeight);
+	auto readProbes = [&]() { return device->ReadTexturePixels(diffuse, probes.data()); };
+	auto fromAbove = [&]() { return probes[atlasIndex(16,17,16)]; };
+	auto fromBelow = [&]() { return probes[atlasIndex(16,15,16)]; };
+	if (!readProbes()) return 1;
+	// Only the sun-facing side of the magenta roof should return red and
+	// blue. A solid cell must be excluded from interpolation (alpha zero).
+	std::printf("Diffuse roof above %08x, below %08x\n", fromAbove(), fromBelow());
+	if (!(fromAbove() & 255) || (fromAbove() & 0xff00) || !(fromAbove() & 0xff0000) ||
+		(fromBelow() & 0xffffff) || probes[atlasIndex(16,16,16)] != 0) return 1;
 	tracer->ReleaseBlockIrradiance();
 	if (tracer->TraceBlockIrradiance(gi->GetColorTexture(), sun, 1) ||
 		!tracer->TraceBlockIrradiance(gi->GetColorTexture(), sun, 0)) return 1;
@@ -168,8 +182,16 @@ int main()
 	for (auto& span : lamps) span.material = 0x0f804020;
 	view.daylight = 0;
 	if (!trace(lamps) || !traceReflections() || (reflected[0] & 255) <= 128 || (reflected[0] >> 24) != 255) return 1;
+	const float night[] = {0,1,0,0};
+	if (!tracer->TraceBlockIrradiance(diffuse, night, 0) || !readProbes()) return 1;
+	uint32_t lamp = fromBelow();
+	std::printf("Diffuse lamp at night %08x\n", lamp);
+	if ((lamp & 255) <= ((lamp >> 8) & 255) || ((lamp >> 8) & 255) == 0) return 1;
 	view.daylight = 1;
-	if (!trace(roof)) return 1;
+	// A geometry change and phase zero must discard all old lamp energy.
+	if (!trace(roof) || !tracer->TraceBlockIrradiance(diffuse, night, 0) ||
+		!readProbes() || (fromBelow() & 0xffffff) || (fromAbove() & 0xffffff)) return 1;
+	tracer->ReleaseBlockIrradiance();
 	// A green animated triangle lies between the receiving surface and the magenta roof.
 	player.vertices = {{10,14,12,0xff00ff00}, {22,14,12,0xff00ff00}, {16,14,22,0xff00ff00}};
 	player.indices = {0,1,2};
