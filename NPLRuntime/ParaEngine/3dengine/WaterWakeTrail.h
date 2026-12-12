@@ -2,17 +2,23 @@
 #include <deque>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace ParaEngine
 {
+	struct SPRITEVERTEX;
+
 	struct WaterWakeNode
 	{
 		Vector3 pos;
 		Vector3 right;
 		float arcLen;
 		float spawnTime;
-		float speedNorm;
+		float halfWidth;
+		float spreadRate;
 		float turnFactor;
+		DWORD color;
+		bool startsStrip;
 	};
 
 	struct WaterWakeEmitter
@@ -26,10 +32,6 @@ namespace ParaEngine
 		float heightOffset = 0.045f;
 		float maxSpeed = 18.0f;
 		LinearColor color = LinearColor(1.0f, 1.0f, 1.0f, 0.94f);
-		float totalArcLen = 0.0f;
-		bool hasLastPos = false;
-		Vector3 lastSamplePos = Vector3::ZERO;
-		Vector3 lastSampleDir = Vector3(1.0f, 0.0f, 0.0f);
 		float lastUpdateTime = 0.0f;
 	};
 
@@ -52,6 +54,7 @@ namespace ParaEngine
 
 	private:
 		std::unordered_map<std::string, WaterWakeEmitter> m_emitters;
+		std::vector<SPRITEVERTEX> m_vertexScratch;
 		float m_fElapsedTime;
 	};
 }

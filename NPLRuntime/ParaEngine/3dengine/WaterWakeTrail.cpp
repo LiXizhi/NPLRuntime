@@ -13,7 +13,6 @@
 #include "json/json.h"
 #include <algorithm>
 #include <cmath>
-#include <vector>
 
 using namespace ParaEngine;
 
@@ -95,7 +94,8 @@ bool CWaterWakeTrailManager::UpdateFromJson(const char* sJson)
 	else
 		forward /= fwdLen;
 
-	// Horizontal right vector (Y-up cross forward)
+	// The positive edge of the strip (right in UV space) points to port.
+	// Positive yaw turns to starboard, so that edge is on the outside.
 	Vector3 right(-forward.z, 0.0f, forward.x);
 	Vector3 pos(x, y, z);
 
@@ -108,63 +108,51 @@ bool CWaterWakeTrailManager::UpdateFromJson(const char* sJson)
 	if (speedNorm < 0.04f)
 		return true;
 
-	bool shouldPush = false;
-	float distMoved = 0.0f;
-	if (!em.hasLastPos || em.nodes.empty())
+	// Keep the sampled track fixed and move only its unsampled tip. Accumulate
+	// each actual step once, including frames shorter than the sample spacing.
+	WaterWakeNode node;
+	node.startsStrip = em.nodes.empty();
+	node.arcLen = 0.0f;
+	if (!em.nodes.empty())
 	{
-		shouldPush = true;
-	}
-	else
-	{
-		Vector3 delta = pos - em.lastSamplePos;
-		delta.y = 0.0f;
-		distMoved = delta.length();
-		float dotDir = forward.x * em.lastSampleDir.x + forward.z * em.lastSampleDir.z;
-		if (distMoved > 25.0f)
-		{
-			// Teleport/reset detected: start a fresh trail
-			em.nodes.clear();
-			em.totalArcLen = 0.0f;
-			distMoved = 0.0f;
-			shouldPush = true;
-		}
-		else if (distMoved >= em.sampleStep || (distMoved >= 0.25f && dotDir < 0.996f))
-		{
-			shouldPush = true;
-		}
-	}
-
-	if (shouldPush)
-	{
-		em.totalArcLen += distMoved;
-		WaterWakeNode node;
-		node.pos = pos;
-		node.right = right;
-		node.arcLen = em.totalArcLen;
-		node.spawnTime = m_fElapsedTime;
-		node.speedNorm = speedNorm;
-		node.turnFactor = turnFactor;
-		em.nodes.push_back(node);
-		while (em.nodes.size() > MAX_WAKE_NODES_PER_EMITTER)
-			em.nodes.pop_front();
-
-		em.hasLastPos = true;
-		em.lastSamplePos = pos;
-		em.lastSampleDir = forward;
-	}
-	else if (!em.nodes.empty())
-	{
-		// Smoothly stretch newest tip to current boat stern so trail never lags behind the hull
-		WaterWakeNode& tip = em.nodes.back();
+		const auto& tip = em.nodes.back();
 		Vector3 delta = pos - tip.pos;
 		delta.y = 0.0f;
-		tip.pos = pos;
-		tip.right = right;
-		tip.spawnTime = m_fElapsedTime;
-		tip.speedNorm = speedNorm;
-		tip.turnFactor = turnFactor;
-		tip.arcLen = em.totalArcLen + delta.length();
+		const float step = delta.length();
+		// Keep a separate end cap for each run, including restarts near the
+		// same position and reversing through zero speed.
+		node.startsStrip = step > 25.0f || m_fElapsedTime - tip.spawnTime > 0.35f
+			|| right.x * tip.right.x + right.z * tip.right.z < 0.0f;
+		if (!node.startsStrip && step < 1e-4f)
+			return true;
+		if (!node.startsStrip)
+		{
+			node.arcLen = tip.arcLen + step;
+			if (em.nodes.size() >= 2 && !tip.startsStrip)
+			{
+				const auto& anchor = em.nodes[em.nodes.size() - 2];
+				const float spacing = tip.arcLen - anchor.arcLen;
+				const float alignment = tip.right.x * anchor.right.x + tip.right.z * anchor.right.z;
+				if (spacing < em.sampleStep && (spacing < 0.25f || alignment >= 0.996f))
+					em.nodes.pop_back();
+			}
+		}
 	}
+
+	// Freeze the dimensions and tint at emission so boost/drift changes only
+	// affect newly displaced water. Speed controls opacity independently of age.
+	const float strength = std::sqrt(speedNorm);
+	const float opacity = strength * std::min(1.0f, (speedNorm - 0.04f) * 20.0f);
+	node.pos = pos;
+	node.right = right;
+	node.spawnTime = m_fElapsedTime;
+	node.halfWidth = em.baseWidth * 0.5f;
+	node.spreadRate = em.spreadRate * strength;
+	node.turnFactor = turnFactor;
+	node.color = LinearColor(em.color.r, em.color.g, em.color.b, std::min(1.0f, std::max(0.0f, em.color.a * opacity)));
+	em.nodes.push_back(node);
+	while (em.nodes.size() > MAX_WAKE_NODES_PER_EMITTER)
+		em.nodes.pop_front();
 
 	return true;
 }
@@ -198,7 +186,8 @@ void CWaterWakeTrailManager::Render(float fTimeDelta)
 	if (!pd3dDevice)
 		return;
 
-	std::vector<SPRITEVERTEX> vertices;
+	auto& vertices = m_vertexScratch;
+	vertices.clear();
 	Vector3 vRenderOrigin = CGlobals::GetScene()->GetRenderOrigin();
 
 	for (const auto& kv : m_emitters)
@@ -208,7 +197,7 @@ void CWaterWakeTrailManager::Render(float fTimeDelta)
 			continue;
 
 		const size_t nNodes = em.nodes.size();
-		vertices.reserve(vertices.size() + (nNodes - 1) * 6);
+		size_t stripTip = 0;
 
 		auto makePair = [&](size_t idx, SPRITEVERTEX& outL, SPRITEVERTEX& outR)
 		{
@@ -216,29 +205,38 @@ void CWaterWakeTrailManager::Render(float fTimeDelta)
 			float age = std::max(0.0f, m_fElapsedTime - n.spawnTime);
 			float ageNorm = std::min(1.0f, age / em.lifetime);
 
-			// Kelvin V-wake expansion over age
-			float halfW = em.baseWidth * 0.5f + std::pow(ageNorm, 0.78f) * em.spreadRate * em.lifetime * 0.45f;
-			// Slight outer wing widening during sharp turns
-			float leftW = halfW * (1.0f + std::max(0.0f, n.turnFactor) * 0.25f);
-			float rightW = halfW * (1.0f + std::max(0.0f, -n.turnFactor) * 0.25f);
-
-			float headFade = (idx + 1 == nNodes) ? 0.85f : std::min(1.0f, (float)(nNodes - 1 - idx) * 0.45f + 0.55f);
-			float lifeFade = (1.0f - ageNorm) * n.speedNorm * em.color.a * headFade;
-			lifeFade = std::min(1.0f, std::max(0.0f, lifeFade));
-			DWORD col = LinearColor(em.color.r, em.color.g, em.color.b, lifeFade);
+			// The spray thrown out by the sponsons loses its lateral speed
+			// quickly. Only the slower surface wave keeps growing afterwards.
+			const float jet = std::min(1.0f, age / 0.40f);
+			const float spread = n.spreadRate * (0.36f * age + 0.36f * jet * (2.0f - jet));
+			const float leftW = n.halfWidth + spread * (1.0f + std::max(0.0f, -n.turnFactor) * 0.25f);
+			const float rightW = n.halfWidth + spread * (1.0f + std::max(0.0f, n.turnFactor) * 0.25f);
 
 			Vector3 center = n.pos - vRenderOrigin;
 			center.y += em.heightOffset;
 
+			// Find each continuous strip's own tip once. A previous run keeps
+			// its soft end when the boat takes off and lands farther away.
+			if (idx == 0 || n.startsStrip)
+			{
+				stripTip = idx;
+				while (stripTip + 1 < nNodes && !em.nodes[stripTip + 1].startsStrip)
+					++stripTip;
+			}
+			// Keep the sprite vertex format. Sign encodes the side, integer
+			// steps encode the first 4 m aft in 1/64 m, fraction encodes age.
+			// water_wake.fx decodes these before raster interpolation.
+			const float aft = std::min(4.0f, em.nodes[stripTip].arcLen - n.arcLen);
+			const float packedU = 1.0f + std::floor(aft * 64.0f + 0.5f) + ageNorm * 0.5f;
 			outL.p = center - n.right * leftW;
-			outL.tu = 0.0f;
+			outL.tu = -packedU;
 			outL.tv = n.arcLen;
-			outL.color = col;
+			outL.color = n.color;
 
 			outR.p = center + n.right * rightW;
-			outR.tu = 1.0f;
+			outR.tu = packedU;
 			outR.tv = n.arcLen;
-			outR.color = col;
+			outR.color = n.color;
 		};
 
 		SPRITEVERTEX prevL, prevR;
@@ -248,13 +246,16 @@ void CWaterWakeTrailManager::Render(float fTimeDelta)
 			SPRITEVERTEX curL, curR;
 			makePair(i, curL, curR);
 
-			vertices.push_back(prevL);
-			vertices.push_back(curR);
-			vertices.push_back(prevR);
+			if (!em.nodes[i].startsStrip)
+			{
+				vertices.push_back(prevL);
+				vertices.push_back(curR);
+				vertices.push_back(prevR);
 
-			vertices.push_back(prevL);
-			vertices.push_back(curL);
-			vertices.push_back(curR);
+				vertices.push_back(prevL);
+				vertices.push_back(curL);
+				vertices.push_back(curR);
+			}
 
 			prevL = curL;
 			prevR = curR;
