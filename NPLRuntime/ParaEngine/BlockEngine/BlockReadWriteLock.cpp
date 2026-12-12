@@ -7,17 +7,56 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include "os_calls.h"
+#include "ParaTime.h"
 #include "BlockReadWriteLock.h"
+#include <vector>
 
 using namespace ParaEngine;
 
-ParaEngine::BlockReadWriteLock::BlockReadWriteLock()
+// Only the world lock participates. All bookkeeping is protected by its
+// existing mutex. Log after releasing both the mutex and the write lock.
+struct BlockReadWriteLock::Trace
+{
+	struct Hold
+	{
+		size_t tid;
+		const char* job;
+		int64 begin;
+	};
+	std::vector<Hold> readers;
+	Hold writer = {}, last = {};
+	int64 released = 0, requested = 0;
+
+	void EndReader(size_t tid)
+	{
+		for (size_t i = readers.size(); i > 0; --i)
+		{
+			if (readers[i-1].tid != tid) continue;
+			last = readers[i-1];
+			released = GetTimeUS();
+			readers[i-1] = readers.back();
+			readers.pop_back();
+			break;
+		}
+	}
+};
+
+ParaEngine::BlockReadWriteLock::BlockReadWriteLock(bool worldLock)
 	:m_nActiveReaders(0), m_nWaitingWriters(0), m_activeWriterId(0), m_nWaitingReaders(0), m_writelock_recursive_depth(0), m_readlock_recursive_depth(0)
 {
-
+#if defined(_WIN64)
+	char flag[2] = {};
+	if (worldLock && ::GetEnvironmentVariableA("PE_BLOCK_LOCK_TRACE", flag, sizeof(flag)) == 1 && flag[0] == '1')
+	{
+		m_trace = std::make_unique<Trace>();
+		m_trace->readers.reserve(8);
+	}
+#endif
 }
 
-void ParaEngine::BlockReadWriteLock::BeginRead()
+BlockReadWriteLock::~BlockReadWriteLock() = default;
+
+void ParaEngine::BlockReadWriteLock::BeginRead(const char* job)
 {
 	std::unique_lock<std::mutex> Lock_(m_mutex);
 
@@ -39,9 +78,11 @@ void ParaEngine::BlockReadWriteLock::BeginRead()
 			// check again if we can read
 			// we will favor writer. when read must wait until all writers are released. 
 			if (StartReadFromWaitingReader())
-				return;
+				break;
 		}
 	}
+	if (m_trace)
+		m_trace->readers.push_back({GetCurrentThreadId(), job, GetTimeUS()});
 }
 
 void ParaEngine::BlockReadWriteLock::EndRead()
@@ -54,6 +95,8 @@ void ParaEngine::BlockReadWriteLock::EndRead()
 		return;
 	}
 
+	if (m_trace)
+		m_trace->EndReader(GetCurrentThreadId());
 	if (--m_nActiveReaders == 0 && m_nWaitingWriters > 0)
 	{
 		Lock_.unlock();
@@ -68,7 +111,7 @@ size_t ParaEngine::BlockReadWriteLock::GetCurrentThreadId()
 	return nWriterId;
 }
 
-void ParaEngine::BlockReadWriteLock::BeginWrite(size_t nWriterId /*= 0*/)
+void ParaEngine::BlockReadWriteLock::BeginWrite(size_t nWriterId, const char* job)
 {
 	if (nWriterId == 0)
 	{
@@ -83,9 +126,10 @@ void ParaEngine::BlockReadWriteLock::BeginWrite(size_t nWriterId /*= 0*/)
 		m_writelock_recursive_depth++;
 		return;
 	}
-	// check write access     
+	int64 requested = 0;
 	if (!StartWriteFromNewWriter(nWriterId))
 	{
+		if (m_trace) requested = GetTimeUS();
 		while (true)
 		{
 			m_writer_signal.wait(Lock_);
@@ -96,6 +140,11 @@ void ParaEngine::BlockReadWriteLock::BeginWrite(size_t nWriterId /*= 0*/)
 		}
 	}
 	m_writelock_recursive_depth = 1;
+	if (m_trace)
+	{
+		m_trace->writer = {GetCurrentThreadId(), job, GetTimeUS()};
+		m_trace->requested = requested;
+	}
 }
 
 void ParaEngine::BlockReadWriteLock::EndWrite()
@@ -107,6 +156,22 @@ void ParaEngine::BlockReadWriteLock::EndWrite()
 		return;
 	}
 
+	// The last holder can be another writer, or the last of several
+	// concurrent readers. Do not attribute post-release scheduling to it.
+	Trace::Hold holder, waiter;
+	int64 requested = 0, released = 0;
+	if (m_trace)
+	{
+		if (m_trace->requested && m_trace->writer.begin - m_trace->requested >= 1000)
+		{
+			waiter = m_trace->writer;
+			holder = m_trace->last;
+			requested = m_trace->requested;
+			released = m_trace->released;
+		}
+		m_trace->last = m_trace->writer;
+		m_trace->released = GetTimeUS();
+	}
 	m_activeWriterId = 0;
 	if (m_nWaitingReaders > 0 && AllowReader())
 	{
@@ -119,6 +184,15 @@ void ParaEngine::BlockReadWriteLock::EndWrite()
 		Lock_.unlock();
 		// notify one writer
 		m_writer_signal.notify_one();
+	}
+	if (requested)
+	{
+		if (Lock_.owns_lock()) Lock_.unlock();
+		OUTPUT_LOG("BlockLockWait lock=%p tid=%zu job=%s requestUS=%lld acquireUS=%lld waitUS=%lld "
+			"lastTid=%zu lastJob=%s heldFromUS=%lld releaseUS=%lld resumeUS=%lld\n",
+			this, waiter.tid, waiter.job, (long long)requested, (long long)waiter.begin,
+			(long long)(waiter.begin - requested), holder.tid, holder.job, (long long)holder.begin,
+			(long long)released, (long long)(waiter.begin - released));
 	}
 }
 
@@ -180,7 +254,7 @@ bool ParaEngine::BlockReadWriteLock::StartWriteFromWaitingWriter(size_t nWriterI
 
 bool ParaEngine::BlockReadWriteLock::HasWaitingWriters()
 {
-	return m_nWaitingWriters != 0;
+	return m_nWaitingWriters.load(std::memory_order_relaxed) != 0;
 }
 
 bool ParaEngine::BlockReadWriteLock::HasWriterLock()
@@ -190,6 +264,8 @@ bool ParaEngine::BlockReadWriteLock::HasWriterLock()
 
 bool ParaEngine::BlockReadWriteLock::HasWaitingWritersAndSingleReader()
 {
+	if (!HasWaitingWriters()) return false;
+	std::lock_guard<std::mutex> lock(m_mutex);
 	return m_nWaitingWriters != 0 && m_nActiveReaders==1;
 }
 

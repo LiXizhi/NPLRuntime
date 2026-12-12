@@ -140,6 +140,8 @@ namespace ParaEngine
 
 	BlockWorldClient::~BlockWorldClient()
 	{
+		// Stop the worker before releasing the chunks referenced by its queues.
+		ChunkVertexBuilderManager::GetInstance().Cleanup();
 		Cleanup();
 		SAFE_DELETE(m_pMultiFrameRenderer);
 		for (int i = 0; i < (int)(m_activeChunks.size()); ++i)
@@ -147,7 +149,6 @@ namespace ParaEngine
 			SAFE_DELETE(m_activeChunks[i]);
 		}
 		m_activeChunks.clear();
-		ChunkVertexBuilderManager::GetInstance().Cleanup();
 
 		RenderableChunk::StaticRelease();
 	}
@@ -3868,7 +3869,7 @@ namespace ParaEngine
 			for (auto* pChunk : m_activeChunks)
 			{
 			int nBufferSize = pChunk->GetVertexBufferBytes();
-			if (nBufferSize > 0 && m_safeVisibleChunks.find(pChunk) == m_safeVisibleChunks.end())
+			if (nBufferSize > 0 && !pChunk->IsBuildingBuffer() && m_safeVisibleChunks.find(pChunk) == m_safeVisibleChunks.end())
 			{
 				if (nCurrentVertexBufferSize < GetVertexBufferSizeLimit())
 				{

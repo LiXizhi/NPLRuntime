@@ -23,6 +23,7 @@
 #include "EventsCenter.h"
 #include "NPLRuntime.h" // NPL runtime environment
 #include "AISimulator.h"
+#include "Core/FrameStageTrace.h"
 #include "AsyncLoader.h"
 #include "ParaWorldAsset.h"
 #include "2dengine/GUIRoot.h"
@@ -127,10 +128,12 @@ void CAISimulator::FrameMove(float fElapsedTime)
 	NPLRuntimeState_ptr main_rts_state = CGlobals::GetNPLRuntime()->GetMainRuntimeState();
 
 	// lock for entire main thread frame move 
-	Scoped_WriteLock<BlockReadWriteLock> lock_(BlockWorldClient::GetInstance()->GetReadWriteLock());
+	Scoped_WriteLock<BlockReadWriteLock> lock_(BlockWorldClient::GetInstance()->GetReadWriteLock(), __func__);
+	FrameStageTrace::Mark("worldLock");
 
 	// Async loaders. this must be readwrite lock protected, since the url callback will invoke NPL script. 
 	CAsyncLoader::GetSingleton().ProcessDeviceWorkItems(100, false);
+	FrameStageTrace::Mark("loader");
 
 #ifdef LOG_PERF
 	CParaTimeInterval simulatorInterval;
@@ -201,6 +204,7 @@ void CAISimulator::FrameMove(float fElapsedTime)
 
 
 	///-- execute NPL network logic for one pass
+	FrameStageTrace::Mark("scriptQueue");
 	m_pRuntimeEnv->Run();
 #ifdef LOG_PERF
 	simulatorInterval.Print("AI Simulater");

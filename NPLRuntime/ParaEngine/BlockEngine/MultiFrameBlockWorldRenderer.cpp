@@ -54,6 +54,11 @@ int ParaEngine::CMultiFrameBlockWorldRenderer::InstallFields(CAttributeClass* pC
 	pClass->AddField("DistantTerrainPath", FieldType_Int, NULL, (void*)GetTerrainPath_s, NULL, NULL, bOverride);
 	pClass->AddField("DistantDepthView", FieldType_Int, (void*)SetTerrainDepthView_s, (void*)GetTerrainDepthView_s, NULL, NULL, bOverride);
 	pClass->AddField("DistantTerrainCPUms", FieldType_Float, NULL, (void*)GetTerrainCPUTime_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantGPUTiming", FieldType_Bool, (void*)SetGPUTiming_s, (void*)GetGPUTiming_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantGPUSample", FieldType_Int, NULL, (void*)GetGPUSample_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantTerrainGPUms", FieldType_Float, NULL, (void*)GetTerrainGPUTime_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantImpostorGPUms", FieldType_Float, NULL, (void*)GetImpostorGPUTime_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantCompositeGPUms", FieldType_Float, NULL, (void*)GetCompositeGPUTime_s, NULL, NULL, bOverride);
 	pClass->AddField("DistantRenderFileReads", FieldType_Int, NULL, (void*)DistantRenderFileReads_s, NULL, NULL, bOverride);
 	pClass->AddField("DistantRenderInflates", FieldType_Int, NULL, (void*)DistantRenderInflates_s, NULL, NULL, bOverride);
 	pClass->AddField("DistantWorkerFileReads", FieldType_Int, NULL, (void*)DistantWorkerFileReads_s, NULL, NULL, bOverride);
@@ -133,6 +138,7 @@ void ParaEngine::CMultiFrameBlockWorldRenderer::SetEnabled(bool val)
 {
 	if (m_bEnabled != val) SetDirty(true);
     if (m_bEnabled && !val) {
+        if (m_gpuTimes) SetGPUTiming(true);
         ReleaseRHIResource(m_farColor);
         if (m_farDepth) m_farDepth->UnloadAsset();
         BeginTerrainView();
@@ -238,6 +244,7 @@ void ParaEngine::CMultiFrameBlockWorldRenderer::SetRenderDistance(int val)
 
 void ParaEngine::CMultiFrameBlockWorldRenderer::DeleteDeviceObjects()
 {
+	if (m_gpuTimes) SetGPUTiming(true);
 #ifdef EMSCRIPTEN_SINGLE_THREAD
     m_forwardMesh.reset();
 #endif
@@ -250,6 +257,7 @@ void ParaEngine::CMultiFrameBlockWorldRenderer::DeleteDeviceObjects()
 
 void ParaEngine::CMultiFrameBlockWorldRenderer::RendererRecreated()
 {
+	if (m_gpuTimes) SetGPUTiming(true);
 #ifdef EMSCRIPTEN_SINGLE_THREAD
     m_forwardMesh.reset();
 #endif

@@ -1138,7 +1138,7 @@ namespace ParaEngine
 	{
 		if (IsLocked())
 			return;
-		Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock());
+		Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
 
 		if (!IsModified())
 			return;
@@ -2445,7 +2445,7 @@ namespace ParaEngine
 				else
 				{
 					OUTPUT_LOG("Block loading region %d %d in sync mode\n", m_regionX, m_regionZ);
-					Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock());
+					Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
 					LoadFromFile();
 					OnLoadWorldFinished();
 				}
@@ -2547,7 +2547,7 @@ namespace ParaEngine
 	{
 		if (m_nEventAsyncLoadWorldFinished != 0)
 		{
-			Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock());
+			Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
 
 			// unlock this region, since it is now fully loaded. 
 			m_bIsLocked = false;

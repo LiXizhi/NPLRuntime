@@ -535,7 +535,7 @@ namespace ParaEngine
 	void CBlockLightGridClient::LightThreadProc()
 #endif
 	{
-		Scoped_ReadLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock());
+		Scoped_ReadLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
 
 		m_bIsLightThreadStarted = true;
 		unsigned int nStartTime = GetTickCount();
@@ -550,7 +550,7 @@ namespace ParaEngine
 		m_dirtyCells.clear();
 #endif
 		// call this function regularly to yield CPU to writer thread only if they are waiting to write data. 
-#define CHECK_YIELD_CPU_TO_WRITER   if(m_pBlockWorld->GetReadWriteLock().HasWaitingWritersAndSingleReader()){ \
+#define CHECK_YIELD_CPU_TO_WRITER   if(m_pBlockWorld->GetReadWriteLock().HasWaitingWriters()){ \
 	m_nDirtyBlocksCount = (int)(m_dirtyCells.size() + processedCount); \
 	++nYieldCPUTimes;\
 	lock_.unlock(); \
@@ -590,6 +590,7 @@ namespace ParaEngine
 					{
 						m_isEmittingColumn = false;
 						SetColumnPreloaded(chunkX_ws, chunkZ_ws);
+						CHECK_YIELD_CPU_TO_WRITER;
 						continue;
 					}
 					m_isEmittingColumn = false;
@@ -747,7 +748,7 @@ exit_function:
 			return false;
 		}
 
-		Scoped_ReadLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock());
+		Scoped_ReadLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
 		const int64 startUS = GetTimeUS();
 		const bool autoBudget = (maxBudgetUS < 0);
 		int64 budgetUS = maxBudgetUS;
@@ -1180,7 +1181,7 @@ exit_function:
 	bool CBlockLightGridClient::RefreshLight(const Uint16x3& blockId_ws, bool isSunLight, int32 nUpdateRange, Scoped_ReadLock<BlockReadWriteLock>* Lock_, int* pnCpuYieldCount)
 	{
 		// call this function regularly to yield CPU to writer thread only if they are waiting to write data. 
-#define REFRESH_LIGHT_CHECK_YIELD_CPU_TO_WRITER   if(Lock_ && Lock_->mutex().HasWaitingWritersAndSingleReader()){ \
+#define REFRESH_LIGHT_CHECK_YIELD_CPU_TO_WRITER   if(Lock_ && Lock_->mutex().HasWaitingWriters()){ \
 	++nYieldCPUTimes;\
 	Lock_->unlock(); \
 	Lock_->lock(); \
@@ -1248,6 +1249,13 @@ exit_function:
 			int nIndex = 0;
 			while (nIndex < nQueuedCount)
 			{
+				// A large invalidation can visit thousands of cells before relighting.
+				// Yield between cells, before looking up any world data. Edits to the
+				// active seed are requeued by ProcessPendingLightCells.
+				if (nIndex && (nIndex & 127) == 0)
+				{
+					REFRESH_LIGHT_CHECK_YIELD_CPU_TO_WRITER;
+				}
 				LightBlock& current = m_blocksNeedLightRecalcuation[nIndex++];
 				Uint16x3& curBlockPos = current.blockId;
 
@@ -1523,7 +1531,7 @@ exit_function:
 					}
 				}
 
-				if (Lock_ && Lock_->mutex().HasWaitingWritersAndSingleReader())
+				if (Lock_ && Lock_->mutex().HasWaitingWriters())
 				{
 					if (pnCpuYieldCount) ++(*pnCpuYieldCount);
 					Lock_->unlock();

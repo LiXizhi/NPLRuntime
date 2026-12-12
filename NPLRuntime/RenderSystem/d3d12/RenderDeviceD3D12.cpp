@@ -9,10 +9,12 @@
 #include <dxcapi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <future>
 
 using Microsoft::WRL::ComPtr;
 
@@ -1073,6 +1075,105 @@ namespace ParaEngine
 		bool m_resolved;
 	};
 
+	// A speculative PSO is local to its shader program. It only enters the normal
+	// cache on an exact match with a real draw, under that draw's normal key.
+	struct CompositePipeline
+	{
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+		struct Result
+		{
+			ComPtr<ID3D12PipelineState> pso;
+			double createMs = 0;
+		};
+		std::future<Result> pending;
+
+		enum class Pass { Other, FirstHDR, HDR, Output };
+		static Pass Select(const RHIShaderProgramDesc& shader)
+		{
+			if (!shader.vsEntryPoint || std::strcmp(shader.vsEntryPoint, "CompositeQuadVS") ||
+				!shader.psEntryPoint || !shader.debugName ||
+				_stricmp(shader.debugName, "script/apps/Aries/Creator/Game/Shaders/composite.fx"))
+				return Pass::Other;
+			const char* ps = shader.psEntryPoint;
+			if (!std::strcmp(ps, "CompositePS0")) return Pass::FirstHDR;
+			if (!std::strcmp(ps, "CompositePS1") || !std::strcmp(ps, "CompositePS2")) return Pass::HDR;
+			if (!std::strcmp(ps, "FinalPS") || !std::strcmp(ps, "CompositeFXAA")) return Pass::Output;
+			return Pass::Other;
+		}
+
+		void Start(ComPtr<ID3D12Device> device, ComPtr<ID3D12RootSignature> root, Pass pass,
+			const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps)
+		{
+			static const D3D12_INPUT_ELEMENT_DESC quad[] = {
+				{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+				{"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}
+			};
+			const bool first = pass == Pass::FirstHDR;
+			const bool hdr = pass != Pass::Output;
+			desc.pRootSignature = root.Get();
+			desc.VS = {vs.data(), vs.size()};
+			desc.PS = {ps.data(), ps.size()};
+			desc.InputLayout = {quad, 2};
+			desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			desc.SampleMask = UINT_MAX;
+			desc.SampleDesc.Count = 1;
+			desc.NumRenderTargets = first ? 2 : 1;
+			desc.RTVFormats[0] = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+			if (first) desc.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+			desc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+			desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+			desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+			desc.RasterizerState.DepthClipEnable = TRUE;
+			auto& ds = desc.DepthStencilState;
+			ds.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+			ds.StencilReadMask = ds.StencilWriteMask = 0xff;
+			ds.FrontFace = ds.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+				D3D12_STENCIL_OP_ZERO, D3D12_COMPARISON_FUNC_LESS_EQUAL};
+			for (auto& rt : desc.BlendState.RenderTarget)
+			{
+				rt.BlendEnable = hdr;
+				rt.SrcBlend = rt.SrcBlendAlpha = D3D12_BLEND_SRC_ALPHA;
+				rt.DestBlend = rt.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+				rt.BlendOp = rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+				rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+				rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+			}
+			// Copy all worker inputs. Never access a live shader, tracker, command
+			// list or PSO map off the render thread, including on device teardown.
+			pending = std::async(std::launch::async, [device, root, vs = vs, ps = ps, state = desc]() mutable {
+				state.pRootSignature = root.Get();
+				state.VS = {vs.data(), vs.size()};
+				state.PS = {ps.data(), ps.size()};
+				Result result;
+				const auto start = std::chrono::steady_clock::now();
+				if (FAILED(device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&result.pso))))
+					result.pso.Reset();
+				result.createMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+				return result;
+			});
+		}
+
+		bool Matches(D3D12_GRAPHICS_PIPELINE_STATE_DESC actual) const
+		{
+			if (!pending.valid() || actual.InputLayout.NumElements != desc.InputLayout.NumElements)
+				return false;
+			for (UINT i = 0; i < actual.InputLayout.NumElements; ++i)
+			{
+				auto item = actual.InputLayout.pInputElementDescs[i];
+				const auto& expected = desc.InputLayout.pInputElementDescs[i];
+				if (!item.SemanticName || _stricmp(item.SemanticName, expected.SemanticName))
+					return false;
+				item.SemanticName = expected.SemanticName;
+				if (std::memcmp(&item, &expected, sizeof(item)) != 0)
+					return false;
+			}
+			// Both descriptors are zero-initialized. Only the address of the
+			// transient input array differs after checking its elements.
+			actual.InputLayout = desc.InputLayout;
+			return std::memcmp(&actual, &desc, sizeof(actual)) == 0;
+		}
+	};
+
 	class D3D12ShaderProgram : public IRHIShaderProgram
 	{
 	public:
@@ -1129,6 +1230,8 @@ namespace ParaEngine
 		const std::vector<uint8_t>& GetPSBytecode() const { return m_psBytecode; }
 		uint64_t GetVSHash() const { return m_vsHash; }
 		uint64_t GetPSHash() const { return m_psHash; }
+		std::string traceName;
+		std::unique_ptr<CompositePipeline> composite;
 		bool UsesSVPosition() const { return m_usesSVPosition; }
 		uint8_t GetPSOutputMask() const { return m_psOutputMask; }
 		const std::vector<InputSigParam>& GetInputSignature() const { return m_inputParams; }
@@ -1369,6 +1472,141 @@ namespace ParaEngine
 	// RenderDeviceD3D12 Core & Frame Lifecycle
 	// =========================================================================
 
+	// Capture every DXGI return independently of the more expensive slow-frame
+	// trace. Fence serials can skip on synchronous submissions, so number the
+	// intervals here. Each batch is independently anchored to the QPC clock.
+	struct RenderDeviceD3D12::PresentTimes
+	{
+		LARGE_INTEGER frequency = {};
+		LONGLONG base = 0, previous = 0, deltas[60] = {};
+		uint64_t first = 1;
+		unsigned count = 0;
+
+		PresentTimes() { ::QueryPerformanceFrequency(&frequency); }
+		void Record(LONGLONG current)
+		{
+			if (!previous) base = current;
+			else deltas[count++] = current - previous;
+			previous = current;
+			if (count == 60) Flush();
+		}
+		void Flush()
+		{
+			if (!count) return;
+			char ticks[60 * 22] = {};
+			size_t pos = 0;
+			for (unsigned i = 0; i < count; ++i)
+				pos += std::snprintf(ticks + pos, sizeof(ticks) - pos, "%s%lld", i ? "," : "", deltas[i]);
+			OUTPUT_LOG("D3D12Times tid=%lu hz=%lld first=%llu base=%lld dt=%s\n",
+				::GetCurrentThreadId(), frequency.QuadPart, first, base, ticks);
+			first += count;
+			count = 0;
+			base = previous;
+		}
+	};
+
+	// Opt-in render-thread diagnostics. Do not add waits, change fence
+	// ownership, or print anything while the GPU still owns a frame slot.
+	struct RenderDeviceD3D12::FrameTrace
+	{
+		struct Stamp
+		{
+			LARGE_INTEGER qpc = {};
+			ULONG64 cycles = 0;
+			void Record()
+			{
+				::QueryPerformanceCounter(&qpc);
+				::QueryThreadCycleTime(::GetCurrentThread(), &cycles);
+			}
+		};
+		LARGE_INTEGER frequency = {};
+		Stamp previous, begin, ready, submit, present;
+		struct Preparation
+		{
+			Stamp wait, reset, reclaim, list, bound;
+			uint64_t target = 0, before = 0, after = 0;
+			uint32_t slot = UINT32_MAX;
+			const char* phase = "none";
+		} peak;
+		uint64_t timeoutTarget = 0, timeoutCompleted = 0;
+		unsigned fallbackPolls = 0, preparations = 0;
+		DWORD eventError = 0;
+		double syncMs = 0, resizeMs = 0, priorTailMs = 0;
+		uint32_t instancedCreates = 0, reportFrames = 0;
+		double instancedCreateMs = 0, frameCreateMs = 0;
+		// Keep labels alive through Present even if a temporary program is released.
+		struct PipelineSample
+		{
+			uint64_t key;
+			double ms, workerMs;
+			bool warmed;
+			uint32_t targets, format, second, depth;
+			std::string name;
+		};
+		std::vector<PipelineSample> pipelines;
+		bool tracePipelines = false;
+		void* stack[8] = {};
+		USHORT frames = 0;
+
+		FrameTrace()
+		{
+			::QueryPerformanceFrequency(&frequency);
+			char value[2] = {};
+			tracePipelines = ::GetEnvironmentVariableA("PE_D3D12_PSO_TRACE", value, sizeof(value)) == 1 && value[0] == '1';
+		}
+		double Ms(const Stamp& a, const Stamp& b) const
+		{
+			return a.qpc.QuadPart && b.qpc.QuadPart ? (b.qpc.QuadPart - a.qpc.QuadPart) * 1000.0 / frequency.QuadPart : 0;
+		}
+		void Finish(const Stamp& end, uint64_t serial, IDXGISwapChain3* swapChain, HRESULT hr)
+		{
+			const double interval = Ms(previous, end);
+			const double preparation = Ms(peak.wait, peak.bound);
+			if (interval >= 25 || Ms(begin, ready) >= 8 || preparation >= 8 || Ms(present, end) >= 8 ||
+				syncMs >= 8 || priorTailMs >= 8 || frames || fallbackPolls)
+			{
+				HWND window = nullptr;
+				swapChain->GetHwnd(&window);
+				OUTPUT_LOG("D3D12Frame tid=%lu serial=%llu qpcHz=%lld prev=%lld begin=%lld present=%lld end=%lld "
+					"gap=%.3f cycles=%llu beginMs=%.3f beginCycles=%llu slot=%u fence=%llu/%llu/%llu "
+					"wait=%lld reset=%lld reclaim=%lld list=%lld waitMs=%.3f resetMs=%.3f reclaimMs=%.3f "
+					"submitMs=%.3f presentMs=%.3f hr=%08x foreground=%d iconic=%d psoMs=%.3f "
+					"preparations=%u peakPhase=%s prepareMs=%.3f bindMs=%.3f syncMs=%.3f resizeMs=%.3f "
+					"presentCycles=%llu priorTailMs=%.3f fallbackPolls=%u eventError=%08lx\n",
+					::GetCurrentThreadId(), serial, frequency.QuadPart, previous.qpc.QuadPart, begin.qpc.QuadPart,
+					present.qpc.QuadPart, end.qpc.QuadPart, interval, previous.cycles ? end.cycles - previous.cycles : 0,
+					Ms(begin, ready), ready.cycles - begin.cycles, peak.slot, peak.target, peak.before, peak.after, peak.wait.qpc.QuadPart,
+					peak.reset.qpc.QuadPart, peak.reclaim.qpc.QuadPart, peak.list.qpc.QuadPart, Ms(peak.wait, peak.reset),
+					Ms(peak.reset, peak.reclaim), Ms(peak.reclaim, peak.list), Ms(submit, present), Ms(present, end), unsigned(hr),
+					window && ::GetForegroundWindow() == window, window && ::IsIconic(window), frameCreateMs,
+					preparations, peak.phase, preparation, Ms(peak.list, peak.bound), syncMs, resizeMs,
+					end.cycles - present.cycles, priorTailMs, fallbackPolls, eventError);
+				if (frames)
+					OUTPUT_LOG("D3D12FenceTimeout serial=%llu target=%llu completed=%llu module=%p frames=%u stack=%p %p %p %p %p %p %p %p\n",
+						serial, timeoutTarget, timeoutCompleted, ::GetModuleHandleW(nullptr), unsigned(frames), stack[0], stack[1], stack[2], stack[3],
+						stack[4], stack[5], stack[6], stack[7]);
+			}
+			// Cumulative counts let a camera sweep measure misses without logging
+			// inside a draw or inserting a GPU synchronization point.
+			if (++reportFrames == 120)
+			{
+				OUTPUT_LOG("D3D12Pipeline serial=%llu qpc=%lld instancedCreates=%u instancedCreateMs=%.3f\n",
+					serial, end.qpc.QuadPart, instancedCreates, instancedCreateMs);
+				reportFrames = 0;
+			}
+			for (const auto& p : pipelines)
+				OUTPUT_LOG("D3D12PSO serial=%llu qpc=%lld key=%016llx ms=%.3f warm=%u workerMs=%.3f rt=%u fmt=%u/%u depth=%u shader=%s\n",
+					serial, end.qpc.QuadPart, p.key, p.ms, unsigned(p.warmed), p.workerMs, p.targets, p.format, p.second, p.depth, p.name.c_str());
+			pipelines.clear();
+			frameCreateMs = 0;
+			previous = end;
+			begin = ready = {};
+			peak = {};
+			preparations = fallbackPolls = eventError = frames = 0;
+			syncMs = resizeMs = 0;
+		}
+	};
+
 	RenderDeviceD3D12::RenderDeviceD3D12(
 		ID3D12Device* device,
 		ID3D12CommandQueue* commandQueue,
@@ -1385,11 +1623,17 @@ namespace ParaEngine
 		, m_adapterName(adapterName)
 		, m_driverVersion(driverVersion)
 	{
+		char trace[2] = {};
+		if (::GetEnvironmentVariableA("PE_D3D12_FRAME_TRACE", trace, sizeof(trace)) == 1 && trace[0] == '1')
+			m_frameTrace = std::make_unique<FrameTrace>();
+		if (m_frameTrace || (::GetEnvironmentVariableA("PE_D3D12_PRESENT_TIMES", trace, sizeof(trace)) == 1 && trace[0] == '1'))
+			m_presentTimes = std::make_unique<PresentTimes>();
 		InitCaps();
 	}
 
 	RenderDeviceD3D12::~RenderDeviceD3D12()
 	{
+		if (m_presentTimes) m_presentTimes->Flush();
 		m_isShuttingDown = true;
 		ExecuteAndSyncGPU();
 
@@ -1870,15 +2114,31 @@ namespace ParaEngine
 		uint64_t completed = m_fence->GetCompletedValue();
 		if (completed < fenceValue)
 		{
-			bool useEvent = CheckResult(m_fence->SetEventOnCompletion(fenceValue, m_fenceEvent), "Fence::SetEventOnCompletion");
+			const HRESULT eventResult = m_fence->SetEventOnCompletion(fenceValue, m_fenceEvent);
+			bool useEvent = CheckResult(eventResult, "Fence::SetEventOnCompletion");
+			if (!useEvent && m_frameTrace) m_frameTrace->eventError = static_cast<DWORD>(eventResult);
 			while (completed < fenceValue && !IsDeviceLost())
 			{
 				// Poll if the event could not be registered. Even after a timeout the
 				// frame's resources stay live until the fence completes or the device is lost.
 				if (useEvent)
-					useEvent = ::WaitForSingleObject(m_fenceEvent, 250) != WAIT_FAILED;
+				{
+					const DWORD wake = ::WaitForSingleObject(m_fenceEvent, 250);
+					if (wake == WAIT_FAILED && m_frameTrace) m_frameTrace->eventError = ::GetLastError();
+					if (wake == WAIT_TIMEOUT && m_frameTrace && !m_frameTrace->frames)
+					{
+						m_frameTrace->timeoutTarget = fenceValue;
+						m_frameTrace->timeoutCompleted = m_fence->GetCompletedValue();
+						std::memset(m_frameTrace->stack, 0, sizeof(m_frameTrace->stack));
+						m_frameTrace->frames = ::CaptureStackBackTrace(0, 8, m_frameTrace->stack, nullptr);
+					}
+					useEvent = wake != WAIT_FAILED;
+				}
 				else
+				{
+					if (m_frameTrace) ++m_frameTrace->fallbackPolls;
 					::Sleep(250);
+				}
 				completed = m_fence->GetCompletedValue();
 				if (completed < fenceValue && !CheckDeviceError())
 					return false;
@@ -2043,13 +2303,32 @@ namespace ParaEngine
 		if (!m_device || !m_cmdList)
 			return nullptr;
 
+		// Uploads can start the frame before BeginScene. Mid-frame flushes can
+		// also recycle the same slot. Keep the slowest complete preparation.
+		FrameTrace::Preparation sample;
+		auto* trace = m_frameTrace && !m_frameResetDone[m_frameIndex] ? &sample : nullptr;
 		if (!m_frameResetDone[m_frameIndex])
 		{
+			if (trace)
+			{
+				trace->phase = !m_frameTrace->begin.qpc.QuadPart ? "before" : (m_frameTrace->ready.qpc.QuadPart ? "during" : "begin");
+				trace->slot = m_frameIndex;
+				trace->target = m_frameFenceValues[m_frameIndex];
+				trace->before = m_fence->GetCompletedValue();
+				trace->wait.Record();
+			}
 			if (!WaitForFenceValue(m_frameFenceValues[m_frameIndex]))
 				return nullptr;
+			if (trace)
+			{
+				trace->reset.Record();
+				trace->after = m_fence->GetCompletedValue();
+			}
 			if (!CheckResult(m_cmdAllocators[m_frameIndex]->Reset(), "CommandAllocator::Reset"))
 				return nullptr;
+			if (trace) trace->reclaim.Record();
 			ReclaimCompletedFrameResources(m_frameIndex);
+			if (trace) trace->list.Record();
 			m_frameResetDone[m_frameIndex] = true;
 		}
 
@@ -2089,6 +2368,14 @@ namespace ParaEngine
 		}
 
 		m_srvTableDirty = true;
+		if (trace)
+		{
+			trace->bound.Record();
+			auto& peak = m_frameTrace->peak;
+			if (++m_frameTrace->preparations == 1 ||
+				trace->bound.qpc.QuadPart - trace->wait.qpc.QuadPart > peak.bound.qpc.QuadPart - peak.wait.qpc.QuadPart)
+				peak = *trace;
+		}
 		return m_cmdList.Get();
 	}
 
@@ -2117,6 +2404,8 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D12::ExecuteAndSyncGPU()
 	{
+		FrameTrace::Stamp start;
+		if (m_frameTrace) start.Record();
 		if (!m_fence || !SubmitRecordedCommands() || !SignalFrameFence())
 			return false;
 		const uint64_t sigVal = m_frameFenceValues[m_frameIndex];
@@ -2129,6 +2418,12 @@ namespace ParaEngine
 			m_frameFenceValues[f] = sigVal;
 			m_frameResetDone[f] = false;
 			ReclaimCompletedFrameResources(f);
+		}
+		if (m_frameTrace)
+		{
+			FrameTrace::Stamp end;
+			end.Record();
+			m_frameTrace->syncMs += m_frameTrace->Ms(start, end);
 		}
 		return true;
 	}
@@ -2611,6 +2906,90 @@ namespace ParaEngine
 			return nullptr;
 		}
 		return rt;
+	}
+
+	void RenderDeviceD3D12::InitPassTiming()
+	{
+		m_timestampInitAttempted = true;
+		if (FAILED(m_cmdQueue->GetTimestampFrequency(&m_timestampFrequency)) || !m_timestampFrequency)
+			return;
+		D3D12_QUERY_HEAP_DESC queries = {};
+		queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+		queries.Count = FRAME_COUNT * TimestampsPerFrame;
+		if (FAILED(m_device->CreateQueryHeap(&queries, IID_PPV_ARGS(&m_timestampHeap))))
+			return;
+
+		D3D12_HEAP_PROPERTIES heap = {};
+		heap.Type = D3D12_HEAP_TYPE_READBACK;
+		D3D12_RESOURCE_DESC desc = {};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		desc.Width = queries.Count * sizeof(uint64_t);
+		desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		if (FAILED(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_timestampReadback))))
+			m_timestampHeap.Reset();
+	}
+
+	bool RenderDeviceD3D12::BeginPassTiming(const std::shared_ptr<GPUPassTimes>& result)
+	{
+		if (!result || !m_isRecording || IsDeviceLost())
+			return false;
+		if (!m_timestampInitAttempted)
+			InitPassTiming();
+		if (!m_timestampReadback)
+			return false;
+
+		// Never submit or wait for diagnostics. The next use of a frame slot
+		// normally follows its allocator fence. Skip a second view in flight.
+		auto& slot = m_timestampSlots[m_frameIndex];
+		const uint32_t base = m_frameIndex * TimestampsPerFrame;
+		if (slot.fence)
+		{
+			const uint64_t completed = m_fence->GetCompletedValue();
+			if (completed == UINT64_MAX || completed < slot.fence)
+				return false;
+			if (slot.result.lock() == result)
+			{
+				const D3D12_RANGE range = { base * sizeof(uint64_t), (base + TimestampsPerFrame) * sizeof(uint64_t) };
+				void* mapped = nullptr;
+				if (SUCCEEDED(m_timestampReadback->Map(0, &range, &mapped)))
+				{
+					const auto* ticks = static_cast<const uint64_t*>(mapped) + base;
+					if (std::is_sorted(ticks, ticks + TimestampsPerFrame))
+					{
+						for (unsigned i = 0; i < GPUPassTimes::PassCount; ++i)
+							result->ms[i] = float((ticks[i+1] - ticks[i]) * 1000.0 / m_timestampFrequency);
+						++result->sample;
+					}
+					const D3D12_RANGE noWrites = { 0, 0 };
+					m_timestampReadback->Unmap(0, &noWrites);
+				}
+			}
+		}
+		slot.fence = 0;
+		slot.result = result;
+		m_cmdList->EndQuery(m_timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base);
+		m_timestampCount = 1;
+		return true;
+	}
+
+	void RenderDeviceD3D12::MarkPassEnd()
+	{
+		if (!m_isRecording || IsDeviceLost() || !m_timestampCount)
+		{
+			m_timestampCount = 0;
+			return;
+		}
+		const uint32_t base = m_frameIndex * TimestampsPerFrame;
+		m_cmdList->EndQuery(m_timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + m_timestampCount);
+		if (++m_timestampCount == TimestampsPerFrame)
+		{
+			m_cmdList->ResolveQueryData(m_timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base,
+				TimestampsPerFrame, m_timestampReadback.Get(), base * sizeof(uint64_t));
+			m_timestampSlots[m_frameIndex].fence = m_nextFenceValue;
+			m_timestampCount = 0;
+		}
 	}
 
 	IRHIOcclusionQuery* RenderDeviceD3D12::CreateOcclusionQuery()
@@ -3400,10 +3779,28 @@ namespace ParaEngine
 		if (!m_device)
 			return nullptr;
 		auto* prog = new D3D12ShaderProgram(this, desc);
+		if (m_frameTrace && m_frameTrace->tracePipelines)
+			prog->traceName = std::string(desc.debugName ? desc.debugName : "?") + "/" +
+				(desc.vsEntryPoint ? desc.vsEntryPoint : "?") + "/" + (desc.psEntryPoint ? desc.psEntryPoint : "?");
 		if (!prog->IsValid())
 		{
 			prog->ReleaseRHIResource();
 			return nullptr;
+		}
+		const auto pass = CompositePipeline::Select(desc);
+		if (!m_isWarp && m_rootSignature && pass != CompositePipeline::Pass::Other)
+		{
+			char skip[2] = {};
+			if (::GetEnvironmentVariableA("PE_D3D12_SKIP_HDR_WARMUP", skip, sizeof(skip)) != 1 || skip[0] != '1')
+			{
+				try
+				{
+					auto pipeline = std::make_unique<CompositePipeline>();
+					pipeline->Start(m_device, m_rootSignature, pass, prog->GetVSBytecode(), prog->GetPSBytecode());
+					prog->composite = std::move(pipeline);
+				}
+				catch (const std::exception&) {} // Optional. Draw will use the normal creation path.
+			}
 		}
 		return prog;
 	}
@@ -3568,7 +3965,9 @@ namespace ParaEngine
 		HashCombineU64(h, m_currentProgram->GetVSHash());
 		HashCombineU64(h, m_currentProgram->GetPSHash());
 		HashCombineU64(h, m_currentVertexDecl->GetHash());
-		for (uint32_t s = 0; s < 4; ++s)
+		// Stream 0 is always per-vertex. Its divider carries the draw's instance
+		// count, which varies with visibility and never changes the input layout.
+		for (uint32_t s = 1; s < 4; ++s)
 			HashCombineU32(h, m_streams[s].frequencyDivider);
 		HashCombineU32(h, static_cast<uint32_t>(topoType));
 		HashCombineU32(h, m_activeRTVCount | (m_activeSampleCount << 8) | (m_activeNullRtvMask << 16));
@@ -3589,9 +3988,15 @@ namespace ParaEngine
 		HashCombineU32(h, stFunc | (stFail << 8) | (stZFail << 16) | (stPass << 24));
 		HashCombineU32(h, ccwFunc | (ccwFail << 8) | (ccwZFail << 16) | (ccwPass << 24));
 
+		auto& warm = m_currentProgram->composite;
 		auto it = m_psoCache.find(h);
 		if (it != m_psoCache.end())
+		{
+			// An effect reload can produce a candidate already in the device cache.
+			if (warm && warm->pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+				warm.reset();
 			return it->second.Get();
+		}
 
 		std::vector<D3D12_INPUT_ELEMENT_DESC> elems;
 		elems.reserve(m_currentVertexDecl->GetElements().size() + 4);
@@ -3736,7 +4141,37 @@ namespace ParaEngine
 		psoDesc.SampleDesc.Quality = 0;
 
 		ComPtr<ID3D12PipelineState> pso;
-		HRESULT hr = m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso));
+		FrameTrace::Stamp start;
+		if (m_frameTrace) start.Record();
+		double workerMs = 0;
+		if (warm && warm->Matches(psoDesc))
+		{
+			try
+			{
+				auto result = warm->pending.get();
+				pso = std::move(result.pso);
+				workerMs = result.createMs;
+			}
+			catch (const std::exception&) { pso.Reset(); }
+			warm.reset();
+		}
+		const bool warmed = pso != nullptr;
+		HRESULT hr = warmed ? S_OK : m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso));
+		if (m_frameTrace)
+		{
+			FrameTrace::Stamp end;
+			end.Record();
+			double elapsed = m_frameTrace->Ms(start, end);
+			m_frameTrace->frameCreateMs += elapsed;
+			if (m_frameTrace->tracePipelines)
+				m_frameTrace->pipelines.push_back({h, elapsed, workerMs, warmed, psoDesc.NumRenderTargets, unsigned(psoDesc.RTVFormats[0]),
+					unsigned(psoDesc.RTVFormats[1]), unsigned(psoDesc.DSVFormat), m_currentProgram->traceName});
+			if (SUCCEEDED(hr) && (m_streams[0].frequencyDivider & 0x40000000u))
+			{
+				++m_frameTrace->instancedCreates;
+				m_frameTrace->instancedCreateMs += elapsed;
+			}
+		}
 		if (!CheckResult(hr, "CreateGraphicsPipelineState"))
 		{
 			if (IsDeviceLost())
@@ -4448,6 +4883,7 @@ namespace ParaEngine
 	{
 		if (IsDeviceLost())
 			return false;
+		if (m_frameTrace && !m_frameTrace->begin.qpc.QuadPart) m_frameTrace->begin.Record();
 		auto* pApp = CGlobals::GetApp();
 		auto* pWin = pApp ? pApp->GetRenderWindow() : nullptr;
 		if (pWin)
@@ -4456,15 +4892,25 @@ namespace ParaEngine
 			uint32_t winH = pWin->GetHeight();
 			if (winW > 0 && winH > 0 && (winW != m_backBufferWidth || winH != m_backBufferHeight))
 			{
+				FrameTrace::Stamp start;
+				if (m_frameTrace) start.Record();
 				if (!ResizeSwapChain(winW, winH, true))
 					return false;
+				if (m_frameTrace)
+				{
+					FrameTrace::Stamp end;
+					end.Record();
+					m_frameTrace->resizeMs += m_frameTrace->Ms(start, end);
+				}
 			}
 		}
 
 		while (!m_rtSizeStack.empty())
 			m_rtSizeStack.pop();
 
-		return SetRenderTargets(0, nullptr, nullptr);
+		const bool ready = SetRenderTargets(0, nullptr, nullptr);
+		if (m_frameTrace && !m_frameTrace->ready.qpc.QuadPart) m_frameTrace->ready.Record();
+		return ready;
 	}
 
 	bool RenderDeviceD3D12::EndScene()
@@ -4484,12 +4930,19 @@ namespace ParaEngine
 			TransitionResource(m_backBuffers[m_backBufferIndex].Get(), m_backBufferStates[m_backBufferIndex], D3D12_RESOURCE_STATE_PRESENT);
 		}
 
+		if (m_frameTrace) m_frameTrace->submit.Record();
 		if (!SubmitRecordedCommands())
 			return false;
 
-		const bool presented = CheckResult(m_swapChain->Present(m_vsyncEnabled ? 1 : 0, 0), "Present");
+		if (m_frameTrace) m_frameTrace->present.Record();
+		const HRESULT hr = m_swapChain->Present(m_vsyncEnabled ? 1 : 0, 0);
+		FrameTrace::Stamp end;
+		if (m_frameTrace) end.Record();
+		else if (m_presentTimes) ::QueryPerformanceCounter(&end.qpc);
+		const bool presented = CheckResult(hr, "Present");
 		if (!SignalFrameFence())
 			return false;
+		const auto serial = m_frameFenceValues[m_frameIndex];
 
 		m_frameIndex = (m_frameIndex + 1) % FRAME_COUNT;
 		m_frameResetDone[m_frameIndex] = false;
@@ -4499,6 +4952,14 @@ namespace ParaEngine
 			m_activeRTVs[0] = m_cpuRtvAlloc.GetHandle(m_backBufferRtvSlots[m_backBufferIndex]);
 		}
 
+		if (m_frameTrace)
+		{
+			FrameTrace::Stamp tail;
+			tail.Record();
+			m_frameTrace->Finish(end, serial, m_swapChain.Get(), hr);
+			m_frameTrace->priorTailMs = m_frameTrace->Ms(end, tail);
+		}
+		if (m_presentTimes) m_presentTimes->Record(end.qpc.QuadPart);
 		return presented;
 	}
 

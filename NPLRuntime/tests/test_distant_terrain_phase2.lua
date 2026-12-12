@@ -45,11 +45,18 @@ function T.Marker(front,id)
 end
 function T.Stats()
     local r=renderer()
-    return {world=ParaWorld.GetWorldDirectory(),path=r:GetField("DistantTerrainPath",-1),
+    local stats={world=ParaWorld.GetWorldDirectory(),path=r:GetField("DistantTerrainPath",-1),
         cpu=r:GetField("DistantTerrainCPUms",-1),draws=r:GetField("DistantDraws",-1),
         upload=r:GetField("DistantUploadBytes",-1),gpu=r:GetField("DistantGPUBytes",-1),
         method=ParaTerrain.GetBlockAttributeObject():GetField("BlockRenderMethod",-1),
         far=GameLogic.options:GetSuperRenderDist(),near=GameLogic.options:GetRenderDist()}
+    if r:GetField("DistantGPUTiming",false) then
+        stats.gpuSample=r:GetField("DistantGPUSample",0)
+        stats.terrainGPUms=r:GetField("DistantTerrainGPUms",-1)
+        stats.impostorGPUms=r:GetField("DistantImpostorGPUms",-1)
+        stats.compositeGPUms=r:GetField("DistantCompositeGPUms",-1)
+    end
+    return stats
 end
 
 -- The original fixed camera route owns movement and writes frame intervals.

@@ -4,6 +4,7 @@
 #include "Framework/Interface/Render/IBlockSkyRayTracer.h"
 #include "Framework/Interface/Render/IBackgroundTextureDevice.h"
 #include "Framework/Interface/Render/ISmallImmutableBufferDevice.h"
+#include "Framework/Interface/Render/IGPUPassTimer.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -49,7 +50,7 @@ namespace ParaEngine
 	};
 
 	class RenderDeviceD3D12 : public IRenderDevice, public IBlockSkyRayTracer, public IBackgroundTextureDevice,
-		public ISmallImmutableBufferDevice
+		public ISmallImmutableBufferDevice, public IGPUPassTimer
 	{
 	public:
 		static constexpr uint32_t FRAME_COUNT = 3;
@@ -108,6 +109,8 @@ namespace ParaEngine
 		ID3D12QueryHeap* GetOcclusionQueryHeap() const { return m_occlusionHeap.Get(); }
 		ID3D12Resource* GetOcclusionReadbackBuffer() const { return m_occlusionReadback.Get(); }
 		const uint64_t* GetOcclusionMappedResults() const { return m_occlusionMappedPtr; }
+		bool BeginPassTiming(const std::shared_ptr<GPUPassTimes>& result) override;
+		void MarkPassEnd() override;
 
 		// IRenderDevice overrides
 		virtual ERHIBackend GetBackendType() const override { return ERHIBackend::D3D12; }
@@ -256,6 +259,10 @@ namespace ParaEngine
 		Microsoft::WRL::ComPtr<ID3D12Fence> m_fence;
 		HANDLE m_fenceEvent = nullptr;
 		uint64_t m_nextFenceValue = 1;
+		struct FrameTrace;
+		std::unique_ptr<FrameTrace> m_frameTrace;
+		struct PresentTimes;
+		std::unique_ptr<PresentTimes> m_presentTimes;
 		uint64_t m_frameFenceValues[FRAME_COUNT] = {};
 		uint32_t m_frameIndex = 0;
 		uint32_t m_backBufferIndex = 0;
@@ -357,6 +364,21 @@ namespace ParaEngine
 		uint64_t* m_occlusionMappedPtr = nullptr;
 		uint32_t m_nextOcclusionSlot = 0;
 		std::vector<uint32_t> m_freeOcclusionSlots;
+
+		// Timestamp resources are allocated only on the first timing request.
+		static constexpr uint32_t TimestampsPerFrame = GPUPassTimes::PassCount + 1;
+		struct TimestampSlot
+		{
+			uint64_t fence = 0;
+			std::weak_ptr<GPUPassTimes> result;
+		};
+		TimestampSlot m_timestampSlots[FRAME_COUNT];
+		Microsoft::WRL::ComPtr<ID3D12QueryHeap> m_timestampHeap;
+		Microsoft::WRL::ComPtr<ID3D12Resource> m_timestampReadback;
+		uint64_t m_timestampFrequency = 0;
+		uint32_t m_timestampCount = 0;
+		bool m_timestampInitAttempted = false;
+		void InitPassTiming();
 
 		ParaViewport m_currentViewport = {};
 		bool m_vsyncEnabled = false;

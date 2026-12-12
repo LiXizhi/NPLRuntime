@@ -749,7 +749,7 @@ namespace ParaEngine
 		std::vector<CBlockSelectGroup> m_selectedBlockMap;
 
 		/** read-write lock. */
-		BlockReadWriteLock m_readWriteLock;
+		BlockReadWriteLock m_readWriteLock{true};
 
 		friend class CMultiFrameBlockWorldRenderer;
 	};

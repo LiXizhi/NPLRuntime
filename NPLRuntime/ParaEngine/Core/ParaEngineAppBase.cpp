@@ -41,6 +41,7 @@
 #include "2dengine/GUIMouseVirtual.h"
 #include "FrameRateController.h"
 #include "FramePacing.h"
+#include "FrameStageTrace.h"
 #include "FileLogger.h"
 #include "Render/IRenderContext.h"
 #include "RHIBackendRegistry.h"
@@ -580,7 +581,9 @@ void ParaEngine::CParaEngineAppBase::Render()
 
 	RenderDevice::ClearAllPerfCount();
 
+	FrameStageTrace::Mark("renderSetup");
 	m_pRenderDevice->BeginScene();
+	FrameStageTrace::Mark("beginScene");
 	{
 		CGlobals::GetAssetManager()->RenderFrameMove(fElapsedTime);
 		auto color = m_pRootScene->GetClearColor();
@@ -608,14 +611,17 @@ void ParaEngine::CParaEngineAppBase::Render()
 		uint32_t vpW = (m_pRenderWindow && m_pRenderWindow->GetWidth() > 0) ? m_pRenderWindow->GetWidth() : pDevice->GetViewport().Width;
 		uint32_t vpH = (m_pRenderWindow && m_pRenderWindow->GetHeight() > 0) ? m_pRenderWindow->GetHeight() : pDevice->GetViewport().Height;
 		m_pViewportManager->UpdateViewport(vpW, vpH);
+		FrameStageTrace::Mark("assetsClear");
 		{
 			PERF1("3D Scene Render");
 			m_pViewportManager->Render(fElapsedTime, PIPELINE_3D_SCENE);
 		}
+		FrameStageTrace::Mark("scene3D");
 		{
 			PERF1("GUI Render");
 			m_pViewportManager->Render(fElapsedTime, PIPELINE_UI);
 		}
+		FrameStageTrace::Mark("gui");
 		{
 			m_pViewportManager->Render(fElapsedTime, PIPELINE_POST_UI_3D_SCENE);
 		}
@@ -663,10 +669,12 @@ bool ParaEngine::CParaEngineAppBase::FrameMove(double fTime)
 		PERF_BEGIN("Script&Net FrameMove");
 		CAISimulator::GetSingleton()->FrameMove((float)fElapsedEnvSimTime);
 		PERF_END("Script&Net FrameMove");
+		FrameStageTrace::Mark("npl");
 
         PERF_BEGIN("EnvironmentSim");
 		CGlobals::GetEnvSim()->Animate((float)fElapsedEnvSimTime);  // generate valid LLE from HLE
 		PERF_END("EnvironmentSim");
+		FrameStageTrace::Mark("environment");
 
 		if(m_bAudioEngineInitialized)
 			CAudioEngine2::GetInstance()->Update();
@@ -690,11 +698,13 @@ bool ParaEngine::CParaEngineAppBase::FrameMove(double fTime)
 	{
 		HandleUserInput();
 	}
+	FrameStageTrace::Mark("audioInput");
 
 	if (fElapsedEnvSimTime > 0 || fElapsedIOTime > 0)
 	{
 		m_pRootScene->Animate(fElapsedEnvSimTime > 0 ? (float)fElapsedEnvSimTime : 0.f);
 	}
+	FrameStageTrace::Mark("animate");
 
 #ifdef USE_XACT_AUDIO_ENGINE
 	/// for audio engine
@@ -1039,10 +1049,13 @@ HRESULT ParaEngine::CParaEngineAppBase::DoWork()
 	const auto d = m_doWorkFRC.FrameMove(m_fTime);
 	if (ShouldRunFrame(d, unlimited, previousTime, m_fTime, m_doWorkFRC.IsPaused()))
 	{
+		FrameStageTrace::Mark("frameStart");
 		FrameMove(m_fTime);
+		FrameStageTrace::Mark("frameEnd");
         if (getRenderEnabled() && Is3DRenderingEnabled() && m_pRenderDevice)
         {
 			Render();
+			FrameStageTrace::Mark("postUI");
 #ifdef __EMSCRIPTEN__
             if (!((IParaWebXR *)CGlobals::GetViewportManager()->GetChildAttributeObject("WebXR"))->GetIsXR())
             {
@@ -1050,6 +1063,7 @@ HRESULT ParaEngine::CParaEngineAppBase::DoWork()
             }
 #else
             m_pRenderDevice->Present();
+            FrameStageTrace::Presented();
 #endif
         }
 		
