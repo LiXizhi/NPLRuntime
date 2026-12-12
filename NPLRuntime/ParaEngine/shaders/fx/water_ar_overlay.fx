@@ -71,7 +71,7 @@ float4 pixelShader(Interpolants i) : COLOR
         {
             // Directional chevron arrow: forward tip at center, swept back toward edges
             float chevronShift = across * (dashLen * 0.45);
-            float chevS = frac((s - chevronShift) / period) * period;
+            float chevS = frac((s + chevronShift) / period) * period;
             float inDash = smoothstep(0.0, 0.18, chevS) * (1.0 - smoothstep(dashLen - 0.18, dashLen, chevS));
             mask = inDash * edgeAA;
             glow = inDash * (1.0 - across * 0.65);

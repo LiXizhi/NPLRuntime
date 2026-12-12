@@ -56,6 +56,7 @@ float4 LightingStrength = float4(1, 1, 1, 1);
 float4 BlockSkyVolume;
 float BlockReflectionEnabled = 0;
 float HasWaterDepth = 0;
+float WaterWind = 0; // Opt-in wind strength for exposed block water, 0..1.
 // Camera submersion in world units, animation time in seconds, absolute camera XZ.
 float4 WaterView = float4(0, 0, 0, 0);
 float QualityLevel = 4.0f;
@@ -1661,6 +1662,43 @@ void ApplyRainSurface(inout SurfaceStruct2 surface)
 		pool * (0.08f + 0.56f * grazing * grazing));
 }
 
+// Two crossing swells carry short, irregular wavelets. Work in absolute world
+// coordinates so the wind field stays put as the camera crosses render origins.
+void ApplyWindWaves(inout SurfaceStruct2 surface, float skyLight)
+{
+	float3 ray = mul(surface.cameraSpacePos, (float3x3)matViewInverse);
+	float2 p = WaterView.zw + ray.xz;
+	float t = WaterView.y;
+	float footprint = 2.0f * TanHalfFOV * surface.depth /
+		(max(screenParam.y * viewportScale.y, 1.0f) * max(abs(normalize(ray).y), 0.08f));
+	float swell = 1.0f - smoothstep(0.35f, 1.6f, footprint);
+	float chop = 1.0f - smoothstep(0.055f, 0.30f, footprint);
+	float2 carrier = sin(float2(dot(p, float2(0.62f, 0.45f)), dot(p, float2(-0.46f, 1.17f))) - t * float2(2.7f, 3.5f));
+	float2 slope = float2(0.046f, 0.034f) * carrier.x + float2(-0.020f, 0.052f) * carrier.y;
+	// Modulate the short wavelengths by travelling wave groups to avoid a tiled cross-hatch.
+	float2 gust = sin(float2(dot(p, float2(0.48f, -0.28f)), dot(p, float2(0.21f, 0.32f))) - t * float2(1.3f, 0.88f));
+	float2 q = p + 0.65f * gust;
+	float2 waves = sin(float2(dot(q, float2(1.65f, 3.28f)), dot(q, float2(4.63f, -1.61f))) +
+		carrier.yx * 1.75f - t * float2(6.0f, 6.9f));
+	slope += float2(0.027f, 0.054f) * waves.x + float2(0.038f, -0.013f) * waves.y;
+	float2 ripples = sin(float2(dot(q, float2(-5.87f, 10.3f)), dot(q, float2(8.6f, 14.2f))) +
+		waves * 2.2f + carrier - t * float2(10.8f, 12.8f));
+	slope = slope * swell + (float2(-0.024f, 0.042f) * ripples.x + float2(0.018f, 0.030f) * ripples.y) * chop;
+	slope *= 1.10f + 0.26f * gust.y;
+	surface.normal = normalize(surface.normal + float3(slope.x, 0, slope.y) * WaterWind);
+
+	// Retain the transmitted lakebed. Looking along the swells catches the
+	// brighter sky, while the sun-facing slopes scatter blue-green light.
+	float facing = saturate(dot(-normalize(ray), surface.normal));
+	float grazing = 1.0f - facing;
+	float daylight = saturate(skyLight * (1.0f - timeMidnight));
+	float3 sky = lerp(float3(0.025f, 0.17f, 0.29f), float3(0.30f, 0.60f, 0.84f), grazing * grazing);
+	float3 water = surface.color * float3(0.21f, 0.47f, 0.39f);
+	water += float3(0.004f, 0.24f, 0.22f) * saturate(dot(slope, sunDirection.xz) + 0.02f) * daylight;
+	water = lerp(water, sky, (0.012f + 0.42f * pow(grazing, 5.0f)) * daylight);
+	surface.color = lerp(surface.color, water, WaterWind);
+}
+
 void CalculateSpecularReflections(inout SurfaceStruct2 surface)
 {
 	int category_id = surface.category_id;
@@ -1682,7 +1720,7 @@ void CalculateSpecularReflections(inout SurfaceStruct2 surface)
 		if (globalOcean)
 			reflectionNormal = normalize(lerp(float3(0, 1, 0), surface.normal, 0.15f));
 		else if (category_id == 8 && surface.normal.y > 0.65f)
-			reflectionNormal = normalize(lerp(float3(0, 1, 0), surface.normal, 0.28f));
+			reflectionNormal = normalize(lerp(float3(0, 1, 0), surface.normal, lerp(0.28f, 0.53f, WaterWind)));
 		float3 cameraSpaceNormal = normalize(mul(reflectionNormal, (float3x3)matView));
 		float4 hit = float4(0,0,0,0);
 		float3 tracedColor = surface.color.rgb;
@@ -2072,8 +2110,7 @@ float4 CompositePS1(VSOutput input) :COLOR
 			float foamDistFade = saturate(1.0f - (viewDist - 35.0f) / 135.0f);
 			if (foamDistFade > 0.01f)
 			{
-				float3 renderPos = mul(float4(surface.cameraSpacePos, 1.0f), matViewInverse).xyz;
-				float2 wp = renderPos.xz + WaterView.zw;
+				float2 wp = WaterView.zw + mul(surface.cameraSpacePos, (float3x3)matViewInverse).xz;
 				float t = WaterView.y;
 				float lap = sin(waterDepth * 9.5f - t * 2.4f + sin(wp.x * 0.55f + wp.y * 0.43f) * 1.4f) * 0.5f + 0.5f;
 				float grain = sin(wp.x * 2.7f + t * 0.7f) * cos(wp.y * 2.9f - t * 0.6f) * 0.5f + 0.5f;
@@ -2097,6 +2134,8 @@ float4 CompositePS1(VSOutput input) :COLOR
 		float distSmooth = saturate((waterDist - 12.0f) / 44.0f);
 		float keepBump = lerp(0.50f, 0.06f, distSmooth);
 		surface.normal = normalize(lerp(float3(0.0f, 1.0f, 0.0f), surface.normal, keepBump));
+		if (WaterWind > 0.0f && WaterView.x <= 0.0f && UseSceneFog < 0.5f)
+			ApplyWindWaves(surface, block_info.g);
 	}
 	CalculateSpecularReflections(surface);
 	ApplyWaterRipples(surface);
