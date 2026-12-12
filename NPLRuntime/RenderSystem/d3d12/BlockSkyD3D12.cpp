@@ -1,6 +1,7 @@
 #include "RenderDeviceD3D12.h"
 #ifdef PE_BLOCK_SKY_DXR
 #include "BlockSkyDXIL.h"
+#include "BlockIrradianceDXIL.h"
 #include "BlockReflectionDXIL.h"
 #include <algorithm>
 #include <cstring>
@@ -177,6 +178,58 @@ namespace ParaEngine
 		cmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
 		TransitionResource(m_reflectionBuffer.Get(), m_reflectionBufferState, D3D12_RESOURCE_STATE_COPY_SOURCE);
 		return CopyRayBuffer(m_reflectionBuffer.Get(), output, pitch);
+#else
+		return false;
+#endif
+	}
+
+	bool RenderDeviceD3D12::SupportsBlockIrradiance()
+	{
+#ifdef PE_BLOCK_SKY_DXR
+		if (!SupportsBlockSkyTracing()) return false;
+		if (m_giPipeline) return true;
+		if (!m_giRoot && FAILED(m_device->CreateRootSignature(0, g_blockIrradianceDXIL,
+			sizeof(g_blockIrradianceDXIL), IID_PPV_ARGS(&m_giRoot)))) return false;
+		D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+		desc.pRootSignature = m_giRoot.Get();
+		desc.CS = { g_blockIrradianceDXIL, sizeof(g_blockIrradianceDXIL) };
+		return SUCCEEDED(m_device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&m_giPipeline)));
+#else
+		return false;
+#endif
+	}
+
+	void RenderDeviceD3D12::ReleaseBlockIrradiance()
+	{
+		if (m_giBuffer) DeferRelease(m_giBuffer.Get());
+		m_giBuffer.Reset();
+	}
+
+	bool RenderDeviceD3D12::TraceBlockIrradiance(IRHITexture* atlas, const float* sun, unsigned phase)
+	{
+#ifdef PE_BLOCK_SKY_DXR
+		if (!SupportsBlockIrradiance() || !m_blockTLAS || !atlas || atlas->GetWidth() != AtlasWidth ||
+			atlas->GetHeight() != AtlasHeight || atlas->GetFormat() != PixelFormat::A16B16G16R16F) return false;
+		auto* cmd = EnsureRecording();
+		if (!cmd) return false;
+		if (!m_giBuffer)
+		{
+			if (phase) return false;
+			m_giBuffer = CreateSkyBuffer(m_device.Get(), AtlasWidth * AtlasHeight * 8, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			if (!m_giBuffer) return false;
+		}
+		cmd->SetComputeRootSignature(m_giRoot.Get());
+		cmd->SetPipelineState(m_giPipeline.Get());
+		cmd->SetComputeRootShaderResourceView(0, m_blockTLAS->GetGPUVirtualAddress());
+		cmd->SetComputeRootUnorderedAccessView(1, m_giBuffer->GetGPUVirtualAddress());
+		cmd->SetComputeRoot32BitConstants(2, 4, sun, 0);
+		cmd->SetComputeRoot32BitConstant(2, phase, 4);
+		cmd->Dispatch(Side/4, Side/4, Side/4);
+		D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		TransitionResource(m_giBuffer.Get(), state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		bool copied = CopyRayBuffer(m_giBuffer.Get(), atlas, AtlasWidth * 8);
+		TransitionResource(m_giBuffer.Get(), state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		return copied;
 #else
 		return false;
 #endif

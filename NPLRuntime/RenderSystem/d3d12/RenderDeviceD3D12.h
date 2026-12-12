@@ -75,6 +75,9 @@ namespace ParaEngine
 		ID3D12CommandQueue* GetCommandQueue() const { return m_cmdQueue.Get(); }
 		ID3D12GraphicsCommandList* EnsureRecording();
 		bool SupportsBlockSkyTracing() override;
+		bool SupportsBlockIrradiance() override;
+		bool TraceBlockIrradiance(IRHITexture* atlas, const float* sun, unsigned phase) override;
+		void ReleaseBlockIrradiance() override;
 		bool TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas) override;
 		bool TraceBlockReflections(const BlockReflectionView& view, IRHITexture* depth, IRHITexture* normal,
 			IRHITexture* material, IRHITexture* sceneColor, IRHITexture* output, const PlayerReflectionMesh* player) override;
@@ -188,6 +191,9 @@ namespace ParaEngine
 		Microsoft::WRL::ComPtr<ID3D12Resource> m_playerBLAS, m_playerTLAS, m_playerScratch;
 		D3D12_RESOURCE_STATES m_reflectionBufferState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 		bool m_checkedSkyTracing = false;
+		Microsoft::WRL::ComPtr<ID3D12RootSignature> m_giRoot;
+		Microsoft::WRL::ComPtr<ID3D12PipelineState> m_giPipeline;
+		Microsoft::WRL::ComPtr<ID3D12Resource> m_giBuffer;
 		Microsoft::WRL::ComPtr<ID3D12RootSignature> m_skyRoot;
 		Microsoft::WRL::ComPtr<ID3D12PipelineState> m_skyPipeline;
 		void InitCaps();

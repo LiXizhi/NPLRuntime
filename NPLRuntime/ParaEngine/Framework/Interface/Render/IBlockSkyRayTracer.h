@@ -52,6 +52,10 @@ namespace ParaEngine
 		static constexpr int Side = 32;
 		static constexpr int AtlasWidth = 256;
 		static constexpr int AtlasHeight = Side * Side * Side / AtlasWidth;
+		// Sky-only backends can opt into diffuse probes independently.
+		virtual bool SupportsBlockIrradiance() { return false; }
+		virtual bool TraceBlockIrradiance(IRHITexture*, const float*, unsigned) { return false; }
+		virtual void ReleaseBlockIrradiance() {}
 		virtual bool SupportsBlockSkyTracing() = 0;
 		virtual bool TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas) = 0;
 		virtual bool TraceBlockReflections(const BlockReflectionView& view, IRHITexture* depth, IRHITexture* normal,

@@ -122,6 +122,18 @@ int main()
 	float below = sample(16, 15, 16), above = sample(16, 17, 16);
 	std::printf("Sky visibility below roof %.4f, above roof %.4f\n", below, above);
 	if (!(below >= 0 && below < 0.3f && above == 1)) return 1;
+	// Diffuse probes have their own capability, storage and reset lifecycle.
+	if (!tracer->SupportsBlockIrradiance()) return 1;
+	std::unique_ptr<IRHIRenderTarget> gi(device->CreateRenderTarget(Sky::AtlasWidth, Sky::AtlasHeight,
+		PixelFormat::A16B16G16R16F, PixelFormat::Unknown));
+	const float sun[] = {0,1,0,1};
+	if (!gi || tracer->TraceBlockIrradiance(texture, sun, 0)) return 1;
+	for (unsigned phase = 0; phase < 4; ++phase)
+		if (!tracer->TraceBlockIrradiance(gi->GetColorTexture(), sun, phase)) return 1;
+	tracer->ReleaseBlockIrradiance();
+	if (tracer->TraceBlockIrradiance(gi->GetColorTexture(), sun, 1) ||
+		!tracer->TraceBlockIrradiance(gi->GetColorTexture(), sun, 0)) return 1;
+	tracer->ReleaseBlockIrradiance();
 	// The primary rays point down. Only the reflected rays can reach the magenta roof.
 	const float depths[] = {2, 2, 2};
 	const uint32_t normals[] = {0xff80ff80, 0xff80ff80, 0xff80ff80};

@@ -78,7 +78,8 @@ float calculatePCSSShadowFactor(
 		const float receiverDepth = vShadowMapCoord.z;
 		const float shadowTestDepth = receiverDepth - shadowBias;
 
-		const float ign = InterleavedGradientNoise(screenPixelPos);
+		// Anchor the disk to shadow texels to avoid swimming when panning.
+		const float ign = InterleavedGradientNoise(floor(uv * shadowMapSize));
 		const float rotAngle = ign * 6.2831853f;
 		const float cosA = cos(rotAngle);
 		const float sinA = sin(rotAngle);
@@ -122,8 +123,8 @@ float calculatePCSSShadowFactor(
 		// Step 2: Contact-hardening variable penumbra width (sharp at contact, soft far from caster)
 		float avgBlockerDepth = blockerSum / blockerCount;
 		float blockerDistance = max(0.0f, receiverDepth - avgBlockerDepth);
-		float penumbraRatio = saturate(blockerDistance * 18.0f);
-		float filterRadius = lerp(1.05f, maxFilterTexels, penumbraRatio) * invShadowMapSize;
+		float penumbraRatio = smoothstep(0.0f, 0.060f, blockerDistance);
+		float filterRadius = lerp(0.82f, maxFilterTexels, penumbraRatio) * invShadowMapSize;
 
 		// Step 3: Golden-Angle Vogel disk PCF
 		int pcfCount = (qualityLevel >= 5.0f) ? 16 : 12;

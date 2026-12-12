@@ -596,10 +596,9 @@ void ParaScripting::ParaParamBlock::SetTexture( int nTextureIndex, const char* s
 {
 	if(IsValid())
 	{
-		if(nTextureIndex>=0 && nTextureIndex<=9 && sFilePath!=0)
+		if(nTextureIndex>=0 && nTextureIndex<16 && sFilePath!=0)
 		{
-			string sParamName = "0";
-			sParamName[0] = (char)('0'+nTextureIndex);
+			const string sParamName = std::to_string(nTextureIndex);
 			TextureEntity* pEntity = CGlobals::GetAssetManager()->LoadTexture("", sFilePath, TextureEntity::StaticTexture);
 			m_pParamBlock->SetParameter(sParamName, pEntity);
 		}
@@ -623,10 +622,9 @@ void ParaScripting::ParaParamBlock::SetTextureObj( int nTextureIndex, const Para
 {
 	if(IsValid())
 	{
-		if(nTextureIndex>=0 && nTextureIndex<=9)
+		if(nTextureIndex>=0 && nTextureIndex<16)
 		{
-			string sParamName = "0";
-			sParamName[0] = (char)('0'+nTextureIndex);
+			const string sParamName = std::to_string(nTextureIndex);
 			TextureEntity* pEntity = (TextureEntity*)(assetObject.m_pAsset);
 			m_pParamBlock->SetParameter(sParamName, pEntity);
 		}

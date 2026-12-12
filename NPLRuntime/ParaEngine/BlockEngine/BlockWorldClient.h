@@ -221,6 +221,12 @@ namespace ParaEngine
 		/** check device capabilities for deferred shading. */
 		bool CanUseAdvancedShading();
 		bool CanTraceBlockSky();
+		bool CanTraceBlockGI();
+		bool UpdateRayTracedGI();
+		void ReleaseBlockGI();
+		ATTRIBUTE_METHOD1(BlockWorldClient, CanTraceBlockGI_s, bool*) { *p1 = cls->CanTraceBlockGI(); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, UpdateRayTracedGI_s, bool*) { *p1 = cls->UpdateRayTracedGI(); return S_OK; }
+		ATTRIBUTE_METHOD(BlockWorldClient, ReleaseBlockGI_s) { cls->ReleaseBlockGI(); return S_OK; }
 		Vector4 UpdateWaterView();
 		Vector4 UpdateRainHeightMap();
 		bool WaterRipplesEnabled() const { return m_waterRipplesEnabled; }
@@ -393,6 +399,11 @@ namespace ParaEngine
 		/** dedicated offscreen scene color RT for backends whose swapchain cannot attach MRT (OpenGL/Metal/WebGPU) */
 		asset_ptr<TextureEntity> m_render_target_scene_color;
 		asset_ptr<TextureEntity> m_skyAtlas;
+		asset_ptr<TextureEntity> m_giAtlas;
+		IRHITexture* m_lastGITexture = nullptr;
+		Vector3 m_giSun = Vector3(0,0,0);
+		float m_giDaylight = -1.f;
+		unsigned m_giPhase = 0;
 		asset_ptr<TextureEntity> m_reflectionTexture;
 		IRHITexture* m_lastSkyTexture = nullptr;
 		Uint16x3 m_skyOrigin;

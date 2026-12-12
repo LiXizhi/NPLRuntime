@@ -219,6 +219,7 @@ namespace ParaEngine
 
 		m_lastSkyTexture = nullptr;
 		m_skyAtlas.reset();
+		ReleaseBlockGI();
 		m_reflectionTexture.reset();
 		m_skySpans.clear();
 		ClearWaterRipples();
@@ -2298,6 +2299,7 @@ namespace ParaEngine
 	{
 		m_lastSkyTexture = nullptr;
 		m_skyAtlas.reset();
+		ReleaseBlockGI();
 		m_reflectionTexture.reset();
 		ClearWaterRipples();
 		m_rainHeights.reset();
@@ -2682,6 +2684,57 @@ namespace ParaEngine
 		return Vector4((std::max)(depth, oceanDepth), static_cast<float>(CGlobals::GetGameTime()), eye.x, eye.z);
 	}
 
+	bool BlockWorldClient::CanTraceBlockGI()
+	{
+		auto* tracer = dynamic_cast<IBlockSkyRayTracer*>(CGlobals::GetRenderDevice());
+		return tracer && tracer->SupportsBlockIrradiance();
+	}
+
+	void BlockWorldClient::ReleaseBlockGI()
+	{
+		if (m_giAtlas)
+		{
+			if (auto* tracer = dynamic_cast<IBlockSkyRayTracer*>(CGlobals::GetRenderDevice()))
+				tracer->ReleaseBlockIrradiance();
+			m_giAtlas->UnloadAsset();
+			m_giAtlas.reset();
+		}
+		m_lastGITexture = nullptr;
+		m_giPhase = 0;
+	}
+
+	bool BlockWorldClient::UpdateRayTracedGI()
+	{
+		using Tracer = IBlockSkyRayTracer;
+		auto* tracer = dynamic_cast<Tracer*>(CGlobals::GetRenderDevice());
+		if (!m_lastSkyTexture || !tracer || !tracer->SupportsBlockIrradiance()) return false;
+		if (!m_giAtlas)
+		{
+			m_giAtlas = CGlobals::GetAssetManager()->LoadTexture("_BlockGI_HDR", "_BlockGI_HDR", TextureEntity::RenderTarget);
+			if (!m_giAtlas) return false;
+			using Info = TextureEntity::TextureInfo;
+			m_giAtlas->SetTextureInfo(Info(Tracer::AtlasWidth, Tracer::AtlasHeight, Info::FMT_UNKNOWN, Info::TYPE_UNKNOWN));
+			m_giAtlas->LoadAsset();
+		}
+		auto* rt = m_giAtlas->GetRHIRenderTarget();
+		auto* target = rt ? rt->GetColorTexture() : nullptr;
+		if (!target) return false;
+		auto& light = CGlobals::GetScene()->GetSunLight();
+		Vector3 sun = -light.GetSunDirection();
+		float daylight = (std::max)(0.f, 1.f - fabsf(light.GetTimeOfDaySTD()) * 2.f);
+		if (target != m_lastGITexture || (sun - m_giSun).length() > 0.025f || fabsf(daylight - m_giDaylight) > 0.025f)
+			m_giPhase = 0;
+		if (m_giPhase < 4)
+		{
+			if (!m_giPhase) { m_giSun = sun; m_giDaylight = daylight; }
+			float lighting[] = { m_giSun.x, m_giSun.y, m_giSun.z, m_giDaylight };
+			if (!tracer->TraceBlockIrradiance(target, lighting, m_giPhase)) { m_giPhase = 0; return false; }
+			m_lastGITexture = target;
+			++m_giPhase;
+		}
+		return true;
+	}
+
 	bool BlockWorldClient::CanTraceBlockSky()
 	{
 		auto* tracer = dynamic_cast<IBlockSkyRayTracer*>(CGlobals::GetRenderDevice());
@@ -2748,6 +2801,7 @@ namespace ParaEngine
 			{
 				if (!tracer->TraceBlockSky(spans, target))
 					return Vector4(0, 0, 0, 0);
+				m_giPhase = 0;
 				m_skySpans.swap(spans);
 				m_lastSkyTexture = target;
 			}
@@ -4663,6 +4717,9 @@ namespace ParaEngine
 		pClass->AddField("HasSunlightShadowMap", FieldType_Bool, (void*)0, (void*)HasSunlightShadowMap_s, NULL, NULL, bOverride);
 		pClass->AddField("UseSunlightShadowMap", FieldType_Bool, (void*)SetUseSunlightShadowMap_s, (void*)GetUseSunlightShadowMap_s, NULL, NULL, bOverride);
 		pClass->AddField("UseWaterReflection", FieldType_Bool, (void*)SetUseWaterReflection_s, (void*)GetUseWaterReflection_s, NULL, NULL, bOverride);
+		pClass->AddField("CanTraceBlockGI", FieldType_Bool, NULL, (void*)CanTraceBlockGI_s, NULL, NULL, bOverride);
+		pClass->AddField("UpdateRayTracedGI", FieldType_Bool, NULL, (void*)UpdateRayTracedGI_s, NULL, NULL, bOverride);
+		pClass->AddField("ReleaseBlockGI", FieldType_void, (void*)ReleaseBlockGI_s, NULL, NULL, NULL, bOverride);
 		pClass->AddField("CanTraceBlockSky", FieldType_Bool, NULL, (void*)CanTraceBlockSky_s, NULL, NULL, bOverride);
 		pClass->AddField("UpdateRayTracedReflections", FieldType_Bool, NULL, (void*)UpdateRayTracedReflections_s, NULL, NULL, bOverride);
 		pClass->AddField("WaterDepthEnabled", FieldType_Bool, (void*)SetWaterDepthEnabled_s, NULL, NULL, NULL, bOverride);

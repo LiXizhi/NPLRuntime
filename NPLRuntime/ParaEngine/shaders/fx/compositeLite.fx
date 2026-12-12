@@ -264,7 +264,7 @@ float ComputeSunShading(float directSunLight, float sun_light_strength, float lo
 			float4 shadowViewPosition = mul(vWorldPosition, mShadowMapViewProj);
 			if (depth < ShadowRadius && shadowViewPosition.z > 0 && all(shadowPosition.xy > 0) && all(shadowPosition.xy < 1)) {
 				float2 coord = shadowPosition.xy / shadowPosition.w;
-				float testDepth = shadowPosition.z - 0.0025;
+				float testDepth = shadowPosition.z - lerp(0.0018, 0.00065, saturate(directSunLight));
 				float2 offset = ShadowMapSize.yy * 0.75;
 				shadow = getShadowFactor(ShadowMapSampler, coord + offset, testDepth, ShadowMapSize.x, ShadowMapSize.y);
 				shadow += getShadowFactor(ShadowMapSampler, coord - offset, testDepth, ShadowMapSize.x, ShadowMapSize.y);
@@ -366,7 +366,9 @@ float4 Composite1PS(VSOutput input):COLOR
 		// map from [-1, 1] range to [0,0.8]. 
 		sun_light = DoNightEye(sun_light, timeMidnight*0.8);
 #endif
-		sun_light *= shadow * g_shadowFactor.x + g_shadowFactor.y;
+		float sky = saturate(0.5 + 0.5 * normal.y);
+		float3 hemisphere = lerp(float3(0.86,0.74,0.63), float3(0.91,1.02,1.17), sky);
+		sun_light *= shadow * g_shadowFactor.x + g_shadowFactor.y * hemisphere;
 		float3 torch_light = color.xyz * TorchLightColor.rgb * torch_light_strength;
 
 		// compose and interpolate so that the strength of light is almost linear 
@@ -420,7 +422,9 @@ float4 Composite1PS(VSOutput input):COLOR
 			float3 cameraSpaceViewDir = -normalize(cameraSpacePosition);
 			const float fresnelPower = 3.0;
 			float fresnel = pow(saturate(1.0 - dot(cameraSpaceViewDir, cameraSpaceNormal)), fresnelPower) * 0.98 + 0.02;
-			reflection.a *= fresnel;
+			float3 horizon = lerp(g_FogColor, sunAmbient, 0.25);
+			reflection.rgb = lerp(horizon, reflection.rgb, reflection.a);
+			reflection.a = fresnel * lerp(0.36, 1.0, reflection.a);
 #endif
 			color.xyz = lerp(color.xyz, reflection.rgb, reflection.a * waterCoverage);
 		}
@@ -469,7 +473,9 @@ float4 CompositeLitePS(VSOutput input):COLOR
 		// other blocks
 		float3 sun_light = color.xyz * SunColor.rgb * sun_light_strength;
 
-		sun_light *= shadow * g_shadowFactor.x + g_shadowFactor.y;
+		float sky = saturate(0.5 + 0.5 * normal.y);
+		float3 hemisphere = lerp(float3(0.86,0.74,0.63), float3(0.91,1.02,1.17), sky);
+		sun_light *= shadow * g_shadowFactor.x + g_shadowFactor.y * hemisphere;
 		float3 torch_light = color.xyz * TorchLightColor.rgb * torch_light_strength;
 		
 		// compose and interpolate so that the strength of light is almost linear 
@@ -492,8 +498,8 @@ float4 CompositeFXAA(VSOutput input) :COLOR
 		FxaaFloat4(0.0f, 0.0f, 0.0f, 0.0f),		// FxaaFloat4 fxaaConsoleRcpFrameOpt,
 		FxaaFloat4(0.0f, 0.0f, 0.0f, 0.0f),		// FxaaFloat4 fxaaConsoleRcpFrameOpt2,
 		FxaaFloat4(0.0f, 0.0f, 0.0f, 0.0f),		// FxaaFloat4 fxaaConsole360RcpFrameOpt2,
-		0.75f,									// FxaaFloat fxaaQualitySubpix,
-		0.166f,									// FxaaFloat fxaaQualityEdgeThreshold,
+		0.63f,									// FxaaFloat fxaaQualitySubpix,
+		0.145f,									// FxaaFloat fxaaQualityEdgeThreshold,
 		0.0833f,								// FxaaFloat fxaaQualityEdgeThresholdMin,
 		0.0f,									// FxaaFloat fxaaConsoleEdgeSharpness,
 		0.0f,									// FxaaFloat fxaaConsoleEdgeThreshold,
