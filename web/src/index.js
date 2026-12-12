@@ -402,27 +402,19 @@ const language = GetQueryString('language', true) || (match ? match[1] : '');
 
 const is_english_language = language == "enUS";
 const is_chinese_language = !is_english_language;
+document.documentElement.lang = is_english_language ? "en-US" : "zh-CN";
 if (is_english_language) {
     document.getElementById("fullScreenBtn").innerText = "Exit Full Screen";
-    document.getElementById("loadingTipText").innerText = "First intall may take 1-2 mins";
+    document.getElementById("loadingTipText").innerText = "The first load may take 1–2 minutes.";
 }
 
-const loadingRegex = /loadingText="([^"]+)"/;
-const loadingValue = cmdline.match(loadingRegex);
-console.log("loadingValue===============:", loadingValue);
-if (loadingValue && loadingValue.length > 0) {
-    const loadingText = document.getElementById("loading-text");
-    if (loadingText) {
-        const innerText = loadingValue[1]
-        console.log("loadingText===============:", loadingText,innerText);
-        if (innerText && innerText != "" ) 
-        {
-            loadingText.innerText = innerText;
-        } 
-        else 
-        {
-            loadingText.innerText = "Made with Paracraft and NPL";
-        }
+const loadingText = document.getElementById("loading-text");
+if (loadingText) {
+    const customText = cmdline.match(/loadingText="([^"]+)"/);
+    if (customText) {
+        loadingText.innerText = customText[1];
+    } else if (is_chinese_language) {
+        loadingText.innerText = "使用 Paracraft 和 NPL 制作（统一版 Emscripten）";
     }
 }
 
@@ -688,7 +680,7 @@ Module.StartTextInput = function (view_bottom, params) {
         // 引擎bug会调多次，导致ios中文输入框弹出多次 间隔时间太短直接忽略
         if (((new Date().getTime()) - input_info.timestamp) < 1000) return;
         input_info.inputing = true;
-        input_info.value = prompt("输入:", default_value);
+        input_info.value = prompt(is_english_language ? "Enter text:" : "请输入内容：", default_value);
         if (input_info.value === null) input_info.value = default_value;
         Module._OnClearTextInput(stringToNewUTF8(input_info.value));
         input_info.inputing = false;
