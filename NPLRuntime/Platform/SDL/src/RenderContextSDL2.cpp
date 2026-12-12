@@ -4,6 +4,9 @@
 #endif
 #include "RenderContextSDL2.h"
 #include "RenderWindowSDL2.h"
+#ifdef PARA_VULKAN_BLOCK_TRACING
+#include "VulkanBlockTracer.h"
+#endif
 #include "RenderSystem/rhi_core/RHIBackendRegistry.h"
 #ifdef PARA_RHI_HAS_WEBGPU
 #include "RenderSystem/webgpu/RenderContextWebGPU.h"
@@ -48,7 +51,15 @@ namespace ParaEngine
 		auto* renderWin = static_cast<RenderWindowSDL2*>(cfg.renderWindow);
 		if (!renderWin->EnsureGLContext())
 			return nullptr;
-		return new RenderDeviceSDL2(reinterpret_cast<SDL_Window*>(renderWin->GetNativeHandle()));
+#ifdef PARA_VULKAN_BLOCK_TRACING
+		struct RayQueryDevice final : RenderDeviceSDL2, VulkanBlockTracer
+		{
+			using RenderDeviceSDL2::RenderDeviceSDL2;
+		};
+#else
+		using RayQueryDevice = RenderDeviceSDL2;
+#endif
+		return new RayQueryDevice(reinterpret_cast<SDL_Window*>(renderWin->GetNativeHandle()));
 	}
 
 	bool RenderContextSDL2::ResetDevice(IRenderDevice* /*device*/, const RenderConfiguration& /*cfg*/)

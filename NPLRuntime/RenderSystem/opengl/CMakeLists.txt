@@ -45,3 +45,34 @@ target_link_libraries(RenderSystemOpenGL PUBLIC
 )
 
 target_compile_definitions(RenderSystemOpenGL PUBLIC PARA_ENABLE_OPENGL)
+
+# Linux SDL retains its GL context. Vulkan is loaded on demand for ray queries.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NPLRUNTIME_SERVER)
+    option(NPLRUNTIME_VULKAN_BLOCK_TRACING "Enable Vulkan ray queries with the Linux GL client" ON)
+    if(NPLRUNTIME_VULKAN_BLOCK_TRACING)
+        set(rt_deps "${PROJECT_SOURCE_DIR}/../../deps/vulkan-rt")
+        find_path(VULKAN_HPP_INCLUDE_DIR vulkan/vulkan_raii.hpp
+            HINTS "$ENV{VULKAN_SDK}/include" "${rt_deps}/include")
+        find_program(NPLRUNTIME_DXC NAMES dxc HINTS "$ENV{VULKAN_SDK}/bin" "${rt_deps}/dxc/bin")
+        if(VULKAN_HPP_INCLUDE_DIR AND NPLRUNTIME_DXC)
+            function(compile_ray_query name)
+                set(input "${CMAKE_CURRENT_SOURCE_DIR}/../d3d12/${name}.hlsl")
+                set(output "${CMAKE_CURRENT_BINARY_DIR}/${name}.spv.h")
+                add_custom_command(OUTPUT "${output}"
+                    COMMAND "${NPLRUNTIME_DXC}" -spirv -T cs_6_5 -E main -fspv-target-env=vulkan1.2
+                            ${ARGN} -Vn "${name}Spirv" -Fh "${output}" "${input}"
+                    DEPENDS "${input}" "${NPLRUNTIME_DXC}" VERBATIM)
+                target_sources(RenderSystemOpenGL PRIVATE "${output}")
+            endfunction()
+            compile_ray_query(BlockSky -fvk-u-shift 1 0)
+            compile_ray_query(BlockReflection -fvk-s-shift 24 0 -fvk-u-shift 25 0 -fvk-b-shift 26 0)
+            target_sources(RenderSystemOpenGL PRIVATE VulkanBlockTracer.cpp)
+            target_include_directories(RenderSystemOpenGL PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${VULKAN_HPP_INCLUDE_DIR}")
+            target_compile_definitions(RenderSystemOpenGL PUBLIC PARA_VULKAN_BLOCK_TRACING)
+            target_link_libraries(RenderSystemOpenGL PRIVATE ${CMAKE_DL_LIBS})
+            message(STATUS "Linux Vulkan block tracing enabled with ${NPLRUNTIME_DXC}")
+        else()
+            message(STATUS "Linux Vulkan block tracing unavailable (requires Vulkan-Hpp and DXC)")
+        endif()
+    endif()
+endif()

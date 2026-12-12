@@ -174,6 +174,8 @@ It uses system libraries by default and detects locally extracted packages in
 `../.linux-deps/root/usr` (override with `LINUX_DEPS_ROOT`). Set `JOBS` to limit parallel builds.
 On a remote X11 desktop with software OpenGL, use the **NVIDIA X11** task if the host has Mesa Zink and the NVIDIA Vulkan driver.
 
+See the [Ubuntu and Linux publication plan](docs/ubuntu-publication-plan.md) for the international AppImage beta, Flathub, Snap Store and Steam rollout.
+
 **macOS (Cocoa + OpenGL / Xcode):**
 ```bash
 # Command-line Makefile/Ninja client build into build-client/

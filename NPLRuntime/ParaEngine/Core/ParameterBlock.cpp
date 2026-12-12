@@ -19,6 +19,7 @@
 #include "SunLight.h"
 
 #include "ParameterBlock.h"
+#include <cstring>
 
 using namespace ParaEngine;
 using namespace std;
@@ -328,7 +329,7 @@ void CParameterBlock::SetParamByStringValue(const char* sParamName, const char* 
 		{
 			mat = *pProj;
 			auto* pDev = CGlobals::GetRenderDevice();
-			if (pDev && !pDev->GetCaps().topLeftScreenOrigin && sParamName == "matProjection")
+			if (pDev && !pDev->GetCaps().topLeftScreenOrigin && sParamName && std::strcmp(sParamName, "matProjection") == 0)
 			{
 				// Screen-space ray-marching shaders (compositeLite.fx, composite.fx, SuperMultiviewStereo.fx)
 				// bind "matProjection" and map NDC Y via (1 - ScreenPos.y) assuming D3D top-left texture origin.

@@ -8,6 +8,7 @@ Internal architecture and component reference for the NPLRuntime / ParaEngine co
 |----------|-------------|
 | [user-guide/README.md](user-guide/README.md) | **Illustrated Product User Guide & WebParacraft Runtime Guide** (Code ↔ User Guide ↔ QA Trinity RSI, CDN WebP) |
 | [paracraft-release-qa.md](paracraft-release-qa.md) | Autonomous 50/50 Human-Play & White-Box Release QA + User Guide RSI Loop |
+| [ubuntu-publication-plan.md](ubuntu-publication-plan.md) | International Paracraft packaging, store submissions and release checks for Ubuntu and Linux |
 | [paracraft-showcase-world.md](paracraft-showcase-world.md) | Build a playable showcase world with a guided camera tour, using 光屿 (LightIslands) as the example |
 | [haqi-testing.md](haqi-testing.md) | Run 魔法哈奇, repeat a signed-in plaza profile, and verify the Web game and official homepage |
 | [paraengine-client.md](paraengine-client.md) | **Deep dive:** legacy `Client/trunk/ParaEngineClient` → modern `NPLRuntime/ParaEngine`, every module, startup flow |
