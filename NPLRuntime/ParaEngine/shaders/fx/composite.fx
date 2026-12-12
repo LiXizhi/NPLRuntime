@@ -308,10 +308,10 @@ float4 ComputeRayTraceReflection(float3 viewPos, float3 normalVS, bool fromWater
 {
 	int steps = QualityLevel >= 9 ? 64 : (QualityLevel >= 6 ? 48 : (QualityLevel >= 5 ? 32 : 24));
 	float2 uv;
-	if (!TraceScreenReflection(viewPos, normalVS, steps, QualityLevel >= 5 ? 1.14f : 1.26f, 7, uv))
-		return 0;
-	// Water already contains the transmitted lakebed. Reflecting it would add the bottom twice.
-	if (fromWater && (int)(tex2Dlod(matInfoSampler, float4(uv, 0, 0)).r * 255.0f + 0.4f) == 8)
+	// Keep the 32-step water trace from ending closer than the 24-step preset.
+	float growth = QualityLevel >= 5 ? 1.14f : 1.26f;
+	if (fromWater && steps == 32) growth = 1.19f;
+	if (!TraceScreenReflection(viewPos, normalVS, fromWater, steps, growth, 7, uv))
 		return 0;
 	float2 offset = (uv - viewportOffset) / viewportScale - 0.5f;
 	return float4(GetAlbedoLinear(uv), saturate(1.0f - 4.0f * dot(offset, offset)));

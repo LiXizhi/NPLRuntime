@@ -177,6 +177,36 @@
             }
         },
         {
+            "label": "Ubuntu: Build and Run Project 530",
+            "type": "process",
+            "command": "${workspaceFolder}/tests/ubuntu/launch_paracraft_530.sh",
+            "group": "build",
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "Ubuntu: Build Paracraft",
+            "type": "process",
+            "command": "${workspaceFolder}/tests/ubuntu/launch_paracraft_530.sh",
+            "args": ["--build-only"],
+            "group": "build",
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "Ubuntu: Run Project 530",
+            "type": "process",
+            "command": "${workspaceFolder}/tests/ubuntu/launch_paracraft_530.sh",
+            "args": ["--run-only"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Ubuntu: Build and Run Project 530 (NVIDIA X11)",
+            "type": "process",
+            "command": "${workspaceFolder}/tests/ubuntu/launch_paracraft_530.sh",
+            "args": ["--nvidia"],
+            "group": "build",
+            "problemMatcher": "$gcc"
+        },
+        {
             "label": "Mac: Build and Run Project 530",
             "dependsOrder": "sequence",
             "dependsOn": [

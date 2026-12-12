@@ -66,8 +66,8 @@ int main(int argc, char* argv[])
 
 	// Single-instance URL protocol (paracraft://) / .p3d forwarding on Linux desktop
 	CCommandLineParams cmdParams(sCmdLine.c_str());
-	const char* sSingle = cmdParams.GetValue("singleinstance", nullptr);
-	const char* sMulti = cmdParams.GetValue("multipleinstance", nullptr);
+	const char* sSingle = cmdParams.GetAppCommandLineByParam("singleinstance", nullptr);
+	const char* sMulti = cmdParams.GetAppCommandLineByParam("multipleinstance", nullptr);
 	bool isExplicitMulti = (sMulti && strcmp(sMulti, "true") == 0);
 	bool isSingleOrProtocol = (sSingle && strcmp(sSingle, "true") == 0)
 		|| sCmdLine.find("paracraft://") != std::string::npos

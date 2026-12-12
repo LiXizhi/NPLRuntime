@@ -159,6 +159,21 @@ See [`docs/web-dev-workflow.md`](docs/web-dev-workflow.md) for Boost Emscripten 
 ./build_linux.sh client --build-sdl2
 ```
 
+On Ubuntu, run the native client from a desktop terminal or select **Tasks → Run Task → Ubuntu: Build and Run Project 530** in VS Code.
+
+```bash
+./tests/ubuntu/launch_paracraft_530.sh               # Build and launch Project 530
+./tests/ubuntu/launch_paracraft_530.sh --build-only  # Build build-client/bin/ParaCraftSDL2
+./tests/ubuntu/launch_paracraft_530.sh --run-only    # Reuse the existing client
+./tests/ubuntu/launch_paracraft_530.sh --nvidia      # NVIDIA Vulkan via Zink on X11
+```
+
+The launcher looks for scripts and game assets in `../ParaEngine/ParaWorld`.
+Set `PARAWORLD_ROOT` to use a different directory or `PARAENGINE_EXE` to test another binary with `--run-only`.
+It uses system libraries by default and detects locally extracted packages in
+`../.linux-deps/root/usr` (override with `LINUX_DEPS_ROOT`). Set `JOBS` to limit parallel builds.
+On a remote X11 desktop with software OpenGL, use the **NVIDIA X11** task if the host has Mesa Zink and the NVIDIA Vulkan driver.
+
 **macOS (Cocoa + OpenGL / Xcode):**
 ```bash
 # Command-line Makefile/Ninja client build into build-client/

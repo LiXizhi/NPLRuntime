@@ -205,10 +205,10 @@ VSOutput CompositeQuadVS(float3 iPosition:POSITION,
 #include "water_transmission.h"
 float4 WaterView = float4(0, 0, 0, 0);
 
-float4 ComputeRayTraceWaterReflection(float3 cameraSpacePosition, float3 cameraSpaceNormal)
+float4 ComputeRayTraceWaterReflection(float3 cameraSpacePosition, float3 cameraSpaceNormal, bool fromWater)
 {
 	float2 texCoord;
-	if (!TraceScreenReflection(cameraSpacePosition, cameraSpaceNormal, 16, 1.44f, 5, texCoord))
+	if (!TraceScreenReflection(cameraSpacePosition, cameraSpaceNormal, fromWater, 16, 1.44f, 5, texCoord))
 		return 0;
 	float3 base = tex2D(colorSampler, texCoord).rgb;
 	float2 lights = tex2D(matInfoSampler, texCoord).gb;
@@ -413,7 +413,7 @@ float4 Composite1PS(VSOutput input):COLOR
 				? normalize(lerp(float3(0, 1, 0), normal, lerp(0.32, 0.06, distSmooth)))
 				: normal;
 			float3 cameraSpaceNormal = mul(smoothNormal, (float3x3)matView);
-			float4 reflection = ComputeRayTraceWaterReflection(cameraSpacePosition, cameraSpaceNormal);
+			float4 reflection = ComputeRayTraceWaterReflection(cameraSpacePosition, cameraSpaceNormal, category_id == 8);
 
 #define USE_WATER_REFLECTION_FRESNEL_EFFECT
 #ifdef USE_WATER_REFLECTION_FRESNEL_EFFECT

@@ -9,6 +9,7 @@
 #include "BlockEngine/BlockRenderTask.h"
 #include "BlockEngine/BlockWorld.h"
 #include "BlockEngine/BlockTemplate.h"
+#include "BlockEngine/BlockTessellators.h"
 #include "BlockEngine/BlockDirection.h"
 #include "BlockEngine/BlockCommon.h"
 #include "BlockEngine/RenderableChunk.h"
@@ -400,6 +401,30 @@ namespace
 		}
 		BlockRegion region;
 	};
+
+	void TestWaterFacesAgainstFoliage()
+	{
+		LightingTestWorld world;
+		constexpr uint32_t cube = BlockTemplate::batt_cubeModel | BlockTemplate::batt_transparent;
+		world.RegisterTemplate(76, cube | BlockTemplate::batt_liquid | BlockTemplate::batt_blendedTexture, 8);
+		world.RegisterTemplate(85, cube | BlockTemplate::batt_solid | BlockTemplate::batt_alphaTestTexture, 31);
+		world.RegisterTemplate(95, cube | BlockTemplate::batt_alphaTestTexture | BlockTemplate::batt_blendedTexture, 0);
+		world.SetBlockId(8, 8, 8, 76);
+		BlockGeneralTessellator mesh(&world);
+		auto faces = [&]() {
+			BlockVertexCompressed* vertices = nullptr;
+			return mesh.TessellateBlock(world.GetChunk(8, 8, 8), CalcPackedBlockID(8, 8, 8), BLOCK_RENDER_FANCY_SHADER, &vertices);
+		};
+		TEST_CHECK(faces() == 6);
+		world.SetBlockId(9, 8, 8, 85);
+		TEST_CHECK(faces() == 5); // no water wall against the leaves
+		world.SetBlockId(8, 7, 8, 85);
+		TEST_CHECK(faces() == 4); // no water underside covering the leaves
+		world.SetBlockId(9, 8, 8, 95);
+		TEST_CHECK(faces() == 5); // glass still bounds the water
+		world.SetBlockId(8, 9, 8, 85);
+		TEST_CHECK(faces() == 5); // exposed surface beneath an overhang
+	}
 
 	void TestSparseSkyLight()
 	{
@@ -1313,6 +1338,7 @@ int main()
 	TestPoseWithSharedAncestors();
 	TestLongRenderDistance();
 	TestBlockHeightRange();
+	TestWaterFacesAgainstFoliage();
 	TestSparseSkyLight();
 	TestSavedSectionValidity();
 	TestFrameDrawStatistics();

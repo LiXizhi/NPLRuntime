@@ -256,15 +256,7 @@ case "${1:-}" in
         if [ "$HOST_OS" = "Darwin" ]; then
             exec "$REPO_ROOT/tests/mac/launch_paracraft_530.sh" "$@"
         else
-            CLIENT_BIN="$REPO_ROOT/build-client/bin/ParaCraftSDL2"
-            [ -x "$CLIENT_BIN" ] || CLIENT_BIN="$REPO_ROOT/ParaWorld/bin64/ParaCraftSDL2"
-            if [ ! -x "$CLIENT_BIN" ]; then
-                echo "[build_linux] ERROR: ParaCraftSDL2 binary not found. Run './build_linux.sh client' first." >&2
-                exit 1
-            fi
-            REQ_RENDERER="${1:-auto}"
-            WORLD_PID="${2:-530}"
-            exec "$CLIENT_BIN" "--renderer=$REQ_RENDERER" mc="true" debug="main" isDevEnv="true" noupdate="true" "pid=$WORLD_PID" "paracraft://cmd/loadworld/$WORLD_PID"
+            exec "$REPO_ROOT/tests/ubuntu/launch_paracraft_530.sh" --run-only "$@"
         fi
         ;;
     run-server)
@@ -373,6 +365,7 @@ else
             CMAKE_EXTRA_ARGS+=("-DALSOFT_BACKEND_SDL2=TRUE" "-DALSOFT_BACKEND_OSS=FALSE" "-DALSOFT_BACKEND_WAVE=FALSE" "-DALSOFT_BACKEND_ALSA=FALSE")
         fi
         CMAKE_EXTRA_ARGS+=("-DNPLRUNTIME_SERVER=OFF" "-DLINUX=ON" "-DNPLRUNTIME_RENDERER=OPENGL")
+        BUILD_TARGET_ARGS+=("--target" "ParaCraftSDL2")
         if [ -n "${SDL_ROOT:-}" ]; then
             CMAKE_EXTRA_ARGS+=("-DSDL_ROOT=$SDL_ROOT")
         fi

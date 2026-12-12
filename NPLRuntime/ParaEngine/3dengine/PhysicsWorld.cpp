@@ -1818,7 +1818,9 @@ void CPhysicsWorld::StepSimulation(double dTime)
 			float qDot = pose.m_prevRot.x * curQ.x + pose.m_prevRot.y * curQ.y + pose.m_prevRot.z * curQ.z + pose.m_prevRot.w * curQ.w;
 			if (qDot < 0.f)
 			{
-				curQ = Quaternion(-curQ.w, -curQ.x, -curQ.y, -curQ.z);
+				// Keep the same rotation when crossing quaternion hemispheres.
+				// Reordering components here would also rotate the platform rider.
+				curQ = -curQ;
 			}
 			pose.m_curOrigin = curO;
 			pose.m_curRot = curQ;

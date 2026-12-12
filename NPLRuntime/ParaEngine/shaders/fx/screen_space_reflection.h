@@ -7,14 +7,22 @@ float2 convertCameraSpaceToScreenSpace(float3 cameraSpace)
 }
 
 
-float ReflectionDepth(float2 uv)
+float ReflectionDepth(float2 uv, float rayZ, bool fromWater)
 {
 	// Interpolating foreground and background depths creates false intersections at silhouettes.
 	float2 center = (floor(uv * screenParam) + 0.5f) / screenParam;
-	return tex2Dlod(depthSampler, float4(center, 0, 0)).r;
+	float depth = tex2Dlod(depthSampler, float4(center, 0, 0)).r;
+	// At grazing angles several steps can still sample the source water texel.
+	// Treat water as empty during both marching and refinement so the ray reaches the bank.
+	if (fromWater && depth > 0.01f && rayZ >= depth)
+	{
+		if ((int)(tex2Dlod(matInfoSampler, float4(center, 0, 0)).r * 255.0f + 0.4f) == 8)
+			return 0;
+	}
+	return depth;
 }
 
-bool TraceScreenReflection(float3 viewPos, float3 normalVS, int steps, float growth, int refinements, out float2 hitUV)
+bool TraceScreenReflection(float3 viewPos, float3 normalVS, bool fromWater, int steps, float growth, int refinements, out float2 hitUV)
 {
 	hitUV = 0;
 	float3 direction = reflect(normalize(viewPos), normalize(normalVS));
@@ -28,7 +36,7 @@ bool TraceScreenReflection(float3 viewPos, float3 normalVS, int steps, float gro
 		if (rayPos.z <= 0.01f) break;
 		float2 uv = convertCameraSpaceToScreenSpace(rayPos);
 		if (any(uv <= viewportOffset) || any(uv >= viewEnd)) break;
-		float sceneDepth = ReflectionDepth(uv);
+		float sceneDepth = ReflectionDepth(uv, rayPos.z, fromWater);
 		float gap = rayPos.z - sceneDepth;
 		const float thickness = 0.30f;
 		if (sceneDepth > 0.01f && gap >= 0 && gap <= stride + thickness)
@@ -40,13 +48,13 @@ bool TraceScreenReflection(float3 viewPos, float3 normalVS, int steps, float gro
 			{
 				float mid = (lo + hi) * 0.5f;
 				float3 probe = viewPos + direction * mid;
-				float depth = ReflectionDepth(convertCameraSpaceToScreenSpace(probe));
+				float depth = ReflectionDepth(convertCameraSpaceToScreenSpace(probe), probe.z, fromWater);
 				if (depth > 0.01f && probe.z >= depth) hi = mid;
 				else lo = mid;
 			}
 			float3 hit = viewPos + direction * hi;
 			float2 candidateUV = convertCameraSpaceToScreenSpace(hit);
-			float hitDepth = ReflectionDepth(candidateUV);
+			float hitDepth = ReflectionDepth(candidateUV, hit.z, fromWater);
 			// A discontinuity can bracket empty space. Continue tracing after a rejected hit.
 			if (hitDepth > 0.01f && hit.z - hitDepth <= max(thickness, hitDepth * 0.01f))
 			{

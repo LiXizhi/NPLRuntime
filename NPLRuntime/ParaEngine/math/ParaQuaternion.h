@@ -1,4 +1,5 @@
-﻿#pragma once
+﻿#ifndef PARAENGINE_MATH_PARAQUATERNION_H
+#define PARAENGINE_MATH_PARAQUATERNION_H
 #include "ParaMath.h"
 
 namespace ParaEngine {
@@ -228,3 +229,5 @@ namespace ParaEngine {
     };
 
 }
+
+#endif // PARAENGINE_MATH_PARAQUATERNION_H

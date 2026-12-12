@@ -831,6 +831,16 @@ void ParaEngine::BlockGeneralTessellator::TessellateLiquidOrIce(BlockRenderMetho
 
 		Block* pCurBlock = neighborBlocks[BlockCommon::RBP_SixNeighbors[face]];
 
+		// Water fills the gaps in cutout foliage. A reflective face here would
+		// cover the leaves and replace the depth seen through their cutouts.
+		// Keep the top face logic below for exposed water beneath overhangs.
+		if (face != 0 && pCurBlock && m_pCurBlockTemplate->GetCategoryID() == 8)
+		{
+			constexpr uint32_t foliage = BlockTemplate::batt_solid | BlockTemplate::batt_transparent | BlockTemplate::batt_alphaTestTexture;
+			if (pCurBlock->GetTemplate()->IsMatchAttributes(foliage | BlockTemplate::batt_blendedTexture, foliage))
+				continue;
+		}
+
 		if (!(pCurBlock &&
 			((pCurBlock->GetTemplate()->IsAssociatedBlockID(m_pCurBlockTemplate->GetID())
 				// TODO: we should show the face when two transparent color blocks with different color are side by side.

@@ -1175,3 +1175,7 @@ int NPL::CNPLRuntimeState::InstallFields(ParaEngine::CAttributeClass* pClass, bo
 }
 
 
+
+// The NPL bindings call these specializations from other translation units.
+template bool NPL::CNPLRuntimeState::LoadFile_any<std::string>(const std::string&, bool, lua_State*, bool);
+template NPL::NPLReturnCode NPL::CNPLRuntimeState::ActivateFile_any<std::string>(const std::string&, const char*, int);

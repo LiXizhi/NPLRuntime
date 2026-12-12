@@ -10,6 +10,7 @@
 #include "NPL/NPLScriptingState.h"
 
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__) && !defined(NPLRUNTIME_SERVER)
+#include <luabind/object.hpp>
 #include <cstdio>
 #include <string>
 #endif

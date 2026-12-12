@@ -12,12 +12,23 @@
 #include <cstring>
 #include <vector>
 #include <boost/filesystem.hpp>
+#if __has_include(<boost/process/v1/child.hpp>)
 #include <boost/process/v1/child.hpp>
 #include <boost/process/v1/io.hpp>
 #include <boost/process/v1/pipe.hpp>
 #include <boost/process/v1/search_path.hpp>
 #include <boost/process/v1/start_dir.hpp>
 #include <boost/process/v1/args.hpp>
+namespace bp = boost::process::v1;
+#else
+#include <boost/process/child.hpp>
+#include <boost/process/io.hpp>
+#include <boost/process/pipe.hpp>
+#include <boost/process/search_path.hpp>
+#include <boost/process/start_dir.hpp>
+#include <boost/process/args.hpp>
+namespace bp = boost::process;
+#endif
 #if !defined(WIN32)
 #include <unistd.h>
 #endif
@@ -36,7 +47,6 @@ namespace ParaEngine {
 		if (!sScriptFile || sScriptFile[0] == '\0')
 			return false;
 
-		namespace bp = boost::process::v1;
 		std::string editor = CGlobals::GetSettings().GetScriptEditor();
 #if !defined(WIN32)
 		if (editor.empty() || editor.find(".exe") != std::string::npos)
@@ -87,7 +97,6 @@ namespace ParaEngine {
 		if (app.empty() && cmdLine.empty())
 			return false;
 
-		namespace bp = boost::process::v1;
 		try
 		{
 			std::string fullCmd;
@@ -150,7 +159,6 @@ namespace ParaEngine {
 		}
 		return false;
 #elif !defined(PARAENGINE_MOBILE)
-		namespace bp = boost::process::v1;
 		std::string fileStr = lpFile;
 		std::string paramsStr = lpParameters ? lpParameters : "";
 		std::string dirStr = lpDirectory ? lpDirectory : "";

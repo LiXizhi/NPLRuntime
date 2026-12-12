@@ -40,9 +40,9 @@ namespace ParaEngine
 
 	struct CadModelData
 	{
-		std::vector<VertexData> VertexData;
+		std::vector<ParaEngine::VertexData> VertexData;
 		std::vector<int32_t> IndexData;
-		std::vector<SubPartInfo> SubPartInfo;
+		std::vector<ParaEngine::SubPartInfo> SubPartInfo;
 		CadVec3 AABBMin;
 		CadVec3 AABBMax;
 	};

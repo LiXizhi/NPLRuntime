@@ -2905,7 +2905,7 @@ bool ParaEngine::CGUIRoot::GetWorldTransform(Matrix4& matWorld)
 	float screenHeight = GetHeight();
 	float fAspectRatio = CGlobals::GetScene()->GetCurrentCamera()->GetFieldOfView();
 #ifndef USE_NULL_RENDERER
-	float fScaling = std::tanf(fAspectRatio * 0.5f) * fGUIToEyeDist / (screenHeight * 0.5f) * GetGUI3DModeScaling();
+	float fScaling = std::tan(fAspectRatio * 0.5f) * fGUIToEyeDist / (screenHeight * 0.5f) * GetGUI3DModeScaling();
 #else
 	float fScaling = tanf(fAspectRatio * 0.5f) * fGUIToEyeDist / (screenHeight * 0.5f) * GetGUI3DModeScaling();
 #endif
