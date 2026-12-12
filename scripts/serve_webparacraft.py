@@ -526,7 +526,9 @@ def build_disk_manifest(root_real: str, prefixes, fallback_font_path: str, latin
                 rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
 
                 if is_dir:
-                    if name.startswith(".") or name_lower in EXCLUDED_DIR_NAMES:
+                    # NPL packs use script/.../Build/ for model and texture recipes.
+                    script_build = name_lower == "build" and rel_posix.lower().startswith("script/")
+                    if name.startswith(".") or (name_lower in EXCLUDED_DIR_NAMES and not script_build):
                         continue
                     if depth == 0 and name_lower in EXCLUDED_TOP_LEVEL_DIRS:
                         continue

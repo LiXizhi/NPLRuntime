@@ -74,12 +74,17 @@ void CGlobalTerrain::CreateTerrain(const char * pConfigFileName)
 			return;
 		}
 
+		int coordinateVersion = 0;
+		float regionWidth = BlockConfig::g_regionSize;
 		string filetype;
 		if (cFile.GetNextAttribute("type", filetype) && (filetype == "lattice"))
 		{
 			/// create latticed terrain
 			cFile.close();
-			m_pTerrainLoader = new CDynamicTerrainLoader(sConfigFileName.c_str());
+			auto loader = new CDynamicTerrainLoader(sConfigFileName.c_str());
+			m_pTerrainLoader = loader;
+			coordinateVersion = loader->GetBlockCoordinateVersion();
+			regionWidth = loader->GetTerrainWidth();
 			if (IsTerrainEngineEnabled())
 			{
 				m_pTerrainLattice = new TerrainLattice(m_pTerrainLoader, m_useGeoMipmap);
@@ -98,6 +103,17 @@ void CGlobalTerrain::CreateTerrain(const char * pConfigFileName)
 			m_pTerrainSingle->LoadFromConfigFile(sConfigFileName.c_str());
 			m_nTerrainType = SINGLE_TERRAIN;
 			m_pTerrainSingle->OnLoad();
+		}
+		if (auto world = BlockWorldClient::GetInstance())
+		{
+			const auto& current = world->GetCoordinates();
+			if (current.version != coordinateVersion || (coordinateVersion && current.regionWidth != regionWidth))
+			{
+				// Join chunk workers before replacing the coordinate context they read.
+				if (world->IsInBlockWorld())
+					world->LeaveWorld();
+				world->ConfigureCoordinates(coordinateVersion, regionWidth);
+			}
 		}
 	}
 	catch (...)
@@ -144,6 +160,13 @@ void CGlobalTerrain::CreateSingleTerrain(const char* sHeightmapfile,
 	try
 	{
 		Cleanup();
+		auto world = BlockWorldClient::GetInstance();
+		if (world && world->GetCoordinates().version != 0)
+		{
+			if (world->IsInBlockWorld())
+				world->LeaveWorld();
+			world->ConfigureCoordinates(0, 0);
+		}
 		CGlobals::GetOceanManager()->CleanupTerrainCache();
 		m_pTerrainSingle = new Terrain(MAX_NUM_VISIBLE_TERRAIN_TRIANGLES, 0.0f, 0.0f);
 		ParaTerrain::Loader::GetInstance()->LoadElevations(m_pTerrainSingle, sHeightmapfile, fTerrainSize*OBJ_UNIT, fElevscale*OBJ_UNIT, bSwapvertical > 0);
@@ -303,7 +326,7 @@ float CGlobalTerrain::GetVertexSpacing() const
 		}
 	}
 	// return default value.
-	return 533.3333f / 128.f;
+	return BlockCoordinates::Scene().regionWidth / 128.f;
 }
 
 Terrain * CGlobalTerrain::GetTerrainAtPoint(float x, float y)

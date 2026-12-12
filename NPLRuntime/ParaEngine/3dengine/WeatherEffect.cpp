@@ -117,7 +117,7 @@ float ParaEngine::CWeatherEffect::GetPrecipitationSurface(uint16 bx, uint16 bz)
 		return (std::numeric_limits<float>::lowest)();
 	auto* block = BlockWorldClient::GetInstance()->GetBlockTemplate(bx, y, bz);
 	const bool water = block && block->GetCategoryID() == 8 && block->IsMatchAttribute(BlockTemplate::batt_liquid);
-	return BlockCommon::ConvertToRealY(y) + (water ? 0.8f : 1.f) * BlockConfig::g_blockSize;
+	return BlockCommon::ConvertToRealY(y) + (water ? 0.8f : 1.f) * BlockCoordinates::Scene().BlockSize();
 }
 
 void ParaEngine::CWeatherEffect::SetDetailedPrecipitation(bool enabled)
@@ -239,7 +239,7 @@ void ParaEngine::CWeatherEffect::SpawnParticles(WeatherParticleSpawner& weather_
 			WeatherParticle* entity = AddParticle(particle_pos_x, particle_pos_y, particle_pos_z, weather_type.GetWeatherType());
 			if (entity)
 			{
-				float surface_height = BlockCommon::ConvertToRealY((uint16)terrainHeight) + (float)BlockConfig::g_dBlockSize;
+				float surface_height = BlockCommon::ConvertToRealY((uint16)terrainHeight) + (float)BlockCoordinates::Scene().blockSize;
 				entity->SetMinY(surface_height);
 			}
 		}

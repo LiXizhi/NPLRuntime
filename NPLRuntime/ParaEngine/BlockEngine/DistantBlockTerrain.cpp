@@ -285,7 +285,7 @@ namespace
 			light(0.25f + 0.75f * Math::Clamp(world.GetSunIntensity(), 0.f, 1.f))
 		{
 			eye.y -= world.GetVerticalOffset();
-			eye *= float(BlockConfig::g_dBlockSizeInverse);
+			eye *= float(BlockCoordinates::Scene().inverse);
 			// Overlap one chunk at the handoff. The detailed terrain already owns the depth buffer.
 			nearRadius = shaderShading ? 0 : (std::max)(0, world.GetRenderDist() - 16);
 			if (shaderShading) { light = 1; fogEnabled = false; }
@@ -334,7 +334,7 @@ namespace
 		bool Visible(int x, int z, int size) const
 		{
 			const auto& frustum = *camera.GetFrustum();
-			const float scale = BlockConfig::g_blockSize;
+			const float scale = BlockCoordinates::Scene().BlockSize();
 			// Keep the scene's near and side planes. Its far plane belongs to the detailed renderer.
 			for (int i = 0; i < 5; ++i)
 			{
@@ -424,7 +424,7 @@ namespace
                 return (tint * (light * brightness * (1 - haze)) + fog * haze).CopyWithNewOpacity(1.f);
 			};
 			const Vector3 a = BlockCommon::ConvertToRealPosition(x, top, z, 7) - origin;
-			const float width = size * BlockConfig::g_blockSize;
+			const float width = size * BlockCoordinates::Scene().BlockSize();
 			const Vector3 b(a.x + width, a.y, a.z), c(b.x, a.y, a.z + width), d(a.x, a.y, c.z);
             if (overlap) {
                 const float zView = offset.dotProduct(ahead);
@@ -503,7 +503,7 @@ namespace
 				}
 			}
 			if (bottom >= top) return;
-			const Vector3 drop(0, (top - bottom) * BlockConfig::g_blockSize, 0);
+			const Vector3 drop(0, (top - bottom) * BlockCoordinates::Scene().BlockSize(), 0);
 			Quad(a, b, b - drop, a - drop, color);
 		}
 

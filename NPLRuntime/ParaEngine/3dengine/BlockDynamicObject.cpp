@@ -107,7 +107,7 @@ void ParaEngine::CBlockDynamicObject::Animate(double dTimeDelta, int nRenderNumb
 		return;
 	}
 
-	float half_blocksize = BlockConfig::g_half_blockSize;
+	float half_blocksize = BlockCoordinates::Scene().HalfSize();
 	float radius = GetRadius();
 	int bx = m_vBlockPos.x, by = m_vBlockPos.y, bz = m_vBlockPos.z;
 	bool is_stopped = true;

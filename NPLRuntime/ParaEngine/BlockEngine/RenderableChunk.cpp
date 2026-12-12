@@ -384,18 +384,17 @@ namespace ParaEngine
 		UnpackChunkIndex(m_packedChunkID, chunkId_rs.x, chunkId_rs.y, chunkId_rs.z);
 
 		Uint16x3 minRegionBlockId = pOwnerBlockRegion->m_minBlockId_ws;
-		float blockSize = BlockConfig::g_blockSize;
-
-		Vector3 vMinWorld, vMaxWorld;
-		vMinWorld.x = minRegionBlockId.x * blockSize;
-		vMinWorld.x += chunkId_rs.x * BlockConfig::g_chunkSize;
-
-		vMinWorld.y = chunkId_rs.y * BlockConfig::g_chunkSize + pOwnerBlockRegion->GetBlockWorld()->GetVerticalOffset();
-
-		vMinWorld.z = minRegionBlockId.z  * blockSize;
-		vMinWorld.z += chunkId_rs.z * BlockConfig::g_chunkSize;
-
-		vMaxWorld = vMinWorld + Vector3::UNIT_SCALE * (blockSize * BlockConfig::g_chunkBlockDim);
+		const auto& coordinates = pOwnerBlockRegion->GetBlockWorld()->GetCoordinates();
+		Vector3 vMinWorld(minRegionBlockId.x + chunkId_rs.x * 16,
+			chunkId_rs.y * 16, minRegionBlockId.z + chunkId_rs.z * 16);
+		if (!coordinates.IsUnit())
+		{
+			// Preserve legacy rounding at region and chunk boundaries.
+			vMinWorld.x = minRegionBlockId.x * coordinates.BlockSize() + chunkId_rs.x * coordinates.ChunkSize();
+			vMinWorld.y = chunkId_rs.y * coordinates.ChunkSize() + coordinates.offsetY;
+			vMinWorld.z = minRegionBlockId.z * coordinates.BlockSize() + chunkId_rs.z * coordinates.ChunkSize();
+		}
+		const Vector3 vMaxWorld = vMinWorld + Vector3::UNIT_SCALE * coordinates.ChunkSize();
 
 		m_pShapeAABB.SetMinMax(vMinWorld, vMaxWorld);
 		if (!pOwnerBlockRegion->IsLocked())
@@ -1155,7 +1154,7 @@ namespace ParaEngine
 			return false;
 		const Vector3& chunkMin = m_pShapeAABB.GetMin();
 		const Vector3& chunkMax = m_pShapeAABB.GetMax();
-		const float blockSize = BlockConfig::g_blockSize;
+		const float blockSize = BlockCoordinates::Scene().BlockSize();
 		outMin.x = chunkMin.x;
 		outMin.z = chunkMin.z;
 		outMin.y = chunkMin.y + static_cast<float>(minLayer) * blockSize;

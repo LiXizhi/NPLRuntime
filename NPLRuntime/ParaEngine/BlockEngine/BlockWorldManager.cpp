@@ -50,6 +50,8 @@ void ParaEngine::CBlockWorldManager::RemoveBlockWorld(const std::string& sInstan
 CBlockWorld* ParaEngine::CBlockWorldManager::CreateBlockWorld(const std::string& sInstanceName)
 {
 	CBlockWorld* pBlockWorld = new CBlockWorld();
+	// Legacy scripts may set the scene offset before creating a named world.
+	pBlockWorld->SetVerticalOffset(BlockCoordinates::Scene().offsetY);
 	m_mapBlockWorlds[sInstanceName] = pBlockWorld;
 	return pBlockWorld;
 }

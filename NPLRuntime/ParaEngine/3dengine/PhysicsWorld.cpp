@@ -243,13 +243,20 @@ std::shared_ptr<CPhysicsBlockShape> CPhysicsBlock::GetShape(BlockModel& model, I
 	{
 		ParaPhysicsSimpleShapeDesc desc;
 		desc.m_shape = "box";
-		desc.m_halfWidth = BlockConfig::g_half_blockSize;
-		desc.m_halfHeight = BlockConfig::g_half_blockSize;
-		desc.m_halfLength = BlockConfig::g_half_blockSize;
+		const float halfSize = BlockCoordinates::Scene().HalfSize();
+		desc.m_halfWidth = halfSize;
+		desc.m_halfHeight = halfSize;
+		desc.m_halfLength = halfSize;
 		pShape->m_shape = world->CreateSimpleShape(desc);
 	}
 	else
 	{
+		const auto& coordinates = BlockCoordinates::Scene();
+		if (coordinates.version && coordinates.blockSize != 1)
+		{
+			for (int i = 0; i < pointCount; ++i)
+				pVertices[i] *= coordinates.BlockSize();
+		}
 		ParaPhysicsTriangleMeshDesc trimeshDesc;
 		trimeshDesc.m_numVertices = pointCount;
 		trimeshDesc.m_numTriangles = triangleCount;
@@ -284,16 +291,14 @@ void CPhysicsBlock::Load(BlockModel& model, IParaPhysics* world,
 
 	uint16_t bx, bz;
 	int16_t by;
-	float offset_y = BlockWorldClient::GetInstance()->GetVerticalOffset();
 	UnPackID(GetID(), bx, by, bz);
-	if (pShape->IsStdCube())
-	{
-		ActorDesc.m_origin = PARAVECTOR3((bx + 0.5f) * BlockConfig::g_dBlockSize, (by + 0.5f) * BlockConfig::g_dBlockSize + offset_y, (bz + 0.5f) * BlockConfig::g_dBlockSize);
-	}
+	const float center = pShape->IsStdCube() ? 0.5f : 0.f;
+	const auto& coordinates = BlockCoordinates::Scene();
+	if (coordinates.IsUnit())
+		ActorDesc.m_origin = PARAVECTOR3(bx + center, by + center, bz + center);
 	else
-	{
-		ActorDesc.m_origin = PARAVECTOR3(bx * BlockConfig::g_dBlockSize, by * BlockConfig::g_dBlockSize + offset_y, bz * BlockConfig::g_dBlockSize);
-	}
+		ActorDesc.m_origin = PARAVECTOR3((bx + center) * coordinates.blockSize,
+			(by + center) * coordinates.blockSize + coordinates.offsetY, (bz + center) * coordinates.blockSize);
 	Quaternion quat;
 	quat.ToRotationMatrix((Matrix3&)ActorDesc.m_rotation);
 	m_actor = world->CreateActor(ActorDesc);
@@ -2170,16 +2175,22 @@ void ParaEngine::CPhysicsWorld::LoadPhysicsBlock(CShapeAABB* aabb, uint32_t fram
 	CBlockWorld* pBlockWorld = BlockWorldClient::GetInstance();
 	if (!pBlockWorld)
 		return;
-	float offset_y = pBlockWorld->GetVerticalOffset();
-	float inv_blockSize = (float) BlockConfig::g_dBlockSizeInverse;
-	
-	// Use inverse multiplication instead of division for better performance
-	int16_t min_x = (int16_t)std::floor(min.x * inv_blockSize);
-	int min_y = (std::max<int>)(BlockConfig::MinBlockY, (int)std::floor((min.y - offset_y) * inv_blockSize));
-	int16_t min_z = (int16_t)std::floor(min.z * inv_blockSize);
-	int16_t max_x = (int16_t)std::floor(max.x * inv_blockSize);
-	int max_y = (std::min<int>)(BlockConfig::MaxBlockY, (int)std::floor((max.y - offset_y) * inv_blockSize));
-	int16_t max_z = (int16_t)std::floor(max.z * inv_blockSize);
+	const auto& coordinates = pBlockWorld->GetCoordinates();
+	if (!coordinates.IsUnit())
+	{
+		min.y -= coordinates.offsetY;
+		max.y -= coordinates.offsetY;
+		const float inverse = float(coordinates.inverse);
+		min *= inverse;
+		max *= inverse;
+	}
+
+	int16_t min_x = (int16_t)std::floor(min.x);
+	int min_y = (std::max<int>)(BlockConfig::MinBlockY, (int)std::floor(min.y));
+	int16_t min_z = (int16_t)std::floor(min.z);
+	int16_t max_x = (int16_t)std::floor(max.x);
+	int max_y = (std::min<int>)(BlockConfig::MaxBlockY, (int)std::floor(max.y));
+	int16_t max_z = (int16_t)std::floor(max.z);
 	
 	if (min_x < 0 || min_z < 0) return;
 

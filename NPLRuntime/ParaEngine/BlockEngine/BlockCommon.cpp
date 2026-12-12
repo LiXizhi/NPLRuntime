@@ -229,7 +229,8 @@ namespace ParaEngine
 
 	float BlockCommon::ConvertToRealY(int16_t y)
 	{
-		return (float)(y*BlockConfig::g_dBlockSize + CBlockWorld::GetVerticalOffset());
+		const auto& coordinates = BlockCoordinates::Scene();
+		return coordinates.IsUnit() ? float(y) : float(y * coordinates.blockSize + coordinates.offsetY);
 	}
 
 	Vector3 BlockCommon::ConvertToRealPosition( uint16 x, int16_t y, uint16 z, int nSide /*= -1*/  )
@@ -238,7 +239,8 @@ namespace ParaEngine
 		double real_x = x;
 		double real_y = y;
 		double real_z = z;
-		const double blocksize = BlockConfig::g_dBlockSize;
+		const auto& coordinates = BlockCoordinates::Scene();
+		const double blocksize = coordinates.blockSize;
 
 		switch (nSide)
 		{
@@ -277,13 +279,15 @@ namespace ParaEngine
 		default: 
 			break;
 		}
-		return Vector3((float)(real_x*blocksize), (float)(real_y*blocksize + CBlockWorld::GetVerticalOffset()), (float)(real_z*blocksize));
+		if (coordinates.IsUnit())
+			return Vector3(float(real_x), float(real_y), float(real_z));
+		return Vector3((float)(real_x*blocksize), (float)(real_y*blocksize + coordinates.offsetY), (float)(real_z*blocksize));
 #else
 		double real_x, real_y, real_z;
 
 		const double blocksize = BlockConfig::g_blockSize;
 		const double region_width = BlockConfig::g_regionSize;
-		const double offset_y = CBlockWorld::GetVerticalOffset();
+		const double offset_y = BlockCoordinates::Scene().offsetY;
 
 		uint16 region_x = (uint16)(x >> 9);
 		uint16 region_z = (uint16)(z >> 9);
@@ -372,18 +376,25 @@ namespace ParaEngine
 #endif
 	}
 
-	void BlockCommon::ConvertToBlockIndex( float x,float y,float z, uint16& idx_x, int16_t& idx_y, uint16& idx_z )
+	void BlockCommon::ConvertToBlockIndex( float x,float y,float z, uint16& idx_x, int16_t& idx_y, uint16& idx_z, const BlockCoordinates& coordinates )
 	{
 #ifdef USE_DOUBLE_BLOCK_CONVERT
-		const double blocksize_inverse = BlockConfig::g_dBlockSizeInverse;
+		if (coordinates.IsUnit())
+		{
+			idx_x = uint16(x > 0 ? x : 0);
+			idx_y = int16_t((std::max)(-32768.0, (std::min)(32767.0, floor(double(y)))));
+			idx_z = uint16(z > 0 ? z : 0);
+			return;
+		}
+		const double blocksize_inverse = coordinates.inverse;
 		idx_x = (uint16)((x > 0) ? (x*blocksize_inverse) : 0);
-		y -= CBlockWorld::GetVerticalOffset();
+		y -= coordinates.offsetY;
 		idx_y = static_cast<int16_t>((std::max)(-32768.0, (std::min)(32767.0, floor(y * blocksize_inverse))));
 		idx_z = (uint16)((z > 0) ? (z*blocksize_inverse) : 0);
 #else
 		const double blocksize = BlockConfig::g_blockSize;
 		const double region_width = BlockConfig::g_regionSize;
-		double offset_y = CBlockWorld::GetVerticalOffset();
+		double offset_y = coordinates.offsetY;
 
 		idx_x = (x>0) ? uint16(x / region_width) : 0;
 		idx_z = (z>0) ? uint16(z / region_width) : 0;

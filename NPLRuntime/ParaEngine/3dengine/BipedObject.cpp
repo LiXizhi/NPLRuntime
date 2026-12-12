@@ -2251,7 +2251,7 @@ public:
 			if (m_bSenseBlockWorld && pBlockWorldClient && pBlockWorldClient->IsInBlockWorld())
 			{
 				PickResult result;
-				if (pBlockWorldClient->Pick(m_vOrig, sensor.vDir, BlockConfig::g_blockSize, result) && result.Distance < BlockConfig::g_blockSize)
+				if (pBlockWorldClient->Pick(m_vOrig, sensor.vDir, BlockCoordinates::Scene().BlockSize(), result) && result.Distance < BlockCoordinates::Scene().BlockSize())
 				{
 					// TODO: BlockWorldClient::GetBlockTemplateByIndex() and check if the block is collidable.
 
@@ -3480,7 +3480,7 @@ bool ParaEngine::CBipedObject::CheckBlockWorld(DVector3& vMovePos, Vector3& vMin
 	if (pBlockWorldClient && pBlockWorldClient->IsInBlockWorld())
 	{
 		// taking block world into consideration
-		const float block_size = BlockConfig::g_blockSize;
+		const float block_size = BlockCoordinates::Scene().BlockSize();
 		const float half_block_size = block_size * 0.5f;
 		const float quat_block_size = block_size * 0.25f;
 

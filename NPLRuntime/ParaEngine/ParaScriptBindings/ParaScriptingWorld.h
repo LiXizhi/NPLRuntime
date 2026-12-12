@@ -442,6 +442,7 @@ namespace ParaScripting
 		* @param fTileSize: terrain tile size in meters
 		* @param nTileDimension: dimension of the tile matrix. default is 64, which is has 64*64 tiles
 		*/
+		static string NewEmptyBlockWorld(const char* name, float regionWidth, int tileDimension);
 		static string NewEmptyWorld(const char* sWorldName=NULL, float fTileSize=533.3333f, int nTileDimension=64 );
 
 		/**

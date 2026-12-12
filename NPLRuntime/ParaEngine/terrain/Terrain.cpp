@@ -3448,7 +3448,7 @@ bool Terrain::SaveConfig(const string& filePath)
 	cFile.WriteString(line);
 
 	// Size = 533.3333
-	if(snprintf(line, MAX_LINE, "Size = %f\n", m_fTerrainSize)<0)
+	if(snprintf(line, MAX_LINE, "Size = %.9g\n", m_fTerrainSize)<0)
 		return false;
 	cFile.WriteString(line);
 

@@ -474,7 +474,8 @@ namespace ParaScripting
 
 	void ParaTerrain::SetBlockWorldYOffset(float offset)
 	{
-		BlockWorldClient::SetVerticalOffset(offset);
+		if (auto world = BlockWorldClient::GetInstance())
+			world->SetVerticalOffset(offset);
 	}
 
 	object ParaTerrain::Pick(float rayX, float rayY, float rayZ, float dirX, float dirY, float dirZ, float fMaxDistance, const object& result, uint32_t filter)

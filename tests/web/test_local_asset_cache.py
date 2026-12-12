@@ -8,6 +8,17 @@ from serve_webparacraft import build_disk_manifest
 
 
 class LocalAssetCacheTest(unittest.TestCase):
+    def test_script_build_packages_are_mounted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("script/Example/Build/model.lua", "build/model.lua"):
+                file = root / name
+                file.parent.mkdir(parents=True)
+                file.write_text("return {}")
+            paths = {path for path, *_ in build_disk_manifest(str(root), None, "")}
+            self.assertIn("script/Example/Build/model.lua", paths)
+            self.assertNotIn("build/model.lua", paths)
+
     def test_only_current_cached_assets_are_mounted(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

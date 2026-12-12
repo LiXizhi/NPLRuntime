@@ -399,7 +399,7 @@ namespace ParaEngine
 			return;
 		m_block_effect_fancy->LoadAsset();
 
-		const float fBlockSize = BlockConfig::g_blockSize;
+		const float fBlockSize = BlockCoordinates::Scene().BlockSize();
 		Vector3 renderOfs = CGlobals::GetScene()->GetRenderOrigin();
 		float verticalOffset = GetVerticalOffset();
 
@@ -605,7 +605,7 @@ namespace ParaEngine
 
 		if (pCurRenderQueue->size() > 0)
 		{
-			const float fBlockSize = BlockConfig::g_blockSize;
+			const float fBlockSize = BlockCoordinates::Scene().BlockSize();
 			Vector3 renderOfs = CGlobals::GetScene()->GetRenderOrigin();
 			float verticalOffset = GetVerticalOffset();
 
@@ -1089,7 +1089,7 @@ namespace ParaEngine
 							renderOfs.x + vWorldMatrix._41,
 							renderOfs.y + vWorldMatrix._42,
 							renderOfs.z + vWorldMatrix._43,
-							1.f);
+							fBlockSize);
 						pEffect->setParameter(CEffectFile::k_worldPos, &vWorldPos);
 					}
 
@@ -1170,7 +1170,7 @@ namespace ParaEngine
 		Vector3 pVecBounds[8];
 		int nNumVertices;
 
-		const float fBlockSize = BlockConfig::g_blockSize;
+		const float fBlockSize = BlockCoordinates::Scene().BlockSize();
 		Vector3 renderOfs = CGlobals::GetScene()->GetRenderOrigin();
 		float verticalOffset = GetVerticalOffset();
 
@@ -1184,7 +1184,7 @@ namespace ParaEngine
 		renderBlockOfs_remain.z = renderOfs.z - renderBlockOfs_z * fBlockSize;
 
 		// scale the block a little to avoid z fighting.
-		float fScaledBlockSize = BlockConfig::g_blockSize * fScaling;
+		float fScaledBlockSize = BlockCoordinates::Scene().BlockSize() * fScaling;
 
 		if (pBatchedElementDraw)
 		{
@@ -1254,7 +1254,7 @@ namespace ParaEngine
 			m_selectBlockInstData.resize(m_maxSelectBlockPerBatch * 4);
 
 		RenderDevicePtr pDevice = CGlobals::GetRenderDevice();
-		float blockSize = BlockConfig::g_blockSize;
+		float blockSize = BlockCoordinates::Scene().BlockSize();
 
 		if (!highLightTexture)
 		{
@@ -1268,7 +1268,7 @@ namespace ParaEngine
 
 		BuildSelectionBlockBuffer();
 
-		const float fBlockSize = BlockConfig::g_blockSize;
+		const float fBlockSize = BlockCoordinates::Scene().BlockSize();
 		Vector3 renderOfs = CGlobals::GetScene()->GetRenderOrigin();
 		float verticalOffset = GetVerticalOffset();
 
@@ -1282,7 +1282,7 @@ namespace ParaEngine
 		renderBlockOfs_remain.z = renderOfs.z - renderBlockOfs_z * fBlockSize;
 
 		// scale the block a little to avoid z fighting.
-		fScaledBlockSize = BlockConfig::g_blockSize * fScaledBlockSize;
+		fScaledBlockSize = BlockCoordinates::Scene().BlockSize() * fScaledBlockSize;
 
 		int32_t count = (int32)selectedBlockMap.size();
 		int32_t curInstCount = 0;
@@ -1416,7 +1416,7 @@ namespace ParaEngine
 		RenderDevicePtr pDevice = CGlobals::GetRenderDevice();
 		if (!pDevice)
 			return;
-		float blockSize = BlockConfig::g_blockSize;
+		float blockSize = BlockCoordinates::Scene().BlockSize();
 
 		if (!m_damageTexture)
 		{
@@ -1431,7 +1431,7 @@ namespace ParaEngine
 		//-----------------------------------------
 		BuildSelectionBlockBuffer();
 
-		const float fBlockSize = BlockConfig::g_blockSize;
+		const float fBlockSize = BlockCoordinates::Scene().BlockSize();
 		Vector3 renderOfs = CGlobals::GetScene()->GetRenderOrigin();
 		float verticalOffset = GetVerticalOffset();
 
@@ -1445,7 +1445,7 @@ namespace ParaEngine
 		renderBlockOfs_remain.z = renderOfs.z - renderBlockOfs_z * fBlockSize;
 
 		// scale the block a little to avoid z fighting.
-		float fScaledBlockSize = BlockConfig::g_blockSize * 1.02f;
+		float fScaledBlockSize = BlockCoordinates::Scene().BlockSize() * 1.02f;
 
 		//-----------------------------------------
 		EffectManager* pEffectManager = CGlobals::GetEffectManager();
@@ -1835,11 +1835,11 @@ namespace ParaEngine
 	{
 		if (m_select_block_vertices.empty())
 		{
-			float blockSize = BlockConfig::g_blockSize;
+			float blockSize = BlockCoordinates::Scene().BlockSize();
 			SelectBlockVertex blockModel[24];
 
 			Vector3 vOffset(0, 0, 0);
-			FillSelectBlockVertice(0xff, 0, 0, 0, blockModel, vOffset, BlockConfig::g_blockSize);
+			FillSelectBlockVertice(0xff, 0, 0, 0, blockModel, vOffset, BlockCoordinates::Scene().BlockSize());
 
 			m_select_block_vertices.resize(24 * m_maxSelectBlockPerBatch);
 
@@ -2138,7 +2138,7 @@ namespace ParaEngine
 						if (pBlockTemplate != 0 && (pBlockTemplate->IsMatchAttribute(BlockTemplate::batt_liquid) && !pBlockTemplate->IsMatchAttribute(BlockTemplate::batt_solid)))
 						{
 							Vector3 vPos = BlockCommon::ConvertToRealPosition(blockIdx.x, blockIdx.y - i, blockIdx.z, 4);
-							fWaterLevel = vPos.y - BlockConfig::g_blockSize * 0.2f;
+							fWaterLevel = vPos.y - BlockCoordinates::Scene().BlockSize() * 0.2f;
 						}
 						break;
 					}
@@ -2672,7 +2672,7 @@ namespace ParaEngine
 		// Handle the air gap above it here too: the legacy overlay tests the entire voxel.
 		m_deferredUnderwaterFog = top > y;
 		const float depth = !m_deferredUnderwaterFog ? 0.f : (std::max)(0.f,
-			BlockCommon::ConvertToRealPosition(x, top - 1, z, 4).y - BlockConfig::g_blockSize * 0.2f - eye.y);
+			BlockCommon::ConvertToRealPosition(x, top - 1, z, 4).y - BlockCoordinates::Scene().BlockSize() * 0.2f - eye.y);
 		m_deferredUnderwaterFog = m_deferredUnderwaterFog || oceanDepth > 0.f;
 		return Vector4((std::max)(depth, oceanDepth), static_cast<float>(CGlobals::GetGameTime()), eye.x, eye.z);
 	}
@@ -2749,7 +2749,7 @@ namespace ParaEngine
 			m_skyOrigin = origin;
 			m_nextSkyScan = now + std::chrono::milliseconds(250);
 		}
-		float size = (float)BlockConfig::g_dBlockSize;
+		float size = (float)BlockCoordinates::Scene().blockSize;
 		Vector3 corner = BlockCommon::ConvertToRealPosition(origin.x, origin.y, origin.z)
 			- Vector3(size, size, size) * 0.5f - CGlobals::GetScene()->GetRenderOrigin();
 		return Vector4(corner.x, corner.y, corner.z, 1.f / size);
@@ -2802,7 +2802,7 @@ namespace ParaEngine
 
 		Vector4 BlockOriginToRenderSpaceVec4(const Uint16x3& origin, float verticalOffset)
 		{
-			const float fBlockSize = BlockConfig::g_blockSize;
+			const float fBlockSize = BlockCoordinates::Scene().BlockSize();
 			const Vector3 renderOfs = CGlobals::GetScene()->GetRenderOrigin();
 			const uint16_t renderBlockOfsX = (uint16_t)(renderOfs.x / fBlockSize);
 			const uint16_t renderBlockOfsZ = (uint16_t)(renderOfs.z / fBlockSize);
@@ -2845,7 +2845,7 @@ namespace ParaEngine
 		if (!m_waterRipplesEnabled || !IsInBlockWorld()) return false;
 		uint16_t bx, bz;
 		int16_t by;
-		BlockCommon::ConvertToBlockIndex(x, y - 0.05f * BlockConfig::g_blockSize, z, bx, by, bz);
+		BlockCommon::ConvertToBlockIndex(x, y - 0.05f * BlockCoordinates::Scene().BlockSize(), z, bx, by, bz);
 		if (!IsRippleWater(GetBlockTemplate(bx, by, bz))) return false;
 		if (m_rainImpacts.size() >= 512) m_rainImpacts.pop_front();
 		m_rainImpacts.push_back({x, z, by, -1.f, RippleClock::now()});
@@ -2862,7 +2862,7 @@ namespace ParaEngine
 		}
 		const auto pos = player->GetPosition();
 		const Vector3 feet((float)pos.x, (float)pos.y, (float)pos.z);
-		const float block = BlockConfig::g_blockSize;
+		const float block = BlockCoordinates::Scene().BlockSize();
 		const float bodyHeight = (std::max)(0.5f * block, player->GetPhysicsHeight());
 		uint16_t bx, bz;
 		int16_t by;
@@ -2926,7 +2926,7 @@ namespace ParaEngine
 		{
 			// Rows 0..31 store real rain contacts. The last row holds independent wake events.
 			uint32_t pixels[side * (side + 1)] = {};
-			const float block = BlockConfig::g_blockSize;
+			const float block = BlockCoordinates::Scene().BlockSize();
 			auto pack = [](unsigned r, unsigned g, unsigned a) { return (a << 24) | (r << 16) | (g << 8) | r; };
 			auto write = [&](const RippleImpact& hit, int wake) {
 				const float x = hit.x / block - origin.x, z = hit.z / block - origin.z;
@@ -2960,7 +2960,7 @@ namespace ParaEngine
 	Vector4 BlockWorldClient::UpdateRainHeightMap()
 	{
 		const Vector4 unavailable(0, 0, 0, 0);
-		if (!IsInBlockWorld() || !CGlobals::GetScene() || BlockConfig::g_blockSize <= 0.f)
+		if (!IsInBlockWorld() || !CGlobals::GetScene() || BlockCoordinates::Scene().BlockSize() <= 0.f)
 			return unavailable;
 		constexpr int side = 64;
 		const auto& eye = GetEyeBlockId();
@@ -3013,7 +3013,7 @@ namespace ParaEngine
 
 	Vector4 BlockWorldClient::GetNearBlockGridOrigin()
 	{
-		const float fBlockSize = BlockConfig::g_blockSize;
+		const float fBlockSize = BlockCoordinates::Scene().BlockSize();
 		if (!IsInBlockWorld() || !CGlobals::GetScene() || fBlockSize <= 0.f)
 			return Vector4(0.f, 0.f, 0.f, 0.f);
 		return BlockOriginToRenderSpaceVec4(ComputeNearCameraGridOrigin8(this), GetVerticalOffset());
@@ -3135,7 +3135,7 @@ namespace ParaEngine
 		if (!m_terrainZigZagEnabled && !m_blockBevelEnabled)
 			return Vector4(0.f, 0.f, 0.f, 0.f);
 
-		const float fBlockSize = BlockConfig::g_blockSize;
+		const float fBlockSize = BlockCoordinates::Scene().BlockSize();
 		if (!IsInBlockWorld() || !CGlobals::GetScene() || !CGlobals::GetAssetManager() || fBlockSize <= 0.f)
 			return Vector4(0.f, 0.f, 0.f, 0.f);
 
@@ -3383,7 +3383,7 @@ namespace ParaEngine
 		BlockReflectionView view = {};
 		const Matrix4 inverse = mgr->GetViewTransform().inverse();
 		memcpy(view.inverseView, &inverse._11, sizeof(view.inverseView));
-		float size = (float)BlockConfig::g_dBlockSize;
+		float size = (float)BlockCoordinates::Scene().blockSize;
 		Vector3 corner = BlockCommon::ConvertToRealPosition(m_skyOrigin.x, m_skyOrigin.y, m_skyOrigin.z)
 			- Vector3(size, size, size) * 0.5f - CGlobals::GetScene()->GetRenderOrigin();
 		view.volume[0] = corner.x; view.volume[1] = corner.y; view.volume[2] = corner.z; view.volume[3] = 1.f / size;
@@ -3532,35 +3532,35 @@ namespace ParaEngine
 				float x, z;
 				if (i == 0)
 				{
-					x = blockX_ws * BlockConfig::g_blockSize;
-					z = blockZ_ws * BlockConfig::g_blockSize;
+					x = blockX_ws * BlockCoordinates::Scene().BlockSize();
+					z = blockZ_ws * BlockCoordinates::Scene().BlockSize();
 				}
 				else if (i == 1)
 				{
-					x = (blockX_ws + 1) * BlockConfig::g_blockSize;
-					z = blockZ_ws * BlockConfig::g_blockSize;
+					x = (blockX_ws + 1) * BlockCoordinates::Scene().BlockSize();
+					z = blockZ_ws * BlockCoordinates::Scene().BlockSize();
 				}
 				else if (i == 2)
 				{
-					x = (blockX_ws - 1) * BlockConfig::g_blockSize;
-					z = blockZ_ws * BlockConfig::g_blockSize;
+					x = (blockX_ws - 1) * BlockCoordinates::Scene().BlockSize();
+					z = blockZ_ws * BlockCoordinates::Scene().BlockSize();
 				}
 				else if (i == 3)
 				{
-					x = blockX_ws * BlockConfig::g_blockSize;
-					z = (blockZ_ws + 1) * BlockConfig::g_blockSize;
+					x = blockX_ws * BlockCoordinates::Scene().BlockSize();
+					z = (blockZ_ws + 1) * BlockCoordinates::Scene().BlockSize();
 				}
 				else
 				{
-					x = blockX_ws * BlockConfig::g_blockSize;
-					z = (blockZ_ws - 1) * BlockConfig::g_blockSize;
+					x = blockX_ws * BlockCoordinates::Scene().BlockSize();
+					z = (blockZ_ws - 1) * BlockCoordinates::Scene().BlockSize();
 				}
 
 				float elevation = pTerrain->GetElevation(x, z);
 				if (elevation != -FLOAT_POS_INFINITY)
 				{
 					elevation -= GetVerticalOffset();
-					int32 terrainBlockHeight = (int32)(elevation / BlockConfig::g_blockSize);
+					int32 terrainBlockHeight = (int32)(elevation / BlockCoordinates::Scene().BlockSize());
 					terrainBlockHeight = (std::max<int>)(BlockConfig::MinBlockY - 1,
 						(std::min<int>)(BlockConfig::MaxBlockY, terrainBlockHeight));
 
@@ -3653,9 +3653,9 @@ namespace ParaEngine
 		const int32 endIdxY = (std::min<int>)(BlockConfig::MaxSectionY, BlockConfig::SectionY(rawEnd.y) + 1);
 		const int32 endIdxZ = (std::min<int32>)(maxActiveZ, static_cast<int32>(rawEnd.z / 16) + 1);
 
-		const float fRenderDist = GetRenderDist() * BlockConfig::g_blockSize;
+		const float fRenderDist = GetRenderDist() * BlockCoordinates::Scene().BlockSize();
 		CShapeSphere sEyeSphere(camWorldPos - renderOrig, fRenderDist);
-		const Vector3 vChunkSize(BlockConfig::g_chunkSize, BlockConfig::g_chunkSize, BlockConfig::g_chunkSize);
+		const Vector3 vChunkSize(BlockCoordinates::Scene().ChunkSize(), BlockCoordinates::Scene().ChunkSize(), BlockCoordinates::Scene().ChunkSize());
 
 		const int32 chunkX = GetEyeChunkId().x;
 		const int32 chunkY = GetEyeChunkId().y;
