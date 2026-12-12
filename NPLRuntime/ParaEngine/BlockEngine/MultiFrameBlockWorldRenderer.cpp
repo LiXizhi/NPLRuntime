@@ -6,6 +6,7 @@
 // Date:	2015.11.25
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include <chrono>
 #include "SceneObject.h"
 #include "RenderTarget.h"
 #include "CanvasCamera.h"
@@ -19,6 +20,7 @@
 #include "BlockLightGridBase.h"
 
 #include "MultiFrameBlockWorldRenderer.h"
+#include "DistantImpostorRenderer.h"
 
 
 using namespace ParaEngine;
@@ -27,12 +29,15 @@ ParaEngine::CMultiFrameBlockWorldRenderer::CMultiFrameBlockWorldRenderer(BlockWo
 	:m_pWorld(pWorld), m_bIsDirty(false), m_bIsFinished(false), m_bEnabled(false), m_nMaxChunksToDrawPerTick(16), m_bDrawToSkybox(true), m_nProgress(0),
 	m_chunkViewSize(0), m_nRenderDistance(2048), m_pCamera(NULL), m_bUseMyCamera(false), m_bDebugImage(false), m_nCurRenderPass(0), m_bCanResumeProgress(false)
 {
+	m_impostors = std::make_shared<DistantImpostorRenderer>();
 	if (GetIdentifier().empty())
 		SetIdentifier("MultiFrameBlockWorldRT");
 }
 
 ParaEngine::CMultiFrameBlockWorldRenderer::~CMultiFrameBlockWorldRenderer()
 {
+	ReleaseRHIResource(m_farColor);
+	m_terrainPath = 0;
 	for (int i = 0; i < (int)(m_activeChunks.size()); ++i)
 	{
 		SAFE_DELETE(m_activeChunks[i]);
@@ -45,6 +50,21 @@ ParaEngine::CMultiFrameBlockWorldRenderer::~CMultiFrameBlockWorldRenderer()
 int ParaEngine::CMultiFrameBlockWorldRenderer::InstallFields(CAttributeClass* pClass, bool bOverride)
 {
 	IAttributeFields::InstallFields(pClass, bOverride);
+	DistantImpostorRenderer::InstallFields(pClass, bOverride);
+	pClass->AddField("DistantTerrainPath", FieldType_Int, NULL, (void*)GetTerrainPath_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantDepthView", FieldType_Int, (void*)SetTerrainDepthView_s, (void*)GetTerrainDepthView_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantTerrainCPUms", FieldType_Float, NULL, (void*)GetTerrainCPUTime_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantRenderFileReads", FieldType_Int, NULL, (void*)DistantRenderFileReads_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantRenderInflates", FieldType_Int, NULL, (void*)DistantRenderInflates_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantWorkerFileReads", FieldType_Int, NULL, (void*)DistantWorkerFileReads_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantWorkerInflates", FieldType_Int, NULL, (void*)DistantWorkerInflates_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantWorkerDeflates", FieldType_Int, NULL, (void*)DistantWorkerDeflates_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantUploadBytes", FieldType_Int, NULL, (void*)DistantUploadBytes_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantGPUBytes", FieldType_Int, NULL, (void*)DistantGPUBytes_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantRegionBytes", FieldType_Int, NULL, (void*)DistantRegionBytes_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantDraws", FieldType_Int, NULL, (void*)DistantDraws_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantCompletedRegions", FieldType_Int, NULL, (void*)DistantCompletedRegions_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantLegacyRegions", FieldType_Int, NULL, (void*)DistantLegacyRegions_s, NULL, NULL, bOverride);
 
 	pClass->AddField("Enabled", FieldType_Bool, (void*)SetEnabled_s, (void*)IsEnabled_s, NULL, NULL, bOverride);
 	pClass->AddField("RealTime", FieldType_Bool, (void*)SetRealTime_s, (void*)GetRealTime_s, NULL, NULL, bOverride);
@@ -60,6 +80,8 @@ int ParaEngine::CMultiFrameBlockWorldRenderer::InstallFields(CAttributeClass* pC
 
 bool ParaEngine::CMultiFrameBlockWorldRenderer::Draw(int nMaxChunks)
 {
+	m_terrainPath = 0;
+	m_terrainCPUms = 0.f;
 	if (!m_bEnabled || GetRenderDistance() <= 0 || !m_pWorld->IsInBlockWorld())
 		return false;
 
@@ -110,6 +132,11 @@ bool ParaEngine::CMultiFrameBlockWorldRenderer::IsEnabled() const
 void ParaEngine::CMultiFrameBlockWorldRenderer::SetEnabled(bool val)
 {
 	if (m_bEnabled != val) SetDirty(true);
+    if (m_bEnabled && !val) {
+        ReleaseRHIResource(m_farColor);
+        if (m_farDepth) m_farDepth->UnloadAsset();
+        BeginTerrainView();
+    }
 	m_bEnabled = val;
 }
 
@@ -211,12 +238,24 @@ void ParaEngine::CMultiFrameBlockWorldRenderer::SetRenderDistance(int val)
 
 void ParaEngine::CMultiFrameBlockWorldRenderer::DeleteDeviceObjects()
 {
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+    m_forwardMesh.reset();
+#endif
+	m_impostors->ReleaseTextures();
+	ReleaseRHIResource(m_farColor);
+	m_terrainPath = 0;
 	for (uint32_t i = 0; i < m_activeChunks.size(); i++)
 		m_activeChunks[i]->DeleteDeviceObjects();
 }
 
 void ParaEngine::CMultiFrameBlockWorldRenderer::RendererRecreated()
 {
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+    m_forwardMesh.reset();
+#endif
+	m_impostors->ReleaseTextures();
+	ReleaseRHIResource(m_farColor);
+	m_terrainPath = 0;
 	for (uint32_t i = 0; i < m_activeChunks.size(); i++)
 		m_activeChunks[i]->RendererRecreated();
 }
@@ -263,7 +302,11 @@ bool ParaEngine::CMultiFrameBlockWorldRenderer::DrawToSkybox()
 
 	if (UsesLiveTerrain())
 	{
-		const bool drawn = DrawLiveTerrain();
+		const auto start = std::chrono::steady_clock::now();
+		bool drawn = DrawLayeredTerrain();
+		m_terrainPath = drawn ? 2 : 1;
+		if (!drawn) drawn = DrawLiveTerrain();
+		m_terrainCPUms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
 		SetDirty(false);
 		SetFinished(drawn);
 		return drawn;
@@ -724,4 +767,11 @@ bool ParaEngine::CMultiFrameBlockWorldRenderer::DrawInternal(int nMaxChunks)
 	if (bFinished)
 		SetFinished(true);
 	return true;
+}
+
+int ParaEngine::CMultiFrameBlockWorldRenderer::DistantStat(int index) const
+{
+    const auto& s = m_pWorld->GetDistantTerrainCache().GetStats();
+    const int values[] = {s.upload, s.gpu, s.regions, s.draws, s.completed, s.legacy,s.fileReads,s.inflates,s.workerReads,s.workerInflates,s.workerDeflates};
+    return values[index];
 }

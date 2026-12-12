@@ -451,12 +451,13 @@ namespace ParaEngine {
 				::ClipCursor(NULL);
 				window->ClearInputStates();
 			}
-#ifdef PARA_ENABLE_WIN32_IME
 			else
 			{
+				CGUIKeyboardVirtual::OnKeyboardFocusGained();
+#ifdef PARA_ENABLE_WIN32_IME
 				CGUIIME::StaticMsgProc(message, wParam, lParam);
-			}
 #endif
+			}
 			if (CGlobals::GetApp())
 			{
 				CGlobals::GetApp()->ActivateApp(bActive);
@@ -483,6 +484,7 @@ namespace ParaEngine {
 			break;
 
 		case WM_SETFOCUS:
+			CGUIKeyboardVirtual::OnKeyboardFocusGained();
 			window->m_bLostFocus = false;
 #ifdef PARA_ENABLE_WIN32_IME
 			if (!HasActiveWin32IMEFocus())

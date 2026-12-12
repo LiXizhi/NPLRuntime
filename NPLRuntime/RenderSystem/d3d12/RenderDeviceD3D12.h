@@ -2,6 +2,8 @@
 #include "Framework/Interface/Render/IRenderDevice.h"
 #include "RHIStateTracker.h"
 #include "Framework/Interface/Render/IBlockSkyRayTracer.h"
+#include "Framework/Interface/Render/IBackgroundTextureDevice.h"
+#include "Framework/Interface/Render/ISmallImmutableBufferDevice.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -46,7 +48,8 @@ namespace ParaEngine
 		std::vector<uint32_t> m_freeList;
 	};
 
-	class RenderDeviceD3D12 : public IRenderDevice, public IBlockSkyRayTracer
+	class RenderDeviceD3D12 : public IRenderDevice, public IBlockSkyRayTracer, public IBackgroundTextureDevice,
+		public ISmallImmutableBufferDevice
 	{
 	public:
 		static constexpr uint32_t FRAME_COUNT = 3;
@@ -61,6 +64,9 @@ namespace ParaEngine
 			const std::string& driverVersion);
 
 		virtual ~RenderDeviceD3D12() override;
+		IRHIBuffer* TryCreateImmutableBuffer(uint32_t bytes, bool index, const void* data) override;
+		std::unique_ptr<IPreparedTexture> PrepareSampledTexture(uint32_t width, uint32_t height,
+			PixelFormat format, uint32_t mipLevels) override;
 
 		bool Initialize(uint32_t initialWidth, uint32_t initialHeight);
 		bool ResizeSwapChain(uint32_t width, uint32_t height, bool isWindowed);
@@ -188,6 +194,9 @@ namespace ParaEngine
 		bool CreateRootSignatureAndHeaps();
 		bool CreateBackBufferViews(uint32_t width, uint32_t height);
 		void ReleaseBackBufferViews();
+		friend class D3D12PreparedTexture;
+		D3D12Texture* WrapColorTexture(ID3D12Resource* resource, const D3D12_RESOURCE_DESC& desc,
+			PixelFormat format, bool expanded, D3D12_RESOURCE_STATES state, bool requireView = false);
 		bool CheckResult(HRESULT hr, const char* operation);
 		bool SubmitRecordedCommands();
 		bool SignalFrameFence();
@@ -247,6 +256,9 @@ namespace ParaEngine
 		bool m_isRecording = false;
 		bool m_frameResetDone[FRAME_COUNT] = {};
 		std::vector<UploadPage> m_uploadPages[FRAME_COUNT];
+		bool CreateUploadPage(uint64_t capacity, UploadPage& page);
+		static constexpr uint32_t ImmutablePageBytes = 65536;
+		UploadPage m_immutablePage;
 		std::vector<DeferredReleaseEntry> m_deferredReleases;
 
 		// Root signature & descriptor heaps

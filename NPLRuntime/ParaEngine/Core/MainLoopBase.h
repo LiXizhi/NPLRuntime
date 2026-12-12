@@ -27,6 +27,11 @@ namespace ParaEngine
 		void MainLoopRun();
 		void MainLoopStop();
 
+#if defined(_WIN64)
+	protected:
+		boost::asio::io_context& GetMainLoopContext() { return m_main_io_service; }
+#endif
+
 	private:
 #ifndef EMSCRIPTEN_SINGLE_THREAD
 		/** the main game loop */

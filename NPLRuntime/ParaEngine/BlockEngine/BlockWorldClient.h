@@ -94,6 +94,7 @@ namespace ParaEngine
 		//////////////////////////////////////////////////////////////////////////
 		static BlockWorldClient* GetInstance();
 		DistantTerrainCache& GetDistantTerrainCache() { return m_distantTerrain; }
+		bool CoversDistantPatch(int x, int z, int lowY, int highY);
 		void CacheDistantRegion(BlockRegion& region, const std::string& rawPath) override { m_distantTerrain.Save(*this, region, rawPath); }
 
 		//////////////////////////////////////////////////////////////////////////
@@ -211,6 +212,7 @@ namespace ParaEngine
 
 		/** render the image to the screen, with z test enabled and z-write disabled. As if drawing on the skybox. */
 		bool DrawMultiFrameBlockWorldOnSky();
+		CMultiFrameBlockWorldRenderer* GetMultiFrameRenderer() const { return m_pMultiFrameRenderer; }
 
 		/** this is usually set for fancy graphics' composite shader in deferred shading. */
 		void SetPostProcessingScript(const char* sCallbackScript);

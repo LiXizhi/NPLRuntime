@@ -12,7 +12,25 @@
 #include "SDL2/SDL.h"
 #endif
 
+#if defined(WIN32) && !defined(PLATFORM_SDL2) && !defined(NPLRUNTIME_SERVER)
+#include <atomic>
+namespace
+{
+	// The native window can belong to a host thread. Read its notification on the input thread.
+	std::atomic<uint64_t> keyboardFocusGeneration{1};
+}
+#endif
+
 using namespace ParaEngine;
+
+#ifdef WIN32
+void CGUIKeyboardVirtual::OnKeyboardFocusGained()
+{
+#if !defined(PLATFORM_SDL2) && !defined(NPLRUNTIME_SERVER)
+	keyboardFocusGeneration.fetch_add(1, std::memory_order_relaxed);
+#endif
+}
+#endif
 
 CGUIBase * CGUIKeyboardVirtual::m_objCaptured = NULL;
 
@@ -39,11 +57,20 @@ bool CGUIKeyboardVirtual::IsKeyPressed(const EVirtualKey& key)
 void ParaEngine::CGUIKeyboardVirtual::SetKeyPressed(const EVirtualKey& key, bool bPressed)
 {
 	if (key == EVirtualKey::KEY_UNKNOWN || key == EVirtualKey::COUNT) return;
+#if defined(WIN32) && !defined(PLATFORM_SDL2) && !defined(NPLRUNTIME_SERVER)
+	// Shift can release Caps Lock on layouts configured with ShiftLock.
+	if (key == EVirtualKey::KEY_NUMLOCK || key == EVirtualKey::KEY_SCROLL || key == EVirtualKey::KEY_CAPITAL ||
+		key == EVirtualKey::KEY_LSHIFT || key == EVirtualKey::KEY_RSHIFT)
+		m_lockKeyGeneration = 0;
+#endif
 	m_keystate[(int)key] = bPressed ? EKeyState::PRESS : EKeyState::RELEASE;
 }
 
 void CGUIKeyboardVirtual::Reset()
 {
+#if defined(WIN32) && !defined(PLATFORM_SDL2) && !defined(NPLRUNTIME_SERVER)
+	m_lockKeyGeneration = 0;
+#endif
 	for (int i =0;i<(int)EVirtualKey::COUNT;i++)
 	{
 		m_keystate[i] = EKeyState::RELEASE;
@@ -112,19 +139,27 @@ HRESULT ParaEngine::CGUIKeyboardVirtual::ReadBufferedData()
 
 HRESULT ParaEngine::CGUIKeyboardVirtual::ReadImmediateData()
 {
+#if defined(WIN32) && !defined(PLATFORM_SDL2) && !defined(NPLRUNTIME_SERVER)
+	const uint64_t generation = keyboardFocusGeneration.load(std::memory_order_relaxed);
+	if (m_lockKeyGeneration != generation)
+	{
+		static constexpr struct { EVirtualKey engine; int native; } lockKeys[] = {
+			{ EVirtualKey::KEY_NUMLOCK, VK_NUMLOCK },
+			{ EVirtualKey::KEY_SCROLL, VK_SCROLL },
+			{ EVirtualKey::KEY_CAPITAL, VK_CAPITAL }
+		};
+		// A per-key read also synchronizes the input queue after another window held focus.
+		for (const auto& key : lockKeys)
+			m_keystate[(int)key.engine] = (::GetKeyState(key.native) & 1) ? EKeyState::PRESS : EKeyState::RELEASE;
+		m_lockKeyGeneration = generation;
+	}
+#endif
 	memcpy(m_lastkeystate, m_keystate, sizeof(m_lastkeystate));
 #ifdef PLATFORM_SDL2
 	SDL_Keymod keymod = SDL_GetModState();
 	m_lastkeystate[(int)EVirtualKey::KEY_NUMLOCK] = (keymod & KMOD_NUM) == 0 ? EKeyState::RELEASE : EKeyState::PRESS;
 	m_lastkeystate[(int)EVirtualKey::KEY_SCROLL] = (keymod & KMOD_SCROLL) == 0 ? EKeyState::RELEASE : EKeyState::PRESS;
 	m_lastkeystate[(int)EVirtualKey::KEY_CAPITAL] = (keymod & KMOD_CAPS) == 0 ? EKeyState::RELEASE : EKeyState::PRESS;
-#elif defined(WIN32) && !defined(NPLRUNTIME_SERVER)
-	m_lastkeystate[(int)EVirtualKey::KEY_NUMLOCK] = (::GetKeyState(VK_NUMLOCK) & 0x0001) != 0 ? EKeyState::PRESS : EKeyState::RELEASE;
-	m_lastkeystate[(int)EVirtualKey::KEY_SCROLL] = (::GetKeyState(VK_SCROLL) & 0x0001) != 0 ? EKeyState::PRESS : EKeyState::RELEASE;
-	m_lastkeystate[(int)EVirtualKey::KEY_CAPITAL] = (::GetKeyState(VK_CAPITAL) & 0x0001) != 0 ? EKeyState::PRESS : EKeyState::RELEASE;
-	m_keystate[(int)EVirtualKey::KEY_NUMLOCK] = m_lastkeystate[(int)EVirtualKey::KEY_NUMLOCK];
-	m_keystate[(int)EVirtualKey::KEY_SCROLL] = m_lastkeystate[(int)EVirtualKey::KEY_SCROLL];
-	m_keystate[(int)EVirtualKey::KEY_CAPITAL] = m_lastkeystate[(int)EVirtualKey::KEY_CAPITAL];
 #endif
 	return S_OK;
 }

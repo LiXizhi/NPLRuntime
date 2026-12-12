@@ -462,6 +462,19 @@ namespace ParaEngine
 						sceneState->GetLocalMaterial().Diffuse = LinearColor::White;
 					}
 
+					if (auto* params = GetEffectParamBlock())
+					{
+						auto* value = params->GetParameter("BMaxTint");
+						if (value && value->m_type == CParameter::PARAM_VECTOR3)
+						{
+							const Vector3 tint = (Vector3)*value;
+							auto& material = sceneState->GetLocalMaterial();
+							material.Diffuse.r *= tint.x; material.Diffuse.g *= tint.y; material.Diffuse.b *= tint.z;
+							if (!sceneState->IsDeferredShading()) {
+								material.Ambient.r *= tint.x; material.Ambient.g *= tint.y; material.Ambient.b *= tint.z;
+							}
+						}
+					}
 					sceneState->EnableLocalMaterial(true);
 					bUsePointTextureFilter = bUsePointTextureFilter || pBlockWorldClient->GetUsePointTextureFiltering();
 				}

@@ -56,6 +56,8 @@ namespace ParaEngine
 		int GetMaxChunksToUploadPerTick() const;
 		void SetMaxChunksToUploadPerTick(int val);
 		int GetMaxBytesToUploadPerTick() const;
+		int LastUploadBytes() const { return m_lastUploadBytes; }
+		int LastUploadCount() const { return m_lastUploadCount; }
 		void SetMaxBytesToUploadPerTick(int val);
 
 	protected:
@@ -78,6 +80,7 @@ namespace ParaEngine
 		int m_nMaxUploadingChunks;
 		int m_nMaxChunksToUploadPerTick;
 		int m_nMaxBytesToUploadPerTick;
+		int m_lastUploadBytes = 0, m_lastUploadCount = 0;
 		
 		friend class CBlockWorld;
 		friend class BlockWorldClient;

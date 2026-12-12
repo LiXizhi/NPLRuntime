@@ -165,6 +165,7 @@ namespace ParaEngine
 	{
 		if (!IsLocked())
 		{
+			if (isDirty) ++m_distantRevisions[((packedChunkID & 31) >> 2) + (((packedChunkID >> 5) & 31) >> 2) * 8];
 			BlockChunk* pChunk = GetChunk(packedChunkID, false);
 			if (pChunk)
 				pChunk->SetDirty(isDirty);
@@ -220,6 +221,7 @@ namespace ParaEngine
 
 	void BlockRegion::SetChunksDirtyByBlockTemplate(uint16_t templateId)
 	{
+        for(auto& revision:m_distantRevisions) ++revision;
 		for (auto& entry : m_chunks)
 		{
 			BlockChunk* pChunk = entry.second;
@@ -252,6 +254,7 @@ namespace ParaEngine
 					pChunk->SetBlockToAir(blockId_rs);
 				}
 				pChunk->SetDirty(true);
+                ++m_distantRevisions[(x_rs >> 6) + (z_rs >> 6)*8];
 			}
 		}
 	}
@@ -516,6 +519,7 @@ namespace ParaEngine
 			{
 				uint16 nBlockIndex = CalcPackedBlockID(x, y, z);
 				pChunk->SetBlockData(nBlockIndex, data);
+				++m_distantRevisions[(x >> 6) + (z >> 6) * 8];
 				if (data > UINT16_MAX) m_extendedFormat = true;
 				SetModified();
 				BlockTemplate* pTemplate = pChunk->GetBlockTemplate(nBlockIndex);
@@ -2151,6 +2155,7 @@ namespace ParaEngine
 
 	void BlockRegion::ApplyMapChunkData(uint32_t chunkX, uint32_t chunkZ, uint32_t verticalSectionFilter, const std::string& chunkData, const luabind::adl::object& output, bool extended)
 	{
+		++m_distantRevisions[((chunkX & 31) >> 2) + ((chunkZ & 31) >> 2) * 8];
 		uint16_t chunkX_rs = chunkX & 0x1f;
 		uint16_t chunkZ_rs = chunkZ & 0x1f;
 

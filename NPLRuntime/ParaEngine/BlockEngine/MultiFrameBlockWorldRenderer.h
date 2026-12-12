@@ -1,10 +1,15 @@
 #pragma once
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+#include "VertexFVF.h"
+#endif
 #include "IAttributeFields.h"
 #include "math/ShapeSphere.h"
 #include "BaseCamera.h"
 
 namespace ParaEngine
 {
+	class DistantImpostorRenderer;
+	class ForwardTerrainMesh;
 	class BlockWorldClient;
 	class CRenderTarget;
 	class RenderableChunk;
@@ -57,6 +62,28 @@ namespace ParaEngine
 
 		/** render the image to the screen, with z test enabled and z-write disabled. As if drawing on the skybox. */
 		bool DrawToSkybox();
+		bool CanDrawForwardTerrain() const;
+        bool DrawForwardTerrain();
+        void ResolveForwardHandoff();
+		int GetTerrainPath() const { return m_bEnabled && m_nRenderDistance > 0 ? m_terrainPath : 0; }
+        void BeginTerrainView() { m_terrainPath = 0; m_terrainCPUms = 0; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetTerrainPath_s, int*) { *p1 = cls->GetTerrainPath(); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetTerrainDepthView_s, int*) { *p1 = cls->m_depthView; return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, SetTerrainDepthView_s, int) { cls->m_depthView = p1; return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetTerrainCPUTime_s, float*) { *p1 = cls->m_terrainCPUms; return S_OK; }
+		std::shared_ptr<DistantImpostorRenderer> m_impostors;
+		int DistantStat(int index) const;
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantRenderFileReads_s, int*) { *p1 = cls->DistantStat(6); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantRenderInflates_s, int*) { *p1 = cls->DistantStat(7); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantWorkerFileReads_s, int*) { *p1 = cls->DistantStat(8); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantWorkerInflates_s, int*) { *p1 = cls->DistantStat(9); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantWorkerDeflates_s, int*) { *p1 = cls->DistantStat(10); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantUploadBytes_s, int*) { *p1 = cls->DistantStat(0); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantGPUBytes_s, int*) { *p1 = cls->DistantStat(1); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantRegionBytes_s, int*) { *p1 = cls->DistantStat(2); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantDraws_s, int*) { *p1 = cls->DistantStat(3); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantCompletedRegions_s, int*) { *p1 = cls->DistantStat(4); return S_OK; }
+		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, DistantLegacyRegions_s, int*) { *p1 = cls->DistantStat(5); return S_OK; }
 
 		/** show the image on left top corner for debugging */
 		bool IsDebugImage() const;
@@ -106,7 +133,17 @@ namespace ParaEngine
 
 		bool DrawInternal(int nMaxChunks);
 		bool UsesLiveTerrain() const { return m_realTime && m_bDrawToSkybox && !m_bUseMyCamera && !m_bDebugImage; }
-		bool DrawLiveTerrain();
+		bool DrawLiveTerrain(bool realDepth = false, bool separateTarget = false, bool overlapOnly = false);
+		bool DrawLayeredTerrain();
+		// 0 = inactive, 1 = sky fallback, 2 = sampled far layer, 3 = forward.
+		int m_terrainPath = 0, m_depthView = 0;
+		float m_terrainCPUms = 0.f;
+		IRHIRenderTarget* m_farColor = nullptr;
+		asset_ptr<TextureEntity> m_farDepth;
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+        std::shared_ptr<ForwardTerrainMesh> m_forwardMesh;
+        std::vector<LINEVERTEX> m_forwardOverlap; // streamed fallback when buffers are unavailable
+#endif
 		bool m_realTime = true;
 
 		void DrawRenderTasks(BlockRenderPass nCurRenderPass);

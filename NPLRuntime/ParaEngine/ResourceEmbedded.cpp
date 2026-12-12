@@ -35,6 +35,7 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_SHADER_INC_SCREEN_SPACE_REFLECTION", screen_space_reflection_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_WET_GLASS", wet_glass_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_ATMOSPHERE", atmosphere_h);
+	ADD_RESOURCE(":IDR_SHADER_INC_DISTANT_DEPTH", distant_depth_h);
 	ADD_RESOURCE(":IDR_SHADER_INC_FXAA", FXAA_h);
 
 	// Unified ParaRHI .fx shaders (core, GPU-skinned, instanced, Fancy MRT & post-processing)
@@ -85,6 +86,7 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH", simple_mesh_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL", simple_mesh_normal_fx);
 	ADD_RESOURCE(":IDR_FX_SELECTION_OUTLINE", selection_outline_fx);
+	ADD_RESOURCE(":IDR_FX_DISTANT_TERRAIN", distant_terrain_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL_BORDER", simple_mesh_normal_border_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL_INSTANCED", simple_mesh_normal_instanced_fx);
 	ADD_RESOURCE(":IDR_FX_SIMPLE_MESH_NORMAL_LOW", simple_mesh_normal_low_fx);

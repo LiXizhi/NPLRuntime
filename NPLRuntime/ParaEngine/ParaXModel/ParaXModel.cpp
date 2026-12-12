@@ -19,6 +19,7 @@
 #include "particle.h"
 #include "ParaXBone.h"
 #include "ParaXModel.h"
+#include "BlockEngine/DistantImpostorRenderer.h"
 #include "Framework/Interface/Render/IBlockSkyRayTracer.h"
 #include "BoneChain.h"
 #include "memdebug.h"
@@ -3425,6 +3426,7 @@ int CParaXModel::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("PhysicsCount", FieldType_Int, (void*)0, (void*)GetPhysicsCount_s, NULL, NULL, bOverride);
 
 	pClass->AddField("GeosetsCount", FieldType_Int, (void*)0, (void*)GetGeosetsCount_s, NULL, NULL, bOverride);
+	pClass->AddField("DistantStaticBMax", FieldType_Bool, nullptr, (void*)+[](CParaXModel* model, bool* value)->HRESULT { *value = DistantImpostorRenderer::Supports(model); return S_OK; }, nullptr, nullptr, bOverride);
 	pClass->AddField("RenderPassesCount", FieldType_Int, (void*)0, (void*)GetRenderPassesCount_s, NULL, NULL, bOverride);
 
 	pClass->AddField("ObjectNum", FieldType_void_pointer, (void*)0, (void*)GetObjectNum_s, NULL, NULL, bOverride);

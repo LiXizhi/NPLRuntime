@@ -22,6 +22,7 @@
 #include "AttributeModelProxy.h"
 #include "LightManager.h"
 #include "BlockEngine/BlockWorldClient.h"
+#include "BlockEngine/MultiFrameBlockWorldRenderer.h"
 #include "OceanManager.h"
 #include "MoviePlatform.h"
 #include "BipedStateManager.h"
@@ -2489,6 +2490,16 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		m_pBlockWorldClient->SetBlockRenderMethod(BLOCK_RENDER_FAST_SHADER);
 
 	//////////////////////////////////////////////////////////////////////////
+	/// Web forward terrain shares the current color buffer. All near geometry follows its depth clear.
+	auto* distantRenderer = m_pBlockWorldClient->GetMultiFrameRenderer();
+	if (distantRenderer) distantRenderer->BeginTerrainView();
+	bool forwardBackground = false;
+	if (IsRenderSky() && !sceneState.m_bSkipSky && distantRenderer && distantRenderer->CanDrawForwardTerrain())
+	{
+		RenderSelection(RENDER_SKY_BOX);
+		forwardBackground = distantRenderer->DrawForwardTerrain();
+	}
+
 	/// draw the terrain
 	if (!(sceneState.m_bSkipTerrain))
 		RenderSelection(RENDER_GLOBAL_TERRAIN);
@@ -2496,6 +2507,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	m_pBlockWorldClient->PreRender();
 	m_pBlockWorldClient->Render(BlockRenderPass_Opaque);
 	m_pBlockWorldClient->Render(BlockRenderPass_AlphaTest);
+	if (forwardBackground) distantRenderer->ResolveForwardHandoff();
 
 	// Whole-world CPU Software Hi-Z occlusion culling for solid meshes, small objects, and characters
 	// against opaque block chunks (runs after RenderShadowMap so off-camera shadow casters are preserved).
@@ -2604,7 +2616,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 
 	//////////////////////////////////////////////////////////////////////////
 	/// Draw SkyBox : we shall render sky after terrain but before transparent meshes, to make z-buffer work better. 
-	if (IsRenderSky() && !(sceneState.m_bSkipSky))
+	if (!forwardBackground && IsRenderSky() && !(sceneState.m_bSkipSky))
 	{
 		RenderSelection(RENDER_SKY_BOX);
 		// this function should be called after sky box is drawn.
