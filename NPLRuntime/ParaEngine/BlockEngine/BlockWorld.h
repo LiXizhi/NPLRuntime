@@ -74,6 +74,8 @@ namespace ParaEngine
 
 		ATTRIBUTE_METHOD3(CBlockWorld, SetChunkColumnTimeStamp_s, float) { cls->SetChunkColumnTimeStamp((uint16_t)p1, (uint16_t)p2, (uint16_t)p3); return S_OK; }
 
+		ATTRIBUTE_METHOD1(CBlockWorld, GetCoordinateVersion_s, int*) { *p1 = cls->m_coordinates.version; return S_OK; }
+		ATTRIBUTE_METHOD1(CBlockWorld, GetRegionWidth_s, float*) { *p1 = cls->m_coordinates.regionWidth; return S_OK; }
 		ATTRIBUTE_METHOD1(CBlockWorld, GetMinBlockY_s, int*) { *p1 = cls->m_legacyHeightSession ? 0 : BlockConfig::MinBlockY; return S_OK; }
 		ATTRIBUTE_METHOD1(CBlockWorld, GetMaxBlockY_s, int*) { *p1 = cls->m_legacyHeightSession ? 255 : BlockConfig::MaxBlockY; return S_OK; }
 		bool IsBuildableY(int y) const { return m_legacyHeightSession ? (y >= 0 && y <= 255) : BlockConfig::IsBlockY(y); }
@@ -206,9 +208,11 @@ namespace ParaEngine
 		BlockRegion* GetRegion(uint16_t x, int32_t y, uint16_t z, uint16_t& rs_x, int16_t& rs_y, uint16_t& rs_z);
 		BlockRegion* GetRegion(uint16_t region_x, uint16_t region_z);
 
-		static float GetVerticalOffset();
+		float GetVerticalOffset() const { return m_coordinates.offsetY; }
+		const BlockCoordinates& GetCoordinates() const { return m_coordinates; }
+		void ConfigureCoordinates(int version, float width);
 
-		static void SetVerticalOffset(float offset);
+		void SetVerticalOffset(float offset);
 
 		int32_t GetActiveChunkDim();
 
@@ -434,6 +438,7 @@ namespace ParaEngine
 		void SetCubeModePicking(bool bIsCubeModePicking);
 
 		/** picking in block world */
+		template<bool Unit> bool PickScaled(const Vector3& rayOrig, const Vector3& dir, float length, PickResult& result, uint32_t filter, const std::function<bool(uint32 bx, int32_t by, uint32 bz, const BlockTemplate* pBlock)>& blockFilterCallback);
 		bool Pick(const Vector3& rayOrig, const Vector3& dir, float length, PickResult& result, uint32_t filter = 0xffffffff, const std::function<bool(uint32 bx, int32_t by, uint32 bz, const BlockTemplate* pBlock)>& blockFilterCallback = nullptr);
 
 		/** find a block in the side direction that matched filter from block(x,y,z)
@@ -613,7 +618,7 @@ namespace ParaEngine
 		// Squared distance and packed region index, nearest pending load at the back.
 		std::vector<std::pair<int, int>> m_pendingRegionLoads;
 		bool m_trimRegionCache = false;
-		static float g_verticalOffset;
+		BlockCoordinates m_coordinates;
 		// 自动物理地形
 		bool m_bAutoPhysics;
 		/** whether this world is active */

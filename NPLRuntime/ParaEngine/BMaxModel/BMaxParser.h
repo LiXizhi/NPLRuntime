@@ -189,6 +189,9 @@ namespace ParaEngine
 		bool m_bAutoScale;
 		bool m_bHasBoneBlock;
 		float m_fScale;
+		float m_sourceBlockSize = 533.3333f / 512.f;
+		// BMax vertices are in local grid coordinates before applying m_fScale.
+		float m_cellCenter = (533.3333f / 512.f) * 0.5f;
 		vector<ModelAnimation> m_anims;
 		bool m_bHasAnimation;
 

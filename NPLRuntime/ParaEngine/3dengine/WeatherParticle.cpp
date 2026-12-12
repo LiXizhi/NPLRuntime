@@ -136,7 +136,7 @@ void ParaEngine::WeatherParticle::FrameMove(float deltaTime)
 	auto block_class = BlockWorldClient::GetInstance()->GetBlockTemplate(bx, by, bz);
 	if (block_class && block_class->IsMatchAttribute(BlockTemplate::batt_obstruction | BlockTemplate::batt_solid | BlockTemplate::batt_liquid))
 	{
-		float surface_height = BlockCommon::ConvertToRealY(by) + (float)BlockConfig::g_dBlockSize;
+		float surface_height = BlockCommon::ConvertToRealY(by) + (float)BlockCoordinates::Scene().blockSize;
 		if (y < surface_height)
 			SetFallOnGround();
 	}

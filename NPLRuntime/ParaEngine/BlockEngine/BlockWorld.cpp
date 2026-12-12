@@ -34,7 +34,6 @@ namespace ParaEngine
 {
 	constexpr int MaxRenderChunkRadius = 128;
 
-	float CBlockWorld::g_verticalOffset = 0;
 
 	inline int64_t GetBlockSparseIndex(uint16_t bx, uint16_t by, uint16_t bz)
 	{
@@ -640,14 +639,21 @@ BlockRegion* CBlockWorld::GetRegion(uint16_t region_x, uint16_t region_z)
 		return NULL;
 }
 
-float CBlockWorld::GetVerticalOffset()
+void CBlockWorld::ConfigureCoordinates(int version, float width)
 {
-	return g_verticalOffset;
+	m_coordinates = BlockCoordinates();
+	if (version == 1 && BlockCoordinates::IsValidWidth(width))
+	{
+		m_coordinates.version = version;
+		m_coordinates.regionWidth = width;
+		m_coordinates.blockSize = double(width) / 512;
+		m_coordinates.inverse = 1 / m_coordinates.blockSize;
+	}
 }
 
 void CBlockWorld::SetVerticalOffset(float offset)
 {
-	g_verticalOffset = offset;
+	m_coordinates.offsetY = offset;
 }
 
 int32_t CBlockWorld::GetActiveChunkDim()
@@ -960,7 +966,7 @@ BlockTemplate* CBlockWorld::RegisterTemplate(uint16_t id, uint32_t attFlag, uint
 void CBlockWorld::SetBlockTemplateId(float x, float y, float z, uint16_t templateId)
 {
 	Uint16x3 blockIdx;
-	BlockCommon::ConvertToBlockIndex(x, y, z, blockIdx.x, blockIdx.y, blockIdx.z);
+	BlockCommon::ConvertToBlockIndex(x, y, z, blockIdx.x, blockIdx.y, blockIdx.z, m_coordinates);
 	SetBlockId(blockIdx.x, blockIdx.y, blockIdx.z, templateId);
 }
 
@@ -972,7 +978,7 @@ void CBlockWorld::SetBlockTemplateIdByIdx(uint16_t x, int32_t y, uint16_t z, uin
 uint16_t CBlockWorld::GetBlockTemplateId(float x, float y, float z)
 {
 	Uint16x3 blockIdx;
-	BlockCommon::ConvertToBlockIndex(x, y, z, blockIdx.x, blockIdx.y, blockIdx.z);
+	BlockCommon::ConvertToBlockIndex(x, y, z, blockIdx.x, blockIdx.y, blockIdx.z, m_coordinates);
 	return GetBlockId(blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
@@ -984,7 +990,7 @@ uint16_t CBlockWorld::GetBlockTemplateIdByIdx(uint16_t x, int32_t y, uint16_t z)
 void CBlockWorld::SetBlockUserData(float x, float y, float z, uint32_t data)
 {
 	Uint16x3 blockIdx;
-	BlockCommon::ConvertToBlockIndex(x, y, z, blockIdx.x, blockIdx.y, blockIdx.z);
+	BlockCommon::ConvertToBlockIndex(x, y, z, blockIdx.x, blockIdx.y, blockIdx.z, m_coordinates);
 	SetBlockData(blockIdx.x, blockIdx.y, blockIdx.z, data);
 }
 
@@ -996,7 +1002,7 @@ void CBlockWorld::SetBlockUserDataByIdx(uint16_t x, int32_t y, uint16_t z, uint3
 uint32_t CBlockWorld::GetBlockUserData(float x, float y, float z)
 {
 	Uint16x3 blockIdx;
-	BlockCommon::ConvertToBlockIndex(x, y, z, blockIdx.x, blockIdx.y, blockIdx.z);
+	BlockCommon::ConvertToBlockIndex(x, y, z, blockIdx.x, blockIdx.y, blockIdx.z, m_coordinates);
 	return GetBlockData(blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
@@ -1430,7 +1436,7 @@ float CBlockWorld::GetBlockBrightnessReal(Uint16x3& blockId_ws, float* pBrightne
 float CBlockWorld::GetBlockBrightnessReal(const Vector3& vPos, float* pBrightness)
 {
 	Uint16x3 blockId_ws(0, 0, 0);
-	BlockCommon::ConvertToBlockIndex(vPos.x, vPos.y, vPos.z, blockId_ws.x, blockId_ws.y, blockId_ws.z);
+	BlockCommon::ConvertToBlockIndex(vPos.x, vPos.y, vPos.z, blockId_ws.x, blockId_ws.y, blockId_ws.z, m_coordinates);
 	return GetBlockBrightnessReal(blockId_ws, pBrightness);
 }
 
@@ -1475,6 +1481,16 @@ bool CBlockWorld::IsCubeModePicking()
 
 bool CBlockWorld::Pick(const Vector3& rayOrig, const Vector3& dir, float length, PickResult& result, uint32_t filter, const std::function<bool(uint32 bx, int32_t by, uint32 bz, const BlockTemplate* pBlock)>& blockFilterCallback)
 {
+	if (m_coordinates.IsUnit())
+		return PickScaled<true>(rayOrig, dir, length, result, filter, blockFilterCallback);
+	return PickScaled<false>(rayOrig, dir, length, result, filter, blockFilterCallback);
+}
+
+template<bool Unit>
+bool CBlockWorld::PickScaled(const Vector3& rayOrig, const Vector3& dir, float length, PickResult& result, uint32_t filter, const std::function<bool(uint32 bx, int32_t by, uint32 bz, const BlockTemplate* pBlock)>& blockFilterCallback)
+{
+	const float scale = Unit ? 1.f : float(m_coordinates.blockSize);
+	const float offsetY = Unit ? 0.f : m_coordinates.offsetY;
 	if (!m_isInWorld)
 		return false;
 	//////////////////////////////////////////////////////////////
@@ -1485,7 +1501,7 @@ bool CBlockWorld::Pick(const Vector3& rayOrig, const Vector3& dir, float length,
 	//////////////////////////////////////////////////////////////
 
 	Uint16x3 tempBlockId;
-	BlockCommon::ConvertToBlockIndex(rayOrig.x, rayOrig.y, rayOrig.z, tempBlockId.x, tempBlockId.y, tempBlockId.z);
+	BlockCommon::ConvertToBlockIndex(rayOrig.x, rayOrig.y, rayOrig.z, tempBlockId.x, tempBlockId.y, tempBlockId.z, m_coordinates);
 	int32_t startBlockIdX = tempBlockId.x;
 	int32_t startBlockIdY = tempBlockId.y;
 	int32_t startBlockIdZ = tempBlockId.z;
@@ -1504,34 +1520,34 @@ bool CBlockWorld::Pick(const Vector3& rayOrig, const Vector3& dir, float length,
 	if (dir.x > 0)
 	{
 		blockStepX = 1;
-		nextBlockPos.x = (curBlockIdX + 1) * BlockConfig::g_blockSize;
+		nextBlockPos.x = (curBlockIdX + 1) * scale;
 	}
 	else
 	{
 		blockStepX = -1;
-		nextBlockPos.x = curBlockIdX * BlockConfig::g_blockSize;
+		nextBlockPos.x = curBlockIdX * scale;
 	}
 
 	if (dir.y > 0)
 	{
 		blockStepY = 1;
-		nextBlockPos.y = (curBlockIdY + 1) * BlockConfig::g_blockSize;
+		nextBlockPos.y = (curBlockIdY + 1) * scale;
 	}
 	else
 	{
 		blockStepY = -1;
-		nextBlockPos.y = curBlockIdY * BlockConfig::g_blockSize;
+		nextBlockPos.y = curBlockIdY * scale;
 	}
 
 	if (dir.z > 0)
 	{
 		blockStepZ = 1;
-		nextBlockPos.z = (curBlockIdZ + 1) * BlockConfig::g_blockSize;
+		nextBlockPos.z = (curBlockIdZ + 1) * scale;
 	}
 	else
 	{
 		blockStepZ = -1;
-		nextBlockPos.z = curBlockIdZ * BlockConfig::g_blockSize;
+		nextBlockPos.z = curBlockIdZ * scale;
 	}
 
 	// distance we can travel along the ray before hitting a block boundary, in either of the three axis.
@@ -1544,7 +1560,7 @@ bool CBlockWorld::Pick(const Vector3& rayOrig, const Vector3& dir, float length,
 	{
 		float invX = 1.0f / dir.x;
 		errDist.x = (nextBlockPos.x - rayOrig.x) * invX;
-		delta.x = BlockConfig::g_blockSize * blockStepX * invX;
+		delta.x = scale * blockStepX * invX;
 	}
 	else
 		errDist.x = maxRayDist;
@@ -1552,8 +1568,8 @@ bool CBlockWorld::Pick(const Vector3& rayOrig, const Vector3& dir, float length,
 	if (dir.y != 0)
 	{
 		float invY = 1.0f / dir.y;
-		errDist.y = (nextBlockPos.y - rayOrig.y + GetVerticalOffset()) * invY;
-		delta.y = BlockConfig::g_blockSize * blockStepY * invY;
+		errDist.y = (nextBlockPos.y - rayOrig.y + offsetY) * invY;
+		delta.y = scale * blockStepY * invY;
 	}
 	else
 		errDist.y = maxRayDist;
@@ -1562,7 +1578,7 @@ bool CBlockWorld::Pick(const Vector3& rayOrig, const Vector3& dir, float length,
 	{
 		float invZ = 1.0f / dir.z;
 		errDist.z = (nextBlockPos.z - rayOrig.z) * invZ;
-		delta.z = BlockConfig::g_blockSize * blockStepZ * invZ;
+		delta.z = scale * blockStepZ * invZ;
 	}
 	else
 		errDist.z = maxRayDist;
@@ -1627,7 +1643,7 @@ bool CBlockWorld::Pick(const Vector3& rayOrig, const Vector3& dir, float length,
 		if (pBlock != 0 && (pBlockTemplate = pBlock->GetTemplate()) != 0 && ((pBlockTemplate->GetAttFlag() & filter) > 0)
 			&& (!blockFilterCallback || blockFilterCallback(curBlockIdX, curBlockIdY, curBlockIdZ, pBlockTemplate)))
 		{
-			const double blockSize = BlockConfig::g_blockSize;
+			const double blockSize = scale;
 			float rayLength = -1;
 
 			if (side == 0 && blockStepX <= 0)
@@ -1646,7 +1662,7 @@ bool CBlockWorld::Pick(const Vector3& rayOrig, const Vector3& dir, float length,
 				// use AABB for non-cube model
 				CShapeAABB aabb;
 				pBlockTemplate->GetAABB(this, curBlockIdX, curBlockIdY, curBlockIdZ, &aabb);
-				Vector3 vOrig = rayOrig - Vector3((float)(blockSize * curBlockIdX), (float)(blockSize * curBlockIdY + GetVerticalOffset()), (float)(blockSize * curBlockIdZ));
+				Vector3 vOrig = rayOrig - Vector3((float)(blockSize * curBlockIdX), (float)(blockSize * curBlockIdY + offsetY), (float)(blockSize * curBlockIdZ));
 
 				float fHitDist = -1;
 				int nHitSide = 0;
@@ -2010,7 +2026,7 @@ void CBlockWorld::OnViewCenterMove(float viewCenterX, float viewCenterY, float v
 	if (!m_isInWorld)
 		return;
 
-	BlockCommon::ConvertToBlockIndex(viewCenterX, viewCenterY, viewCenterZ, m_curCenterBlockId.x, m_curCenterBlockId.y, m_curCenterBlockId.z);
+	BlockCommon::ConvertToBlockIndex(viewCenterX, viewCenterY, viewCenterZ, m_curCenterBlockId.x, m_curCenterBlockId.y, m_curCenterBlockId.z, m_coordinates);
 
 	m_curRegionIdX = m_curCenterBlockId.x >> 9;
 	m_curRegionIdZ = m_curCenterBlockId.z >> 9;
@@ -2601,6 +2617,8 @@ int ParaEngine::CBlockWorld::InstallFields(CAttributeClass* pClass, bool bOverri
 
 	pClass->AddField("LegacyHeightSession", FieldType_Bool, (void*)SetLegacyHeightSession_s, (void*)GetLegacyHeightSession_s, NULL, NULL, bOverride);
 	pClass->AddField("RequiresExtendedHeight", FieldType_Bool, NULL, (void*)RequiresExtendedHeight_s, NULL, NULL, bOverride);
+	pClass->AddField("BlockCoordinateVersion", FieldType_Int, NULL, (void*)GetCoordinateVersion_s, NULL, NULL, bOverride);
+	pClass->AddField("BlockRegionWidth", FieldType_Float, NULL, (void*)GetRegionWidth_s, NULL, NULL, bOverride);
 	pClass->AddField("MinBlockY", FieldType_Int, NULL, (void*)GetMinBlockY_s, NULL, NULL, bOverride);
 	pClass->AddField("MaxBlockY", FieldType_Int, NULL, (void*)GetMaxBlockY_s, NULL, NULL, bOverride);
 	pClass->AddField("RenderDist", FieldType_Int, (void*)SetRenderDist_s, (void*)GetRenderDist_s, NULL, NULL, bOverride);

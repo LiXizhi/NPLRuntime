@@ -329,7 +329,7 @@ bool ParaEngine::CMultiFrameBlockWorldRenderer::GetChunkByProgress(int nProgress
 
 		int32 chunkX = GetEyeChunkId().x;
 		int32 chunkZ = GetEyeChunkId().z;
-		Vector3 vChunkColumnSize(BlockConfig::g_chunkSize, BlockConfig::g_chunkSize * (BlockConfig::MaxSectionY - BlockConfig::MinSectionY + 1), BlockConfig::g_chunkSize);
+		Vector3 vChunkColumnSize(BlockCoordinates::Scene().ChunkSize(), BlockCoordinates::Scene().ChunkSize() * (BlockConfig::MaxSectionY - BlockConfig::MinSectionY + 1), BlockCoordinates::Scene().ChunkSize());
 		if (!m_bCanResumeProgress)
 			bIsResuming = false;
 		if (!bIsResuming)
@@ -411,7 +411,7 @@ void ParaEngine::CMultiFrameBlockWorldRenderer::UpdateViewParams()
 		CBaseCamera* pFromCamera = CGlobals::GetScene()->GetCurrentCamera();
 		CBaseCamera* pCamera = GetCamera();
 		pCamera->CopyCameraParamsFrom(pFromCamera);
-		pCamera->SetFarPlane(GetRenderDistance() * BlockConfig::g_blockSize);
+		pCamera->SetFarPlane(GetRenderDistance() * BlockCoordinates::Scene().BlockSize());
 		pCamera->UpdateProjParams();
 
 		CGlobals::GetProjectionMatrixStack().push(*pCamera->GetProjMatrix());
@@ -468,7 +468,7 @@ void ParaEngine::CMultiFrameBlockWorldRenderer::UpdateViewParams()
 	m_endIdx.x /= 16; m_endIdx.y /= 16; m_endIdx.z /= 16;
 	m_endIdx.y = (std::min<int>)(BlockConfig::MaxSectionY, m_endIdx.y + 1);
 
-	float fRenderDist = GetRenderDistance() * BlockConfig::g_blockSize;
+	float fRenderDist = GetRenderDistance() * BlockCoordinates::Scene().BlockSize();
 	m_sEyeSphere = CShapeSphere(camWorldPos, fRenderDist);
 
 	int32 chunkX = GetEyeChunkId().x;

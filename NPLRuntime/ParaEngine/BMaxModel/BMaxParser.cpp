@@ -223,7 +223,7 @@ namespace ParaEngine
 									float fOffsetZ = (float)((double)attr["offsetZ"]);
 									if (fOffsetX != 0.f || fOffsetY != 0.f || fOffsetZ != 0.f)
 									{
-										const float fScaleCorrection = 512.f / 533.3333f;
+										const float fScaleCorrection = 1.f / m_sourceBlockSize;
 										fOffsetX *= fScaleCorrection;
 										fOffsetY *= fScaleCorrection;
 										fOffsetZ *= fScaleCorrection;
@@ -403,7 +403,7 @@ namespace ParaEngine
 	float BMaxParser::CalculateScale(float length)
 	{
 		int nPowerOf2Length = Math::NextPowerOf2((int)(length + 0.1f));
-		return (float)(BlockConfig::g_blockSize / nPowerOf2Length);
+		return m_sourceBlockSize / nPowerOf2Length;
 	}
 
 	int64 BMaxParser::GetIndexFromXmlElement(BMaxXMLElement* node, const char* name, int& x, int& y, int& z)
@@ -457,6 +457,12 @@ namespace ParaEngine
 		BMaxXMLElement* element = doc.FirstChildElement("pe:blocktemplate");
 		if (element != NULL)
 		{
+			int32_t coordinateVersion = 0;
+			if (ReadValue(element, "block_coordinate_version", coordinateVersion) && coordinateVersion == 1)
+				m_cellCenter = 0.5f;
+			float sourceSize = 0;
+			if (ReadValue(element, "block_size", sourceSize) && sourceSize > 0 && std::isfinite(1.f / sourceSize) && std::isfinite(sourceSize))
+				m_sourceBlockSize = sourceSize;
 			if (m_renderMode == BMaxRenderMode::FileDefault)
 				m_renderMode = DeclaredRenderMode(element);
 			std::string auto_scale;
@@ -1290,7 +1296,7 @@ namespace ParaEngine
 					int nPasses = (int)pModel->passes.size();
 
 					const Vector3& vCenter = GetCenterPos();
-					Vector3 vOffset((float)node->x - vCenter.x + BlockConfig::g_half_blockSize, (float)node->y, (float)node->z - vCenter.z + BlockConfig::g_half_blockSize);
+					Vector3 vOffset((float)node->x - vCenter.x + m_cellCenter, (float)node->y, (float)node->z - vCenter.z + m_cellCenter);
 
 					int nModelVerticesCount = pModel->GetObjectNum().nVertices;
 					for (int i = 0; i < nModelVerticesCount; i++)

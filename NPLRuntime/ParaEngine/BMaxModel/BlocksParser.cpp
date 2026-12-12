@@ -28,6 +28,9 @@ namespace ParaEngine
 
 	void BlocksParser::Load(const char* blocks)
 	{
+		const auto& coordinates = BlockCoordinates::Scene();
+		m_sourceBlockSize = coordinates.BlockSize();
+		m_cellCenter = coordinates.version ? 0.5f : BlockConfig::g_half_blockSize;
 		ParseBlocks_Internal(blocks);
 		MergeCoplanerBlockFace();
 	}
@@ -112,7 +115,7 @@ namespace ParaEngine
 									float fOffsetZ = (float)((double)attr["offsetZ"]);
 									if (fOffsetX != 0.f || fOffsetY != 0.f || fOffsetZ != 0.f)
 									{
-										const float fScaleCorrection = 512.f / 533.3333f;
+										const float fScaleCorrection = 1.f / m_sourceBlockSize;
 										fOffsetX *= fScaleCorrection;
 										fOffsetY *= fScaleCorrection;
 										fOffsetZ *= fScaleCorrection;
@@ -564,7 +567,7 @@ namespace ParaEngine
 					int nTotalFaceCount = 0;
 
 					const Vector3& vCenter = GetCenterPos();
-					Vector3 vOffset((float)node->x - vCenter.x + BlockConfig::g_half_blockSize, (float)node->y, (float)node->z - vCenter.z + BlockConfig::g_half_blockSize);
+					Vector3 vOffset((float)node->x - vCenter.x + m_cellCenter, (float)node->y, (float)node->z - vCenter.z + m_cellCenter);
 
 					ModelVertex* ov = pModel->m_origVertices;
 					int nVertices = pModel->GetObjectNum().nVertices;

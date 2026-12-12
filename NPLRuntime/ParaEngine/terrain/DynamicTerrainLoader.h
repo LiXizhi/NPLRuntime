@@ -28,6 +28,7 @@ namespace ParaTerrain
 		};
 		map <int, TerrainTileInfo> m_TerrainTiles;
 		float m_fTileSize;
+		int m_blockCoordinateVersion = 0;
 		string m_sConfigFilePath;
 
 		void Cleanup();
@@ -44,6 +45,7 @@ namespace ParaTerrain
 		*/
 		virtual void UnloadTerrain(int latticeX, int latticeY, Terrain * pTerrain);
 		/// \brief Returns the width in world units of each of the individual Terrain objects in the lattice (they must all be the same width.)
+		int GetBlockCoordinateVersion() const { return m_blockCoordinateVersion; }
 		virtual float GetTerrainWidth(){return m_fTileSize;};
 		/// \brief Returns the height in world units of each of the individual Terrain objects in the lattice (they must all be the same height.)
 		virtual float GetTerrainHeight(){return m_fTileSize;};

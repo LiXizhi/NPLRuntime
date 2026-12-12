@@ -144,7 +144,7 @@ namespace ParaEngine
 		if (pBlockWorldClient && pBlockWorldClient->IsInBlockWorld())
 		{
 			uint16 block_x, block_y, block_z;
-			const float block_size = BlockConfig::g_blockSize;
+			const float block_size = BlockCoordinates::Scene().BlockSize();
 			const float quat_block_size = block_size * 0.25f;
 			BlockCommon::ConvertToBlockIndex(position.x, position.y + quat_block_size, position.z, block_x, block_y, block_z);
 

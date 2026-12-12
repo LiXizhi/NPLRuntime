@@ -69,6 +69,21 @@ luabind::object ParaScripting::ParaBlockWorld::GetWorld(const object& sWorldName
 void ParaScripting::ParaBlockWorld::EnterWorld(const object& pWorld_, const char* sWorldDir)
 {
 	GETBLOCKWORLD(pWorld, pWorld_);
+	if (!pWorld->IsInBlockWorld() && pWorld != BlockWorldClient::GetInstance())
+	{
+		CWorldInfo info(sWorldDir ? sWorldDir : "");
+		CParaFile config;
+		config.OpenAssetFile(info.GetDefaultWorldConfigName().c_str());
+		std::string type;
+		int version = 0;
+		float width = 0;
+		if (config.GetNextAttribute("type", type) && type == "lattice" && config.GetNextAttribute("TileSize", width))
+			config.GetNextAttribute("BlockCoordinateVersion", version);
+		const float oldOffset = pWorld->GetVerticalOffset();
+		pWorld->ConfigureCoordinates(version, width);
+		if (!version)
+			pWorld->SetVerticalOffset(oldOffset);
+	}
 	pWorld->EnterWorld(sWorldDir, 0, 0, 0);
 }
 

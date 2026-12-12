@@ -1331,7 +1331,7 @@ VOID CAutoCamera::FrameMove(FLOAT fElapsedTime)
 				if (pBlockWorldClient->Pick(vLookAt, vReverseLineOfSight, fDesiredLineOfSightLen, result, BlockTemplate::batt_solid | BlockTemplate::batt_blockcamera)
 					&& result.Distance <= fDesiredLineOfSightLen)
 				{
-					const float camera_box_size = BlockConfig::g_blockSize * 0.15f;
+					const float camera_box_size = BlockCoordinates::Scene().BlockSize() * 0.15f;
 					bool bIgnoreCollision = false;
 					if (!m_bFirstPerson && IsIgnoreEyeBlockCollisionInSunlight())
 					{
@@ -1385,7 +1385,7 @@ VOID CAutoCamera::FrameMove(FLOAT fElapsedTime)
 					{
 						vEye = vLookAt + vReverseLineOfSight * result.Distance;
 
-						//if(result.Distance < BlockConfig::g_blockSize)
+						//if(result.Distance < BlockCoordinates::Scene().BlockSize())
 						if (result.Distance < 0.01f)
 						{
 							vEye = vLookAt;
@@ -1403,7 +1403,7 @@ VOID CAutoCamera::FrameMove(FLOAT fElapsedTime)
 							m_bFirstPerson = true;
 						}
 
-						if (result.Distance < BlockConfig::g_blockSize * 3)
+						if (result.Distance < BlockCoordinates::Scene().BlockSize() * 3)
 						{
 							bShowCharacter = false;
 						}
@@ -1457,7 +1457,7 @@ VOID CAutoCamera::FrameMove(FLOAT fElapsedTime)
 				{
 					// taking block world into consideration
 					bool bUseMinMaxBox = false;
-					const float block_size = BlockConfig::g_blockSize;
+					const float block_size = BlockCoordinates::Scene().BlockSize();
 					const float half_block_size = block_size * 0.5f;
 					// the camera_box_size thinness is 0.15
 					const float camera_dist_size = block_size * (0.5f - 0.15f);

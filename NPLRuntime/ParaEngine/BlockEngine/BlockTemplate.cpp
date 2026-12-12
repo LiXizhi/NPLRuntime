@@ -486,7 +486,7 @@ namespace ParaEngine
 				}
 				else if (IsMatchAttribute(BlockTemplate::batt_customModel))
 				{
-					const double blockSize = BlockConfig::g_blockSize;
+					const double blockSize = pBlockManager->GetCoordinates().blockSize;
 					const double fHalfBlockSize = blockSize / 2;
 					Vector3 vPos(Vector3((float)(blockSize*bx + fHalfBlockSize), (float)(blockSize*by + pBlockManager->GetVerticalOffset() + fHalfBlockSize), (float)(blockSize*bz + fHalfBlockSize)));
 
@@ -497,6 +497,7 @@ namespace ParaEngine
 					{
 						pObject->GetViewClippingObject()->GetAABB(pOutAABB);
 						pOutAABB->GetCenter() -= (vPos - Vector3((float)(fHalfBlockSize), (float)(fHalfBlockSize), (float)(fHalfBlockSize)));
+						return; // Scene bounds are already in world units.
 					}
 					else
 					{
@@ -510,6 +511,12 @@ namespace ParaEngine
 			}
 			else
 				GetBlockModel().GetAABB(pOutAABB);
+		}
+		// Shared model bounds are authored in legacy units; convert at the world boundary.
+		if (pBlockManager->GetCoordinates().version)
+		{
+			float ratio = float(pBlockManager->GetCoordinates().blockSize / BlockConfig::g_blockSize);
+			pOutAABB->SetMinMax(pOutAABB->GetMin() * ratio, pOutAABB->GetMax() * ratio);
 		}
 	}
 

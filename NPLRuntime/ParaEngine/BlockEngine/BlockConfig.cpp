@@ -7,9 +7,24 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include "BlockConfig.h"
+#include "BlockWorldClient.h"
+#include <cmath>
 
 namespace ParaEngine
 {
+	bool BlockCoordinates::IsValidWidth(float width)
+	{
+		const float block = width / 512.f;
+		return std::isfinite(width) && block > 0 && std::isfinite(1.f / block);
+	}
+
+	const BlockCoordinates& BlockCoordinates::Scene()
+	{
+		static const BlockCoordinates fallback;
+		auto world = BlockWorldClient::GetInstance();
+		return world ? world->GetCoordinates() : fallback;
+	}
+
 	const int16_t BlockConfig::g_regionBlockDimX = 512;
 	const int16_t BlockConfig::g_regionBlockDimY = 256;
 	const int16_t BlockConfig::g_regionBlockDimZ = 512;

@@ -26,7 +26,7 @@ BMaxFrameNode::BMaxFrameNode(BMaxParser* pParser, int16 x_, int16 y_, int16 z_, 
 
 void ParaEngine::BMaxFrameNode::UpdatePivot()
 {
-	Vector3 pivot(x - m_pParser->m_centerPos.x + BlockConfig::g_blockSize * 0.5f, y + BlockConfig::g_blockSize * 0.5f, z - m_pParser->m_centerPos.z + BlockConfig::g_blockSize * 0.5f);
+	Vector3 pivot(x - m_pParser->m_centerPos.x + m_pParser->m_cellCenter, y + m_pParser->m_cellCenter, z - m_pParser->m_centerPos.z + m_pParser->m_cellCenter);
 	m_pBone->bUsePivot = true;
 	m_pBone->pivot = pivot * m_pParser->m_fScale;
 	m_pBone->flags = ParaEngine::Bone::BONE_USE_PIVOT;

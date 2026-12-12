@@ -243,6 +243,7 @@ namespace ParaScripting
 					.def("IsValid", &ParaDataProvider::IsValid),
 					// function declarations
 					def("NewWorld", &ParaWorld::NewWorld),
+					def("NewEmptyBlockWorld", &ParaWorld::NewEmptyBlockWorld),
 					def("NewEmptyWorld", &ParaWorld::NewEmptyWorld),
 					def("DeleteWorld", &ParaWorld::DeleteWorld),
 					def("SetAttributeProvider", &ParaWorld::SetAttributeProvider),

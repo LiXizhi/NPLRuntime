@@ -16,7 +16,7 @@ float4 wetGlassWeather;
 	// #define LIGHT_TORCH_SMALL_RANGE
 #endif
 
-#define BLOCK_SIZE	1.0416666
+#define BLOCK_SIZE vWorldPos.w
 
 #define WAVING_GRASS
 #define WAVING_WHEAT

@@ -3,7 +3,7 @@
 
 #define ALPHA_TESTING_REF  0.95
 
-#define BLOCK_SIZE	1.0416666
+#define BLOCK_SIZE vWorldPos.w
 #ifndef PARA_FL_9_3
 #define WAVING_GRASS
 #define WAVING_LEAVES

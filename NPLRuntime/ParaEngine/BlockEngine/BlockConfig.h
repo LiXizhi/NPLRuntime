@@ -5,6 +5,23 @@
 
 namespace ParaEngine
 {
+	// One coordinate context per block world. Grid storage always uses 512 blocks per region.
+	struct BlockCoordinates
+	{
+		float regionWidth = 533.3333f;
+		double blockSize = double(533.3333f) / 512;
+		double inverse = 1 / blockSize;
+		float offsetY = 0;
+		int version = 0;
+
+		float BlockSize() const { return float(blockSize); }
+		float HalfSize() const { return BlockSize() * 0.5f; }
+		float ChunkSize() const { return regionWidth / 32; }
+		bool IsUnit() const { return blockSize == 1 && offsetY == 0; }
+		static bool IsValidWidth(float width);
+		static const BlockCoordinates& Scene();
+	};
+
 	struct BlockConfig
 	{
 		enum : int { MinBlockY = -256, MaxBlockY = 9000, MinSectionY = MinBlockY / 16, MaxSectionY = MaxBlockY / 16 };

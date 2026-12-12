@@ -151,11 +151,11 @@ namespace ParaEngine
 
 		/** convert real world coordinate x,y,z to block index.
 		*/
-		static void ConvertToBlockIndex(float x,float y,float z, uint16& idx_x, int16_t& idx_y, uint16& idx_z);
-		static void ConvertToBlockIndex(float x, float y, float z, uint16& idx_x, uint16& idx_y, uint16& idx_z)
+		static void ConvertToBlockIndex(float x,float y,float z, uint16& idx_x, int16_t& idx_y, uint16& idx_z, const BlockCoordinates& coordinates = BlockCoordinates::Scene());
+		static void ConvertToBlockIndex(float x, float y, float z, uint16& idx_x, uint16& idx_y, uint16& idx_z, const BlockCoordinates& coordinates = BlockCoordinates::Scene())
 		{
 			int16_t signedY;
-			ConvertToBlockIndex(x, y, z, idx_x, signedY, idx_z);
+			ConvertToBlockIndex(x, y, z, idx_x, signedY, idx_z, coordinates);
 			idx_y = static_cast<uint16>(signedY);
 		}
 

@@ -2035,7 +2035,8 @@ float4 CompositePS1(VSOutput input) :COLOR
 		else
 			surface.color = WaterTransmission(surface.color, min(path, 80.0f), block_info.g * (1.0f - timeMidnight));
 
-		if (bedDepth > 0.01f && surface.normal.y > 0.55f && waterDepth < 1.25f)
+		// Only the global ocean has surf. Block banks also give near-zero depth along the view ray.
+		if (UseSceneFog > 0.5f && bedDepth > 0.01f && surface.normal.y > 0.55f && waterDepth < 1.25f)
 		{
 			float viewDist = length(surface.cameraSpacePos);
 			float foamDistFade = saturate(1.0f - (viewDist - 35.0f) / 135.0f);
