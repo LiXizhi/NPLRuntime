@@ -1,6 +1,29 @@
-# Ubuntu Project 530 and Vulkan ray tracing
+# Project 530 on Ubuntu
 
-Run from the NPLRuntimeUnified root in a desktop session. The launcher looks for the game scripts and assets in `../ParaEngine/ParaWorld`. Set `PARAWORLD_ROOT` to override it.
+Run these commands from the NPLRuntimeUnified root. Both launchers look for the game scripts and assets in `../ParaEngine/ParaWorld`. Set `PARAWORLD_ROOT` to override it.
+
+## Web Paracraft
+
+Use the [WebAssembly prerequisites](../../docs/web-dev-workflow.md) for the first build. From an Ubuntu desktop, build and open Project 530 in Google Chrome with
+
+```bash
+./tests/ubuntu/launch_web_paracraft_530.sh
+```
+
+The launcher uses `scripts/dev_web.sh build` with up to 12 jobs by default. Set `JOBS` to adjust the limit. Fresh builds default to WebGL 2 with robotics disabled. Existing builds reuse the CMake cache.
+
+```bash
+# Build without starting the server or browser
+JOBS=6 ./tests/ubuntu/launch_web_paracraft_530.sh --build-only
+# Open the existing build on a remote NVIDIA X11 desktop
+./tests/ubuntu/launch_web_paracraft_530.sh --run-only --nvidia
+```
+
+The desktop launcher uses curl to check the local server and systemd to start or reuse it on `127.0.0.1:8088`. Chrome uses a separate profile in `~/.local/share/paracraft-web530/chrome`. Stop the background server with `systemctl --user stop paracraft-530-local`.
+
+For a foreground server without systemd or Chrome, run `./tests/ubuntu/launch_web_paracraft_530.sh --serve-only` with port 8088 free. Open the printed Project 530 URL on the same machine. Press Ctrl+C to stop the server.
+
+## Native Paracraft
 
 ```bash
 ./tests/ubuntu/launch_paracraft_530.sh

@@ -53,11 +53,11 @@ Expect level 10 with Vulkan sky occlusion and reflections enabled. Check the ter
 
 ### Web Paracraft
 
-These helpers are installed on Tokyo in `~/lxzsrc`. Run them from the Ubuntu desktop.
+Run the [Web launcher](../tests/ubuntu/README.md#web-paracraft) from the Ubuntu desktop. Use `--nvidia` for the remote X11 session.
 
 ```bash
-JOBS=6 ~/lxzsrc/build-web530.sh build
-~/lxzsrc/open-web530.sh
+cd ~/lxzsrc/NPLRuntimeUnified
+JOBS=6 ./tests/ubuntu/launch_web_paracraft_530.sh --nvidia
 ```
 
-The launcher starts or reuses the local server on port 8088 and opens Project 530 in Chrome. Repeat the pool test. WebGL 2 should explain that ray tracing is unavailable and keep level 9 active. If the helpers are missing, use the [repository WebAssembly workflow](web-dev-workflow.md).
+The launcher builds Web Paracraft, starts or reuses the local server on port 8088 and opens Project 530 in Chrome. Add `--run-only` to skip the build. Repeat the pool test. WebGL 2 should explain that ray tracing is unavailable and keep level 9 active.
