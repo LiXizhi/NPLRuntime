@@ -959,7 +959,9 @@ float ApplyRoundedBlockBorders(inout SurfaceStruct surface, inout float sun_ligh
 			{
 				handledByVoxelGrid = true;
 
-				float3 eyeWS = matViewInverse[3].xyz;
+				// Transform the view origin just like worldRel. Indexing row 3 reads
+				// the transposed axis on WebGL and shifts the bevel across the face.
+				float3 eyeWS = mul(float4(0.0f, 0.0f, 0.0f, 1.0f), matViewInverse).xyz;
 				float3 eyeLocal = (eyeWS - BlockGridOrigin.xyz) * BlockGridOrigin.w - selfVoxel;
 				float3 rayStepWS = mul(rayVS1, (float3x3)matViewInverse);
 				float3 rayDirWS = normalize(rayStepWS);
