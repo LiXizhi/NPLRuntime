@@ -1,6 +1,14 @@
 # Building a playable Paracraft showcase
 
-**光屿 (LightIslands)** pairs a guided film with places the player can explore. If the example is installed, run `/loadworld worlds/DesignHouse/LightIslands/` and choose **从第 1 站出发** at the dock. Press **M** for the station map. The world and its ZIP are local artifacts.
+**光屿 (LightIslands)** pairs a guided film with a playable world. Both film editions have an **进入世界体验** button that opens WebParacraft in a new tab. At the dock, choose **从第 1 站出发** or press **M** for the station map.
+
+## Published links
+
+- [5-minute film](https://cdn.keepwork.com/paracraft/qa-reports/engine-film-20261212/islands.html#5) · [10-minute film](https://cdn.keepwork.com/paracraft/qa-reports/engine-film-20261212/islands.html#10)
+- [Play 光屿 in WebParacraft](https://webparacraft.keepwork.com/?worldfile=https://cdn.keepwork.com/paracraft/qa-reports/engine-film-20261212/play/LightIslands.zip) · [Download the Keepwork CDN world archive](https://cdn.keepwork.com/paracraft/qa-reports/engine-film-20261212/play/LightIslands.zip)
+- In the desktop client, extract the archive into `worlds/DesignHouse/` and run `/loadworld worlds/DesignHouse/LightIslands/`.
+
+For a direct web launch, set `?worldfile=` to the full public CDN URL. The playable ZIP needs a single top-level folder containing `LightIslands/worldconfig.txt`, `LightIslands/tag.xml` and the remaining world files. Test it in a signed-out browser and confirm the welcome panel appears at the dock. The CDN launch works without a Keepwork project ID.
 
 ## Build the experience
 
@@ -23,5 +31,5 @@ Call `welcome()` when the Code Block starts and register `registerBroadcastEvent
 
 - Set spawn with `/sethome 19179 21 19200` using your own block coordinates. `GameLogic.SetHomePosition` expects real coordinates. Mixing them put the player 768 blocks away in this example.
 - Test both natural playback completion and switching zones mid-tour. Stop the movie, call `focus("player")` and reset the camera. Increment a session counter on every switch so an earlier timer cannot interrupt the next ride.
-- For a cold start, pass `world=worlds/DesignHouse/LightIslands/` at launch or wait for startup to finish before loading. During testing, switching worlds while the client was still starting left moving platforms and vehicles invisible. Reopen the world before saving if this happens. Check model counts against the original archive.
-- Run `/save`, zip the world contents with `tag.xml` at the archive root, and reopen an extracted copy in a clean client. Check spawn, menu startup, vehicle movement and platform carry. For footage, verify `/shader 10` in the running world and inspect the waterline frame by frame for flashes.
+- Test both direct launch (`world=worlds/DesignHouse/LightIslands/`) and switching from the startup screen. Close the login UI twice, then check the moving platforms, dominoes and vehicles. Save a disposable copy and reopen it. LightIslands should retain all 74 LiveModel entities.
+- Run `/save`, zip the world folder with its name preserved, and reopen an extracted copy in a clean client. Check spawn, menu startup, vehicle movement and platform carry. For footage, verify `/shader 10` in the running world and inspect the waterline frame by frame for flashes.
