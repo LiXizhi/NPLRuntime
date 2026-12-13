@@ -2,7 +2,9 @@
 #include "Core/ParaEngineAppBase.h"
 #include "BlockEngine/BlockLightGridClient.h"
 #include "Framework/Interface/Render/RHITypes.h"
+#include "Framework/Interface/Render/IBlockSkyRayTracer.h"
 #include "3dengine/SoftwareOcclusionBuffer.h"
+#include "3dengine/IGameObject.h"
 #include "BlockEngine/BlockChunk.h"
 #include "BlockEngine/BlockIndex.h"
 #include "BlockEngine/BlockRegion.h"
@@ -91,6 +93,29 @@ namespace
 			m._44 = 0.0f;
 		}
 		return m;
+	}
+
+	void TestSentientGroupMasks()
+	{
+		IGameObject player, model, peer;
+		player.SetGroupID(3);
+		model.SetGroupID(7);
+		peer.SetGroupID(7);
+		model.SetSentientField(1u << 3);
+		peer.SetSentientField(1u << 3);
+		// A sleeping model can detect a player who does not detect it.
+		TEST_CHECK(!model.IsSentient() && model.IsSentientWith(&player));
+		TEST_CHECK(!player.IsSentientWith(&model));
+		TEST_CHECK(!model.IsSentientWith(&peer) && !peer.IsSentientWith(&model));
+		player.SetSentientField(1u << 7);
+		TEST_CHECK(player.IsSentientWith(&model) && model.IsSentientWith(&player));
+		model.SetGroupID(31);
+		TEST_CHECK(!player.IsSentientWith(&model));
+		player.SetSentientField(1u << 31);
+		TEST_CHECK(player.IsSentientWith(&model));
+		model.SetGroupID(32);
+		TEST_CHECK(!player.IsSentientWith(&model));
+		TEST_CHECK(!player.IsSentientWith(nullptr));
 	}
 
 	void TestBlockRenderTaskReuse()
@@ -857,6 +882,54 @@ namespace
 		TEST_CHECK(!occluder.IsWorldAABBOccluded(straddlingSeamBehind));
 	}
 
+	void TestReflectionMeshRemap()
+	{
+		ParaXHeaderDef header{};
+		CParaXModel model(header);
+		model.SetRenderMethod(CParaXModel::SOFT_ANIM);
+		ModelVertex vertices[8] = {};
+		for (int i = 0; i < 8; ++i)
+			vertices[i].pos = Vector3(float(i), 1.f, 2.f);
+		uint16 indices[] = { 2, 0, 1, 1, 0, 3, 0, 1, 5 };
+		model.initVertices(8, vertices);
+		model.initIndices(9, indices);
+		model.showGeosets = new bool[2]{ false, true };
+		for (int i = 0; i < 2; ++i)
+		{
+			ModelGeoset geoset{};
+			geoset.SetVertexStart(i * 4);
+			model.geosets.push_back(geoset);
+			ModelRenderPass pass{};
+			pass.geoset = i;
+			pass.SetStartIndex(0);
+			pass.indexCount = 9;
+			model.passes.push_back(pass);
+		}
+
+		PlayerReflectionMesh mesh;
+		model.AppendReflectionMesh(Matrix4::IDENTITY, mesh);
+		// Hidden vertices and the malformed final triangle must not be uploaded.
+		TEST_CHECK(mesh.vertices.size() == 4);
+		TEST_CHECK(mesh.indices == std::vector<uint32_t>({0, 1, 2, 2, 1, 3}));
+		TEST_CHECK(mesh.materials.size() == 2);
+		const float expected[] = {6, 4, 5, 5, 4, 7};
+		for (size_t i = 0; i < 6; ++i)
+			TEST_CHECK(i < mesh.indices.size() && mesh.indices[i] < mesh.vertices.size() &&
+				mesh.vertices[mesh.indices[i]].x == expected[i]);
+
+		// The same source indices in another attachment have a different transform.
+		Matrix4 world = Matrix4::IDENTITY;
+		world._41 = 10.f;
+		model.AppendReflectionMesh(world, mesh);
+		TEST_CHECK(mesh.vertices.size() == 8 && mesh.indices.size() == 12 && mesh.materials.size() == 4);
+		for (size_t i = 0; i < 6; ++i)
+			TEST_CHECK(i + 6 < mesh.indices.size() && mesh.indices[i + 6] < mesh.vertices.size() &&
+				mesh.vertices[mesh.indices[i + 6]].x == expected[i] + 10.f);
+		model.passes[1].blendmode = BM_ALPHA_BLEND;
+		model.AppendReflectionMesh(world, mesh);
+		TEST_CHECK(mesh.vertices.size() == 8 && mesh.indices.size() == 12 && mesh.materials.size() == 4);
+	}
+
 	void TestRigidBodyFastPathAndPsoStateHashCache()
 	{
 		// 1. All-rigid-body multi-pass ParaX model (like Bumi robot links: 100% weight on 1 bone per pass)
@@ -1332,6 +1405,7 @@ int main()
 	std::printf("=== Running World & Block Rendering Optimization Unit Tests ===\n");
 
 	CParaEngineAppBase application;
+	TestSentientGroupMasks();
 	TestBlockRenderTaskReuse();
 	TestAnimationKeyIntervals();
 	TestBlendedPoseAndAttachments();
@@ -1346,6 +1420,7 @@ int main()
 	TestBlockChunkVisibilityGraph();
 	TestSoftwareOcclusionBufferMode(true);   // D3D11 / D3D12 / Vulkan / Metal / WebGPU [0, 1] clip Z
 	TestSoftwareOcclusionBufferMode(false);  // OpenGL [-1, 1] clip Z
+	TestReflectionMeshRemap();
 	TestRigidBodyFastPathAndPsoStateHashCache();
 	TestChunkCompactMemoryAndBucketPool();
 	TestWaveBRuntimeOptimizations();

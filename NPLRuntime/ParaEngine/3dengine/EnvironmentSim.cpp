@@ -202,39 +202,32 @@ void CEnvironmentSim::UpdateGameObjects(double dTimeDelta)
 							for (itCurCP = pTileAdjacent->m_listVisitors.begin(); itCurCP != itEndCP;)
 							{
 								IGameObject* AnotherObj = (*itCurCP);
-								if (AnotherObj != nullptr)
+								if (!AnotherObj)
 								{
-									if (AnotherObj != sentientObj)
-									{
-										Vector3 vPosAnother = AnotherObj->GetPosition();
-
-										Vector2 vec2PosAnother(vPosAnother.x, vPosAnother.z);
-										float fDistSq = (vec2PosAnother - vec2Pos).squaredLength();
-
-										if (!AnotherObj->IsSentient())
-										{
-											//if sentientObj falls inside the sentient area of AnotherObj
-											if ((AnotherObj->IsSentientWith(sentientObj)) && fDistSq <= AnotherObj->GetSentientRadius()*AnotherObj->GetSentientRadius()) {
-												pScene->AddSentientObject(AnotherObj);
-											}
-										}
-
-										//if AnotherObj falls inside the sentient area of sentientObj
-										if ((sentientObj->IsSentientWith(AnotherObj)) && fDistSq <= sentientObj->GetSentientRadius()*sentientObj->GetSentientRadius())
-										{
-											sentientObj->SetSentientObjCount(sentientObj->GetSentientObjCount() + 1);
-
-											// if AnotherObj falls inside the perceptive area of sentientObj
-											if (fDistSq <= sentientObj->GetPerceptiveRadius()*sentientObj->GetPerceptiveRadius())
-											{
-												sentientObj->GetPerceiveList().push_back(AnotherObj->GetIdentifier());
-											}
-										}
-									}
-									++itCurCP;
-								}
-								else
 									itCurCP = pTileAdjacent->m_listVisitors.erase(itCurCP);
+									continue;
+								}
+								++itCurCP;
+								if (AnotherObj == sentientObj)
+									continue;
+
+								// Masks are directional. A visitor can wake up even when the
+								// current object ignores it. Most model pairs ignore each other.
+								const bool canWake = AnotherObj->IsSentientWith(sentientObj) && !AnotherObj->IsSentient();
+								if (!canWake && !sentientObj->IsSentientWith(AnotherObj))
+									continue;
+
+								const Vector3 vPosAnother = AnotherObj->GetPosition();
+								const float fDistSq = (Vector2(vPosAnother.x, vPosAnother.z) - vec2Pos).squaredLength();
+								if (canWake && fDistSq <= AnotherObj->GetSentientRadius()*AnotherObj->GetSentientRadius())
+									pScene->AddSentientObject(AnotherObj);
+
+								if (sentientObj->IsSentientWith(AnotherObj) && fDistSq <= sentientObj->GetSentientRadius()*sentientObj->GetSentientRadius())
+								{
+									sentientObj->SetSentientObjCount(sentientObj->GetSentientObjCount() + 1);
+									if (fDistSq <= sentientObj->GetPerceptiveRadius()*sentientObj->GetPerceptiveRadius())
+										sentientObj->GetPerceiveList().push_back(AnotherObj->GetIdentifier());
+								}
 							}
 						}
 						// skip solid object on the root tile, since they are all global objects, not static objects. 

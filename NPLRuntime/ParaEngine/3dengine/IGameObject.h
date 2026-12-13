@@ -271,8 +271,12 @@ namespace ParaEngine
 		/** @see SetSentientField*/
 		DWORD GetSentientField();
 
-		/** return true if the current object is sentient to the specified object. If the object is always sentient, this function will always return true.*/
-		bool IsSentientWith(const IGameObject * pObj);
+		/** Whether the observer's mask includes the other object's group. */
+		bool IsSentientWith(const IGameObject* other)
+		{
+			return other && static_cast<unsigned>(other->m_nGroup) < 32u &&
+				(m_dwSentientField & (1u << other->m_nGroup)) != 0;
+		}
 
 		/** whether the object is persistent in the world. If an object is persistent, it will be saved to the world's database.
 		if it is not persistent it will not be saved when the world closes. Player, OPC, some temporary movie actors may 

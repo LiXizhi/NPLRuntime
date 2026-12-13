@@ -376,16 +376,6 @@ DWORD IGameObject::GetSentientField()
 	return m_dwSentientField;
 }
 
-bool IGameObject::IsSentientWith(const IGameObject * pObj)
-{
-	if (pObj != NULL && pObj->m_nGroup < 32)
-	{
-		return (m_dwSentientField & (0x1 << pObj->m_nGroup)) > 0; // || IsAlwaysSentient();
-	}
-	else
-		return false;
-}
-
 bool IGameObject::ResetField(int nFieldID)
 {
 	bool bFound = false;

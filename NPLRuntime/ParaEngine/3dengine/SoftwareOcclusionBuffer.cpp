@@ -329,30 +329,41 @@ namespace ParaEngine
 
 		for (int py = minPY; py <= maxPY; ++py)
 		{
-			int64_t e01 = rowE01;
-			int64_t e12 = rowE12;
-			int64_t e20 = rowE20;
-			float z = rowZ;
-			float* dstRow = &m_depth[py * WIDTH];
+			// Each edge is linear along the scanline. Clip the row to the
+			// inclusive interval where all three biased edge functions are >= 0.
+			int first = minPX, last = maxPX;
+			auto clipEdge = [&](int64_t edge, int64_t step) {
+				if (edge < 0)
+				{
+					if (edge + (maxPX - minPX) * step < 0)
+						return false;
+					first = (std::max)(first, minPX + static_cast<int>((step - 1 - edge) / step));
+				}
+				else if (edge + (maxPX - minPX) * step < 0)
+					last = (std::min)(last, minPX + static_cast<int>(edge / -step));
+				return first <= last;
+			};
+
 			int touchedMinX = WIDTH;
 			int touchedMaxX = -1;
-
-			for (int px = minPX; px <= maxPX; ++px)
+			if (clipEdge(rowE01, stepXE01) && clipEdge(rowE12, stepXE12) && clipEdge(rowE20, stepXE20))
 			{
-				if ((e01 | e12 | e20) >= 0)
+				float* dstRow = &m_depth[py * WIDTH];
+				float z = rowZ;
+				// Keep the original addition order for bit-identical depth at shared edges.
+				for (int px = minPX; px < first; ++px)
+					z += dzdx;
+				for (int px = first; px <= last; ++px)
 				{
 					const float clampedZ = (z > 1.0f) ? 1.0f : ((z < 0.0f) ? 0.0f : z);
 					if (clampedZ < dstRow[px])
 					{
 						dstRow[px] = clampedZ;
 						if (px < touchedMinX) touchedMinX = px;
-						if (px > touchedMaxX) touchedMaxX = px;
+						touchedMaxX = px;
 					}
+					z += dzdx;
 				}
-				e01 += stepXE01;
-				e12 += stepXE12;
-				e20 += stepXE20;
-				z += dzdx;
 			}
 
 			if (touchedMinX <= touchedMaxX)

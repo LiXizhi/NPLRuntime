@@ -2928,8 +2928,32 @@ void CParaXModel::AppendReflectionMesh(const Matrix4& world, PlayerReflectionMes
 {
 	if (!m_origVertices || !m_indices || !showGeosets || !m_objNum.nVertices)
 		return;
-	const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
 	const bool colored = IsBmaxModel();
+	const bool skin = HasAnimation() && bones && m_objNum.nBones;
+	// A character can contain many hidden outfit geosets. Skin and upload
+	// only vertices referenced by visible triangles, once per attachment.
+	std::vector<uint32_t> remap(m_objNum.nVertices, UINT32_MAX);
+	auto appendVertex = [&](uint32_t i) {
+		uint32_t& index = remap[i];
+		if (index != UINT32_MAX)
+			return index;
+		const auto& src = m_origVertices[i];
+		Vector3 pos = src.pos;
+		if (skin && src.weights[0])
+		{
+			pos = Vector3(0,0,0);
+			for (int b = 0; b < 4 && src.weights[b]; ++b)
+			{
+				const uint32_t bone = src.bones[b] < m_objNum.nBones ? src.bones[b] : 0;
+				pos += (src.pos * bones[bone].mat) * (src.weights[b] / 255.f);
+			}
+		}
+		pos = pos * world;
+		index = static_cast<uint32_t>(mesh.vertices.size());
+		mesh.vertices.push_back({pos.x, pos.y, pos.z, colored ? uint32_t(src.color0) : 0xffffffffu, src.texcoords.x, src.texcoords.y});
+		return index;
+	};
+
 	for (auto& pass : passes)
 	{
 		if (pass.geoset < 0 || size_t(pass.geoset) >= geosets.size() || !showGeosets[pass.geoset] || pass.IsAlphaBlended())
@@ -2962,27 +2986,9 @@ void CParaXModel::AppendReflectionMesh(const Matrix4& world, PlayerReflectionMes
 			if (offset >= m_objNum.nVertices || (std::max)({tri[0], tri[1], tri[2]}) >= m_objNum.nVertices - offset)
 				continue;
 			for (int j = 0; j < 3; ++j)
-				mesh.indices.push_back(base + offset + tri[j]);
+				mesh.indices.push_back(appendVertex(offset + tri[j]));
 			mesh.materials.push_back(material);
 		}
-	}
-	const bool skin = HasAnimation() && bones && m_objNum.nBones;
-	mesh.vertices.reserve(base + m_objNum.nVertices);
-	for (uint32_t i = 0; i < m_objNum.nVertices; ++i)
-	{
-		const auto& src = m_origVertices[i];
-		Vector3 pos = src.pos;
-		if (skin && src.weights[0])
-		{
-			pos = Vector3(0,0,0);
-			for (int b = 0; b < 4 && src.weights[b]; ++b)
-			{
-				const uint32_t bone = src.bones[b] < m_objNum.nBones ? src.bones[b] : 0;
-				pos += (src.pos * bones[bone].mat) * (src.weights[b] / 255.f);
-			}
-		}
-		pos = pos * world;
-		mesh.vertices.push_back({pos.x, pos.y, pos.z, colored ? uint32_t(src.color0) : 0xffffffffu, src.texcoords.x, src.texcoords.y});
 	}
 }
 
