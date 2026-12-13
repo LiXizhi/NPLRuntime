@@ -13,9 +13,18 @@ EmscriptenInstanceApi.OnMsg("OpenFileDialog", function (msgdata, msgid) {
     input.type = "file";
     input.multiple = msgdata.multiple; // true or false
     input.accept = msgdata.accept; // MIME "image/*" or "image/*, audio/*"
+    input.addEventListener("cancel", function () {
+        EmscriptenInstanceApi.SendMsg("OpenFileDialogReply", { filepaths: [] }, msgid);
+    }, { once: true });
     input.addEventListener("change", function () {
         let handle_count = input.files.length;
         let filepaths = [];
+        let failed = false;
+        function complete() {
+            if (--handle_count === 0) {
+                EmscriptenInstanceApi.SendMsg("OpenFileDialogReply", { filepaths, error: failed }, msgid);
+            }
+        }
         if (input.files.length > 0) {
             for (let i = 0; i < input.files.length; i++) {
                 (function(file){
@@ -30,15 +39,15 @@ EmscriptenInstanceApi.OnMsg("OpenFileDialog", function (msgdata, msgid) {
                             filepaths.push(filepath);
     
                         } catch (e) {
+                            failed = true;
                             console.error("保存文件到 Emscripten VFS 失败:", e);
                         }
-                        handle_count = handle_count - 1;
-                        if (handle_count == 0) EmscriptenInstanceApi.SendMsg("OpenFileDialogReply", { filepaths: filepaths }, msgid);
+                        complete();
                     }
-                    reader.onerror = function (event) {
+                    reader.onerror = reader.onabort = function (event) {
+                        failed = true;
                         console.error("读取文件失败:", event.target.error);
-                        handle_count = handle_count - 1;
-                        if (handle_count == 0) EmscriptenInstanceApi.SendMsg("OpenFileDialogReply", { filepaths: filepaths }, msgid);
+                        complete();
                     };
                     reader.readAsArrayBuffer(file);
                 })(input.files[i]);

@@ -91,6 +91,7 @@ public class ParaEngineActivity extends AppCompatActivity {
     private boolean hasFocus = false;
     private Bundle mSavedInstanceState;
     private ActivityResultLauncher<String> mOpenFileDialogLuancher;
+    private boolean pickingAudio;
     private WebView mLoadingWebView = null;
     private Handler mLoadingHandler = new Handler();
     
@@ -967,7 +968,14 @@ public class ParaEngineActivity extends AppCompatActivity {
     }
 
     public void OpenFileDialog(String filter) {
-        mOpenFileDialogLuancher.launch(filter);
+        runOnUiThread(() -> {
+            pickingAudio = "audio/*".equals(filter);
+            try {
+                mOpenFileDialogLuancher.launch(filter);
+            } catch (RuntimeException e) {
+                ParaEngineHelper.OpenFileDialogCallback(pickingAudio ? "error" : "");
+            }
+        });
     }
 
     /**
@@ -997,7 +1005,7 @@ public class ParaEngineActivity extends AppCompatActivity {
                 @NonNull
                 @Override
                 public Intent createIntent(@NonNull Context context, String input) {
-                    return new Intent(Intent.ACTION_PICK).setType(input);
+                    return "audio/*".equals(input) ? AudioDocument.choose() : new Intent(Intent.ACTION_PICK).setType(input);
                 }
             @Override
             public Uri parseResult(int resultCode, @Nullable Intent intent) {
@@ -1007,6 +1015,17 @@ public class ParaEngineActivity extends AppCompatActivity {
         }, new ActivityResultCallback<Uri>() {
             @Override
             public void onActivityResult(Uri result) {
+                if (pickingAudio && result != null) {
+                    new Thread(() -> {
+                        try {
+                            String path = AudioDocument.stage(getContext(), result);
+                            runOnUiThread(() -> ParaEngineHelper.OpenFileDialogCallback(path));
+                        } catch (IOException | RuntimeException e) {
+                            runOnUiThread(() -> ParaEngineHelper.OpenFileDialogCallback("error"));
+                        }
+                    }, "AudioDocument").start();
+                    return;
+                }
                 String filepath = result == null ? "" : ParaEngineHelper.getFileAbsolutePath(getContext(), result);
                 ParaEngineHelper.OpenFileDialogCallback(filepath);
             }

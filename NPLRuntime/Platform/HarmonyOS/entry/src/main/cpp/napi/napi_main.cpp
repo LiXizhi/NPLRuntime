@@ -55,6 +55,7 @@ namespace ParaEngine {
     extern napi_value NAPI_GetStoragePath(napi_env env, napi_callback_info info);
     extern napi_value NAPI_GetResourcePath(napi_env env, napi_callback_info info);
     extern napi_value NAPI_CallLuaFunction(napi_env env, napi_callback_info info);
+    extern napi_value AudioDocumentResult(napi_env env, napi_callback_info info);
     extern napi_value NAPI_RegisterArkTSCallback(napi_env env, napi_callback_info info);
     extern napi_value NAPI_ShowWebView(napi_env env, napi_callback_info info);
     extern napi_value NAPI_HideWebView(napi_env env, napi_callback_info info);
@@ -113,6 +114,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         // 通信方法
         {"sendMessage", nullptr, ParaEngine::NAPI_SendMessage, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"callLuaFunction", nullptr, ParaEngine::NAPI_CallLuaFunction, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"audioDocumentResult", nullptr, ParaEngine::AudioDocumentResult, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"registerArkTSCallback", nullptr, ParaEngine::NAPI_RegisterArkTSCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
         
         // 文件操作方法

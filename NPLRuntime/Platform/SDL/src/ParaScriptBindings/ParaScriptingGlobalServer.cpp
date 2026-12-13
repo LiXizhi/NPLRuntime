@@ -12,6 +12,7 @@
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__) && !defined(NPLRUNTIME_SERVER)
 #include <luabind/object.hpp>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #endif
 
@@ -79,10 +80,21 @@ bool ParaScripting::ParaGlobal::OpenFileDialog(const object& inout)
 	{
 		cmd += " --file-filter='Images | *.png *.jpg *.jpeg *.bmp *.webp *.gif'";
 	}
+	const bool audio = filter == "audio/*";
+	const std::string audioPatterns = "*.[mM][pP]3 *.[oO][gG][gG] *.[wW][aA][vV] *.[mM][iI][dD]";
+	if (audio)
+		cmd += " --file-filter=" + shellQuote("Audio | " + audioPatterns);
 	cmd += " 2>/dev/null";
 
+	// A cancelled audio picker must not open a second dialog.
+	const bool useKDialog = audio && std::system("command -v zenity >/dev/null 2>&1") != 0;
+	if (useKDialog && std::system("command -v kdialog >/dev/null 2>&1") != 0)
+	{
+		inout["unavailable"] = true;
+		return false;
+	}
 	std::string selected;
-	FILE* fp = popen(cmd.c_str(), "r");
+	FILE* fp = useKDialog ? nullptr : popen(cmd.c_str(), "r");
 	if (fp)
 	{
 		char buf[1024];
@@ -92,13 +104,15 @@ bool ParaScripting::ParaGlobal::OpenFileDialog(const object& inout)
 			selected.clear();
 	}
 
-	if (selected.empty())
+	if (selected.empty() && (!audio || useKDialog))
 	{
 		cmd = isSave ? "kdialog --getsavefilename" : "kdialog --getopenfilename";
 		if (!initialdir.empty())
 			cmd += " " + shellQuote(initialdir);
 		else
 			cmd += " .";
+		if (audio)
+			cmd += " " + shellQuote(audioPatterns + "|Audio");
 		if (!title.empty())
 			cmd += " --title " + shellQuote(title);
 		cmd += " 2>/dev/null";

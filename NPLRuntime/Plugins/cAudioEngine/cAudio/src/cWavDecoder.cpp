@@ -12,95 +12,46 @@ namespace cAudio
 {
 	cWavDecoder::cWavDecoder(IDataSource* stream) : IAudioDecoder(stream), Valid(false)
 	{
-		const char* RIFFTAG = "RIFF";
-		const char* WAVETAG = "WAVE";
-		const char* FORMATTAG = "fmt ";
-		const char* DATATAG = "data";
+		char header[12];
+		if (!Stream->seek(0, false) || Stream->read(header, 12) != 12 ||
+			memcmp(header, "RIFF", 4) != 0 || memcmp(header + 8, "WAVE", 4) != 0)
+			return;
 
-		char ident[4];
-		int tempint32 = 0;
-		short tempint16 = 0;
-		char tempint8 = 0;
-
-		unsigned int startOffset = 0;
-
-		//Read the first 4 bytes
-		Stream->seek(0, false);
-		Stream->read(ident, 4);
-		//Check to see if it is a valid RIFF file
-		if (strncmp(ident, RIFFTAG, 4) == 0)
+		// RIFF chunks are padded to an even byte boundary. Metadata such as
+		// LIST/INFO can appear before fmt or data and need not be 4-byte aligned.
+		const int length = Stream->getSize();
+		bool haveFormat = false;
+		while (Stream->getCurrentPos() <= length - 8)
 		{
-			Stream->read(&tempint32, 4);
-			//Check to see if the file is big enough to be valid (not completely accurate)
-			if (tempint32 >= 44)
+			char id[4];
+			int size = 0;
+			if (Stream->read(id, 4) != 4 || Stream->read(&size, 4) != 4)
+				return;
+			const int offset = Stream->getCurrentPos();
+			if (size < 0 || size > length - offset)
+				return;
+
+			if (memcmp(id, "fmt ", 4) == 0)
 			{
-				Stream->read(ident, 4);
-				//Check that it is a wave file
-				if (strncmp(ident, WAVETAG, 4) == 0)
-				{
-					//Save our position
-					startOffset = Stream->getCurrentPos();
-
-					//Scan for the first fmt chuck (not necessarily right after)
-					do
-					{
-						Stream->read(ident, 4);
-					} while ((strncmp(ident, FORMATTAG, 4) != 0) && (Stream->getCurrentPos() < Stream->getSize()));
-
-					//Did we find it?
-					if (Stream->getCurrentPos() < (Stream->getSize() - 16))
-					{
-						//Yes, read it in
-						Stream->read(&tempint32, 4);
-						auto nextChunkPos = Stream->getCurrentPos() + tempint32;
-						if (tempint32 >= 16)
-						{
-							//Check that it is in PCM format, we don't support compressed wavs
-							Stream->read(&tempint16, 2);
-							if (tempint16 == 1)
-							{
-								Stream->read(&tempint16, 2);
-								Channels = tempint16;
-								//We only support mono or stereo wavs
-								if (Channels == 1 || Channels == 2)
-								{
-									Stream->read(&tempint32, 4);
-									SampleRate = tempint32;
-									Stream->read(&tempint32, 4);
-									ByteRate = tempint32;
-									Stream->read(&tempint16, 2);
-									BlockAlign = tempint16;
-									Stream->read(&tempint16, 2);
-									BitsPerSample = tempint16;
-
-									//We only support 8 bit or 16 bit wavs
-									if (BitsPerSample == 8 || BitsPerSample == 16)
-									{
-										// LiXizhi: this fixed a bug where fmt chunk is 18 instead of 16 bytes. 
-										Stream->seek(nextChunkPos, false);
-										//Scan for the first data chuck (not necessarily right after)
-										do
-										{
-											Stream->read(ident, 4);
-										} while ((strncmp(ident, DATATAG, 4) != 0) && (Stream->getCurrentPos() < Stream->getSize()));
-
-										//Did we find it?
-										if (Stream->getCurrentPos() < Stream->getSize())
-										{
-											//Get size of data block
-											Stream->read(&tempint32, 4);
-											DataSize = tempint32;
-											DataOffset = Stream->getCurrentPos();
-
-											Valid = true;
-										}
-									}
-								}
-							}
-						}
-					}
-				}
+				short format = 0;
+				if (size < 16 || Stream->read(&format, 2) != 2 || format != 1 ||
+					Stream->read(&Channels, 2) != 2 || (Channels != 1 && Channels != 2) ||
+					Stream->read(&SampleRate, 4) != 4 || SampleRate <= 0 ||
+					Stream->read(&ByteRate, 4) != 4 || Stream->read(&BlockAlign, 2) != 2 ||
+					Stream->read(&BitsPerSample, 2) != 2 || (BitsPerSample != 8 && BitsPerSample != 16))
+					return;
+				haveFormat = true;
 			}
+			else if (haveFormat && memcmp(id, "data", 4) == 0)
+			{
+				DataSize = size;
+				DataOffset = offset;
+				Valid = size > 0;
+				return;
+			}
+
+			if (size == length - offset || !Stream->seek(offset + size + (size & 1), false))
+				return;
 		}
 	}
 

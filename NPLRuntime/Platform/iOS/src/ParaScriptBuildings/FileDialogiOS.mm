@@ -11,6 +11,7 @@
 
 #include "ParaEngine.h"
 #include "NPLRuntime.h"
+#include "NPL/NPLHelper.h"
 #include "NPLScriptingState.h"
 #include "FileDialogiOS.h"
 #include <sstream>
@@ -29,6 +30,13 @@
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 {
+    // Import mode gives us a sandbox copy. Use the decoded filesystem path,
+    // not the percent-escaped URL or a scoped URL whose access has expired.
+    if (controller.documentPickerMode == UIDocumentPickerModeImport) {
+        NSString *path = urls.firstObject.path;
+        FileDialogiOS::openCallback(path.length ? path.UTF8String : "error");
+        return;
+    }
     BOOL fileUrlAuthozied = [urls.firstObject startAccessingSecurityScopedResource];
 
     if (fileUrlAuthozied) {
@@ -49,6 +57,7 @@
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller
 {
+    FileDialogiOS::openCallback("");
 }
 
 - (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey,id> *)info
@@ -73,13 +82,13 @@
 
 @interface FileDialog : NSObject
 
-- (void)open;
+- (void)openAudio:(BOOL)audio;
 
 @end
 
 @implementation FileDialog
 
-- (void)open
+- (void)openAudio:(BOOL)audio
 {
     auto appDelegate = (AppDelegate*)[[UIApplication sharedApplication] delegate];
     
@@ -93,8 +102,11 @@
         @"com.microsoft.powerpoint.ppt"
     ];
 
+    // OGG documents can be exposed as generic data by Files providers.
+    if (audio) types = @[@"public.audio", @"public.data"];
     UIDocumentPickerViewController *uiDocumentPickerViewController =
-        [[UIDocumentPickerViewController alloc] initWithDocumentTypes:types inMode:UIDocumentPickerModeOpen];
+        [[UIDocumentPickerViewController alloc] initWithDocumentTypes:types
+            inMode:(audio ? UIDocumentPickerModeImport : UIDocumentPickerModeOpen)];
 
     uiDocumentPickerViewController.delegate = appDelegate;
     uiDocumentPickerViewController.modalPresentationStyle = UIModalPresentationFormSheet;
@@ -142,8 +154,12 @@ void FileDialogiOS::open(const string &filter, const int callbackId, const strin
 
     if (filter == "image/*") {
         [[PhotoDialog alloc] open];
+    } else if (filter == "audio/*") {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[FileDialog alloc] openAudio:YES];
+        });
     } else {
-        [[FileDialog alloc] open];
+        [[FileDialog alloc] openAudio:NO];
     }
 }
 
@@ -161,9 +177,9 @@ void FileDialogiOS::openCallback(const string &filepath) {
         pos += destSize;
     }
 
-    stringstream ss;
-
-    ss << "msg={_callbackIdx=" << callbackId << ",filepath=[[" << _filepath << "]]}" << endl;
+    string msg = "msg={_callbackIdx=" + std::to_string(callbackId) + ",filepath=";
+    NPL::NPLHelper::EncodeStringInQuotation(msg, (int)msg.size(), _filepath);
+    msg += filepath == "error" ? ",error=true}" : "}";
     NPL::NPLRuntimeState_ptr rsptr = NPL::CNPLRuntime::GetInstance()->GetRuntimeState(activateFile);
-    NPL::CNPLRuntime::GetInstance()->NPL_Activate(rsptr, activateFile.c_str(), ss.str().c_str());
+    NPL::CNPLRuntime::GetInstance()->NPL_Activate(rsptr, activateFile.c_str(), msg.c_str());
 }

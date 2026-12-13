@@ -7,6 +7,7 @@
 
 #include "ParaEngine.h"
 #include "NPLRuntime.h"
+#include "NPL/NPLHelper.h"
 #include "NPLScriptingState.h"
 #include "ParaEngineHelper.h"
 #include "JniHelper.h"
@@ -145,10 +146,11 @@ namespace ParaEngine {
 	}
 
 	void ParaEngineHelper::OpenFileDialogCallback(std::string filepath) {
-		std::stringstream ss;
-		ss << "msg={_callbackIdx=" << s_callback_id << ",filepath=[["<< filepath<<"]]}"<< std::endl;
+		std::string msg = "msg={_callbackIdx=" + std::to_string(s_callback_id) + ",filepath=";
+		NPL::NPLHelper::EncodeStringInQuotation(msg, (int)msg.size(), filepath);
+		msg += filepath == "error" ? ",error=true}" : "}";
 		NPL::NPLRuntimeState_ptr rsptr = NPL::CNPLRuntime::GetInstance()->GetRuntimeState(s_activate_file);
-		NPL::CNPLRuntime::GetInstance()->NPL_Activate(rsptr, s_activate_file.c_str(), ss.str().c_str());
+		NPL::CNPLRuntime::GetInstance()->NPL_Activate(rsptr, s_activate_file.c_str(), msg.c_str());
 	}
 
 	void ParaEngineHelper::intentToMainActivity() {

@@ -397,10 +397,19 @@ namespace cAudio
 		return NULL;
 	}
 
+	static cAudioString decoderKey(const char* extension)
+	{
+		cAudioString key = fromUTF8(extension);
+		for (auto& c : key)
+			if (c >= 'A' && c <= 'Z')
+				c += 'a' - 'A';
+		return key;
+	}
+
 	bool cAudioManager::registerAudioDecoder(IAudioDecoderFactory* factory, const char* extension)
 	{
 		cAudioMutexBasicLock lock(Mutex);
-		cAudioString ext = fromUTF8(extension);
+		cAudioString ext = decoderKey(extension);
 		decodermap[ext] = factory;
 		getLogger()->logInfo("AudioManager", "Audio Decoder for extension .%s registered.", ext.c_str());
 		return true;
@@ -409,7 +418,7 @@ namespace cAudio
 	void cAudioManager::unRegisterAudioDecoder(const char* extension)
 	{
 		cAudioMutexBasicLock lock(Mutex);
-		cAudioString ext = fromUTF8(extension);
+		cAudioString ext = decoderKey(extension);
 		decodermapIterator it = decodermap.find(ext);
 		if (it != decodermap.end())
 		{
@@ -421,7 +430,7 @@ namespace cAudio
 	bool cAudioManager::isAudioDecoderRegistered(const char* extension)
 	{
 		cAudioMutexBasicLock lock(Mutex);
-		cAudioString ext = fromUTF8(extension);
+		cAudioString ext = decoderKey(extension);
 		decodermapIterator it = decodermap.find(ext);
 		return (it != decodermap.end());
 	}
@@ -429,7 +438,7 @@ namespace cAudio
 	IAudioDecoderFactory* cAudioManager::getAudioDecoderFactory(const char* extension)
 	{
 		cAudioMutexBasicLock lock(Mutex);
-		cAudioString ext = fromUTF8(extension);
+		cAudioString ext = decoderKey(extension);
 		decodermapIterator it = decodermap.find(ext);
 		if (it != decodermap.end())
 		{

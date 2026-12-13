@@ -13,6 +13,7 @@ import hilog from '@ohos.hilog';
 import { BusinessError } from '@ohos.base';
 import resourceManager from '@ohos.resourceManager';
 import i18n from '@ohos.i18n';
+import { picker, fileIo as fs, fileUri } from '@kit.CoreFileKit';
 
 // 导入native模块
 import libentry from 'libparacraft.so';
@@ -149,6 +150,7 @@ struct ParaEngineMain {
   private initParaEngineCore(): void {
     try {
       // 调用native方法初始化ParaEngine
+      libentry.registerArkTSCallback(this);
       libentry.initParaEngine();
       hilog.info(0x0000, 'ParaEngineMain', 'ParaEngine core initialized successfully');
     } catch (error) {
@@ -183,9 +185,6 @@ struct ParaEngineMain {
    */
   private completeInitialization(): void {
     try {
-      // 注册ArkTS回调
-      libentry.registerArkTSCallback(this);
-      
       // 设置初始化完成状态
       setTimeout(() => {
         this.isLoading = false;
@@ -195,6 +194,35 @@ struct ParaEngineMain {
       hilog.error(0x0000, 'ParaEngineMain', 'Failed to complete initialization: %{public}s', JSON.stringify(error));
       throw new Error(`Failed to complete initialization: ${error}`);
     }
+  }
+
+  async openAudioDocument(request: string): Promise<void> {
+    let path = '';
+    let failed = false;
+    try {
+      const options = new picker.DocumentSelectOptions();
+      options.maxSelectNumber = 1;
+      options.fileSuffixFilters = ['Audio|.mp3,.ogg,.wav,.mid,.MP3,.OGG,.WAV,.MID'];
+      const uris = await new picker.DocumentViewPicker(getContext(this)).select(options);
+      if (uris.length > 0) {
+        const name = new fileUri.FileUri(uris[0]).name;
+        if (!/^[^/\\]+\.(mp3|ogg|wav|mid)$/i.test(name)) {
+          throw new Error('Invalid audio file');
+        }
+        const dir = getContext(this).cacheDir + '/audio-' + request + '-' + Date.now();
+        await fs.mkdir(dir);
+        const source = await fs.open(uris[0], fs.OpenMode.READ_ONLY);
+        try {
+          await fs.copyFile(source.fd, dir + '/' + name);
+          path = dir + '/' + name;
+        } finally {
+          await fs.close(source);
+        }
+      }
+    } catch (error) {
+      failed = true;
+    }
+    libentry.audioDocumentResult(Number(request), path, failed);
   }
 
   getCurrentLanguage(): string {

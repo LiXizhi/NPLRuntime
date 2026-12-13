@@ -22,6 +22,8 @@
 
 namespace ParaEngine {
 
+void SetAudioPickerEnvironment(napi_env env);
+
 // 基础引擎接口
 napi_value NAPI_SetSurface(napi_env env, napi_callback_info info) {
     size_t argc = 1;
@@ -61,14 +63,7 @@ napi_value NAPI_InitParaEngine(napi_env env, napi_callback_info info) {
     OH_LOG_INFO(LOG_APP, "NAPI_InitParaEngine called");
     
     try {
-        // 1. 初始化ParaEngineHelper
-        ParaEngineHelper* helper = ParaEngineHelper::getInstance();
-        if (!helper->init(env, nullptr)) {
-            OH_LOG_ERROR(LOG_APP, "Failed to initialize ParaEngineHelper");
-            return NAPIHelper::createUndefined(env);
-        }
-        
-        // 2. 获取AppDelegate实例并初始化
+        // The page registers its ArkTS callback before initializing the engine.
         AppDelegate* appDelegate = AppDelegate::getInstance();
         if (!appDelegate->applicationDidFinishLaunching()) {
             OH_LOG_ERROR(LOG_APP, "Failed to initialize AppDelegate");
@@ -176,6 +171,8 @@ napi_value NAPI_OnResume(napi_env env, napi_callback_info info) {
 }
 
 napi_value NAPI_OnDestroy(napi_env env, napi_callback_info info) {
+    SetAudioPickerEnvironment(nullptr);
+    ParaEngineHelper::getInstance()->cleanup();
     OH_LOG_INFO(LOG_APP, "NAPI_OnDestroy called");
     return NAPIHelper::createUndefined(env);
 }
@@ -224,7 +221,8 @@ napi_value NAPI_RegisterArkTSCallback(napi_env env, napi_callback_info info) {
     }
 
     ParaEngineHelper* helper = ParaEngineHelper::getInstance();
-    helper->init(env, args[0]);
+    if (!helper->init(env, args[0])) return NAPIHelper::createUndefined(env);
+    SetAudioPickerEnvironment(env);
 
     std::string languageName = helper->getCurrentLanguage();
 
