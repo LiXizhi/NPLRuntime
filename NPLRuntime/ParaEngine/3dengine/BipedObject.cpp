@@ -1668,6 +1668,7 @@ void ParaEngine::CBipedObject::SetPosition(const DVector3& v)
 {
 	if (m_vPos != v)
 	{
+		m_fStepSupportOffset = m_fStepFollowSpeed = 0.f;
 		if ((v - m_vPos).squaredLength() > 1.0)
 		{
 			ClearParkourPhysicsState();
@@ -2068,18 +2069,18 @@ void CBipedObject::AnimateIdle(double dTimeDelta)
 {
 }
 
+// Per riser, including the rounding tolerance for rooms 10,000-50,000m above ground.
+static constexpr float staticStepLimit = 1.0f + 0.01f;
+static constexpr float staticPropLimit = 0.55f + 0.01f;
+
 // A side hit may be ignored for this walking substep only. The ordinary
-// downward ground probe still moves the feet onto the tread at the edge.
+// downward ground probe still determines which tread supports the feet.
 static bool HasWalkableStaticTread(IParaPhysics& physics, IParaPhysicsActor* face,
 	const PARAVECTOR3& edge, const PARAVECTOR3& normal, const PARAVECTOR3& feet,
-	float radius, float bodyHeight, short mask, float& groundProbeHeight)
+	float radius, float bodyHeight, short mask, float& treadY, float* groundProbeHeight = nullptr)
 {
-	const float propRise = 0.55f;
-	// Haqi room meshes include raised floors and full stair flights. Limit each riser independently.
-	const float floorRise = 1.0f;
 	const float skin = 0.02f;
-	// At room heights of 10,000-50,000m, ground and tread raycasts can round independently.
-	const float heightLimit = feet.y + floorRise + 0.01f;
+	const float heightLimit = feet.y + staticStepLimit;
 	if (!face || !face->IsStaticObject() || face->IsKinematicObject() ||
 		edge.y > heightLimit || std::fabs(normal.y) > 0.3f)
 		return false;
@@ -2121,7 +2122,7 @@ static bool HasWalkableStaticTread(IParaPhysics& physics, IParaPhysicsActor* fac
 	}
 	if (lowest > heightLimit)
 		return false;
-	const float propLimit = feet.y + propRise + 0.01f;
+	const float propLimit = feet.y + staticPropLimit;
 	if (lowest > propLimit || highest > propLimit + 0.04f)
 	{
 		RayCastHitResult support;
@@ -2135,8 +2136,65 @@ static bool HasWalkableStaticTread(IParaPhysics& physics, IParaPhysicsActor* fac
 	if (physics.RaycastClosestShape(head, up, 0, overhead, mask, highest - feet.y + skin))
 		return false;
 	// Bullet can miss a tread when the downward ray starts exactly on its surface.
-	groundProbeHeight = (std::max)(groundProbeHeight, highest - feet.y + skin);
+	if (groundProbeHeight)
+		*groundProbeHeight = (std::max)(*groundProbeHeight, highest - feet.y + skin);
+	treadY = lowest;
 	return true;
+}
+
+// The floor and the bottom riser in some Haqi interiors are separate strips
+// with a centimetre-sized crack. Require supporting faces on BOTH sides of
+// the crack in the same static mesh. Never extend a platform into open air.
+static IParaPhysicsActor* BridgeStaticStepSeam(IParaPhysics& physics, const Vector3& pos,
+	const Vector3& direction, float supportY, short mask, RayCastHitResult& result)
+{
+	const float span = 0.04f;
+	const PARAVECTOR3 down(0.f, -1.f, 0.f);
+	IParaPhysicsActor* mesh = nullptr;
+	for (float offset : {-span, span})
+	{
+		PARAVECTOR3 origin(pos.x + direction.x * offset, supportY + staticStepLimit + span,
+			pos.z + direction.z * offset);
+		RayCastHitResult hit;
+		auto* actor = physics.RaycastClosestShape(origin, down, 0, hit, mask, 2.f * staticStepLimit + span);
+		if (!actor || !actor->IsStaticObject() || actor->IsKinematicObject() ||
+			hit.m_vHitNormalWorld.y < 0.8f || std::fabs(hit.m_vHitPointWorld.y - supportY) > staticStepLimit)
+			return nullptr;
+		if (mesh && (mesh != actor || std::fabs(hit.m_vHitPointWorld.y - result.m_vHitPointWorld.y) > staticStepLimit))
+			return nullptr;
+		if (!mesh || hit.m_vHitPointWorld.y > result.m_vHitPointWorld.y)
+			result = hit;
+		mesh = actor;
+	}
+	return mesh;
+}
+
+void CBipedObject::FollowStaticStep(double supportY, double targetY, double dt)
+{
+	const double error = m_vPos.y - targetY;
+	if (std::fabs(error) < 0.002)
+	{
+		m_vPos.y = targetY;
+		m_fStepFollowSpeed = 0.f;
+		m_fStepSupportOffset = (float)(supportY - targetY);
+		return;
+	}
+
+	// Exact critically damped response. Keep the walk cycle grounded and
+	// independent of jump velocity, even when MoveTowards splits long frames.
+	const double rate = (std::max)(17., (std::min)(26., 3.5 * GetAbsoluteSpeed()));
+	if (error * m_fStepFollowSpeed > 0.)
+		m_fStepFollowSpeed = 0.f; // reversed direction on the stairs
+	const double change = (m_fStepFollowSpeed + rate * error) * dt;
+	const double decay = std::exp(-rate * dt);
+	m_fStepFollowSpeed = (float)((m_fStepFollowSpeed - rate * change) * decay);
+	m_vPos.y = targetY + (error + change) * decay;
+	if ((m_vPos.y - targetY) * error <= 0.)
+	{
+		m_vPos.y = targetY;
+		m_fStepFollowSpeed = 0.f;
+	}
+	m_fStepSupportOffset = (float)(supportY - m_vPos.y);
 }
 
 /** used for ray casting biped for low level navigation.
@@ -2709,13 +2767,20 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	DVector3 vSub;
 	float fDist;
 
-	auto canWalkUpStaticSteps = [&]() {
-		if (is_in_block_world || bFeetUnderWater || m_fSpeedVertical != 0.f)
-			return false;
+	bool walkStaticSteps = false;
+	bool followStaticGround = false;
+	if (!is_in_block_world && !bFeetUnderWater && m_fSpeedVertical == 0.f && m_nMovementStyle == MOVESTYLE_SLIDINGWALL)
+	{
 		static const std::string stepField("WalkUpStaticSteps");
 		auto* enabled = GetDynamicField(stepField);
-		return enabled && static_cast<bool>(*enabled);
-	};
+		walkStaticSteps = enabled && static_cast<bool>(*enabled);
+		// Outdoor Haqi stairs often use a continuous collision ramp. Follow that
+		// surface without granting permission to bypass any additional walls.
+		followStaticGround = walkStaticSteps || (IsLegacyMovement() && CGlobals::GetScene() &&
+			CGlobals::GetScene()->GetCurrentPlayer() == this);
+	}
+	const float supportY = (float)(m_vPos.y + (followStaticGround ? m_fStepSupportOffset : 0.f));
+	float leadingFootY = supportY;
 
 	// get distance from target
 	vSub = m_vPos - vPosTarget;
@@ -2730,10 +2795,6 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 			bReachPos = true;
 			// set the exact point
 			vMovePos = vPosTarget;
-			// Horizontal waypoints can keep the starting floor's Y through an entire flight.
-			// Probe from the current floor when taking the last stride onto the landing.
-			if (vMovePos.y != m_vPos.y && canWalkUpStaticSteps())
-				vMovePos.y = m_vPos.y;
 		}
 	}
 	else if (fStopDistance > fDist)
@@ -2833,37 +2894,62 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 			// get origin
 			Vector3 orig = m_vPos;
 			float fSensorHeight = GetPhysicsHeight() * SENSOR_HEIGHT_RATIO;
-			orig.y += fSensorHeight;
+			orig.y = supportY + fSensorHeight;
 			// compute sensor group 0. 
 			g_sensorGroups[0].ComputeSensorGroup(orig, vBipedFacing, fRadius, GetPhysicsGroupMask());
 			// Also check knee/shin height so low physics obstacles (e.g. sweeper bars at 0.35m) block walking cleanly
 			if (!g_sensorGroups[0].HasHitAnything() && fSensorHeight > 0.45f && !IsLegacyMovement())
 			{
 				Vector3 lowOrig = m_vPos;
-				lowOrig.y += 0.35f;
+				lowOrig.y = supportY + 0.35f;
 				g_sensorGroups[0].ComputeSensorGroup(lowOrig, vBipedFacing, fRadius, GetPhysicsGroupMask());
 			}
 			auto& group = g_sensorGroups[0];
-			if (group.HasHitAnything() && canWalkUpStaticSteps())
+			if (group.HasHitAnything() && walkStaticSteps)
 			{
 				auto* physics = CGlobals::GetPhysicsWorld()->GetPhysicsInterface();
-				const PARAVECTOR3 feet((float)m_vPos.x, (float)m_vPos.y, (float)m_vPos.z);
+				const PARAVECTOR3 feet((float)m_vPos.x, supportY, (float)m_vPos.z);
 				float stepProbeHeight = groundProbeHeight;
+				float treadY = supportY;
 				bool walkable = true;
 				for (const auto& ray : group.m_sensors)
 				{
-					if (ray.bIsHit && !HasWalkableStaticTread(*physics, ray.actor,
+					if (!ray.bIsHit)
+						continue;
+					if (!HasWalkableStaticTread(*physics, ray.actor,
 						CONVERT_PARAVECTOR3(ray.impactPoint), CONVERT_PARAVECTOR3(ray.impactNorm),
-						feet, fRadius, GetPhysicsHeight(), (int16)GetPhysicsGroupMask(), stepProbeHeight))
+						feet, fRadius, GetPhysicsHeight(), (int16)GetPhysicsGroupMask(), treadY, &stepProbeHeight))
 					{
 						walkable = false;
 						break;
 					}
+					// Start lifting when the leading foot reaches a verified riser.
+					if (&ray == &group.m_sensors[BIPED_SENSOR_RAY_NUM / 2] && ray.fDist * ray.fDist < fDist)
+						leadingFootY = treadY;
 				}
 				if (walkable)
 				{
 					groundProbeHeight = stepProbeHeight;
 					group.Reset();
+				}
+				else
+					leadingFootY = supportY;
+			}
+			// Anticipate the rise by one short stride. This probe can lift the
+			// leading foot, but cannot clear the wall sensors or change support.
+			if (walkStaticSteps && !group.HasHitAnything() && leadingFootY == supportY && fSpeed > 0.f)
+			{
+				auto* physics = CGlobals::GetPhysicsWorld()->GetPhysicsInterface();
+				const float reach = (std::min)(0.9f, fSpeed * 0.145f);
+				const PARAVECTOR3 feet((float)m_vPos.x, supportY, (float)m_vPos.z);
+				const PARAVECTOR3 shin(feet.x, supportY + 0.2f, feet.z);
+				RayCastHitResult ahead;
+				auto* face = physics->RaycastClosestShape(shin, CONVERT_PARAVECTOR3(vBipedFacing),
+					0, ahead, (int16)GetPhysicsGroupMask(), reach);
+				if (face && ahead.m_fDistance * ahead.m_fDistance < fDist)
+				{
+					HasWalkableStaticTread(*physics, face, ahead.m_vHitPointWorld, ahead.m_vHitNormalWorld,
+						feet, fRadius, GetPhysicsHeight(), (int16)GetPhysicsGroupMask(), leadingFootY);
 				}
 			}
 		}
@@ -3070,9 +3156,11 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 			{
 				// if nothing is hit, simply move the character forward
 				bCanMove = true;
-				Vector3 vFacing;
-				vFacing = vBipedFacing * float(fSpeed * dTimeDelta);
-				vMovePos = vFacing + m_vPos;
+				Vector3 vFacing = vBipedFacing * float(fSpeed * dTimeDelta);
+				if (followStaticGround)
+					vMovePos += vFacing; // retain sub-centimetre motion far from the origin
+				else
+					vMovePos = vFacing + m_vPos;
 			}
 
 			if (bCanMove)
@@ -3087,6 +3175,10 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	*/
 	// calculate the vertical position of the character according to the larger of the terrain and physics height at its feet
 	Vector3 orig = vMovePos;
+	// The last stride of a horizontal waypoint can still carry the starting floor's Y.
+	// Probe from the actual supporting surface, independent of the smoothed body.
+	if (followStaticGround)
+		orig.y = supportY;
 	orig.y += groundProbeHeight;
 	RayCastHitResult hit;
 
@@ -3112,6 +3204,17 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	// set the object height to the higher of the two.
 	float fTerrainHeight = CGlobals::GetGlobalTerrain()->GetElevation((float)vMovePos.x, (float)vMovePos.z);
 	float fPhysicsHeight = orig.y - dist;
+	if (walkStaticSteps && fPhysicsHeight < supportY - staticStepLimit && fTerrainHeight < supportY - staticStepLimit)
+	{
+		RayCastHitResult seam;
+		if (auto* mesh = BridgeStaticStepSeam(*CGlobals::GetPhysicsWorld()->GetPhysicsInterface(),
+			orig, vBipedFacing, supportY, (int16)GetPhysicsGroupMask(), seam))
+		{
+			closestShape = mesh;
+			hit = seam;
+			fPhysicsHeight = seam.m_vHitPointWorld.y;
+		}
+	}
 
 	bool isOnTerrain = false;
 	bool isClimbableTerrain = true;
@@ -3223,13 +3326,59 @@ bool CBipedObject::MoveTowards(double dTimeDelta, const DVector3& vPosTarget, fl
 	if (vMovePos.y < LOWEST_WORLD)
 		vMovePos.y = LOWEST_WORLD;
 
+	// Follow a supported change of floor without treating each descent as a jump.
+	const float rise = fPhysicsHeight - supportY;
+	bool followStep = followStaticGround && !bMaintainHeight && closestShape && vMovePos.y == fPhysicsHeight &&
+		closestShape->IsStaticObject() && !closestShape->IsKinematicObject() && hit.m_vHitNormalWorld.y >= 0.6f &&
+		std::fabs(rise) <= (walkStaticSteps ? staticStepLimit : staticPropLimit);
+	bool continuous = false;
+	if (followStep)
+	{
+		// A ramp should be followed exactly. At either end of it the stride can
+		// span two planes, so the actual rise lies between their predicted rises.
+		auto planeRise = [&](const PARAVECTOR3& n) {
+			return -((vMovePos.x - m_vPos.x) * n.x + (vMovePos.z - m_vPos.z) * n.z) / n.y;
+		};
+		const double nextRise = planeRise(hit.m_vHitNormalWorld);
+		continuous = std::fabs(rise - nextRise) < 0.01;
+		if (!continuous && std::fabs(rise) > 0.01f)
+		{
+			// Zero vertical speed alone does not establish contact with the old floor.
+			const PARAVECTOR3 sole((float)m_vPos.x, supportY + 0.03f, (float)m_vPos.z);
+			RayCastHitResult previous;
+			auto* physics = CGlobals::GetPhysicsWorld()->GetPhysicsInterface();
+			auto* floor = physics->RaycastClosestShape(
+				sole, PARAVECTOR3(0.f, -1.f, 0.f), 0, previous, (int16)GetPhysicsGroupMask(), 0.06f);
+			if (!floor && walkStaticSteps)
+				floor = BridgeStaticStepSeam(*physics, m_vPos, vBipedFacing, supportY, (int16)GetPhysicsGroupMask(), previous);
+			followStep = floor && floor->IsStaticObject() && !floor->IsKinematicObject() &&
+				previous.m_vHitNormalWorld.y >= 0.6f && std::fabs(previous.m_vHitPointWorld.y - supportY) <= 0.035f &&
+				(floor == closestShape || std::fabs(rise) <= staticPropLimit);
+			if (followStep)
+			{
+				const double lastRise = planeRise(previous.m_vHitNormalWorld);
+				continuous = rise >= (std::min)(lastRise, nextRise) - 0.01 && rise <= (std::max)(lastRise, nextRise) + 0.01;
+			}
+		}
+	}
+
 	// move the object to the new location in the x,z plane
 	m_vPos.x = vMovePos.x;
 	m_vPos.z = vMovePos.z;
 
+	if (!followStep)
+		m_fStepSupportOffset = m_fStepFollowSpeed = 0.f;
+
 	/// animate the character vertically according to gravity.
 	/// implement smooth fall down and jump up.
-	if (m_vPos.y > vMovePos.y)
+	if (followStep)
+	{
+		if (continuous)
+			m_vPos.y += rise;
+		const double targetY = leadingFootY > supportY ? (std::max)(leadingFootY, fPhysicsHeight) : fPhysicsHeight;
+		FollowStaticStep(vMovePos.y, targetY, dTimeDelta);
+	}
+	else if (m_vPos.y > vMovePos.y)
 	{
 		/** if the character is above the ground,  use the current vertical velocity.
 		*/
@@ -4544,6 +4693,11 @@ void CBipedObject::AnimateMoving(double dTimeDelta, bool bSharpTurning)
 		if (m_fSpeedVertical == 0.f)
 		{
 			ForceStop();
+			if (m_fStepSupportOffset != 0.f)
+			{
+				const double supportY = m_vPos.y + m_fStepSupportOffset;
+				FollowStaticStep(supportY, supportY, dTimeDelta);
+			}
 			if (m_vNorm != m_vNormTarget)
 			{
 				Math::SmoothMoveVec3(&m_vNorm, m_vNormTarget, m_vNorm, (float)(SPEED_NORM_TURN * dTimeDelta), 0);
@@ -5988,6 +6142,7 @@ void CBipedObject::SetVerticalSpeed(float fSpeed)
 }
 void CBipedObject::ResetBipedPosition(const Vector3* pV, bool bIgnoreHeight)
 {
+	m_fStepSupportOffset = m_fStepFollowSpeed = 0.f;
 	m_vPosTarget.clear();
 	m_vPos.x = pV->x;
 	if (!bIgnoreHeight)
