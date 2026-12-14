@@ -20,6 +20,17 @@ function T.Fixture()
     fill(19495,18,19191,19498,44,19194,blocks.Stone)
     fill(19405,45,19190,19498,46,19195,blocks.Stone)
     fill(19457,47,19192,19458,100,19193,blocks.Stone)
+    -- A cap crossing the Y section boundary must not light the bridge or
+    -- replace either of the two lower physical layers in the PLD2 sample.
+    for _,x in ipairs({19450,19462}) do
+        fill(x,47,19194,x+1,63,19194,blocks.Stone)
+        fill(x,64,19194,x,x==19450 and 64 or 65,19194,blocks.Glowstone)
+    end
+    -- The roof and facade share a template but have distinct RGB444 data.
+    fill(19466,47,19194,19466,61,19194,blocks.ColorBlock)
+    for y=47,61 do
+        ParaTerrain.SetBlockUserDataByIdx(19466,y,19194,y>=60 and 0xb64 or 0xeed)
+    end
     fill(19442,86,19214,19471,90,19236,blocks.Stone)
     fill(19432,18,19163,19483,53,19169,blocks.Stone)
     GameLogic.RunCommand("/save")

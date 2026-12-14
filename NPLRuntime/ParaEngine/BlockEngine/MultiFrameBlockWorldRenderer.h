@@ -66,6 +66,7 @@ namespace ParaEngine
 		bool CanDrawForwardTerrain() const;
         bool DrawForwardTerrain();
         void ResolveForwardHandoff();
+		int GetLiveTerrainDistance() const { return m_bEnabled && UsesLiveTerrain() ? m_nRenderDistance : 0; }
 		int GetTerrainPath() const { return m_bEnabled && m_nRenderDistance > 0 ? m_terrainPath : 0; }
         void BeginTerrainView() { m_terrainPath = 0; m_terrainCPUms = 0; }
 		ATTRIBUTE_METHOD1(CMultiFrameBlockWorldRenderer, GetTerrainPath_s, int*) { *p1 = cls->GetTerrainPath(); return S_OK; }

@@ -94,7 +94,7 @@ namespace ParaEngine
 		//////////////////////////////////////////////////////////////////////////
 		static BlockWorldClient* GetInstance();
 		DistantTerrainCache& GetDistantTerrainCache() { return m_distantTerrain; }
-		bool CoversDistantPatch(int x, int z, int lowY, int highY);
+		uint16_t GetDistantPatchCoverage(CBaseCamera& camera, int x, int z, int lowY, int highY, std::vector<Uint16x3>& occupied);
 		void CacheDistantRegion(BlockRegion& region, const std::string& rawPath) override { m_distantTerrain.Save(*this, region, rawPath); }
 
 		//////////////////////////////////////////////////////////////////////////

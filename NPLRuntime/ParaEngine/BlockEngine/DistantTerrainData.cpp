@@ -16,6 +16,30 @@ size_t Index(int x, int z, int step)
     return (w * w - 1) / 3 + ((z & 511) / step) * w + (x & 511) / step;
 }
 
+void RegionData::UpdateBounds()
+{
+    bounds.fill({});
+    auto include = [&](int x, int z, int bottom, int top) {
+        auto &b = bounds[x / PatchSize + z / PatchSize * (RegionSize / PatchSize)];
+        b.minY = (std::min)(b.minY, bottom);
+        b.maxY = (std::max)(b.maxY, top);
+    };
+    // Coarser cells average thickness independently of the height quantile.
+    // Bound them too, plus sparse geometry such as towers above that quantile.
+    for (int step = MinCell; step < PatchSize; step *= 2)
+        for (int z = 0; z < RegionSize; z += step)
+            for (int x = 0; x < RegionSize; x += step)
+            {
+                const auto &c = nodes[Index(x, z, step)];
+                if (c.height != Empty)
+                    include(x, z, c.height + 1 - (std::max)(1, int(c.thickness)), c.height + 1);
+                if (c.water != Empty)
+                    include(x, z, c.water, c.water + 1);
+            }
+    for (const auto &span : spans)
+        include((span.cell % 128) * 4, (span.cell / 128) * 4, span.bottom, span.top + 1);
+}
+
 Snapshot Capture(BlockRegion &region, const RegionData *previous, bool remote)
 {
     Snapshot result;
@@ -71,7 +95,8 @@ Snapshot Capture(BlockRegion &region, const RegionData *previous, bool remote)
                         flags = light ? Lava : Water;
                     else if (t->IsMatchAttribute(BlockTemplate::batt_alphaTestTexture))
                         flags = Foliage;
-                    section.palette[i] = {0xff000000u | t->GetBlockColor(block.GetUserData()), flags, light};
+                    section.palette[i] = {0xff000000u | t->GetBlockColor(block.GetUserData()), flags, light,
+                                          t->HasColorData()};
                 }
                 result.bytes += section.indices.size() * 2 + section.palette.size() * sizeof(SurfaceMaterial);
                 result.sections.push_back(std::move(section));
@@ -87,6 +112,11 @@ struct Run
 {
     int16_t bottom, top;
     SurfaceMaterial surface;
+    // A lamp or thin roof can sit on a long opaque support. Defer splitting until the
+    // cell is encoded so extra detail cannot displace a physical layer such as water.
+    int16_t supportTop = 0;
+    SurfaceMaterial support{};
+    bool Split() const { return support.color && (surface.light || supportTop - bottom >= 3); }
 };
 using Column = std::vector<Run>;
 
@@ -204,7 +234,7 @@ void StoreCell(RegionData &out, const Column *columns, int x, int z)
             c.thickness = uint16_t(top.top - top.bottom + 1);
             c.color = top.surface.color;
             c.lightAO = (uint8_t)((top.surface.light & 15) * 16 + 15);
-            detailed |= col.size() > 1 || (c.flags & Water);
+            detailed |= col.size() > 1 || (c.flags & Water) || top.Split();
         }
     auto cell = Combine(samples, 16);
     if (detailed || (cell.flags & Detailed))
@@ -212,24 +242,46 @@ void StoreCell(RegionData &out, const Column *columns, int x, int z)
         cell.flags |= Detailed;
         const auto first = out.spans.size();
         const auto cellID = uint16_t((z / 4) * 128 + x / 4);
-        for (int dz = 0; dz < 4; ++dz)
-            for (int dx = 0; dx < 4; ++dx)
-            {
-                uint16_t bit = uint16_t(1u << (dz * 4 + dx));
-                for (const auto &run : columns[dz * 16 + dx])
+        auto append = [&](uint16_t bit, int16_t bottom, int16_t top, const SurfaceMaterial &surface) {
+            auto same = [&](const Span &a) {
+                return a.top == top && a.bottom == bottom && a.color == surface.color &&
+                       a.material == surface.flags && a.light == surface.light;
+            };
+            auto it = std::find_if(out.spans.begin() + first, out.spans.end(), same);
+            if (it != out.spans.end())
+                it->mask |= bit;
+            else
+                out.spans.push_back({cellID, bit, bottom, top, surface.color, surface.flags, surface.light});
+        };
+        auto emit = [&](bool splitLights, bool splitWalls) {
+            for (int dz = 0; dz < 4; ++dz)
+                for (int dx = 0; dx < 4; ++dx)
                 {
-                    auto same = [&](const Span &a) {
-                        return a.top == run.top && a.bottom == run.bottom && a.color == run.surface.color &&
-                               a.material == run.surface.flags && a.light == run.surface.light;
-                    };
-                    auto it = std::find_if(out.spans.begin() + first, out.spans.end(), same);
-                    if (it != out.spans.end())
-                        it->mask |= bit;
-                    else
-                        out.spans.push_back({cellID, bit, run.bottom, run.top, run.surface.color, run.surface.flags,
-                                             run.surface.light});
+                    const uint16_t bit = uint16_t(1u << (dz * 4 + dx));
+                    for (const auto &run : columns[dz * 16 + dx])
+                    {
+                        if (run.Split() && (run.surface.light ? splitLights : splitWalls))
+                        {
+                            append(bit, run.supportTop + 1, run.top, run.surface);
+                            append(bit, run.bottom, run.supportTop, run.support);
+                        }
+                        else
+                            append(bit, run.bottom, run.top, run.surface);
+                    }
                 }
+        };
+        emit(true, true);
+        // Keep the PLD2 bound. Prefer lamp caps over wall colour in very busy cells.
+        if (out.spans.size() - first > 16 * 3)
+        {
+            out.spans.resize(first);
+            emit(true, false);
+            if (out.spans.size() - first > 16 * 3)
+            {
+                out.spans.resize(first);
+                emit(false, false);
             }
+        }
     }
     out.nodes[Index(x, z, 4)] = cell;
 }
@@ -285,7 +337,19 @@ std::shared_ptr<RegionData> Aggregate(const Snapshot &input, const RegionData *p
                     auto &col = cols[c];
                     const int16_t height = int16_t(section->y * 16 + y);
                     if (!col.empty() && col.back().bottom == height + 1 && col.back().surface.flags == material.flags)
-                        col.back().bottom = height;
+                    {
+                        auto &run = col.back();
+                        // Only user-coloured blocks qualify for a wall. Grass over stone,
+                        // tree crowns and liquids retain their original sampling rules.
+                        const bool roof = run.surface.tinted && material.tinted && run.top - height <= 2 &&
+                                          run.surface.color != material.color;
+                        if (!run.surface.flags && (run.surface.light || roof) && !material.light && !run.support.color)
+                        {
+                            run.supportTop = height;
+                            run.support = material;
+                        }
+                        run.bottom = height;
+                    }
                     else if (col.size() < 3)
                         col.push_back({height, height, material});
                 }
@@ -329,6 +393,7 @@ std::shared_ptr<RegionData> Aggregate(const Snapshot &input, const RegionData *p
                     shadow += (std::min)(size, (std::max)(0, h - c.height));
                 c.lightAO = uint8_t((c.lightAO & 0xf0) | (15 - shadow * 7 / (4 * size)));
             }
+    out->UpdateBounds();
     return out;
 }
 } // namespace DistantLOD

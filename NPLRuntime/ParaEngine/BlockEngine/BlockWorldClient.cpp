@@ -722,6 +722,26 @@ namespace ParaEngine
 				}
 				if (!bFancyEffect)
 				{
+#ifndef EMSCRIPTEN_SINGLE_THREAD
+					// Standard blocks apply fog during geometry submission, before the live terrain pass.
+					// Match the automatic range in FancyPostProcessing without changing authored scene fog.
+					if (dwRenderMethod == BLOCK_RENDER_FAST_SHADER && nRenderMethod < 0 && m_pMultiFrameRenderer &&
+						pScene == CGlobals::GetScene() && CGlobals::GetScene()->IsRenderSky() &&
+						!CGlobals::GetSceneState()->m_bSkipSky && GetDistantTerrainCache().GetStats().draws > 0)
+					{
+						const float radius = GetRenderDist() * fBlockSize;
+						const float farDistance = m_pMultiFrameRenderer->GetLiveTerrainDistance() * fBlockSize;
+						const float start = pScene->GetFogStart();
+						if (radius > 0.f && farDistance > radius && std::abs(pScene->GetFogEnd() - radius) < 0.01f &&
+							std::abs(start - (std::max)(radius * 0.5f, radius - 40.f)) < 0.01f)
+						{
+							const float finish = (std::min)(farDistance, 4.f * radius);
+							const float fade = (std::max)(start, finish * 0.5f);
+							Vector4 fog(fade, finish - fade, pScene->GetFogDensity(), 1.f);
+							pEffect->setParameter(CEffectFile::k_fogParameters, &fog);
+						}
+					}
+#endif
 					Vector3 vDir = -CGlobals::GetScene()->GetSunLight().GetSunDirection();
 					Vector4 vDir_(vDir.x, vDir.y, vDir.z, 1.0f);
 					pEffect->setParameter(CEffectFile::k_sunVector, &vDir_);
@@ -4769,22 +4789,42 @@ namespace ParaEngine
 
 } // namespace ParaEngine
 
-bool ParaEngine::BlockWorldClient::CoversDistantPatch(int x,int z,int lowY,int highY)
+uint16_t ParaEngine::BlockWorldClient::GetDistantPatchCoverage(CBaseCamera& camera, int x, int z, int lowY, int highY, std::vector<Uint16x3>& occupied)
 {
     Scoped_ReadLock<BlockReadWriteLock> lock(GetReadWriteLock());
-    auto* region=GetRegion(x>>9,z>>9);
-    if(!region || region->IsLocked()) return false;
-    std::vector<Uint16x3> occupied;
-    region->GetOccupiedSections(x>>4,BlockConfig::SectionY(lowY),z>>4,(x+63)>>4,
-        BlockConfig::SectionY(highY),(z+63)>>4,occupied);
-    if(occupied.empty()) return false;
-    for(const auto& pos:occupied) {
-        auto found=m_renderChunksByPosition.find(GetBlockSparseIndex(pos.x,pos.y,pos.z));
-        if(found==m_renderChunksByPosition.end()) return false;
-        auto* chunk=found->second;
-        int index=chunk->GetViewIndex();
-        if(index<0 || size_t(index)>=m_visibleChunks.size() || m_visibleChunks[index]!=chunk ||
-           chunk->IsDirty() || !chunk->IsReadyOrEmpty() || !chunk->GetTotalFaceCount()) return false;
+    auto* region = GetRegion(x >> 9, z >> 9);
+    if (!region || region->IsLocked() || highY <= lowY)
+        return 0;
+    // Mesh bounds are [bottom, top + 1). One bit per 16x16 column of a 64x64 patch.
+    occupied.clear();
+    region->GetOccupiedSections(x >> 4, BlockConfig::SectionY(lowY), z >> 4, (x + 63) >> 4,
+        BlockConfig::SectionY(highY - 1), (z + 63) >> 4, occupied);
+    const auto origin = CGlobals::GetScene()->GetRenderOrigin();
+    const float size = GetCoordinates().ChunkSize();
+    uint16_t ready = 0, missing = 0;
+    for (const auto& pos : occupied)
+    {
+        const int bit = 1 << ((pos.x & 3) + 4 * (pos.z & 3));
+        if (missing & bit)
+            continue;
+        const auto found = m_renderChunksByPosition.find(GetBlockSparseIndex(pos.x, pos.y, pos.z));
+        auto* chunk = found == m_renderChunksByPosition.end() ? nullptr : found->second;
+        const int index = chunk ? chunk->GetViewIndex() : -1;
+        if (index >= 0 && size_t(index) < m_visibleChunks.size() && m_visibleChunks[index] == chunk &&
+            !chunk->IsDirty() && chunk->IsReadyOrEmpty() && chunk->GetTotalFaceCount())
+        {
+            ready |= bit;
+            continue;
+        }
+        // Off-screen sections cannot block the handoff. Visible, unbuilt sections still need the fallback.
+        const auto lo = BlockCommon::ConvertToRealPosition(pos.x * 16, pos.y * 16, pos.z * 16, 7) - origin;
+        CShapeAABB box;
+        box.SetMinMax(lo, lo + Vector3(size, size, size));
+        if (camera.GetFrustum()->TestBox(&box))
+            missing |= bit;
     }
-    return true;
+    // Local regions are complete once unlocked. Remote summaries can cover columns not yet received.
+    if (ready && !missing && !IsRemote())
+        return 0xffff;
+    return ready & ~missing;
 }

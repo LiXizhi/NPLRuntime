@@ -3,10 +3,13 @@ float4x4 farWVP;
 float4x4 farWV;
 float4 heightParams; // local scale, absolute y offset, eye altitude, fog base
 float4 terrainSun;   // world direction to sun, daylight
-float4 sunColor;
+float4 sunColor;     // sun diffuse RGB, normalized moonlight strength
 float4 skyAmbient;  // sky colour, blocks per world unit
 float4 terrainFog;   // horizon color, inverse visibility distance
+float4 nearCoverage; // ready 4x4 columns, unused, bias towards owner of boundary walls
 float4 projectionZ;  // coefficients of the active near projection, mapped to window depth
+float4 waterViewUp;  // world up in view space, reflection enabled
+float4 waterProjection; // view slope to full-screen UV, scale and offset
 float4 sampleParams; // pixel dimensions of the layer, diagnostic mode, near depth available
 float4 handoff;      // near radius, overlap width, surface tolerance, projection-independent world scale
 texture colorMap;
@@ -35,26 +38,63 @@ float3 distantLight(float3 normal, float dist) {
     float soften=smoothstep(72.0,420.0,dist*skyAmbient.w);
     float3 indirect=ambient+terrainSun.w*float3(0.10,0.14,0.20)*soften;
     float3 light=indirect+sunColor.rgb*(terrainSun.w*direct*(1.0-0.55*soften));
+    // Tint the reflected light only. Lights and luminous impostors keep their own emission.
+    light*=lerp(float3(1,1,1),float3(0.018,0.04,0.09),sunColor.w);
     return sqrt(saturate(light));
 }
-float4 terrainPS(TerrainVertex i):COLOR0 {
+float4 terrainSurface(TerrainVertex i, uniform bool layered) {
     float3 normal=cross(ddx(i.localPos),ddy(i.localPos));
     normal*=rsqrt(max(dot(normal,normal),1.e-10));
     // The geometry supplies only camera-facing faces, orient the derivatives toward the camera.
     float3 viewNormal=cross(ddx(i.viewPos),ddy(i.viewPos));
     normal*=dot(viewNormal,-i.viewPos)>=0 ? 1 : -1;
-    float daylight=terrainSun.w;
+    float daylight=terrainSun.w*(1.0-sunColor.w);
     float dist=length(i.viewPos);
-    float3 surface=i.color.rgb*distantLight(normal,dist) + float3(1,0.75,0.43)*i.color.a*(1-0.7*daylight);
+    float material=layered ? floor(i.color.a*255.0+0.5) : 0.0;
+    float emission=layered ? fmod(material,16.0)/15.0 : i.color.a;
+    float3 albedo=i.color.rgb;
+    if (material >= 32.0 && emission == 0.0) {
+        // A solid distant canopy lacks the gaps and secondary colours in leaf textures.
+        // Reduce excess green chroma without brightening other alpha-tested blocks.
+        float leaves=saturate((albedo.g-max(albedo.r,albedo.b))*5.0);
+        float luma=dot(albedo,float3(0.299,0.587,0.114));
+        albedo=lerp(albedo,luma.xxx,leaves*(0.18+0.20*smoothstep(32,128,dist*skyAmbient.w)));
+    }
+    float3 surface=albedo*distantLight(normal,dist) + float3(1,0.75,0.43)*emission*(1-0.7*daylight);
+    float reflection=0;
+    if (material >= 16.0 && material < 32.0) {
+        // Retain the sky as a fallback where the reflection leaves the screen.
+        float facing=saturate(abs(dot(viewNormal,i.viewPos))*rsqrt(max(dot(viewNormal,viewNormal)*dist*dist,1.e-10)));
+        float3 sky=terrainFog.rgb*float3(0.75,0.78,0.85);
+        float3 water=lerp(surface, float3(0.12,0.34,0.44)*(0.25+0.75*daylight), 0.72);
+        surface=lerp(water,sky,lerp(0.24,0.72,1.0-facing));
+        reflection=step(0.8,normal.y)*lerp(0.12,0.57,(1-facing)*(1-facing));
+    }
     float x=clamp((i.localPos.y-heightParams.z)*0.004,-12.0,12.0);
     float integral=abs(x)<0.001 ? 1.0-0.5*x : (1.0-exp(-x))/x;
     float density=exp(clamp((heightParams.w-heightParams.z)*0.004,-8.0,8.0));
     float tau=dist*terrainFog.w*(0.24+0.42*density*integral);
-    return float4(lerp(surface,terrainFog.rgb,1.0-exp(-min(tau,12.0))),1.0);
+    float visibility=exp(-min(tau,12.0));
+    // This intermediate layer is opaque. Resolve consumes the spare alpha and restores it to one.
+    return float4(lerp(terrainFog.rgb,surface,visibility),1.0-reflection*visibility);
 }
+float4 terrainPS(TerrainVertex i):COLOR0 { return terrainSurface(i,false); }
 struct TerrainOutput {float4 color:COLOR0;float4 depth:COLOR1;};
 TerrainOutput layerPS(TerrainVertex i) {
-    TerrainOutput o; o.color=terrainPS(i); o.depth=float4(i.viewPos.z,0,0,1); return o;
+    TerrainOutput o;
+    o.color=terrainSurface(i,true);
+    // Clip only the covered part of the coarse mesh, before it can populate either render target.
+    // Transparent near water gets its reflection after the opaque resolve. Prefer it until the last 1.5 blocks.
+    bool water=i.color.a>=15.5/255.0 && i.color.a<31.5/255.0;
+    float width=water ? min(handoff.y,handoff.z) : handoff.y;
+    if (nearCoverage.x > 0 && i.viewPos.z < handoff.x-width) {
+        if (nearCoverage.x == 65535.0) discard;
+        float2 cell=clamp(floor((i.localPos.xz*skyAmbient.w+nearCoverage.zw)/16.0),0,3);
+        float bit=cell.x+4*cell.y;
+        if (fmod(floor((nearCoverage.x+0.5)*exp2(-bit)),2) > 0.5) discard;
+    }
+    o.depth=float4(i.viewPos.z,0,0,1);
+    return o;
 }
 struct Screen { float4 pos:POSITION;float2 uv:TEXCOORD0; };
 Screen screenVS(float4 p:POSITION,float2 uv:TEXCOORD0) {Screen o;o.pos=p;o.uv=uv;return o;}
@@ -65,6 +105,35 @@ float4 overlapPS(TerrainVertex i):COLOR0 {
     float2 pixel=(float2(i.clipXYW.x,-i.clipXYW.y)/i.clipXYW.z*0.5+0.5)*sampleParams.xy;
     if (bayer4(pixel)<saturate((handoff.x-z)/handoff.y)) discard;
     return terrainPS(i);
+}
+float3 reflectedWater(float2 uv, float z, float4 surface) {
+    float3 viewRay=float3((uv-waterProjection.zw)/waterProjection.xy,1);
+    float3 reflected=reflect(viewRay,waterViewUp.xyz);
+    if (reflected.z<=0.05 || dot(viewRay,waterViewUp.xyz)>=0) return surface.rgb;
+    // A point on the reflected ray projects to uv + delta * (1 - z / hitZ).
+    float2 delta=(reflected.xy/reflected.z-viewRay.xy)*waterProjection.xy;
+    float2 bounds=lerp(uv,1-uv,step(0,delta))/max(abs(delta),1.e-5);
+    float stride=min(0.95,min(bounds.x,bounds.y))/6.0;
+    float pixels=length(delta*sampleParams.xy);
+    if (pixels*stride<0.5) return surface.rgb;
+    float hit=0;
+    [unroll] for (int k=1; k<=6; ++k) {
+        float t=stride*k;
+        float sampleZ=tex2Dlod(farDepthSampler,float4(uv+delta*t,0,0)).r;
+        float f=1.0-z/max(sampleZ,1.e-4);
+        if (hit==0 && f>0 && f<=t && f>=t-stride) hit=f;
+    }
+    if (hit==0) return surface.rgb;
+    float2 coord=uv+delta*hit;
+    float actual=tex2Dlod(farDepthSampler,float4(coord,0,0)).r;
+    float nearZ=tex2Dlod(nearDepthSampler,float4(coord,0,0)).r;
+    float4 sampleColor=tex2Dlod(farColorSampler,float4(coord,0,0));
+    // Never reflect other water, a hole, or a distant surface hidden behind near geometry.
+    if (actual<=z || sampleColor.a<0.999 || (nearZ>0 && nearZ<actual)) return surface.rgb;
+    float confidence=1-smoothstep(1.0,5.0,abs(1-z/actual-hit)*pixels);
+    float2 border=min(coord,1-coord)*sampleParams.xy;
+    confidence*=saturate(min(border.x,border.y)/12.0);
+    return lerp(surface.rgb,sampleColor.rgb,confidence*(1-surface.a));
 }
 void resolvePS(Screen i,out float4 color:COLOR0,out float depth:DEPTH) {
     float z=tex2D(farDepthSampler,i.uv).r;
@@ -78,6 +147,9 @@ void resolvePS(Screen i,out float4 color:COLOR0,out float depth:DEPTH) {
     // window depths outside the blend band would both pass LessEqual.
     if (!distantWins(z,n,i.uv*sampleParams.xy,handoff)) discard;
     color=tex2D(farColorSampler,i.uv);
+    if (waterViewUp.w>0.5 && color.a<0.999)
+        color.rgb=reflectedWater(i.uv,z,color);
+    color.a=1;
     depth=saturate((z*projectionZ.x+projectionZ.y)/(z*projectionZ.z+projectionZ.w));
     // Near-only and far-only silhouettes retain all their covered pixels.
     if(n>0 && abs(z-n)<handoff.z && n>=handoff.x-handoff.y && n<=handoff.x) {

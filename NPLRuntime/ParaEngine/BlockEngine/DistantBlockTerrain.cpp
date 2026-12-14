@@ -645,6 +645,15 @@ namespace
 	};
 }
 
+static Vector4 LayerHandoff(BlockWorldClient& world, float scale)
+{
+    const float radius = float(world.GetRenderDist());
+    // Standard blocks have only hardware Z. A wide overlap there would compare nearly coplanar faces.
+    const float width = world.GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER
+        ? DistantTerrainCache::OverlapWidth(radius) : 0.01f;
+    return Vector4(radius * scale, width * scale, 1.5f * scale, scale);
+}
+
 bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separateTarget, bool overlapOnly, IGPUPassTimer* timer)
 {
 	auto* scene = CGlobals::GetScene();
@@ -713,11 +722,22 @@ bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separat
                 effect->SetVector4("sampleParams",Vector4(float(vp.Width),float(vp.Height),0,0));
                 effect->SetVector4("handoff",Vector4(m_pWorld->GetRenderDist()*blockSize,24.f*blockSize,0,0));
             }
+			if (separateTarget)
+				effect->SetVector4("handoff", LayerHandoff(*m_pWorld, blockSize));
 			auto sun = -scene->GetSunLight().GetSunDirection();
 			auto fog = scene->GetFogColor();
             const auto& direct = scene->GetSunLight().GetSunDiffuse();
             const auto& ambient = scene->GetSunLight().GetSunAmbient();
-            effect->SetVector4("sunColor",Vector4(direct.r,direct.g,direct.b,0));
+            // Custom sky settings can leave ambient, diffuse and SunIntensity constant all night.
+            // Use the same normalized clock as FancyPostProcessing for the native layered pass.
+            const float midnight = separateTarget && m_pWorld->GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER
+                ? Math::Clamp((std::abs(scene->GetSunLight().GetTimeOfDaySTD()) - 0.5f) * 2.f, 0.f, 1.f) : 0.f;
+            const float t = Math::Clamp((midnight - 0.08f) / (0.55f - 0.08f), 0.f, 1.f);
+            const float night = t*t*(3.f - 2.f*t);
+            effect->SetVector4("sunColor",Vector4(direct.r,direct.g,direct.b,night));
+            fog.r *= 1.f - 0.95f*night;
+            fog.g *= 1.f - 0.90f*night;
+            fog.b *= 1.f - 0.81f*night;
             effect->SetVector4("skyAmbient",Vector4(ambient.r,ambient.g,ambient.b,1.f/blockSize));
 			effect->SetVector4("terrainSun", Vector4(sun.x,sun.y,sun.z,Math::Clamp(m_pWorld->GetSunIntensity(),0.f,1.f)));
 			effect->SetVector4("terrainFog", Vector4(fog.r,fog.g,fog.b,scene->IsFogEnabled() ? 1.f/radius : 0.f));
@@ -758,6 +778,8 @@ bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separat
 #else
 		auto draws = m_pWorld->GetDistantTerrainCache().Prepare(*m_pWorld, *camera, distance, realDepth, m_impostors->ReducedDetail());
 		const Vector3 origin = scene->GetRenderOrigin();
+		const auto eye = camera->GetEyePosition();
+		const auto ahead = camera->GetWorldAhead();
 		int lastX = -1, lastZ = -1;
 		for (const auto& draw : draws)
 		{
@@ -772,6 +794,13 @@ bool CMultiFrameBlockWorldRenderer::DrawLiveTerrain(bool realDepth, bool separat
 				if (realDepth) {
 					effect->SetMatrix("farWVP", transform);
 					effect->SetMatrix("farWV", local * view);
+					if (separateTarget)
+					{
+						const bool lowX = camera->IsPerspectiveView() ? eye.x < (draw.x + 32) * blockSize : ahead.x > 0;
+						const bool lowZ = camera->IsPerspectiveView() ? eye.z < (draw.z + 32) * blockSize : ahead.z > 0;
+						effect->SetVector4("nearCoverage", Vector4(float(draw.nearCoverage), 0.f,
+							lowX ? 0.001f : -0.001f, lowZ ? 0.001f : -0.001f));
+					}
 				} else effect->setMatrix(CEffectFileBase::k_worldViewProjMatrix, &transform);
 				effect->CommitChanges();
 				lastX = draw.x; lastZ = draw.z;
@@ -903,9 +932,18 @@ bool CMultiFrameBlockWorldRenderer::DrawLayeredTerrain()
 			auto p=effects->GetProjTransform();
 			if (!device->GetCaps().clipSpaceZeroToOne) {p._33=(p._33+p._34)*0.5f;p._43=(p._43+p._44)*0.5f;}
 			fx->SetVector4("projectionZ",Vector4(p._33,p._43,p._34,p._44));
+			// Screen-space reflections can only use the current full perspective layer.
+			// Smaller viewports, the fast path and reduced detail retain the sky reflection.
+			auto* camera = CGlobals::GetScene()->GetCurrentCamera();
+			const bool reflections = nearDepth && camera && camera->IsPerspectiveView() &&
+				!m_impostors->ReducedDetail() && device->GetCaps().topLeftScreenOrigin &&
+				vp.X == 0 && vp.Y == 0 && vp.Width == w && vp.Height == h;
+			const auto view = effects->GetViewTransform();
+			fx->SetVector4("waterViewUp",Vector4(view._21,view._22,view._23,reflections ? 1.f : 0.f));
+			fx->SetVector4("waterProjection",Vector4(p._11*.5f,-p._22*.5f,.5f+p._31*.5f,.5f-p._32*.5f));
 			fx->SetVector4("sampleParams",Vector4(float(w),float(h),float(m_depthView),nearDepth ? 1.f : 0.f));
 			const float scale=m_pWorld->GetCoordinates().BlockSize();
-			fx->SetVector4("handoff",Vector4(m_pWorld->GetRenderDist()*scale,24.f*scale,1.5f*scale,scale));
+			fx->SetVector4("handoff",LayerHandoff(*m_pWorld, scale));
 			fx->setTexture(0,m_farColor->GetColorTexture());
 			fx->setTexture(1,depth->GetColorTexture());
 			fx->setTexture(2,nearDepth ? nearDepth->GetColorTexture() : depth->GetColorTexture());
