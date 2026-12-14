@@ -380,7 +380,12 @@ namespace
 
 	void TestStaticWalkupTread()
 	{
-		struct Walker : CBipedObject { using CBipedObject::MoveTowards; };
+		struct Walker : CBipedObject
+		{
+			using CBipedObject::MoveTowards;
+			using CBipedObject::AnimateMoving;
+		};
+		Walker outdoorPlayer;
 		CSceneObject scene;
 		auto* physics = new TestPhysicsWorldImpl();
 		scene.GetPhysicsWorld()->m_pPhysicsWorld = physics;
@@ -428,7 +433,8 @@ namespace
 
 		// The Haqi clothing store exports the lower floor, riser and carpet as one mesh.
 		// The floor continues under the carpet, with the front face starting below it.
-		auto walkRoomFloor = [&](float z, float rise, int steps = 1, float bodyHeight = 1.f) {
+		auto walkRoomFloor = [&](float z, float rise, int steps = 1, float bodyHeight = 1.f,
+			float seam = 0.f, int fps = 60, bool ramp = false) {
 			const float run = 1.8f;
 			std::vector<PARAVECTOR3> vertices;
 			std::vector<uint16_t> indices;
@@ -438,8 +444,15 @@ namespace
 				for (int offset : {0, 1, 2, 0, 2, 3})
 					indices.push_back(i + offset);
 			};
-			addStrip(-2.f, 0.f, steps * run, 0.f);
-			for (int i = 0; i < steps; ++i)
+			// The library has a small gap between the room floor and the first riser.
+			addStrip(-2.f, 0.f, seam > 0.f ? -seam : steps * run, 0.f);
+			if (ramp)
+			{
+				// Exterior library steps are backed by one steep collision ramp.
+				addStrip(0.f, 0.f, run, rise);
+				addStrip(run, rise, 2.f * run, rise);
+			}
+			for (int i = 0; !ramp && i < steps; ++i)
 			{
 				float top = (i + 1) * rise;
 				addStrip(i * run, i * rise - 0.06f, i * run, top);
@@ -457,10 +470,14 @@ namespace
 			actor.m_origin = PARAVECTOR3(edgeX, floorY, z);
 			actor.m_mass = 0.f;
 			TEST_CHECK(actor.m_pShape && physics->CreateActor(actor));
-			Walker walker;
-			CVariable enabled;
-			enabled = true;
-			walker.SetDynamicField("WalkUpStaticSteps", enabled);
+			Walker indoorPlayer;
+			auto& walker = ramp ? outdoorPlayer : indoorPlayer;
+			if (!ramp)
+			{
+				CVariable enabled;
+				enabled = true;
+				walker.SetDynamicField("WalkUpStaticSteps", enabled);
+			}
 			walker.SetPhysicsRadius(0.25f);
 			walker.SetPhysicsHeight(bodyHeight);
 			walker.SetPosition(DVector3(edgeX - 1.f, floorY, z));
@@ -468,9 +485,41 @@ namespace
 			walker.SetSpeedAngle(0.f);
 			// MoveTo(dx, 0, dz) keeps the starting Y even when the landing is several steps higher.
 			const DVector3 landing(edgeX + (steps - 0.5f) * run, floorY, z);
-			for (int i = 0; i < 75 * steps; ++i)
-				walker.MoveTowards(1.0 / 60.0, landing, 0.f);
-			return walker.GetPosition();
+			auto traverse = [&](const DVector3& target, bool up) {
+				walker.SetSpeed(2.f);
+				walker.SetSpeedAngle(up ? 0.f : 3.14159265f);
+				bool grounded = true, smooth = true, reached = false;
+				for (int i = 0; i < (steps + 1) * fps; ++i)
+				{
+					const double y = walker.GetPosition().y;
+					reached = walker.MoveTowards(1.0 / fps, target, 0.f);
+					const double dy = (walker.GetPosition().y - y) * (up ? 1. : -1.);
+					grounded &= walker.GetVerticalSpeed() == 0.f;
+					smooth &= dy >= -0.005 && dy <= 7.0 / fps;
+					if (ramp)
+					{
+						const auto pos = walker.GetPosition();
+						const double t = (std::max)(0., (std::min)(1., (pos.x - edgeX) / run));
+						smooth &= std::fabs(pos.y - floorY - t * rise) < 0.02;
+					}
+					if (reached)
+						break;
+				}
+				if (steps > 1)
+				{
+					TEST_CHECK(reached && std::fabs(walker.GetPosition().x - target.x) < 0.01);
+					TEST_CHECK(grounded);
+					TEST_CHECK(smooth);
+				}
+			};
+			traverse(landing, true);
+			const auto top = walker.GetPosition();
+			if (steps > 1)
+			{
+				traverse(DVector3(edgeX - 1.f, top.y, z), false);
+				TEST_CHECK(std::fabs(walker.GetPosition().y - floorY) < 0.01);
+			}
+			return top;
 		};
 		TEST_CHECK(onStep(walkRoomFloor(65.f, 0.563f), 0.563f));
 		TEST_CHECK(onStep(walkRoomFloor(70.f, 0.647f), 0.647f));
@@ -478,6 +527,70 @@ namespace
 		TEST_CHECK(onStep(walkRoomFloor(80.f, 1.f), 1.f));
 		TEST_CHECK(walkRoomFloor(85.f, 1.05f).x < edgeX);
 		TEST_CHECK(onStep(walkRoomFloor(90.f, 1.f, 1, 0.8f), 1.f));
+		TEST_CHECK(onStep(walkRoomFloor(95.f, 0.78f, 4, 1.f, 0.02f, 30), 4.f * 0.78f));
+		TEST_CHECK(onStep(walkRoomFloor(100.f, 0.78f, 4, 0.8f, 0.02f, 120), 4.f * 0.78f));
+
+		// Stop just before the library stair, turn while over the crack, then
+		// stop on the first tread. The walk cycle must not turn into a fall.
+		Walker walker;
+		CVariable enabled;
+		enabled = true;
+		walker.SetDynamicField("WalkUpStaticSteps", enabled);
+		walker.SetPhysicsRadius(0.25f);
+		walker.SetPhysicsHeight(1.f);
+		const float roomZ = 95.f;
+		walker.SetPosition(DVector3(edgeX - 0.6f, floorY, roomZ));
+		auto walkTo = [&](float x, bool up) {
+			walker.SetSpeed(2.f);
+			walker.SetSpeedAngle(up ? 0.f : 3.14159265f);
+			const DVector3 target(edgeX + x, floorY, roomZ);
+			bool grounded = true;
+			for (int i = 0; i < 30; ++i)
+			{
+				bool arrived = walker.MoveTowards(1. / 60., target, 0.f);
+				grounded &= walker.GetVerticalSpeed() == 0.f;
+				if (arrived)
+					break;
+			}
+			TEST_CHECK(grounded && std::fabs(walker.GetPosition().x - target.x) < 0.005);
+		};
+		walkTo(-0.04f, true);
+		TEST_CHECK(std::fabs(walker.GetPosition().y - floorY) < 0.005);
+		walkTo(-0.01f, true);
+		walkTo(-0.4f, false);
+		walkTo(0.04f, true);
+		for (int i = 0; i < 35; ++i)
+			walker.AnimateMoving(1. / 60.);
+		TEST_CHECK(std::fabs(walker.GetPosition().y - floorY - 0.78f) < 0.005);
+
+		// Do not smooth a real jump or bridge the open edge of the top landing.
+		walker.SetVerticalSpeed(4.f);
+		walker.MoveTowards(1. / 60., walker.GetPosition(), 0.f);
+		TEST_CHECK(walker.GetVerticalSpeed() > 0.f && walker.GetPosition().y > floorY + 0.8f);
+		walker.SetVerticalSpeed(0.f);
+		walker.SetPosition(DVector3(edgeX + 7.18f, floorY + 4.f * 0.78f, roomZ));
+		walker.SetSpeedAngle(0.f);
+		walker.SetSpeed(2.f);
+		walker.MoveTowards(1. / 60., DVector3(edgeX + 8.f, floorY, roomZ), 0.f);
+		TEST_CHECK(walker.GetVerticalSpeed() < 0.f);
+		// A newly positioned player above the floor has no previous support.
+		walker.SetVerticalSpeed(0.f);
+		walker.SetPosition(DVector3(edgeX - 1.f, floorY + 0.4f, roomZ));
+		walker.MoveTowards(1. / 60., DVector3(edgeX, floorY, roomZ), 0.f);
+		TEST_CHECK(walker.GetVerticalSpeed() < 0.f);
+
+		const bool savedLegacy = CBipedObject::IsLegacyMovement();
+		CBipedObject::SetLegacyMovement(true);
+		scene.SetCurrentPlayer(&outdoorPlayer);
+		TEST_CHECK(onStep(walkRoomFloor(105.f, 1.92f, 2, 1.f, 0.f, 60, true), 1.92f));
+		// Outdoor smoothing must not let the player walk through the indoor riser.
+		outdoorPlayer.SetPosition(DVector3(edgeX - 1.f, floorY, roomZ));
+		outdoorPlayer.SetSpeedAngle(0.f);
+		outdoorPlayer.SetSpeed(2.f);
+		for (int i = 0; i < 60; ++i)
+			outdoorPlayer.MoveTowards(1. / 60., DVector3(edgeX + 1.f, floorY, roomZ), 0.f);
+		TEST_CHECK(outdoorPlayer.GetPosition().x < edgeX);
+		CBipedObject::SetLegacyMovement(savedLegacy);
 	}
 
 	/** CPhysicsWorld wired to a private Bullet world (no plugin DLL / scene needed). */

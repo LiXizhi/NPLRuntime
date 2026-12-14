@@ -37,6 +37,10 @@ struct Span
 };
 struct RegionData
 {
+    struct Bounds
+    {
+        int minY = BlockConfig::MaxBlockY + 1, maxY = Empty;
+    };
     std::vector<Cell> nodes = std::vector<Cell>(NodeCount);
     std::vector<Span> spans;
     std::array<uint64_t, 64> revisions{};
@@ -45,6 +49,9 @@ struct RegionData
     std::bitset<1024> sampled;
     std::array<uint64_t, 1024> stackRevision{};
     std::array<uint64_t, 64> meshRevision{};
+    // Conservative bounds of every mesh resolution. Derived on the worker, never serialized.
+    std::array<Bounds, 64> bounds{};
+    void UpdateBounds();
     bool complete = true, legacy = false;
     size_t Bytes() const
     {
@@ -55,6 +62,7 @@ struct SurfaceMaterial
 {
     uint32_t color;
     uint8_t flags, light;
+    bool tinted = false; // Snapshot only. Do not infer block type from a map colour.
 };
 struct Section
 {

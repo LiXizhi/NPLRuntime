@@ -911,6 +911,7 @@ namespace ParaEngine
 	protected:
 		void AnimateIdle(double dTimeDelta);
 		void AnimateMoving(double dTimeDelta, bool bSharpTurning = false);
+		void FollowStaticStep(double supportY, double targetY, double dt);
 		void PreAnimateParkourPhysics(double dTimeDelta);
 		void PostAnimateParkourPhysics(double dTimeDelta);
 
@@ -960,6 +961,10 @@ namespace ParaEngine
 		* a character will only have a vertical speed, when it is in the air,
 		* such as falling from a high ground or jumping */
 		float		m_fSpeedVertical;
+
+		// Keep collision probes on the actual tread while the character and camera follow it.
+		float m_fStepSupportOffset = 0.f;
+		float m_fStepFollowSpeed = 0.f;
 
 		/// the norm of the terrain surface on which the character stands
 		/// if vNorm.y is set to 0, then the norm is recalculated according to the terrain surface

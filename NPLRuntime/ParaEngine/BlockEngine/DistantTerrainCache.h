@@ -49,10 +49,12 @@ class DistantTerrainCache
     uint64_t ForwardGeneration() const { return forwardGeneration; }
 #endif
 
+    static float OverlapWidth(float radius) { return radius < 96.f ? radius * 0.25f : 24.f; }
     struct Draw
     {
         IRHIBuffer *buffer;
         int vertices, x, z;
+        uint16_t nearCoverage;
     };
     std::vector<Draw> Prepare(BlockWorldClient &world, CBaseCamera &camera, int radius, bool shadeInShader = false, bool reducedDetail = false);
     struct Stats

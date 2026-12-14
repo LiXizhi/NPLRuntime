@@ -7,6 +7,7 @@
 #include "BaseCamera.h"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <future>
@@ -352,6 +353,9 @@ DataPtr ReadV2(const std::string &path, const Header &stamp)
             return {};
         data->spans.push_back(s);
     }
+#ifndef EMSCRIPTEN_SINGLE_THREAD
+    data->UpdateBounds();
+#endif
     return data;
 }
 
@@ -364,15 +368,35 @@ bool ReadCompatibleSurface(const std::string &path, const Header &signature, std
     if (!data)
         return false;
     if (under) {
-        for (const auto &s : data->spans) {
-            // Power-of-two leaves sample offset (2,2) at size four or (0,0) at coarser levels.
-            if (!(s.mask&0x401u) || (s.material & (Water|Lava))) continue;
+        auto append = [&](const Span &s) {
+            if (!s.mask || (s.material & (Water|Lava))) return;
             const int cx=(s.cell % 128)*4, cz=(s.cell/128)*4;
             const auto &top = data->nodes[DistantTerrainCache::CellIndex(cx,cz,4)];
-            if (s.top >= (std::max)(top.height,top.water)) continue;
+            if (s.top >= (std::max)(top.height,top.water)) return;
             const uint32_t color=(s.color & 0xffffffu) | (uint32_t(s.light*17) << 24);
             under->push_back({s.cell,s.mask,{s.top,uint16_t(s.top-s.bottom+1),color}});
+        };
+        // The forward renderer has room for three physical layers. Rejoin a
+        // cap and its solid support at each of the two sampled offsets.
+        Span last[2]{};
+        for (const auto &s : data->spans) {
+            for (int i=0; i<2; ++i) {
+                const uint16_t bit = i ? 0x400u : 1u; // (2,2) at size four, (0,0) otherwise
+                if (!(s.mask & bit)) continue;
+                auto &prior = last[i];
+                if (prior.mask && prior.cell == s.cell && prior.top + 1 == s.bottom &&
+                    !prior.material && !prior.light && !s.material) {
+                    prior.top = s.top;
+                    prior.color = s.color;
+                    prior.light = s.light;
+                } else {
+                    append(prior);
+                    prior = s;
+                    prior.mask = bit;
+                }
+            }
         }
+        for (const auto &s : last) append(s);
         std::sort(under->begin(),under->end(),[](const DistantUnderlay &a,const DistantUnderlay &b) {
             return a.cell!=b.cell ? a.cell<b.cell : a.surface.height>b.surface.height;
         });
@@ -456,6 +480,33 @@ void DistantTerrainCache::RecordForwardDraws(int draws, int upload, int gpu)
     for (const auto &entry : tiles) stats.regions += int(entry.second.capacity() * sizeof(DistantSurface));
 }
 #else
+// Older PLD2 summaries carry the colour and light of the top block down
+// the entire solid run. Keep those summaries drawable
+// and resample only the affected local stacks when their source is resident.
+// This scan runs on the disk worker, never for network summaries.
+DataPtr PrepareLocalSummary(DataPtr data)
+{
+    auto candidate = [](int height, uint32_t color, uint8_t flags, uint8_t light) {
+        if (flags || height <= 1)
+            return false;
+        // Color::convert16_32 repeats each RGB nibble. This is only a hint
+        // for scheduling, the live template must confirm HasColorData().
+        return light || (height >= 5 && !((color ^ (color >> 4)) & 0x000f0f0fu));
+    };
+    data->sampled.set();
+    for (const auto &span : data->spans)
+        if (candidate(span.top - span.bottom + 1, span.color, span.material, span.light))
+            data->sampled.reset((span.cell % 128) / 4 + (span.cell / 128) / 4 * 32);
+    for (int z = 0; z < RegionSize; z += MinCell)
+        for (int x = 0; x < RegionSize; x += MinCell)
+        {
+            const auto &c = data->nodes[Index(x, z, MinCell)];
+            if (candidate(c.thickness, c.color, c.flags, c.lightAO >> 4))
+                data->sampled.reset(x / 16 + z / 16 * 32);
+        }
+    data->complete = data->sampled.all();
+    return data;
+}
 DataPtr ReadRegion(const Paths &paths, int key)
 {
     CParaFileInfo info;
@@ -465,9 +516,9 @@ DataPtr ReadRegion(const Paths &paths, int key)
     auto signature = TileHeader(key, info);
     if (paths.readOnly || info.m_mode == CParaFileInfo::ModeFileInZip)
         if (auto data = ReadV2(UserTile(raw), signature))
-            return data;
+            return PrepareLocalSummary(data);
     if (auto data = ReadV2(raw + ".lod", signature))
-        return data;
+        return PrepareLocalSummary(data);
     std::vector<DistantSurface> old;
     if (!ReadTile(raw + ".lod", signature, old))
         return {};
@@ -482,6 +533,7 @@ DataPtr ReadRegion(const Paths &paths, int key)
         if (c.height != Empty && !BlockConfig::IsBlockY(c.height))
             return {};
     }
+    data->UpdateBounds();
     return data;
 }
 struct Ticket
@@ -534,10 +586,26 @@ void WriteRegion(const std::string &raw, bool userCache, const Header &signature
     bool ok =
         file.write(header.data(), header.size()) == header.size() && file.write(compressed.data(), bytes) == bytes;
     file.close();
-    CParaFileInfo info;
-    if (!ok || !ticket.valid || !RegionInfo(raw, info) || signature != TileHeader(signature[1], info) ||
-        !CParaFile::MoveFile(staging.c_str(), path.c_str()))
-        CParaFile::DeleteFile(staging, false);
+    // A brief sharing violation on Windows can block the rename after a successful save.
+    // Retry only on the disk worker. A newer save or changed RAW invalidates this staging file.
+#ifdef _WIN32
+    constexpr int delays[] = {0, 4, 12, 28, 56};
+#else
+    constexpr int delays[] = {0};
+#endif
+    for (int delay : delays)
+    {
+        if (!ok || !ticket.valid)
+            break;
+        if (delay)
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        CParaFileInfo info;
+        if (!RegionInfo(raw, info) || signature != TileHeader(signature[1], info) || !ticket.valid)
+            break;
+        if (CParaFile::MoveFile(staging.c_str(), path.c_str()))
+            return;
+    }
+    CParaFile::DeleteFile(staging, false);
 }
 struct Worker
 {
@@ -616,7 +684,7 @@ struct RegionSlot
     DataPtr data;
     std::future<DataPtr> disk, live;
     std::shared_ptr<Ticket> ticket;
-    bool requested = false, replacingSummary = false;
+    bool requested = false, replacingSummary = false, refiningMaterials = false;
     uint64_t last = 0;
 };
 struct TerrainCandidate
@@ -655,12 +723,38 @@ struct ResidentMesh
 struct Patch
 {
     uint64_t last = 0, target = 0;
+    uint64_t residentSource = 0, targetSource = 0;
     std::future<Mesh> building;
     Mesh pending;
     Buffers uploading;
     ResidentMesh current;
     std::deque<ResidentMesh> history;
     uint32_t offset = 0;
+    void Publish(size_t &gpu)
+    {
+        // A new region snapshot (including border samples) invalidates all old
+        // view variants. Keep the previous mesh drawable until its replacement
+        // is complete, then retire it instead of retaining it for a camera turn.
+        if (residentSource != targetSource)
+        {
+            for (const auto &old : history)
+                gpu -= BufferBytes(old.buffers);
+            history.clear();
+        }
+        if (residentSource == targetSource && !current.buffers.empty() && !pending.vertices.empty())
+            history.push_front(std::move(current));
+        else
+            gpu -= BufferBytes(current.buffers);
+        if (history.size() > 7)
+        {
+            gpu -= BufferBytes(history.back().buffers);
+            history.pop_back();
+        }
+        current = {target, pending.minY, pending.maxY, pending.minEye, pending.maxEye, std::move(uploading)};
+        residentSource = targetSource;
+        pending = {};
+        offset = 0;
+    }
     size_t Bytes() const
     {
         size_t bytes = BufferBytes(current.buffers) + BufferBytes(uploading);
@@ -896,7 +990,9 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
                     {
                         value->source = region->DistantSource();
                         value->revisions = region->DistantRevisions();
-                        value->sampled.set();
+                        slot.refiningMaterials = !value->complete;
+                        if (value->complete)
+                            value->sampled.set();
                         for (int i = 0; i < 1024; ++i)
                             value->stackRevision[i] = value->revisions[(i % 32) / 4 + ((i / 32) / 4) * 8];
                     }
@@ -916,6 +1012,8 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
                                  value->revisions == region->DistantRevisions())))
                 {
                     slot.data = value;
+                    if (value->complete)
+                        slot.refiningMaterials = false;
                     ++stats.completed;
                 }
             }
@@ -958,7 +1056,11 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
                            slot.data->revisions != region->DistantRevisions();
                 if (need)
                 {
-                    s.Build(world, *region, {}, !world.IsRemote() && !region->IsModified());
+                    // Reading a valid old cache must not rewrite it just to improve its shading.
+                    if (slot.refiningMaterials && (slot.data->source != region->DistantSource() ||
+                                                  slot.data->revisions != region->DistantRevisions()))
+                        slot.refiningMaterials = false;
+                    s.Build(world, *region, {}, !world.IsRemote() && !region->IsModified() && !slot.refiningMaterials);
                     ++captures;
                 }
             }
@@ -975,7 +1077,8 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
                     continue;
                 }
                 float d = distance(x, z, 64);
-                if (d <= radius && visible(x, z, 64, BlockConfig::MinBlockY, BlockConfig::MaxBlockY + 1))
+                const auto &bounds = slot.data->bounds[p];
+                if (d <= radius && bounds.minY < bounds.maxY && visible(x, z, 64, bounds.minY, bounds.maxY))
                     patches.push_back({x, z, d});
             }
         }
@@ -1000,6 +1103,18 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
                 visibleData.emplace(e.first, e.second.data);
     } // The worker, allocator, graphics device and mesh upload use no world lock.
     std::sort(patches.begin(), patches.end(), byDistance);
+    const float nearRadius = float(world.GetRenderDist());
+    const float cut = nearRadius - (shadeInShader ? OverlapWidth(nearRadius) : 0.f);
+    // Prime just two jobs at the visible edge on an empty layered view. Moving
+    // the whole ring ahead of nearby tiles delays completion of the new view.
+    if (shadeInShader && !world.IsRemote() && !stats.draws && cut > PatchSize)
+    {
+        const auto edge = std::lower_bound(patches.begin(), patches.end(), cut - PatchSize * 0.5f,
+                                           [](const TerrainCandidate &c, float d) { return c.distance < d; });
+        if (edge != patches.end() && edge->distance < nearRadius + PatchSize)
+            std::rotate(patches.begin(), edge, edge + (std::min)(2, int(patches.end() - edge)));
+    }
+    std::vector<Uint16x3> occupied;
     auto &nearBuilder = ChunkVertexBuilderManager::GetInstance();
     int bytesLeft = first ? (std::max)(0, (std::min)(524288, nearBuilder.GetMaxBytesToUploadPerTick() -
                                                                  nearBuilder.LastUploadBytes()))
@@ -1009,12 +1124,40 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
               : 0;
     size_t gpu = 0;
     int inFlight = 0;
+    constexpr int maxJobs = 12;
+    auto releasePending = [&](Patch &p) {
+        gpu -= BufferBytes(p.uploading);
+        p.uploading.clear();
+        p.pending = {};
+        p.offset = 0;
+        p.building = {};
+    };
     for (auto &pair : s.patches)
     {
         auto &p = pair.second;
         gpu += p.Bytes();
         inFlight += p.building.valid() || !p.pending.vertices.empty();
     }
+    // A sudden turn can put every finished job behind the camera. Free slots
+    // before scheduling the new view, without discarding the resident mesh.
+    if (first && inFlight >= maxJobs)
+        for (auto &entry : s.patches)
+        {
+            auto &p = entry.second;
+            if (p.pending.vertices.empty() && !Ready(p.building))
+                continue;
+            const int x = (entry.first % 512) * PatchSize, z = (entry.first / 512) * PatchSize;
+            auto region = visibleData.find((x >> 9) + (z >> 9) * 64);
+            if (region != visibleData.end())
+            {
+                const auto &b = region->second->bounds[((x & 511) >> 6) + ((z & 511) >> 6) * 8];
+                if (distance(x, z, PatchSize) <= radius && visible(x, z, PatchSize, b.minY, b.maxY))
+                    continue;
+            }
+            releasePending(p);
+            if (--inFlight <= maxJobs - 4)
+                break;
+        }
     std::vector<Draw> draws;
     const auto fog = scene->GetFogColor();
     const float light = 0.25f + 0.75f * Math::Clamp(world.GetSunIntensity(), 0.f, 1.f);
@@ -1023,9 +1166,21 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
     {
         int regionKey = (c.x >> 9) + (c.z >> 9) * 64, patchKey = (c.x >> 6) + (c.z >> 6) * 512;
         const auto &data = visibleData.at(regionKey);
+        int px = c.x & 511, pz = c.z & 511, pi = px / 64 + (pz / 64) * 8;
+        const auto &bounds = data->bounds[pi];
+        auto farthestDepth = [&](int minY, int maxY) {
+            const Vector3 corner(float(ahead.x > 0 ? c.x + 64 : c.x), float(ahead.y > 0 ? maxY : minY),
+                                 float(ahead.z > 0 ? c.z + 64 : c.z));
+            return (corner - eye).dotProduct(ahead);
+        };
+        // Leave one column of prefetch margin when moving. Hidden patches should
+        // not consume the first mesh jobs and uploads needed at the visible edge.
+        if (shadeInShader && !world.IsRemote() && c.distance < nearRadius &&
+            farthestDepth(bounds.minY, bounds.maxY) < cut - 16.f &&
+            world.GetDistantPatchCoverage(camera, c.x, c.z, bounds.minY, bounds.maxY, occupied) == 0xffff)
+            continue;
         auto &p = s.patches[patchKey];
         p.last = s.frame;
-        int px = c.x & 511, pz = c.z & 511, pi = px / 64 + (pz / 64) * 8;
         // Query the matching four-block boundary samples, even across a Region.
         std::array<DataPtr, 4> neighbors{};
         int rx = c.x >> 9, rz = c.z >> 9;
@@ -1072,6 +1227,7 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
                 mix(other->meshRevision[adjacent[i]]);
             }
         }
+        const uint64_t sourceKey = target;
         mix(step);
         mix(q & 3);
         mix(lightBin);
@@ -1090,26 +1246,26 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
         if (Ready(p.building))
         {
             Mesh next = p.building.get();
+            --inFlight;
             if (!resident && (p.current.buffers.empty() ||
                               (p.target == target && eyeHeight >= next.minEye && eyeHeight <= next.maxEye)))
             {
                 p.pending = std::move(next);
                 if (p.pending.vertices.empty())
                 {
-                    gpu -= BufferBytes(p.current.buffers);
-                    p.current = {p.target, p.pending.minY, p.pending.maxY, p.pending.minEye, p.pending.maxEye, {}};
+                    p.Publish(gpu);
                     resident = p.current.Matches(target, eyeHeight);
                 }
+                else
+                    ++inFlight;
             }
         }
         if (resident && !p.pending.vertices.empty())
         {
-            gpu -= BufferBytes(p.uploading);
-            p.uploading.clear();
-            p.offset = 0;
-            p.pending = {};
+            --inFlight;
+            releasePending(p);
         }
-        if (first && !resident && !p.building.valid() && p.pending.vertices.empty() && inFlight < 12)
+        if (first && !resident && !p.building.valid() && p.pending.vertices.empty() && inFlight < maxJobs)
         {
             p.building = s.worker.Push(0, [data, neighbors, px, pz, step, q, eyeHeight, lightBin, hazeBin, fog, shadeInShader] {
                 auto mesh = BuildMesh(*data, px, pz, step, q, eyeHeight, neighbors);
@@ -1118,12 +1274,16 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
                 {
                     float emission = float((v.attributes >> 20) & 15) / 15.f;
                     float ao = 0.75f + 0.25f * float((v.attributes >> 16) & 15) / 15.f;
+                    // S0_POS_COLOR has one free byte: low four bits are light, 16 water, 32 foliage.
+                    const unsigned flags = v.attributes >> 24;
+                    const unsigned material = ((v.attributes >> 20) & 15) | (flags & Water ? 16 : flags & Foliage ? 32 : 0);
                     v.color = (LinearColor(v.color) * ((std::max)(emission, bright * ao) * (1 - haze)) + fog * haze)
-                                  .CopyWithNewOpacity(shadeInShader ? emission : 1.f);
+                                  .CopyWithNewOpacity(shadeInShader ? float(material) / 255.f : 1.f);
                 }
                 return mesh;
             });
             p.target = target;
+            p.targetSource = sourceKey;
             if (p.building.valid())
                 ++inFlight;
         }
@@ -1150,17 +1310,8 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
                     p.offset += count;
                     if (p.offset == v.size())
                     {
-                        if (!p.current.buffers.empty())
-                            p.history.push_front(std::move(p.current));
-                        if (p.history.size() > 7)
-                        {
-                            gpu -= BufferBytes(p.history.back().buffers);
-                            p.history.pop_back();
-                        }
-                        p.current = {p.target,         p.pending.minY,   p.pending.maxY,
-                                     p.pending.minEye, p.pending.maxEye, std::move(p.uploading)};
-                        p.pending = {};
-                        p.offset = 0;
+                        --inFlight;
+                        p.Publish(gpu);
                     }
                 }
             }
@@ -1170,11 +1321,17 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
         const float dy = (std::max)({float(p.current.minY) - eye.y, eye.y - float(p.current.maxY), 0.f});
         if (c.distance * c.distance + dy * dy > float(radius) * radius)
             continue;
-        if (c.distance + (shadeInShader ? 24 : 0) < world.GetRenderDist() && world.CoversDistantPatch(c.x, c.z, p.current.minY, p.current.maxY))
-            continue;
+        uint16_t coverage = 0;
+        if (c.distance < nearRadius)
+        {
+            coverage = world.GetDistantPatchCoverage(camera, c.x, c.z, p.current.minY, p.current.maxY, occupied);
+            // c.distance is the nearest point. A patch can straddle the handoff even when the eye is inside it.
+            if (coverage == 0xffff && farthestDepth(p.current.minY, p.current.maxY) < cut)
+                continue;
+        }
         // Reverse the traversal after collection so more distant patches paint first.
         for (auto it = p.current.buffers.rbegin(); it != p.current.buffers.rend(); ++it)
-            draws.push_back({(*it)->handle, int((*it)->handle->GetSize() / sizeof(Vertex)), c.x, c.z});
+            draws.push_back({(*it)->handle, int((*it)->handle->GetSize() / sizeof(Vertex)), c.x, c.z, coverage});
     }
     std::reverse(draws.begin(), draws.end());
     // Evict for memory pressure rather than invalidating static buffers on every turn.
@@ -1193,14 +1350,12 @@ std::vector<DistantTerrainCache::Draw> DistantTerrainCache::Prepare(BlockWorldCl
     for (auto it = s.patches.begin(); it != s.patches.end();)
     {
         auto &p = it->second;
-        if (p.last + 90 < s.frame && (p.pending.vertices.size() || p.building.valid()))
-        {
-            gpu -= BufferBytes(p.uploading);
-            p.uploading.clear();
-            p.pending = {};
-            p.offset = 0;
-            p.building = {};
-        }
+        // After a turn, reclaim finished off-screen work only under queue pressure.
+        // Keep resident meshes for a quick return and leave running jobs alone.
+        const bool reclaim = inFlight >= maxJobs && p.last + 2 < s.frame &&
+                             (!p.pending.vertices.empty() || Ready(p.building));
+        if ((p.last + 90 < s.frame || reclaim) && (!p.pending.vertices.empty() || p.building.valid()))
+            releasePending(p);
         if (p.last != s.frame && (gpu > MeshBudget * 3 / 4 || (p.current.buffers.empty() && p.last + 120 < s.frame)))
         {
             gpu -= p.Bytes();

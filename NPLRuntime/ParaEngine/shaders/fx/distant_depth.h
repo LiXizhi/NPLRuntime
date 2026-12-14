@@ -1,7 +1,8 @@
 float bayer2(float2 p) {return 2*p.x+3*p.y-4*p.x*p.y;}
 float bayer4(float2 pixel) {
-    float2 p=floor(pixel);
-    return (4*bayer2(fmod(p,2))+bayer2(fmod(floor(p*0.5),2))+0.5)/16;
+    // Screen quads can start half a texel before the viewport. Keep the 4x4 pattern periodic for negative UVs.
+    float2 p=frac(floor(pixel)*0.25)*4.0;
+    return (4*bayer2(fmod(p,2))+bayer2(floor(p*0.5))+0.5)/16;
 }
 // Evaluate both coverage masks from the same viewport pixel. Equality belongs to far.
 bool distantWins(float farZ,float nearZ,float2 pixel,float4 band)

@@ -48,15 +48,19 @@ class Tile:
         self.spans = {}
         for cell, mask, bottom, top, color, material, light in SPAN.iter_unpack(payload[split:]):
             assert bottom <= top and mask and cell < 128 * 128
-            self.spans.setdefault(cell, []).append((mask, bottom, top, material))
+            self.spans.setdefault(cell, []).append((mask, bottom, top, material, light, color))
+        assert all(len(records) <= 16 * 3 for records in self.spans.values())
         self.size = len(encoded)
         self.count = segments
 
-    def at(self, x, z):
+    def materials(self, x, z):
         x, z = x % 512, z % 512
         mask = 1 << ((x % 4) + 4 * (z % 4))
         spans = self.spans.get((z // 4) * 128 + x // 4, [])
-        return [(bottom, top, flags) for bits, bottom, top, flags in spans if bits & mask]
+        return [(bottom, top, flags, light, color) for bits, bottom, top, flags, light, color in spans if bits & mask]
+
+    def at(self, x, z):
+        return [row[:3] for row in self.materials(x, z)]
 
 def main():
     args = argparse.ArgumentParser()
@@ -79,6 +83,18 @@ def main():
     island = at(19456,19217)
     assert any(lo==86 and hi==90 for lo,hi,_ in island), island
     assert not any(lo <= 65 <= hi for lo,hi,_ in island), island
+    for x, cap in ((19450, 64), (19462, 65)):
+        tile = tiles[x // 512]
+        lamp = tile.materials(x, 19194)
+        assert [row[:2] for row in lamp if row[3]] == [(64, cap)], lamp
+        assert any(row[:4] == (45, 63, 0, 0) for row in lamp), lamp
+        assert any(lo <= 17 <= hi and flags & 1 for lo, hi, flags in at(x, 19194)), lamp
+        assert any(lo <= 16 <= hi and not flags & 1 for lo, hi, flags in at(x, 19194)), lamp
+        control = tile.materials(x + 1, 19194)
+        assert any(row[:4] == (45, 63, 0, 0) for row in control) and not any(row[3] for row in control), control
+    building = tiles[38].materials(19466, 19194)
+    assert (60, 61, 0, 0, 0xffbb6644) in building, building
+    assert (45, 59, 0, 0, 0xffeeeedd) in building, building
     for rx,tile in tiles.items():
         print(f"{rx}_37: {tile.count} spans, {len(tile.spans)} detailed cells, {tile.size} bytes")
 if __name__=="__main__":
