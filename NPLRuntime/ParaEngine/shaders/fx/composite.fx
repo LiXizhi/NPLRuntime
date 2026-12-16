@@ -519,13 +519,24 @@ float CellHash(float2 cell)
     return frac((p.x + p.y) * p.z);
 }
 
+// Adjacent waves must agree on the value at a shared corner. At large world
+// coordinates, folding (cell + 1) * 0.1031 into a multiply-add can change
+// the hash. Wrap first and use exact binary fractions for each lattice point.
+float WaveCellHash(float2 cell)
+{
+	float2 p = frac(cell / 2048.0);
+	p = frac(p * float2(211.0, 233.0));
+	p += dot(p, p + 45.32);
+	return frac(p.x * p.y);
+}
+
 float WaveNoise(float2 p)
 {
 	float2 cell = floor(p);
 	float2 u = frac(p);
 	u = u * u * (3.0 - 2.0 * u);
-	return lerp(lerp(CellHash(cell), CellHash(cell + float2(1,0)), u.x),
-		lerp(CellHash(cell + float2(0,1)), CellHash(cell + 1.0), u.x), u.y);
+	return lerp(lerp(WaveCellHash(cell), WaveCellHash(cell + float2(1,0)), u.x),
+		lerp(WaveCellHash(cell + float2(0,1)), WaveCellHash(cell + 1.0), u.x), u.y);
 }
 
 // Shared linear-light palette for dome, haze and rays that leave the screen.
