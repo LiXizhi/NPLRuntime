@@ -283,6 +283,9 @@ void ParaEngineSettings::LoadGameEffectSet(int nSetID)
 		CGlobals::GetEffectManager()->SetDefaultEffectMapping(0);
 		CGlobals::GetScene()->EnableFullScreenGlow(false);
 		ParaScripting::ParaScene::EnableLighting(false);
+		// A previous high preset may still be drawing a shadow map, even
+		// though the fixed function path cannot use it.
+		ParaScripting::ParaScene::SetShadowMethod(0);
 		SetTextureLOD(1);
 		break;
 	case -1:

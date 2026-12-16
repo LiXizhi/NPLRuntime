@@ -106,6 +106,7 @@ namespace ParaEngine
 		CBaseObject* m_pRenderObject;
 		/// whether this object is occluded. default to 0, which means undetermined. 
 		int m_nOccluded;
+		bool m_drawCharacter = false;
 	public:
 		/** create a new post render object. The Object surface to camera distance will be automatically computed.*/
 		//PostRenderObject(CBaseObject* pRenderObject);

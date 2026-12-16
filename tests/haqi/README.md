@@ -349,31 +349,51 @@ session's disabled setting cannot hide the bug.
 
 ### Avatar and display checks
 
-Character triangles use an adaptive budget by default on all engine backends.
-`MaxCharTriangles` remains the configured base limit (150,000 in Haqi), while
-the read-only `EffectiveMaxCharTriangles` reports the current rendering limit.
-Every two seconds, if characters were omitted and the time-weighted average
-FPS is at least 50, the effective limit grows by 25%. An average below 35
-reduces it by 20%, down to the configured base. Between those thresholds it
-holds steady. Brief FPS dips and frames up to 500 ms contribute to the average
-instead of restarting a fast-frame streak and preventing further growth.
-Background windows, invalid FPS samples, and loading stalls do not grow it.
-Changing `MaxCharTriangles` or resetting the scene clears the learned budget.
+Haqi's kids and teen scripts set `MaxCharTriangles` to 150,000 for the normal
+crowd display. With `AdaptiveCharTriangleBudget` enabled, read the actual
+working budget from `EffectiveMaxCharTriangles`. The client chooses the first
+matching preset below. Low graphics quality alone does not imply slow hardware.
 
-For a strict limit, set the scene's `AdaptiveCharTriangleBudget` field false;
-this immediately restores the configured budget. Setting it true resumes
-adaptation. A zero or negative base retains the previous rendering behavior.
-Other culling and per-importance character-count limits still apply.
+| Preset | Conditions | Initial | Minimum | Maximum |
+|---|---|---:|---:|---:|
+| Low | Low-end GPU capabilities, up to two hardware threads, or compatibility mode (1024) | 120,000 | 60,000 | 200,000 |
+| High | At least eight hardware threads, shader model 5 or higher and positive effect level | 300,000 | 150,000 | 800,000 |
+| Standard | Other devices | 200,000 | 100,000 | 400,000 |
+
+Every two seconds, a time-weighted average of at least 50 FPS allows 20% growth,
+and 40–49 FPS allows 10% growth. Both require omitted character draws.
+At 30–39 FPS the limit holds steady. Below 30 FPS it falls by 15%, or 30%
+below 20 FPS. The client skips a decrease when it reaches at least 90% of the
+requested frame rate. After a decrease, one stable window must pass before
+growth resumes. Inactive windows, invalid samples and frames longer than
+500 ms clear the sampling window. Resetting the scene or changing presets
+restores the starting budget.
+
+Disabling adaptation restores the configured limit. Other Haqi settings,
+including the teen display toggle's 50,000, remain fixed. The Creator client
+retains its original adaptive policy. The triangle limit is a soft budget.
+The last admitted mount and its riders can finish together. The visible
+models and round drop shadows use the same selection while transparent
+models retain their back-to-front draw order. In adaptive Haqi presets the
+shadow map admits nearby character casters up to one third of the working
+budget, estimated from their model costs. Other shadow casters keep the
+existing count limit. Switching to compatibility mode disables the shadow map.
 
 Build `AdaptiveCharacterBudgetTest` and run
 `ctest --test-dir build/mac -R adaptive_character_budget_unit --output-on-failure`
 for the FPS/budget regression cases. In a crowded Haqi plaza, compare strict
-and adaptive modes without moving the camera, wait for the budget to grow,
-and check that previously omitted characters appear while FPS stays healthy.
+and adaptive modes without moving the camera. With a crowded view, check
+that close mounts stay paired with their riders and budget omissions leave
+no floating drop shadows. Rotate the camera and compare each angle against
+the same view at a fixed 1,000,000 triangles. Test a 30 FPS cap separately
+from sustained load with a 60 FPS target. Under sustained load repeat at high
+quality, then switch directly to compatibility mode and check that
+`SetShadow` is false. A shadow pass can also set `IsLastFrameRendered`,
+so check the main-view screenshot in addition to the object flags.
 The read-only `CharacterTriangleBudgetCulled` scene field counts character
 draws skipped by the triangle budget in the previous frame (excluding shadow
-passes). Check that this reaches zero; a single budget increase is insufficient
-evidence that the crowd now fits.
+passes). Zero means the crowd fits. Omissions can remain at the maximum
+budget or when the frame rate is too low to grow the budget.
 
 For the missing avatar body and face, enter a Paracraft world from Haqi with
 a customized character. Paste [test_avatar_texture_reload.lua](test_avatar_texture_reload.lua)

@@ -8,6 +8,7 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include "ParaEngineSettings.h"
+#include "BootStrapper.h"
 #include "SpriteObject.h"
 #include "ShadowMap.h"
 #include "GlowEffect.h"
@@ -28,6 +29,7 @@
 #include "BipedStateManager.h"
 #include "EnvironmentSim.h"
 #include "BipedObject.h"
+#include "CharacterDrawPlan.h"
 #include "AutoCamera.h"
 #include "SkyMesh.h"
 #include "ParaWorldAsset.h"
@@ -266,7 +268,7 @@ void CSceneObject::CreateAttributeModels()
 void CSceneObject::ResetScene()
 {
 	Cleanup();
-	m_characterBudget.Reset(m_characterBudget.GetConfigured());
+	SetMaxCharTriangles(m_characterBudget.GetConfigured());
 
 	if (m_pPhysicsWorld)
 		m_pPhysicsWorld->ResetPhysics();
@@ -343,9 +345,36 @@ void CSceneObject::LoadDefaultEventBinding()
 	pBinding->MapEvent(EM_KEY_P, EM_GM_PAUSE);
 }
 
+static AdaptiveCharacterBudget::Profile HaqiCharacterProfile()
+{
+	using Profile = AdaptiveCharacterBudget::Profile;
+	auto* device = CGlobals::GetRenderDevice();
+	if (!device)
+		return Profile::Standard;
+
+	// Haqi defaults to low effects even on fast machines. Check actual GPU
+	// capability separately and reserve the high preset for higher visual settings.
+	static const int threads = CGlobals::GetSettings().GetHardwareConcurrency();
+	const auto& caps = device->GetCaps();
+	const int effects = CGlobals::GetSettings().GetGameEffectSet();
+	if (caps.IsLowEndDevice() || threads <= 2 || effects == 1024)
+		return Profile::Low;
+	if (threads >= 8 && caps.GetShaderModelMajor() >= 5 && effects > 0)
+		return Profile::High;
+	return Profile::Standard;
+}
+
 void CSceneObject::SetMaxCharTriangles(int nNum)
 {
-	m_characterBudget.Reset(nNum);
+	using Profile = AdaptiveCharacterBudget::Profile;
+	auto profile = Profile::Legacy;
+	if (CBootStrapper::GetSingleton()->IsHaqiClient())
+	{
+		// The shipped kids and teen scripts both use 150000 for Show. Do not
+		// expand the teen Hide setting or an explicitly requested custom limit.
+		profile = nNum == 150000 ? HaqiCharacterProfile() : Profile::Fixed;
+	}
+	m_characterBudget.Reset(nNum, profile);
 }
 
 int  CSceneObject::GetMaxCharTriangles()
@@ -1607,7 +1636,8 @@ bool CSceneObject::PrepareRenderObject(CBaseObject* pObj, CBaseCamera* pCamera, 
 				DWORD dwColor = COLOR_ARGB(255, 255, 0, 0);
 				pViewClippingObject->DrawBoundingBox(&sceneState, dwColor);
 			}
-			if (pObj->GetSelectGroupIndex() >= 0)
+			// Normal bipeds enter the selection pass only after their budget decision.
+			if (pObj->GetSelectGroupIndex() >= 0 && (!pObj->IsBiped() || pObj->GetRenderOrder() >= m_fPostRenderQueueOrder))
 			{
 				sceneState.listSelections.push_back(PostRenderObject(pObj, fObjectToCameraDist));
 			}
@@ -2132,15 +2162,29 @@ int CSceneObject::PrepareRender(CBaseCamera* pCamera, SceneState* pSceneState)
 	std::sort(sceneState.listPRTransparentBiped.begin(), sceneState.listPRTransparentBiped.end(), GreaterPostRenderObj_NoTechBatch<PostRenderObject>());
 
 	/** sort by distance: front to back */
-	if (m_nMaxNumShadowCasters < (int)sceneState.listShadowCasters.size())
+	auto& casters = sceneState.listShadowCasters;
+	const bool limitCharacterShadows = m_characterBudget.UsesHaqiPreset() && !casters.empty();
+	if (limitCharacterShadows || m_nMaxNumShadowCasters < (int)casters.size())
 	{
-		// remove shadows casters that are far from the eye position.
-		std::sort(sceneState.listShadowCasters.begin(), sceneState.listShadowCasters.end(), LessPostRenderObj_NoTechBatch<PostRenderObject>());
-		int nRemoveNum = (int)sceneState.listShadowCasters.size() - m_nMaxNumShadowCasters;
-		SceneState::List_PostRenderObject_Type::iterator itFrom = sceneState.listShadowCasters.end();
-		for (int i = 0; i < nRemoveNum; ++i)
-			--itFrom;
-		sceneState.listShadowCasters.erase(itFrom, sceneState.listShadowCasters.end());
+		std::sort(casters.begin(), casters.end(), LessPostRenderObj_NoTechBatch<PostRenderObject>());
+		if (m_nMaxNumShadowCasters < (int)casters.size())
+			casters.erase(casters.begin() + m_nMaxNumShadowCasters, casters.end());
+		if (limitCharacterShadows)
+		{
+			// Shadow triangles are charged before the main pass. Keep roughly
+			// two thirds for visible models as the Haqi budget falls under load.
+			int allowance = m_characterBudget.GetShadowAllowance();
+			casters.erase(std::remove_if(casters.begin(), casters.end(), [&](const PostRenderObject& item) {
+				if (!item.m_pRenderObject->IsBiped())
+					return false;
+				auto* biped = static_cast<CBipedObject*>(item.m_pRenderObject);
+				const int cost = biped->EstimateDrawTriangles(sceneState, item.m_fObjectToCameraDistance);
+				if (cost > allowance)
+					return true;
+				allowance -= cost;
+				return false;
+			}), casters.end());
+		}
 	}
 	// only for effect batch
 	std::sort(sceneState.listShadowCasters.begin(), sceneState.listShadowCasters.end(), LessPostRenderObj<PostRenderObject>());
@@ -2395,8 +2439,14 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	CAutoCamera* pCamera = (CAutoCamera*)GetCurrentCamera();
 	sceneState.dTimeDelta = dTimeDelta;
 	auto* app = CGlobals::GetApp();
+	if (m_characterBudget.UsesHaqiPreset())
+	{
+		const auto current = HaqiCharacterProfile();
+		if (current != m_characterBudget.GetProfile())
+			m_characterBudget.Reset(m_characterBudget.GetConfigured(), current);
+	}
 	m_characterBudget.Update(app ? app->GetFPS() : 0, dTimeDelta,
-		app && app->IsAppActive());
+		app && app->IsAppActive(), app && !CGlobals::GetSettings().GetProfileUnlimitedFPS() ? app->GetRefreshTimer() : 0);
 	CapeSimulationBudget::GetInstance().BeginFrame(app ? app->GetFPS() : 0, dTimeDelta);
 	++sceneState.m_nRenderCount;
 	SetFrameNumber(sceneState.m_nRenderCount);
@@ -2606,6 +2656,50 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	/// Draw queued bipeds
 	/// we draw biped after its shadow, because we do not want biped to cast shadows on its own
 	int nCharacterRendered = 0;
+	// Allocate both queues before submitting any drop shadows. Transparent
+	// characters still draw back to front, but no longer get budget in that order.
+	if (!sceneState.listPRBiped.empty() || !sceneState.listPRTransparentBiped.empty())
+	{
+		CharacterDrawPlan plan(sceneState.listPRBiped.size() + sceneState.listPRTransparentBiped.size());
+		auto* player = GetCurrentPlayer();
+		std::vector<PostRenderObject*> selected;
+		auto collect = [&](SceneState::List_PostRenderObject_Type& queue) {
+			for (auto& item : queue)
+			{
+				auto* biped = static_cast<CBipedObject*>(item.m_pRenderObject);
+				if (!biped || item.IsOccluded() || biped->GetOpacity() == 0.f ||
+					(biped == player && !CanShowMainPlayer()))
+					continue;
+
+				// Match the mount reference used by CBipedObject::GetRenderMatrix.
+				IRefObject* mount = nullptr;
+				if (biped->GetLastWayPoint().GetPointType() == BipedWayPoint::COMMAND_MOUNT)
+				{
+					if (auto* ref = biped->GetRefObjectByTag(0))
+						mount = ref->m_object;
+				}
+				const float distance = item.m_fObjectToCameraDistance;
+				const bool highlighted = biped->GetSelectGroupIndex() >= 0;
+				if (highlighted)
+					selected.push_back(&item);
+				plan.Add(static_cast<IRefObject*>(biped), mount, biped == player || highlighted,
+					biped->GetRenderImportance(), distance, biped->EstimateDrawTriangles(sceneState, distance),
+					item.m_drawCharacter);
+			}
+		};
+		collect(sceneState.listPRBiped);
+		collect(sceneState.listPRTransparentBiped);
+		const int skipped = plan.Select(m_characterBudget.GetEffective(),
+			RenderDevice::GetPerfCount(RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER),
+			[&](int importance) { return sceneState.CheckAddRenderCount(importance); },
+			!sceneState.m_MaxRenderCount.empty());
+		for (const auto* item : selected)
+			if (item->m_drawCharacter)
+				sceneState.listSelections.push_back(*item);
+		if (!sceneState.IsShadowPass())
+			for (int i = 0; i < skipped; ++i)
+				m_characterBudget.ReportExceeded();
+	}
 	if (!sceneState.listPRBiped.empty())
 	{
 		nCharacterRendered += RenderSelection(RENDER_CHARACTERS);
@@ -3455,7 +3549,6 @@ int CSceneObject::RenderCharacters(SceneState& sceneState, SceneState::List_Post
 	int nObjCount = 0;
 	if (!listPRBiped.empty())
 	{
-		CBaseObject* pPlayer = GetCurrentPlayer();
 		//render drop shadow
 		if (m_dropShadowRenderer && !IsShadowMapEnabled() && !m_bRenderMeshShadow && m_renderDropShadow && !sceneState.IsShadowPass())
 		{
@@ -3464,8 +3557,7 @@ int CSceneObject::RenderCharacters(SceneState& sceneState, SceneState::List_Post
 			SceneState::List_PostRenderObject_Type::iterator itCurCP, itEndCP = listPRBiped.end();
 			for (itCurCP = listPRBiped.begin(); itCurCP != itEndCP; ++itCurCP)
 			{
-				if (itCurCP->m_pRenderObject != 0 && !((*itCurCP).IsOccluded())
-					&& sceneState.CheckAddRenderCount((*itCurCP).m_pRenderObject->GetRenderImportance())
+				if (itCurCP->m_pRenderObject && itCurCP->m_drawCharacter
 					&& itCurCP->m_pRenderObject->IsShadowCaster())
 				{
 					if (itCurCP->m_pRenderObject->IsBiped())
@@ -3474,9 +3566,6 @@ int CSceneObject::RenderCharacters(SceneState& sceneState, SceneState::List_Post
 						if (pBiped->GetMaxSpeed() <= 0 || pBiped->GetOpacity() == 0.f)
 							continue;
 					}
-
-					if ((*itCurCP).m_pRenderObject == pPlayer && !CanShowMainPlayer())
-						continue;
 
 					CBipedStateManager* pSm = itCurCP->m_pRenderObject->GetBipedStateManager();
 					if (pSm && pSm->IsMounted())
@@ -3501,23 +3590,17 @@ int CSceneObject::RenderCharacters(SceneState& sceneState, SceneState::List_Post
 
 		CGlobals::GetEffectManager()->BeginEffect(TECH_CHARACTER, &(sceneState.m_pCurrentEffect));
 
-		bool bHasPlayer = false;
-		/** sort by the primary asset : in this case it's MA */
 		for (auto& item : listPRBiped)
 		{
-			if (item.m_pRenderObject != 0 && !(item.IsOccluded()) && sceneState.CheckAddRenderCount(item.m_pRenderObject->GetRenderImportance()))
-			{
-				if (item.m_pRenderObject == pPlayer && !CanShowMainPlayer())
-					continue;
-				if (RenderDevice::GetPerfCount(RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER) < m_characterBudget.GetEffective())
-				{
-					sceneState.SetCameraToCurObjectDistance(item.m_fObjectToCameraDistance);
-					item.m_pRenderObject->Draw(&sceneState);
-					++nObjCount;
-				}
-				else if (!sceneState.IsShadowPass())
-					m_characterBudget.ReportExceeded();
-			}
+			if (!item.m_pRenderObject || !item.m_drawCharacter)
+				continue;
+			sceneState.SetCameraToCurObjectDistance(item.m_fObjectToCameraDistance);
+			const int before = RenderDevice::GetPerfCount(RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER);
+			item.m_pRenderObject->Draw(&sceneState);
+			if (item.m_pRenderObject)
+				static_cast<CBipedObject*>(item.m_pRenderObject)->RecordDrawTriangles(
+					RenderDevice::GetPerfCount(RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER) - before);
+			++nObjCount;
 		}
 	}
 	return nObjCount;
