@@ -136,6 +136,7 @@ namespace ParaEngine
 				{ "vignetting", ":IDR_FX_VIGNETTING" },
 				{ "composite", ":IDR_FX_COMPOSITE" },
 				{ "compositeterrain", ":IDR_FX_COMPOSITE_TERRAIN" },
+				{ "compositefilm", ":IDR_FX_COMPOSITE_FILM" },
 				{ "compositelite", ":IDR_FX_COMPOSITE_LITE" },
 				{ "final", ":IDR_FX_FINAL" },
 				{ "mrt_blocks", ":IDR_FX_MRT_BLOCKS" },

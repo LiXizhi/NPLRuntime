@@ -60,7 +60,10 @@ float WaterWind = 0; // Opt-in wind strength for exposed block water, 0..1.
 // Camera submersion in world units, animation time in seconds, absolute camera XZ.
 float4 WaterView = float4(0, 0, 0, 0);
 float QualityLevel = 4.0f;
-float FilmLook = 0.0f; // /shader 21 uses the level 9 sampling budget.
+#ifdef FILM_EFFECTS
+// Fill intensity, wave amplitude, wave speed, bevel radius in blocks.
+float4 FilmSettings = float4(1.0, 1.0, 1.0, 0.055);
+#endif
 float SkyVisibilityView = 0.0f;
 float TransparentSky = 0.0f;
 #ifdef BLOCK_SURFACE_EFFECTS
@@ -211,6 +214,9 @@ struct SurfaceStruct2
 	int category_id;
 	float3 	color;					// Diffuse texture "color texture" in linear color space (gamma decoded)
 	float	sunlightVisibility;
+#ifdef FILM_EFFECTS
+	float   skyLight;
+#endif
 	float	torch_light_strength;
 	float3 	normal;					// Screen-space surface normals
 	float3	cameraSpacePos;
@@ -512,13 +518,7 @@ float3 ViewPosition(float2 coord, float depth)
 	return float3((ndc.x - matProjection._31) * invP11, (-ndc.y - p32) * invP22, 1.0f) * depth;
 }
 
-float CellHash(float2 cell)
-{
-    float3 p = frac(float3(cell.x, cell.y, cell.x) * 0.1031);
-    p += dot(p, p.yzx + 33.33);
-    return frac((p.x + p.y) * p.z);
-}
-
+#ifdef FILM_EFFECTS
 // Adjacent waves must agree on the value at a shared corner. At large world
 // coordinates, folding (cell + 1) * 0.1031 into a multiply-add can change
 // the hash. Wrap first and use exact binary fractions for each lattice point.
@@ -553,17 +553,18 @@ float3 FilmSky(float3 ray)
 	float glow = pow(saturate(dot(ray,sunDirection)), 14.0) * dusk * (1.0 - night);
 	return sky + float3(1.2,0.45,0.14) * glow;
 }
+#endif
 
 float3 DecodeSurfaceAlbedo(float3 rawLinear)
 {
-	if (FilmLook > 0.5)
-	{
-		// Retain texture detail while softening the contrast of saturated paints.
-		float3 pigment = pow(max(rawLinear, 0.0), 0.94);
-		return lerp(pigment, dot(pigment, float3(0.25,0.62,0.13)).xxx, 0.085);
-	}
+#ifdef FILM_EFFECTS
+	// Retain texture detail while softening the contrast of saturated paints.
+	float3 pigment = pow(max(rawLinear, 0.0), 0.94);
+	return lerp(pigment, dot(pigment, float3(0.25,0.62,0.13)).xxx, 0.085);
+#else
 	float3 a = pow(max(rawLinear, 0.0f), 1.16f);
 	return lerp(a, dot(a, float1(0.3333f).xxx), 0.021f);
+#endif
 }
 
 #ifdef BLOCK_SURFACE_EFFECTS
@@ -1007,13 +1008,12 @@ float ApplyRoundedBlockBorders(inout SurfaceStruct surface, inout float sun_ligh
 			if (validSelf)
 			{
 				handledByVoxelGrid = true;
-				if (FilmLook > 0.5)
-				{
-					// Adjacent flush blocks share a narrow joint. Fade before the
-					// 32-cell neighborhood scrolls, just like the silhouette bevel.
-					float joint = 1.0 - smoothstep(0.0,0.038,min(du,dv));
-					surface.albedo *= 1.0 - 0.29 * joint * voxFade;
-				}
+#ifdef FILM_EFFECTS
+				// Adjacent flush blocks share a narrow joint. Fade before the
+				// 32-cell neighborhood scrolls, just like the silhouette bevel.
+				float joint = 1.0 - smoothstep(0.0,0.038,min(du,dv));
+				surface.albedo *= 1.0 - 0.29 * joint * voxFade;
+#endif
 
 				// Transform the view origin just like worldRel. Indexing row 3 reads
 				// the transposed axis on WebGL and shifts the bevel across the face.
@@ -1047,8 +1047,11 @@ float ApplyRoundedBlockBorders(inout SurfaceStruct surface, inout float sun_ligh
 				su = (pu < 0.5f) ? -1.0f : 1.0f;
 				sv = (pv < 0.5f) ? -1.0f : 1.0f;
 
-				// Narrower radius for the small, molded bevel in the film.
-				float R = (FilmLook > 0.5 ? 0.055f : 0.115f) * voxFade;
+#ifdef FILM_EFFECTS
+				float R = FilmSettings.w * voxFade;
+#else
+				float R = 0.115f * voxFade;
+#endif
 				float wAO = 0.16f * voxFade;
 				if (min(du, dv) >= wAO)
 					return 1.0f;
@@ -1598,7 +1601,8 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	{
 		PSOut sky;
 		sky.Color = float4(rawColorSRGB,1);
-		if (FilmLook > 0.5 && UseSceneFog < 0.5 && TransparentSky < 0.5)
+#ifdef FILM_EFFECTS
+		if (UseSceneFog < 0.5 && TransparentSky < 0.5)
 		{
 			float3 ray = mul(normalize(input.CameraEye), (float3x3)matViewInverse);
 			float3 original = pow(max(rawColorSRGB,0.0), 2.2);
@@ -1608,6 +1612,7 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 			dome += original * disc * 0.48;
 			sky.Color.rgb = pow(lerp(dome, original, saturate(rainStrength + CloudThickness)), 1.0/2.2);
 		}
+#endif
 		sky.Color2 = float4(1,1,1,0);
 		if (SkyVisibilityView > 0.5) sky.Color = float4(0.15,0.15,0.15,1);
 		else if (Cinema.w == 1) sky.Color = float4(1,1,1,1);
@@ -1689,12 +1694,13 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	float3 warmSunColor = SunColor.rgb * lerp(float3(1.0f, 1.0f, 1.0f), float3(1.20f, 0.84f, 0.58f), horizonWarmth);
 	float moonLightStrength = smoothstep(0.08f, 0.55f, timeMidnight) * (1.0f - rainStrength) * (1.0f - CloudThickness);
 	float3 moonDirectColor = float3(0.14f, 0.22f, 0.38f) * moonLightStrength;
-	if (FilmLook > 0.5)
+#ifdef FILM_EFFECTS
 	{
 		float warmth = 1.0 - smoothstep(0.05,0.75,timeNoon);
 		float3 key = lerp(float3(1.04,0.86,0.70), float3(1.23,0.55,0.24), warmth);
 		warmSunColor = key * smoothstep(0.0,0.18,timeNoon);
 	}
+#endif
 	float3 activeCelestialColor = warmSunColor + moonDirectColor;
 
 	//Colorize surface shading and store in lightmaps
@@ -1726,7 +1732,7 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	float bounceGeom = saturate(-surface.NdotL * 0.5f + 0.5f) * 0.65f + saturate(-surface.normal.y) * 0.35f;
 	lightmap.bouncedSunlight = rawLightmap.sky * bounceGeom * warmSunColor * (0.065f * (1.0f - rainStrength) * (1.0f - CloudThickness));
 
-	if (FilmLook > 0.5)
+#ifdef FILM_EFFECTS
 	{
 		// Hemispherical sky and warm ground bounce, still occluded by roofs and AO.
 		float night = smoothstep(0.0,0.32,timeMidnight);
@@ -1734,8 +1740,9 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 			saturate(surface.normal.y * 0.5 + 0.5));
 		fill *= lerp(float3(1,1,1), float3(0.19,0.22,0.38), night);
 		float cover = sqrt(rawLightmap.sky) * ambientAO * (1.0 - 0.45 * rainStrength);
-		lightmap.skylight = fill * (cover / 0.068);
+		lightmap.skylight = fill * (FilmSettings.x * cover / 0.068);
 	}
+#endif
 
 	// also give torch light some fake shading to make custom model look more dimentional at night. 
 	float fakeTorchShading = 1.0;
@@ -1768,7 +1775,11 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	final.glow_torch = surface.albedo * (float(surface.mask_torch) * TorchLightColor);
 
 #ifdef NIGHT_EYE_EFFECT
-	float nightEyeAmount = timeMidnight * (FilmLook > 0.5 ? 0.12 : 0.8);
+#ifdef FILM_EFFECTS
+	float nightEyeAmount = timeMidnight * 0.12;
+#else
+	float nightEyeAmount = timeMidnight*0.8;
+#endif
 	DoNightEye(final.sunlight, nightEyeAmount);
 	DoNightEye(final.skylight, nightEyeAmount);
 #endif
@@ -1776,11 +1787,10 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	// Let emissive textures keep their detail, even in bright daylight.
 	float torchGain = QualityLevel >= 5 ? lerp(1.06,1.36,timeMidnight) : 1.65;
 	float lampGain = QualityLevel >= 5 ? 1.45 : 2.5;
-	if (FilmLook > 0.5)
-	{
-		final.torchlight *= float3(1.0,0.66,0.40);
-		final.glow_torch *= float3(1.85,1.17,0.64);
-	}
+#ifdef FILM_EFFECTS
+	final.torchlight *= float3(1.0,0.66,0.40);
+	final.glow_torch *= float3(1.85,1.17,0.64);
+#endif
 	float3 finalComposite;
 	finalComposite = final.sunlight	    * 1.0f					//Add direct sunlight/moonlight + bounce GI
 		+ final.skylight     * 0.068f					//Add ambient skylight
@@ -1882,8 +1892,7 @@ void ApplyRainSurface(inout SurfaceStruct2 surface)
 		pool * (0.08f + 0.56f * grazing * grazing));
 }
 
-// Two crossing swells carry short, irregular wavelets. Work in absolute world
-// coordinates so the wind field stays put as the camera crosses render origins.
+#ifdef FILM_EFFECTS
 // Crossed wave trains anchored to the world, with shorter waves filtered
 // at grazing angles. Wakes and rain are applied on top by ApplyWaterRipples.
 void ApplyFilmWater(inout SurfaceStruct2 surface, float skyLight, float waterPath)
@@ -1892,12 +1901,12 @@ void ApplyFilmWater(inout SurfaceStruct2 surface, float skyLight, float waterPat
 	float footprint = 2.0 * TanHalfFOV * surface.depth /
 		(max(screenParam.y * viewportScale.y, 1.0) * max(abs(normalize(ray).y), 0.08));
 	float2 p = (WaterView.zw + ray.xz) * float2(2.6,0.85);
-	float t = WaterView.y * 0.83;
+	float t = WaterView.y * (0.83 * FilmSettings.z);
 	float a = WaveNoise(p + float2(t,-t)) - 0.5;
 	float b = WaveNoise(p + float2(-t,2.0*t)) - 0.5;
 	a += 0.47 * (WaveNoise(p * 2.75 - t) - 0.5) * (1.0 - smoothstep(0.04,0.23,footprint));
 	a += 0.23 * (WaveNoise(p * 6.0 + float2(t,0)) - 0.5) * (1.0 - smoothstep(0.02,0.10,footprint));
-	float fade = 1.0 - smoothstep(0.14,0.72,footprint);
+	float fade = FilmSettings.y * (1.0 - smoothstep(0.14,0.72,footprint));
 	float3 slope = float3(0.21*b,0,0.14*a) * fade;
 	surface.normal = normalize(lerp(float3(0,1,0),surface.normal,0.15) + slope);
 	float night = smoothstep(0.0,0.34,timeMidnight);
@@ -1906,6 +1915,7 @@ void ApplyFilmWater(inout SurfaceStruct2 surface, float skyLight, float waterPat
 	body *= (0.95 + 0.46*a*fade) * energy;
 	surface.color = lerp(surface.color, body, 0.86 * smoothstep(0.0,4.0,waterPath) * energy);
 }
+#endif
 
 void ApplyWindWaves(inout SurfaceStruct2 surface, float skyLight)
 {
@@ -1942,7 +1952,7 @@ void ApplyWindWaves(inout SurfaceStruct2 surface, float skyLight)
 	surface.color = lerp(surface.color, water, WaterWind);
 }
 
-void CalculateSpecularReflections(inout SurfaceStruct2 surface, float skyLight)
+void CalculateSpecularReflections(inout SurfaceStruct2 surface)
 {
 	int category_id = surface.category_id;
 
@@ -2015,14 +2025,15 @@ void CalculateSpecularReflections(inout SurfaceStruct2 surface, float skyLight)
 		reflectBlend *= surface.mask_metal ? lerp(0.42f, 0.78f, fresnel) : fresnel;
 		reflectedColor *= surface.metalTint;
 #endif
-		if (FilmLook > 0.5 && category_id == 8 && surface.normal.y > 0.65 && WaterView.x <= 0.0)
+#ifdef FILM_EFFECTS
+		if (category_id == 8 && surface.normal.y > 0.65 && WaterView.x <= 0.0)
 		{
 			float3 ray = mul(reflect(-cameraSpaceViewDir,cameraSpaceNormal),(float3x3)matViewInverse);
 			float3 sky = lerp(FilmSky(ray),fakeSkyReflection.rgb,saturate(rainStrength + CloudThickness));
-			float openSky = skyLight;
-			reflectedColor = lerp(sky * openSky,reflection.rgb,reflection.a);
+			reflectedColor = lerp(sky * surface.skyLight,reflection.rgb,reflection.a);
 			reflectBlend = min(0.95, 0.30 + 0.70 * pow(1.0 - saturate(dot(cameraSpaceViewDir,cameraSpaceNormal)),3.0));
 		}
+#endif
 		float3 fallback = lerp(surface.color.xyz, reflectedColor, reflectBlend);
 		surface.color.xyz = lerp(fallback, tracedColor, hit.a);
 	}
@@ -2061,12 +2072,11 @@ void CalculateSpecularHighlight(inout SurfaceStruct2 surface)
 			float tightGlitter = pow(HdotN, glitterPower) * (2.4f * (glitterPower + 1.0f) / 221.0f);
 			float wideShimmer  = pow(HdotN, 28.0f) * 0.20f;
 			float waterVis = surface.sunlightVisibility * (1.0f - rainStrength) * (1.0f - CloudThickness * 0.85f);
-			if (FilmLook > 0.5)
-			{
-				float sun = saturate(dot(reflect(-cameraSpaceViewDir,cameraSpaceNormal),celestialDirVS));
-				float sparkle = 2.0 * pow(sun,350.0) + 16.0 * pow(sun,1700.0);
-				surface.color += sparkle * float3(1,0.62,0.28) * waterVis * smoothstep(0.0,0.12,timeNoon);
-			}
+#ifdef FILM_EFFECTS
+			float sun = saturate(dot(reflect(-cameraSpaceViewDir,cameraSpaceNormal),celestialDirVS));
+			float sparkle = 2.0 * pow(sun,350.0) + 16.0 * pow(sun,1700.0);
+			surface.color += sparkle * float3(1,0.62,0.28) * waterVis * smoothstep(0.0,0.12,timeNoon);
+#endif
 			surface.color.xyz += (tightGlitter + wideShimmer) * waterFresnel * waterVis * celestialSpecColor;
 		}
 		else
@@ -2470,7 +2480,10 @@ float4 CompositePS1(VSOutput input) :COLOR
 	surface.torch_light_strength = block_info.b;
 	surface.finish = SurfaceFinish(floor(block_info.a * 255.0 + 0.5),surface.category_id,surface.specularity);
 
+#ifdef FILM_EFFECTS
+	surface.skyLight = block_info.g;
 	float waterPath = 80.0;
+#endif
 	float shoreCoverage = 1.0f;
 	float surfaceCoverage = 1.0f;
 	float shoreFoam = 0.0f;
@@ -2481,7 +2494,9 @@ float4 CompositePS1(VSOutput input) :COLOR
 		float bedDepth = tex2D(compositeSampler, uv).r;
 		if (bedDepth<0.01) bedDepth=farDepthAt(uv);
 		float path = bedDepth > 0.01f ? max(0.0f, bedDepth - surface.depth) * length(input.CameraEye) : 80.0f;
+#ifdef FILM_EFFECTS
 		waterPath = path;
+#endif
 		float3 worldRay = mul(input.CameraEye, (float3x3)matViewInverse);
 		float waterDepth = bedDepth > 0.01f ? max(0.0f, bedDepth - surface.depth) * abs(worldRay.y) : 80.0f;
 		if (UseSceneFog > 0.5f)
@@ -2526,13 +2541,15 @@ float4 CompositePS1(VSOutput input) :COLOR
 		float distSmooth = saturate((waterDist - 12.0f) / 44.0f);
 		float keepBump = lerp(0.50f, 0.06f, distSmooth);
 		surface.normal = normalize(lerp(float3(0.0f, 1.0f, 0.0f), surface.normal, keepBump));
-		if (FilmLook > 0.5 && WaterView.x <= 0.0)
+#ifdef FILM_EFFECTS
+		if (WaterView.x <= 0.0)
 			ApplyFilmWater(surface, block_info.g, waterPath);
+#endif
 		if (WaterWind > 0.0f && WaterView.x <= 0.0f && UseSceneFog < 0.5f)
 			ApplyWindWaves(surface, block_info.g);
 	}
 	ApplyWaterRipples(surface);
-	CalculateSpecularReflections(surface, block_info.g);
+	CalculateSpecularReflections(surface);
 	ApplyRainSurface(surface);
 	// Near-field probes replace the screen gather in the interior of the volume.
 	float residual = Cinema.x > 0.5 ? 1 - tex2D(ShadowMapSampler,texCoord).a : 1.0;
@@ -2691,7 +2708,9 @@ float3 TonemapReinhard_Good(float3 color)
 {
 	if (QualityLevel >= 5) {
 		float3 exposed = pow(max(color, 0.0), max(EyeContrast * 2.0, 0.01)) * EyeBrightness * lerp(7.0,9.4,timeMidnight);
-		if (FilmLook > 0.5) exposed *= 0.73;
+#ifdef FILM_EFFECTS
+		exposed *= 0.73;
+#endif
 		// Preserve highlight hue and compress the last stop smoothly.
 		float3 mapped = (exposed * (2.51 * exposed + 0.03)) / (exposed * (2.43 * exposed + 0.59) + 0.14);
 		float peak = max(exposed.r,max(exposed.g,exposed.b));
@@ -2797,7 +2816,11 @@ float4 FinalPS(VSOutput input) :COLOR
 	if (BloomEnabled > 0.5f)
 	{
 		bloom = GetBloom(texCoord);
-		color += bloom * ((FilmLook > 0.5 ? 0.022f : 0.0048f) * LightingStrength.w);
+#ifdef FILM_EFFECTS
+		color += bloom * (0.022f * LightingStrength.w);
+#else
+		color += bloom * (0.0048f * LightingStrength.w);
+#endif
 	}
 
 	float depth = GetDepth(texCoord);
@@ -2819,21 +2842,23 @@ float4 FinalPS(VSOutput input) :COLOR
 			float heightFalloff = QualityLevel >= 7 ? exp(clamp(-viewWorld.y*depth*0.018,-1.5,1.25)) : 1;
 			float density = (0.055 + 0.16*rainStrength + 0.11*HistoryOptions.w) * heightFalloff;
 			haze = 1 - (1-haze)*exp(-density*distanceToEye/max(FogEnd,1));
-			if (FilmLook > 0.5)
-			{
-				float opticalDepth = distanceToEye * 0.0045;
-				haze = 1.0 - (1.0-haze)*exp(-opticalDepth*opticalDepth);
-			}
+#ifdef FILM_EFFECTS
+			float opticalDepth = distanceToEye * 0.0045;
+			haze = 1.0 - (1.0-haze)*exp(-opticalDepth*opticalDepth);
+#endif
 			if (haze > 0.0001f)
 			{
 				haze = lerp(haze, haze * (2.0f - haze), saturate(rainStrength));
 				float3 ray = mul(normalize(input.CameraEye), (float3x3)matViewInverse);
 				float solarHeight = timeMidnight > 0.0f ? -sunDirection.y : sunDirection.y;
 				float3 horizon = AtmosphereHorizon(g_FogColor, ray, sunDirection, solarHeight, sqrt(saturate(CloudThickness)));
+#ifdef FILM_EFFECTS
 				float3 fog = pow(max(horizon, 0.0f), 2.2f);
-				if (FilmLook > 0.5)
-					fog = lerp(FilmSky(float3(ray.x,0,ray.z)),fog,saturate(rainStrength + CloudThickness));
+				fog = lerp(FilmSky(float3(ray.x,0,ray.z)),fog,saturate(rainStrength + CloudThickness));
 				color = lerp(color, fog, haze);
+#else
+				color = lerp(color, pow(max(horizon, 0.0f), 2.2f), haze);
+#endif
 			}
 		}
 	}
@@ -2928,14 +2953,21 @@ void IntersectWindow(float3 ray, float4 sill, float4 rise, float4 axis,
     }
 }
 
+float BeadHash(float2 cell)
+{
+    float3 p = frac(float3(cell.x, cell.y, cell.x) * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return frac((p.x + p.y) * p.z);
+}
+
 // xy gives the local curvature of a bead and z its footprint.
 // Fixed seeds keep small droplets pinned to each pane as the camera turns.
 float3 BeadLayer(float2 metric, float density, float amplitude, float seed)
 {
     float2 grid = metric * density;
     float2 cell = floor(grid);
-    float h = CellHash(cell + seed);
-    float2 center = 0.22 + 0.56 * float2(h, CellHash(cell.yx + seed + 5.1));
+    float h = BeadHash(cell + seed);
+    float2 center = 0.22 + 0.56 * float2(h, BeadHash(cell.yx + seed + 5.1));
     float radius = lerp(0.055, 0.19, h * h) * amplitude;
     float2 q = (frac(grid) - center) * float2(1.08, 0.9) / max(radius, 0.001);
     float r2 = dot(q,q);
@@ -2965,7 +2997,7 @@ float4 WindowGlassPS(VSOutput input) :COLOR
     // remain still while runners elongate downhill and drift with the wind.
     float drift = clamp(along * 0.027, -0.38, 0.38);
     float2 lane = float2((uv.x - drift * uv.y) * 24.0, uv.y * 11.0);
-    float hash = CellHash(float2(floor(lane.x), pane.z + 11.0));
+    float hash = BeadHash(float2(floor(lane.x), pane.z + 11.0));
     lane.y += t * (0.23 + 0.24 * hash) + 3.0 * hash;
     float2 q = frac(lane) - float2(0.27 + 0.46 * hash, 0.38);
     q.x += 0.025 * sin(lane.y * 4.5 + hash);
