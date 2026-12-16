@@ -2437,7 +2437,142 @@ namespace ParaEngine
 		CGlobals::GetSceneState()->SetDeferredShading(false);
 	}
 
-	// RenderDeferredLighting sorts the visible pool by authored type, with beams last.
+	static float StreetLightNightFactor()
+	{
+		float t = (fabsf(CGlobals::GetScene()->GetSunLight().GetTimeOfDaySTD()) - 0.38f) / 0.15f;
+		return (std::min)(1.f, (std::max)(0.f, t));
+	}
+
+	// Sorted last in the visible light list. Batch the road footprints into
+	// the lighting MRTs, then the smaller optical streaks after composition.
+	static void RenderStreetLights(SceneState* scene, TextureEntity* depth, TextureEntity* normal = nullptr)
+	{
+		if (!scene || !depth || !scene->IsDeferredShading())
+			return;
+		const auto& lights = scene->listDeferredLightObjects;
+		if (lights.empty() || !lights.back()->IsStreetLight())
+			return;
+		const float night = StreetLightNightFactor();
+		auto* device = scene->GetRenderDevice();
+		auto* manager = CGlobals::GetViewportManager();
+		auto* viewport = manager ? manager->GetActiveViewPort() : nullptr;
+		if (night <= 0 || !device || !viewport || !depth->GetRHIRenderTarget())
+			return;
+		const auto& view = CGlobals::GetViewMatrixStack().SafeGetTop();
+		const auto& proj = CGlobals::GetProjectionMatrixStack().SafeGetTop();
+		if (proj._11 == 0 || proj._22 == 0 || proj._34 == 0)
+			return;
+		const bool glare = !normal;
+		mesh_vertex_normal_tex2 vertices[6 * 128];
+		unsigned count = 0;
+		auto flush = [&]() {
+			device->DrawPrimitiveUP(EPrimitiveType::TRIANGLELIST, count / 3, vertices, sizeof(vertices[0]));
+			count = 0;
+		};
+		CEffectFile* effect = nullptr;
+		for (auto it = lights.rbegin(); it != lights.rend() && (*it)->IsStreetLight(); ++it)
+		{
+			auto* object = *it;
+			auto* light = object->GetLightParams();
+			float strength = night * (glare ? object->GetBeamStrength() : 1.f);
+			if (!object->IsVisible() || !light || strength <= 0 || light->Range <= 0.001f)
+				continue;
+			const auto& color = light->Diffuse;
+			if (color.r <= 1e-4f && color.g <= 1e-4f && color.b <= 1e-4f)
+				continue;
+			const float yaw = object->GetYaw();
+			Vector3 center;
+			ParaVec3TransformCoord(&center, &light->Position, &view);
+			float size = light->Range;
+			float left = 1, right = -1, bottom = 1, top = -1;
+			if (glare)
+			{
+				if (center.z <= 0.1f) continue;
+				float x = center.x * proj._11 / center.z + proj._31;
+				float y = center.y * proj._22 / center.z + proj._32;
+				if (fabsf(x) > 1 || fabsf(y) > 1) continue;
+				size = (std::max)(0.0019f, (std::min)(0.01f, 0.095f / center.z));
+				left = x - 36 * size * proj._11;
+				right = x + 36 * size * proj._11;
+				bottom = y - 13 * size * proj._22;
+				top = y + 13 * size * proj._22;
+			}
+			else
+			{
+				if (center.z + size <= 0) continue;
+				// Bound the downward lobe. The transverse cutoff is 1/sqrt(3.6).
+				const Vector3 along = Vector3(sinf(yaw), 0, cosf(yaw)).TransformNormal(view) * size;
+				const Vector3 across = Vector3(cosf(yaw), 0, -sinf(yaw)).TransformNormal(view) * (size * 0.53f);
+				const Vector3 down = Vector3(0, -size, 0).TransformNormal(view);
+				for (int c = 0; c < 8; ++c)
+				{
+					Vector3 v = center + ((c & 1) ? along : -along) + ((c & 2) ? across : -across);
+					if (c & 4) v += down;
+					float z = (std::max)(0.001f, v.z);
+					float x = v.x * proj._11 / z + proj._31;
+					float y = v.y * proj._22 / z + proj._32;
+					left = (std::min)(left, x);
+					right = (std::max)(right, x);
+					bottom = (std::min)(bottom, y);
+					top = (std::max)(top, y);
+				}
+			}
+			left = (std::max)(left, -1.f); right = (std::min)(right, 1.f);
+			bottom = (std::max)(bottom, -1.f); top = (std::min)(top, 1.f);
+			if (left >= right || bottom >= top) continue;
+
+			if (!effect)
+			{
+				CGlobals::GetEffectManager()->EndEffect();
+				effect = CGlobals::GetAssetManager()->LoadEffectFile("deferredStreetLight", ":IDR_FX_DEFERRED_STREET_LIGHT");
+				if (!effect) return;
+				effect->LoadAsset();
+				if (!effect->IsValid() || !effect->begin(false, 0, true)) return;
+				viewport->ApplyViewport();
+				device->SetVertexDeclaration(CGlobals::GetEffectManager()->GetVertexDeclaration(EffectManager::S0_POS_NORM_TEX0_TEX1));
+				Vector2 scale, offset;
+				viewport->GetViewportTransform(&scale, &offset);
+				const bool flip = !device->GetCaps().topLeftScreenOrigin;
+				const float midY = offset.y + 0.5f * scale.y;
+				auto* params = effect->GetParamBlock();
+				params->SetParameter("RoadProjection", Vector4(proj._11, proj._22, proj._31, proj._32));
+				params->SetParameter("RoadUV", Vector4(0.5f * scale.x, (flip ? 0.5f : -0.5f) * scale.y,
+					offset.x + 0.5f * scale.x, flip ? 1.f - midY : midY));
+				params->SetParamByStringValue("matView", "mat4View");
+				params->ApplyToEffect(effect);
+				effect->SetTextureByName("tex1", depth);
+				if (normal) effect->SetTextureByName("tex2", normal);
+				if (!effect->BeginPass(glare ? 1 : 0, true))
+				{
+					effect->end(true);
+					return;
+				}
+				effect->setTexture(1, depth);
+				if (normal) effect->setTexture(2, normal);
+			}
+			auto vertex = [&](float x, float y) {
+				return mesh_vertex_normal_tex2{Vector3(x, y, size), center,
+					Vector2(color.r * strength, color.g * strength), Vector2(color.b * strength, yaw)};
+			};
+			vertices[count++] = vertex(left, bottom);
+			vertices[count++] = vertex(right, bottom);
+			vertices[count++] = vertex(left, top);
+			vertices[count++] = vertex(left, top);
+			vertices[count++] = vertex(right, bottom);
+			vertices[count++] = vertex(right, top);
+			if (count == sizeof(vertices) / sizeof(vertices[0])) flush();
+		}
+		if (effect)
+		{
+			if (count) flush();
+			effect->EndPass(true);
+			effect->end(true);
+			device->SetTexture(1, nullptr);
+			if (normal) device->SetTexture(2, nullptr);
+		}
+	}
+
+	// Beams precede streetlights in the sorted visible pool.
 	// Their surface contribution is already in the G-buffer. Draw the visible shafts
 	// after the sky and water resolve so that they can cross both backgrounds.
 	static void RenderLightBeams(SceneState* scene, TextureEntity* depth)
@@ -2445,7 +2580,13 @@ namespace ParaEngine
 		if (!scene || !depth || !scene->IsDeferredShading())
 			return;
 		const auto& lights = scene->listDeferredLightObjects;
-		if (lights.empty() || !lights.back()->IsBeam())
+		if (lights.empty() || lights.front()->IsStreetLight())
+			return;
+		auto it = lights.rbegin();
+		if ((*it)->IsStreetLight())
+			it = std::lower_bound(it, lights.rend(), CLightObject::BeamType,
+				[](CLightObject* light, int type) { return light->GetLightType() > type; });
+		if (it == lights.rend() || !(*it)->IsBeam())
 			return;
 		auto* device = scene->GetRenderDevice();
 		auto* manager = CGlobals::GetViewportManager();
@@ -2460,7 +2601,7 @@ namespace ParaEngine
 		viewport->GetViewportTransform(&scale, &offset);
 		const bool flip = !device->GetCaps().topLeftScreenOrigin;
 		CEffectFile* effect = nullptr;
-		for (auto it = lights.rbegin(); it != lights.rend() && (*it)->IsBeam(); ++it)
+		for (; it != lights.rend() && (*it)->IsBeam(); ++it)
 		{
 			auto* object = *it;
 			auto* light = object->GetLightParams();
@@ -2569,6 +2710,7 @@ namespace ParaEngine
 				if (!m_sPostProcessorCallbackScript.empty())
 					CGlobals::GetNPLRuntime()->GetMainRuntimeState()->DoString(m_sPostProcessorCallbackScript.c_str(), (int)m_sPostProcessorCallbackScript.size());
 				RenderLightBeams(CGlobals::GetSceneState(), m_render_target_depth_tex.get());
+				RenderStreetLights(CGlobals::GetSceneState(), m_render_target_depth_tex.get());
 				if (IsInBlockWorld())
 					RenderDynamicBlocks();
 				RestoreNormalShader();
@@ -4417,6 +4559,9 @@ namespace ParaEngine
 			return (a->GetLightType() < b->GetLightType());
 		});
 
+		const bool streetsOnly = sceneState->listDeferredLightObjects.front()->IsStreetLight();
+		if (streetsOnly && StreetLightNightFactor() <= 0) return;
+
 		const auto prevBinding = pDevice->GetCurrentRenderTargetBinding();
 		IRHIRenderTarget* rt0 = prevBinding.targets[0];
 		IRHIRenderTarget* depthStencilRT = (rt0 && rt0->GetDepthTexture()) ? rt0 : prevBinding.depthStencilOverride;
@@ -4425,7 +4570,7 @@ namespace ParaEngine
 
 		static std::vector<Vector3> s_unitSphereVerts;
 		static std::vector<uint16_t> s_sphereIndices;
-		if (s_unitSphereVerts.empty())
+		if (!streetsOnly && s_unitSphereVerts.empty())
 		{
 			BuildUnitSphereMesh(28, 18, s_unitSphereVerts, s_sphereIndices);
 			// Circumscribe slightly so polygonal facets fully enclose the true attenuation sphere.
@@ -4435,7 +4580,7 @@ namespace ParaEngine
 		const uint32_t numSphereVerts = static_cast<uint32_t>(s_unitSphereVerts.size());
 		const uint32_t spherePrimCount = static_cast<uint32_t>(s_sphereIndices.size() / 3);
 
-		if (!m_lightSphereVB.IsValid() || !m_lightSphereIB.IsValid())
+		if (!streetsOnly && (!m_lightSphereVB.IsValid() || !m_lightSphereIB.IsValid()))
 		{
 			m_lightSphereVB.ReleaseBuffer();
 			m_lightSphereIB.ReleaseBuffer();
@@ -4505,10 +4650,34 @@ namespace ParaEngine
 		VertexDeclarationPtr pDecl = nullptr;
 		int nLastType = -1;
 
+		auto bindLightTargets = [&]() {
+			// Lazily bind MRTs and load only the shader effect actually needed by visible in-frustum lights.
+			if (!bMrtBound)
+			{
+				pDevice->SetTexture(0, nullptr);
+				pDevice->SetTexture(1, nullptr);
+				pDevice->SetTexture(2, nullptr);
+				if (!pDevice->SetRenderTargets(2, lightMrtTargets, depthStencilRT))
+					return false;
+				if (CGlobals::GetViewportManager() && CGlobals::GetViewportManager()->GetActiveViewPort())
+					CGlobals::GetViewportManager()->GetActiveViewPort()->ApplyViewport();
+				pDevice->SetRenderState(ERenderState::ZENABLE, TRUE);
+				pDevice->SetRenderState(ERenderState::ALPHATESTENABLE, FALSE);
+				pDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
+				pDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, FALSE);
+				pDevice->SetRenderState(ERenderState::BLENDOP, D3DBLENDOP_ADD);
+				pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ONE);
+				pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_ONE);
+				bMrtBound = true;
+			}
+			return true;
+		};
+
 		for (CLightObject* lightObject : sceneState->listDeferredLightObjects)
 		{
 			if (!lightObject || !lightObject->IsVisible())
 				continue;
+			if (lightObject->IsStreetLight()) break;
 			auto* light_param = lightObject->GetLightParams();
 			if (!light_param)
 				continue;
@@ -4610,25 +4779,7 @@ namespace ParaEngine
 				}
 			}
 
-			// Lazily bind MRTs and load only the shader effect actually needed by visible in-frustum lights.
-			if (!bMrtBound)
-			{
-				pDevice->SetTexture(0, nullptr);
-				pDevice->SetTexture(1, nullptr);
-				pDevice->SetTexture(2, nullptr);
-				if (!pDevice->SetRenderTargets(2, lightMrtTargets, depthStencilRT))
-					return;
-				if (CGlobals::GetViewportManager() && CGlobals::GetViewportManager()->GetActiveViewPort())
-					CGlobals::GetViewportManager()->GetActiveViewPort()->ApplyViewport();
-				pDevice->SetRenderState(ERenderState::ZENABLE, TRUE);
-				pDevice->SetRenderState(ERenderState::ALPHATESTENABLE, FALSE);
-				pDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
-				pDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, FALSE);
-				pDevice->SetRenderState(ERenderState::BLENDOP, D3DBLENDOP_ADD);
-				pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ONE);
-				pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_ONE);
-				bMrtBound = true;
-			}
+			if (!bindLightTargets()) return;
 
 			if (static_cast<int>(light_type) != nLastType)
 			{
@@ -4842,6 +4993,9 @@ namespace ParaEngine
 		{
 			pEffectFile->end(true);
 		}
+
+		if (sceneState->listDeferredLightObjects.back()->IsStreetLight() && StreetLightNightFactor() > 0 && bindLightTargets())
+			RenderStreetLights(sceneState, m_render_target_depth_tex.get(), m_render_target_normal.get());
 
 		if (bMrtBound)
 		{

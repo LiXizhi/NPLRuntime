@@ -147,7 +147,9 @@ namespace ParaEngine
 		*  - D3DLIGHT_DIRECTIONAL    = 3,
 		*/
 		static constexpr int BeamType = 4; // A spot light with a visible shaft.
-		bool IsBeam() const { return m_beam; }
+		static constexpr int StreetType = 5;
+		bool IsBeam() const { return m_localStyle == BeamType; }
+		bool IsStreetLight() const { return m_localStyle == StreetType; }
 		float GetBeamStrength() const { return m_beamStrength; }
 		void SetBeamSpeed(float speed);
 		Vector3 GetLightingDirection();
@@ -237,7 +239,7 @@ namespace ParaEngine
 
 		/** if rotation has happened */
 		bool m_bRotationDirty;
-		bool m_beam = false;
+		int m_localStyle = 0;
 		double m_beamPhase = 0.0;
 		float m_beamSpeed = 0.f; // degrees per second around world Y
 		float m_beamStrength = 1.f;

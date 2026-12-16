@@ -188,15 +188,16 @@ void CLightObject::SetLightType(int nType)
 {
 	if (m_pLightParams != 0)
 	{
-		// Keep the existing spotlight volume, culling and surface lighting.
-		m_beam = nType == BeamType;
-		m_pLightParams->Type = m_beam ? ELightType::Spot : (ELightType)nType;
+		// Use existing spot/point bounds for collecting the two deferred styles.
+		m_localStyle = (nType == BeamType || nType == StreetType) ? nType : 0;
+		m_pLightParams->Type = IsBeam() ? ELightType::Spot :
+			(IsStreetLight() ? ELightType::Point : (ELightType)nType);
 	}
 }
 
 int CLightObject::GetLightType()
 {
-	return m_beam ? BeamType : (int)((m_pLightParams != 0) ? m_pLightParams->Type : ELightType::Point);
+	return m_localStyle ? m_localStyle : (int)((m_pLightParams != 0) ? m_pLightParams->Type : ELightType::Point);
 }
 
 void CLightObject::SetBeamSpeed(float speed)
@@ -214,7 +215,7 @@ Vector3 CLightObject::GetLightingDirection()
 {
 	// Keep the editable direction independent of the render clock.
 	const Vector3 dir = GetDirection();
-	if (!m_beam || m_beamSpeed == 0.f)
+	if (!IsBeam() || m_beamSpeed == 0.f)
 		return dir;
 	const double angle = (m_beamPhase + CGlobals::GetGameTime() * m_beamSpeed) * (3.141592653589793 / 180.0);
 	const float c = (float)cos(angle), s = (float)sin(angle);
