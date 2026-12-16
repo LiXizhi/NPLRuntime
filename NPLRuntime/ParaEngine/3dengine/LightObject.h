@@ -29,6 +29,12 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(CLightObject, GetLightType_s, int*) { *p1 = cls->GetLightType(); return S_OK; }
 		ATTRIBUTE_METHOD1(CLightObject, SetLightType_s, int) { cls->SetLightType(p1); return S_OK; }
 
+		ATTRIBUTE_METHOD1(CLightObject, GetLightingDirection_s, Vector3*) { *p1 = cls->GetLightingDirection(); return S_OK; }
+		ATTRIBUTE_METHOD1(CLightObject, GetBeamSpeed_s, float*) { *p1 = cls->m_beamSpeed; return S_OK; }
+		ATTRIBUTE_METHOD1(CLightObject, SetBeamSpeed_s, float) { cls->SetBeamSpeed(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(CLightObject, GetBeamStrength_s, float*) { *p1 = cls->m_beamStrength; return S_OK; }
+		ATTRIBUTE_METHOD1(CLightObject, SetBeamStrength_s, float) { cls->m_beamStrength = p1; return S_OK; }
+
 		ATTRIBUTE_METHOD1(CLightObject, GetDiffuse_s, Vector3*) { *p1 = *(Vector3*)(&cls->GetDiffuse()); return S_OK; }
 		ATTRIBUTE_METHOD1(CLightObject, SetDiffuse_s, Vector3) { LinearColor c(p1.x, p1.y, p1.z, 1); cls->SetDiffuse(c); return S_OK; }
 		ATTRIBUTE_METHOD1(CLightObject, GetSpecular_s, Vector3*) { *p1 = *(Vector3*)(&cls->GetSpecular()); return S_OK; }
@@ -140,6 +146,11 @@ namespace ParaEngine
 		*  - D3DLIGHT_SPOT           = 2,
 		*  - D3DLIGHT_DIRECTIONAL    = 3,
 		*/
+		static constexpr int BeamType = 4; // A spot light with a visible shaft.
+		bool IsBeam() const { return m_beam; }
+		float GetBeamStrength() const { return m_beamStrength; }
+		void SetBeamSpeed(float speed);
+		Vector3 GetLightingDirection();
 		void SetLightType(int nType);
 		int GetLightType();
 		void SetDiffuse(const LinearColor& color);
@@ -226,5 +237,9 @@ namespace ParaEngine
 
 		/** if rotation has happened */
 		bool m_bRotationDirty;
+		bool m_beam = false;
+		double m_beamPhase = 0.0;
+		float m_beamSpeed = 0.f; // degrees per second around world Y
+		float m_beamStrength = 1.f;
 	};
 }

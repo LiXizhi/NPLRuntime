@@ -2437,6 +2437,121 @@ namespace ParaEngine
 		CGlobals::GetSceneState()->SetDeferredShading(false);
 	}
 
+	// RenderDeferredLighting sorts the visible pool by authored type, with beams last.
+	// Their surface contribution is already in the G-buffer. Draw the visible shafts
+	// after the sky and water resolve so that they can cross both backgrounds.
+	static void RenderLightBeams(SceneState* scene, TextureEntity* depth)
+	{
+		if (!scene || !depth || !scene->IsDeferredShading())
+			return;
+		const auto& lights = scene->listDeferredLightObjects;
+		if (lights.empty() || !lights.back()->IsBeam())
+			return;
+		auto* device = scene->GetRenderDevice();
+		auto* manager = CGlobals::GetViewportManager();
+		auto* viewport = manager ? manager->GetActiveViewPort() : nullptr;
+		if (!device || !viewport || !depth->GetRHIRenderTarget())
+			return;
+		const auto& view = CGlobals::GetViewMatrixStack().SafeGetTop();
+		const auto& proj = CGlobals::GetProjectionMatrixStack().SafeGetTop();
+		if (proj._11 == 0 || proj._22 == 0 || proj._34 == 0)
+			return;
+		Vector2 scale, offset;
+		viewport->GetViewportTransform(&scale, &offset);
+		const bool flip = !device->GetCaps().topLeftScreenOrigin;
+		CEffectFile* effect = nullptr;
+		for (auto it = lights.rbegin(); it != lights.rend() && (*it)->IsBeam(); ++it)
+		{
+			auto* object = *it;
+			auto* light = object->GetLightParams();
+			const float strength = object->GetBeamStrength();
+			if (!object->IsVisible() || !light || strength <= 0 || light->Range <= 0.001f || light->Phi <= 0.001f)
+				continue;
+			const auto& color = light->Diffuse;
+			if (color.r <= 1e-4f && color.g <= 1e-4f && color.b <= 1e-4f)
+				continue;
+
+			Vector3 origin;
+			ParaVec3TransformCoord(&origin, &light->Position, &view);
+			Vector3 axis = object->GetLightingDirection().TransformNormal(view);
+			if (axis.squaredLength() < 1e-6f)
+				continue;
+			axis.normalise();
+			const float angle = (std::min)(light->Phi * 0.5f, 1.562f);
+			const float slope = tanf(angle);
+			const float range = light->Range;
+			const float aperture = (std::max)(0.015f, (std::min)(0.22f, range * 0.003f));
+
+			// Project boxes around the lamp halo and far rim. The convex hull
+			// bounds the whole cone, even with its source outside the viewport.
+			float left = 1, right = -1, bottom = 1, top = -1;
+			auto include = [&](const Vector3& p, float radius) {
+				for (float z : { (std::max)(0.0001f, p.z - radius), (std::max)(0.0001f, p.z + radius) })
+				{
+					left = (std::min)(left, (p.x - radius) * proj._11 / z + proj._31);
+					right = (std::max)(right, (p.x + radius) * proj._11 / z + proj._31);
+					bottom = (std::min)(bottom, (p.y - radius) * proj._22 / z + proj._32);
+					top = (std::max)(top, (p.y + radius) * proj._22 / z + proj._32);
+				}
+			};
+			const Vector3 end = origin + axis * range;
+			const float rim = aperture + range * slope;
+			if (origin.z + 25 * aperture <= 0 && end.z + rim <= 0)
+				continue;
+			// Clip a cone that passes through the camera plane conservatively.
+			if (origin.z < 0 || end.z < 0)
+			{
+				left = bottom = -1;
+				right = top = 1;
+			}
+			else
+			{
+				include(origin, aperture * 25);
+				include(end, rim);
+				left = (std::max)(left, -1.f); right = (std::min)(right, 1.f);
+				bottom = (std::max)(bottom, -1.f); top = (std::min)(top, 1.f);
+			}
+			if (left >= right || bottom >= top)
+				continue;
+
+			if (!effect)
+			{
+				CGlobals::GetEffectManager()->EndEffect();
+				effect = CGlobals::GetAssetManager()->LoadEffectFile("deferredLightBeam", ":IDR_FX_DEFERRED_LIGHT_BEAM");
+				if (!effect) return;
+				effect->LoadAsset();
+				if (!effect->IsValid() || !effect->begin(false, 0, true)) return;
+				viewport->ApplyViewport();
+				device->SetVertexDeclaration(CGlobals::GetEffectManager()->GetVertexDeclaration(EffectManager::S0_POS_TEX0));
+				effect->GetParamBlock()->SetParameter("BeamRay", Vector4(1.f / proj._11, 1.f / proj._22, -proj._31 / proj._11, -proj._32 / proj._22));
+				effect->SetTextureByName("tex0", depth);
+			}
+			auto* params = effect->GetParamBlock();
+			params->SetParameter("BeamOrigin", Vector4(origin.x, origin.y, origin.z, range));
+			params->SetParameter("BeamAxis", Vector4(axis.x, axis.y, axis.z, slope));
+			const float inner = (std::max)(0.f, (std::min)(light->Theta * 0.5f, angle));
+			params->SetParameter("BeamColor", Vector4(color.r * strength, color.g * strength, color.b * strength, tanf(inner) / slope));
+			params->ApplyToEffect(effect);
+			if (effect->BeginPass(0, true))
+			{
+				auto vertex = [&](float x, float y) {
+					const float u = offset.x + (x + 1) * 0.5f * scale.x;
+					const float v = offset.y + (1 - y) * 0.5f * scale.y;
+					return mesh_vertex_plain{ Vector3(x, y, 0), Vector2(u, flip ? 1 - v : v) };
+				};
+				mesh_vertex_plain quad[] = {vertex(left, bottom), vertex(right, bottom), vertex(left, top), vertex(right, top)};
+				effect->setTexture(0, depth);
+				device->DrawPrimitiveUP(EPrimitiveType::TRIANGLESTRIP, 2, quad, sizeof(mesh_vertex_plain));
+				effect->EndPass(true);
+			}
+		}
+		if (effect)
+		{
+			effect->end(true);
+			device->SetTexture(0, nullptr);
+		}
+	}
+
 	void BlockWorldClient::DoPostRenderingProcessing(BlockRenderPass nRenderPass)
 	{
 		if (GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER)
@@ -2453,6 +2568,7 @@ namespace ParaEngine
 
 				if (!m_sPostProcessorCallbackScript.empty())
 					CGlobals::GetNPLRuntime()->GetMainRuntimeState()->DoString(m_sPostProcessorCallbackScript.c_str(), (int)m_sPostProcessorCallbackScript.size());
+				RenderLightBeams(CGlobals::GetSceneState(), m_render_target_depth_tex.get());
 				if (IsInBlockWorld())
 					RenderDynamicBlocks();
 				RestoreNormalShader();
@@ -4406,7 +4522,7 @@ namespace ParaEngine
 			const auto light_specular = light_param->Specular;
 			const auto light_ambient = light_param->Ambient;
 			const auto light_position = light_param->Position;
-			const auto light_direction = lightObject->GetDirection();
+			const auto light_direction = lightObject->GetLightingDirection();
 			const auto light_falloff = light_param->Falloff;
 			const auto light_attenuation0 = light_param->Attenuation0;
 			const auto light_attenuation1 = light_param->Attenuation1;

@@ -51,6 +51,7 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_FX_COMPOSITE_LITE", compositeLite_fx);
 	ADD_RESOURCE(":IDR_FX_DEFERRED_DIRECTIONAL_LIGHTING", DeferredShadingDirectionalLighting_fx);
 	ADD_RESOURCE(":IDR_FX_DEFERRED_POINT_LIGHTING", DeferredShadingPointLighting_fx);
+	ADD_RESOURCE(":IDR_FX_DEFERRED_LIGHT_BEAM", DeferredLightBeam_fx);
 	ADD_RESOURCE(":IDR_FX_DEFERRED_SPOT_LIGHTING", DeferredShadingSpotLighting_fx);
 	ADD_RESOURCE(":IDR_FX_FINAL", final_fx);
 	ADD_RESOURCE(":IDR_FX_GREY", Grey_fx);

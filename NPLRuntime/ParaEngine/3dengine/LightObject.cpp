@@ -188,13 +188,37 @@ void CLightObject::SetLightType(int nType)
 {
 	if (m_pLightParams != 0)
 	{
-		m_pLightParams->Type = (ELightType)nType;
+		// Keep the existing spotlight volume, culling and surface lighting.
+		m_beam = nType == BeamType;
+		m_pLightParams->Type = m_beam ? ELightType::Spot : (ELightType)nType;
 	}
 }
 
 int CLightObject::GetLightType()
 {
-	return (int)((m_pLightParams != 0) ? m_pLightParams->Type : ELightType::Point);
+	return m_beam ? BeamType : (int)((m_pLightParams != 0) ? m_pLightParams->Type : ELightType::Point);
+}
+
+void CLightObject::SetBeamSpeed(float speed)
+{
+	if (speed == m_beamSpeed)
+		return;
+	// Preserve the angle as the user drags the speed slider. Zero restores
+	// the authored orientation so that manual and movie controls are exact.
+	m_beamPhase = speed == 0.f ? 0.0 :
+		fmod(m_beamPhase + CGlobals::GetGameTime() * (double(m_beamSpeed) - speed), 360.0);
+	m_beamSpeed = speed;
+}
+
+Vector3 CLightObject::GetLightingDirection()
+{
+	// Keep the editable direction independent of the render clock.
+	const Vector3 dir = GetDirection();
+	if (!m_beam || m_beamSpeed == 0.f)
+		return dir;
+	const double angle = (m_beamPhase + CGlobals::GetGameTime() * m_beamSpeed) * (3.141592653589793 / 180.0);
+	const float c = (float)cos(angle), s = (float)sin(angle);
+	return Vector3(dir.x * c + dir.z * s, dir.y, dir.z * c - dir.x * s);
 }
 
 void CLightObject::SetDiffuse(const LinearColor& color)
@@ -632,6 +656,9 @@ int CLightObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 
 	pClass->AddField("LightType", FieldType_Int, (void*)SetLightType_s, (void*)GetLightType_s, NULL, NULL, bOverride);
 
+	pClass->AddField("LightingDirection", FieldType_Vector3, NULL, (void*)GetLightingDirection_s, NULL, NULL, bOverride);
+	pClass->AddField("BeamSpeed", FieldType_Float, (void*)SetBeamSpeed_s, (void*)GetBeamSpeed_s, NULL, NULL, bOverride);
+	pClass->AddField("BeamStrength", FieldType_Float, (void*)SetBeamStrength_s, (void*)GetBeamStrength_s, NULL, NULL, bOverride);
 	pClass->AddField("Diffuse", FieldType_Vector3, (void*)SetDiffuse_s, (void*)GetDiffuse_s, CAttributeField::GetSimpleSchemaOfRGB(), NULL, bOverride);
 	pClass->AddField("Specular", FieldType_Vector3, (void*)SetSpecular_s, (void*)GetSpecular_s, CAttributeField::GetSimpleSchemaOfRGB(), NULL, bOverride);
 	pClass->AddField("Ambient", FieldType_Vector3, (void*)SetAmbient_s, (void*)GetAmbient_s, CAttributeField::GetSimpleSchemaOfRGB(), NULL, bOverride);
