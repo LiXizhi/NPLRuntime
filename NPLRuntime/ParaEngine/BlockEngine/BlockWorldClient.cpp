@@ -44,6 +44,7 @@
 #include "ParaScriptingCommon.h"
 
 #include "ParaScriptingMisc.h"
+#include "DeferredLightPlan.h"
 
 /** default block light color. due to shader optimization, there can only be one color for all emissive blocks.
 * ARBG: it is usually white or yellow(red) color. */
@@ -2052,6 +2053,7 @@ namespace ParaEngine
 	{
 		m_distantTerrain.ReleaseGraphics();
 		m_sharedIndexBuffer.ReleaseBuffer();
+		m_deferredLights.reset();
 		m_lightSphereVB.ReleaseBuffer();
 		m_lightSphereIB.ReleaseBuffer();
 		for (uint32_t i = 0; i < m_activeChunks.size(); i++)
@@ -2067,6 +2069,7 @@ namespace ParaEngine
 	{
 		m_distantTerrain.ReleaseGraphics();
 		m_sharedIndexBuffer.RendererRecreated();
+		m_deferredLights.reset();
 		m_lightSphereVB.RendererRecreated();
 		m_lightSphereIB.RendererRecreated();
 		for (uint32_t i = 0; i < m_activeChunks.size(); i++)
@@ -2443,14 +2446,13 @@ namespace ParaEngine
 		return (std::min)(1.f, (std::max)(0.f, t));
 	}
 
-	// Sorted last in the visible light list. Batch the road footprints into
+	// Batch the road footprints into
 	// the lighting MRTs, then the smaller optical streaks after composition.
-	static void RenderStreetLights(SceneState* scene, TextureEntity* depth, TextureEntity* normal = nullptr)
+	static void RenderStreetLights(const DeferredLightPlan::List& lights, SceneState* scene, TextureEntity* depth, TextureEntity* normal = nullptr)
 	{
 		if (!scene || !depth || !scene->IsDeferredShading())
 			return;
-		const auto& lights = scene->listDeferredLightObjects;
-		if (lights.empty() || !lights.back()->IsStreetLight())
+		if (lights.empty())
 			return;
 		const float night = StreetLightNightFactor();
 		auto* device = scene->GetRenderDevice();
@@ -2470,20 +2472,14 @@ namespace ParaEngine
 			count = 0;
 		};
 		CEffectFile* effect = nullptr;
-		for (auto it = lights.rbegin(); it != lights.rend() && (*it)->IsStreetLight(); ++it)
+		for (const auto& sample : lights)
 		{
-			auto* object = *it;
-			auto* light = object->GetLightParams();
-			float strength = night * (glare ? object->GetBeamStrength() : 1.f);
-			if (!object->IsVisible() || !light || strength <= 0 || light->Range <= 0.001f)
-				continue;
-			const auto& color = light->Diffuse;
-			if (color.r <= 1e-4f && color.g <= 1e-4f && color.b <= 1e-4f)
-				continue;
-			const float yaw = object->GetYaw();
+			const float strength = night * (glare ? sample.strength : sample.copies);
+			const auto& color = sample.color;
+			const float yaw = sample.yaw;
 			Vector3 center;
-			ParaVec3TransformCoord(&center, &light->Position, &view);
-			float size = light->Range;
+			ParaVec3TransformCoord(&center, &sample.position, &view);
+			float size = sample.range;
 			float left = 1, right = -1, bottom = 1, top = -1;
 			if (glare)
 			{
@@ -2552,7 +2548,7 @@ namespace ParaEngine
 			}
 			auto vertex = [&](float x, float y) {
 				return mesh_vertex_normal_tex2{Vector3(x, y, size), center,
-					Vector2(color.r * strength, color.g * strength), Vector2(color.b * strength, yaw)};
+					Vector2(color.x * strength, color.y * strength), Vector2(color.z * strength, yaw)};
 			};
 			vertices[count++] = vertex(left, bottom);
 			vertices[count++] = vertex(right, bottom);
@@ -2572,88 +2568,86 @@ namespace ParaEngine
 		}
 	}
 
-	// Beams precede streetlights in the sorted visible pool.
-	// Their surface contribution is already in the G-buffer. Draw the visible shafts
-	// after the sky and water resolve so that they can cross both backgrounds.
-	static void RenderLightBeams(SceneState* scene, TextureEntity* depth)
+	// A whole batch shares a shader and depth texture. Carry per-cone data
+	// in vertices instead of updating the effect and issuing a draw per lamp.
+	static void RenderLightBeams(DeferredLightPlan& plan, SceneState* scene, TextureEntity* depth)
 	{
-		if (!scene || !depth || !scene->IsDeferredShading())
-			return;
-		const auto& lights = scene->listDeferredLightObjects;
-		if (lights.empty() || lights.front()->IsStreetLight())
-			return;
-		auto it = lights.rbegin();
-		if ((*it)->IsStreetLight())
-			it = std::lower_bound(it, lights.rend(), CLightObject::BeamType,
-				[](CLightObject* light, int type) { return light->GetLightType() > type; });
-		if (it == lights.rend() || !(*it)->IsBeam())
-			return;
+		if (plan.shafts.empty() || !depth || !depth->GetRHIRenderTarget()) return;
 		auto* device = scene->GetRenderDevice();
 		auto* manager = CGlobals::GetViewportManager();
 		auto* viewport = manager ? manager->GetActiveViewPort() : nullptr;
-		if (!device || !viewport || !depth->GetRHIRenderTarget())
-			return;
+		if (!device || !viewport) return;
 		const auto& view = CGlobals::GetViewMatrixStack().SafeGetTop();
 		const auto& proj = CGlobals::GetProjectionMatrixStack().SafeGetTop();
-		if (proj._11 == 0 || proj._22 == 0 || proj._34 == 0)
-			return;
-		Vector2 scale, offset;
-		viewport->GetViewportTransform(&scale, &offset);
-		const bool flip = !device->GetCaps().topLeftScreenOrigin;
-		CEffectFile* effect = nullptr;
-		for (; it != lights.rend() && (*it)->IsBeam(); ++it)
+		if (proj._11 == 0 || proj._22 == 0 || proj._34 == 0) return;
+		struct Vertex { Vector3 pos; Vector4 origin, axis, color; };
+		if (!plan.beamLayout)
 		{
-			auto* object = *it;
-			auto* light = object->GetLightParams();
-			const float strength = object->GetBeamStrength();
-			if (!object->IsVisible() || !light || strength <= 0 || light->Range <= 0.001f || light->Phi <= 0.001f)
-				continue;
-			const auto& color = light->Diffuse;
-			if (color.r <= 1e-4f && color.g <= 1e-4f && color.b <= 1e-4f)
-				continue;
-
+			VertexElement layout[] = {
+				{0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
+				{0, offsetof(Vertex, origin), D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0},
+				{0, offsetof(Vertex, axis), D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1},
+				{0, offsetof(Vertex, color), D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 2},
+				D3DDECL_END()
+			};
+			if (!device->CreateVertexDeclaration(layout, &plan.beamLayout)) return;
+		}
+		Vertex vertices[6 * 128];
+		unsigned count = 0;
+		auto flush = [&]() {
+			device->DrawPrimitiveUP(EPrimitiveType::TRIANGLELIST, count / 3, vertices, sizeof(Vertex));
+			count = 0;
+		};
+		CEffectFile* effect = nullptr;
+		// A viewport is four square clip units. Spend the first eight
+		// viewport equivalents at full reach, then smoothly shorten lower
+		// priority cones. Source glows never move to a group centroid.
+		constexpr float fullReachArea = 4.f * 8;
+		constexpr float glowReserve = 4.f * 2;
+		float remainingArea = 2 * fullReachArea;
+		for (const auto& sample : plan.shafts)
+		{
+			// Near-camera halos can themselves cover the viewport.
+			if (remainingArea <= -glowReserve) break;
 			Vector3 origin;
-			ParaVec3TransformCoord(&origin, &light->Position, &view);
-			Vector3 axis = object->GetLightingDirection().TransformNormal(view);
-			if (axis.squaredLength() < 1e-6f)
-				continue;
+			ParaVec3TransformCoord(&origin, &sample.position, &view);
+			Vector3 axis = sample.direction.TransformNormal(view);
+			if (axis.squaredLength() < 1e-6f) continue;
 			axis.normalise();
-			const float angle = (std::min)(light->Phi * 0.5f, 1.562f);
+			const float angle = (std::min)(sample.phi * 0.5f, 1.562f);
 			const float slope = tanf(angle);
-			const float range = light->Range;
-			const float aperture = (std::max)(0.015f, (std::min)(0.22f, range * 0.003f));
+			const float reach = (std::max)(0.f, (std::min)(1.f, remainingArea / fullReachArea));
+			const float range = sample.range * reach;
+			const float aperture = (std::max)(0.015f, (std::min)(0.22f, sample.range * 0.003f));
 
-			// Project boxes around the lamp halo and far rim. The convex hull
-			// bounds the whole cone, even with its source outside the viewport.
+			// A disk perpendicular to the beam has extent r*sqrt(1-axis_i^2)
+			// on axis i. Project both end bounds, including near-plane crossings.
 			float left = 1, right = -1, bottom = 1, top = -1;
-			auto include = [&](const Vector3& p, float radius) {
-				for (float z : { (std::max)(0.0001f, p.z - radius), (std::max)(0.0001f, p.z + radius) })
+			auto include = [&](const Vector3& p, const Vector3& ext) {
+				for (float z : { (std::max)(0.0001f, p.z - ext.z), (std::max)(0.0001f, p.z + ext.z) })
 				{
-					left = (std::min)(left, (p.x - radius) * proj._11 / z + proj._31);
-					right = (std::max)(right, (p.x + radius) * proj._11 / z + proj._31);
-					bottom = (std::min)(bottom, (p.y - radius) * proj._22 / z + proj._32);
-					top = (std::max)(top, (p.y + radius) * proj._22 / z + proj._32);
+					left = (std::min)(left, (p.x - ext.x) * proj._11 / z + proj._31);
+					right = (std::max)(right, (p.x + ext.x) * proj._11 / z + proj._31);
+					bottom = (std::min)(bottom, (p.y - ext.y) * proj._22 / z + proj._32);
+					top = (std::max)(top, (p.y + ext.y) * proj._22 / z + proj._32);
 				}
 			};
-			const Vector3 end = origin + axis * range;
-			const float rim = aperture + range * slope;
-			if (origin.z + 25 * aperture <= 0 && end.z + rim <= 0)
-				continue;
-			// Clip a cone that passes through the camera plane conservatively.
-			if (origin.z < 0 || end.z < 0)
+			const float radius = aperture * 25.f;
+			if (reach <= 0 && origin.z <= 0) continue;
+			include(origin, Vector3(radius, radius, radius));
+			if (reach > 0)
 			{
-				left = bottom = -1;
-				right = top = 1;
+				const Vector3 end = origin + axis * range;
+				const float rim = aperture + range * slope;
+				auto extent = [rim](float a) { return rim * sqrtf((std::max)(0.f, 1.f - a * a)); };
+				Vector3 ext(extent(axis.x), extent(axis.y), extent(axis.z));
+				if (origin.z + radius <= 0 && end.z + ext.z <= 0) continue;
+				include(end, ext);
 			}
-			else
-			{
-				include(origin, aperture * 25);
-				include(end, rim);
-				left = (std::max)(left, -1.f); right = (std::min)(right, 1.f);
-				bottom = (std::max)(bottom, -1.f); top = (std::min)(top, 1.f);
-			}
-			if (left >= right || bottom >= top)
-				continue;
+			left = (std::max)(left, -1.f); right = (std::min)(right, 1.f);
+			bottom = (std::max)(bottom, -1.f); top = (std::min)(top, 1.f);
+			if (left >= right || bottom >= top) continue;
+			remainingArea -= (right - left) * (top - bottom);
 
 			if (!effect)
 			{
@@ -2663,31 +2657,42 @@ namespace ParaEngine
 				effect->LoadAsset();
 				if (!effect->IsValid() || !effect->begin(false, 0, true)) return;
 				viewport->ApplyViewport();
-				device->SetVertexDeclaration(CGlobals::GetEffectManager()->GetVertexDeclaration(EffectManager::S0_POS_TEX0));
-				effect->GetParamBlock()->SetParameter("BeamRay", Vector4(1.f / proj._11, 1.f / proj._22, -proj._31 / proj._11, -proj._32 / proj._22));
+				device->SetVertexDeclaration(plan.beamLayout);
+				auto* params = effect->GetParamBlock();
+				params->SetParameter("BeamRay", Vector4(1.f / proj._11, 1.f / proj._22, -proj._31 / proj._11, -proj._32 / proj._22));
+				Vector2 scale, offset;
+				viewport->GetViewportTransform(&scale, &offset);
+				const bool flip = !device->GetCaps().topLeftScreenOrigin;
+				const float midY = offset.y + 0.5f * scale.y;
+				params->SetParameter("BeamUV", Vector4(0.5f * scale.x, (flip ? 0.5f : -0.5f) * scale.y,
+					offset.x + 0.5f * scale.x, flip ? 1.f - midY : midY));
+				params->ApplyToEffect(effect);
 				effect->SetTextureByName("tex0", depth);
-			}
-			auto* params = effect->GetParamBlock();
-			params->SetParameter("BeamOrigin", Vector4(origin.x, origin.y, origin.z, range));
-			params->SetParameter("BeamAxis", Vector4(axis.x, axis.y, axis.z, slope));
-			const float inner = (std::max)(0.f, (std::min)(light->Theta * 0.5f, angle));
-			params->SetParameter("BeamColor", Vector4(color.r * strength, color.g * strength, color.b * strength, tanf(inner) / slope));
-			params->ApplyToEffect(effect);
-			if (effect->BeginPass(0, true))
-			{
-				auto vertex = [&](float x, float y) {
-					const float u = offset.x + (x + 1) * 0.5f * scale.x;
-					const float v = offset.y + (1 - y) * 0.5f * scale.y;
-					return mesh_vertex_plain{ Vector3(x, y, 0), Vector2(u, flip ? 1 - v : v) };
-				};
-				mesh_vertex_plain quad[] = {vertex(left, bottom), vertex(right, bottom), vertex(left, top), vertex(right, top)};
+				if (!effect->BeginPass(0, true))
+				{
+					effect->end(true);
+					return;
+				}
 				effect->setTexture(0, depth);
-				device->DrawPrimitiveUP(EPrimitiveType::TRIANGLESTRIP, 2, quad, sizeof(mesh_vertex_plain));
-				effect->EndPass(true);
 			}
+			const float inner = (std::max)(0.f, (std::min)(sample.theta * 0.5f, angle));
+			const Vector3 rgb = sample.color * sample.strength;
+			auto vertex = [&](float x, float y) {
+				return Vertex{ Vector3(x, y, aperture), Vector4(origin.x, origin.y, origin.z, range),
+					Vector4(axis.x, axis.y, axis.z, slope), Vector4(rgb.x, rgb.y, rgb.z, tanf(inner) / slope) };
+			};
+			vertices[count++] = vertex(left, bottom);
+			vertices[count++] = vertex(right, bottom);
+			vertices[count++] = vertex(left, top);
+			vertices[count++] = vertex(left, top);
+			vertices[count++] = vertex(right, bottom);
+			vertices[count++] = vertex(right, top);
+			if (count == sizeof(vertices) / sizeof(vertices[0])) flush();
 		}
 		if (effect)
 		{
+			if (count) flush();
+			effect->EndPass(true);
 			effect->end(true);
 			device->SetTexture(0, nullptr);
 		}
@@ -2709,8 +2714,12 @@ namespace ParaEngine
 
 				if (!m_sPostProcessorCallbackScript.empty())
 					CGlobals::GetNPLRuntime()->GetMainRuntimeState()->DoString(m_sPostProcessorCallbackScript.c_str(), (int)m_sPostProcessorCallbackScript.size());
-				RenderLightBeams(CGlobals::GetSceneState(), m_render_target_depth_tex.get());
-				RenderStreetLights(CGlobals::GetSceneState(), m_render_target_depth_tex.get());
+				auto* scene = CGlobals::GetSceneState();
+				if (m_deferredLights && scene && scene->IsDeferredShading() && !scene->listDeferredLightObjects.empty())
+				{
+					RenderLightBeams(*m_deferredLights, scene, m_render_target_depth_tex.get());
+					RenderStreetLights(m_deferredLights->streaks, scene, m_render_target_depth_tex.get());
+				}
 				if (IsInBlockWorld())
 					RenderDynamicBlocks();
 				RestoreNormalShader();
@@ -4538,6 +4547,7 @@ namespace ParaEngine
 
 	void BlockWorldClient::RenderDeferredLighting()
 	{
+		if (m_deferredLights) m_deferredLights->Clear();
 		SceneState* sceneState = CGlobals::GetSceneState();
 		if (!sceneState || !sceneState->IsDeferredShading() || sceneState->listDeferredLightObjects.empty())
 			return;
@@ -4552,15 +4562,13 @@ namespace ParaEngine
 		if (!blockInfoRT || !depthRT || !normalRT)
 			return;
 
+		if (!m_deferredLights) m_deferredLights.reset(new DeferredLightPlan());
+		auto& plan = *m_deferredLights;
+		plan.Build(sceneState->listDeferredLightObjects, StreetLightNightFactor(),
+			CGlobals::GetViewMatrixStack().SafeGetTop(), CGlobals::GetProjectionMatrixStack().SafeGetTop());
+		const bool streetsOnly = plan.volumes.empty();
+		if (streetsOnly && plan.roads.empty()) return;
 		CGlobals::GetEffectManager()->EndEffect();
-
-		// Sort deferred lights by light type to minimize shader/declaration switches.
-		std::sort(sceneState->listDeferredLightObjects.begin(), sceneState->listDeferredLightObjects.end(), [](CLightObject* a, CLightObject* b) {
-			return (a->GetLightType() < b->GetLightType());
-		});
-
-		const bool streetsOnly = sceneState->listDeferredLightObjects.front()->IsStreetLight();
-		if (streetsOnly && StreetLightNightFactor() <= 0) return;
 
 		const auto prevBinding = pDevice->GetCurrentRenderTargetBinding();
 		IRHIRenderTarget* rt0 = prevBinding.targets[0];
@@ -4673,34 +4681,33 @@ namespace ParaEngine
 			return true;
 		};
 
-		for (CLightObject* lightObject : sceneState->listDeferredLightObjects)
+		for (const auto& sample : plan.volumes)
 		{
-			if (!lightObject || !lightObject->IsVisible())
-				continue;
-			if (lightObject->IsStreetLight()) break;
+			auto* lightObject = sample.source;
 			auto* light_param = lightObject->GetLightParams();
-			if (!light_param)
-				continue;
-
 			const auto light_type = light_param->Type;
-			const auto light_range = light_param->Range;
-			const auto light_diffuse = light_param->Diffuse;
-			if (light_diffuse.r <= 1e-4f && light_diffuse.g <= 1e-4f && light_diffuse.b <= 1e-4f)
-				continue;
-
+			const auto light_range = sample.range;
+			const auto& light_diffuse = sample.color;
 			const auto light_specular = light_param->Specular;
 			const auto light_ambient = light_param->Ambient;
-			const auto light_position = light_param->Position;
-			const auto light_direction = lightObject->GetLightingDirection();
+			const auto light_position = sample.position;
+			const auto light_direction = light_type == ELightType::Spot ? sample.direction : lightObject->GetLightingDirection();
 			const auto light_falloff = light_param->Falloff;
-			const auto light_attenuation0 = light_param->Attenuation0;
-			const auto light_attenuation1 = light_param->Attenuation1;
-			const auto light_attenuation2 = light_param->Attenuation2;
+			// Additive point lights sum energy. Spotlights use MAX for the
+			// torch channel, so retain their original attenuation.
+			const float weight = light_type == ELightType::Point ? sample.copies : 1.f;
+			const auto light_attenuation0 = light_param->Attenuation0 / weight;
+			const auto light_attenuation1 = light_param->Attenuation1 / weight;
+			const auto light_attenuation2 = light_param->Attenuation2 / weight;
 			const auto light_theta = light_param->Theta;
 			const auto light_phi = light_param->Phi;
 
 			Matrix4 mxWorld;
 			lightObject->GetRenderMatrix(mxWorld);
+			const auto delta = sample.position - light_param->Position;
+			mxWorld._41 += delta.x;
+			mxWorld._42 += delta.y;
+			mxWorld._43 += delta.z;
 			if (light_type == ELightType::Point)
 			{
 				if (light_range <= 0.001f)
@@ -4883,7 +4890,7 @@ namespace ParaEngine
 			params->SetParamByStringValue("matView", "mat4View");
 			params->SetParamByStringValue("matProj", "mat4Projection");
 
-			params->SetParameter("light_diffuse", Vector4(light_diffuse.r, light_diffuse.g, light_diffuse.b, light_diffuse.a));
+			params->SetParameter("light_diffuse", Vector4(light_diffuse.x, light_diffuse.y, light_diffuse.z, light_param->Diffuse.a));
 			params->SetParameter("light_specular", Vector4(light_specular.r, light_specular.g, light_specular.b, light_specular.a));
 			params->SetParameter("light_ambient", Vector4(light_ambient.r, light_ambient.g, light_ambient.b, light_ambient.a));
 
@@ -4994,8 +5001,8 @@ namespace ParaEngine
 			pEffectFile->end(true);
 		}
 
-		if (sceneState->listDeferredLightObjects.back()->IsStreetLight() && StreetLightNightFactor() > 0 && bindLightTargets())
-			RenderStreetLights(sceneState, m_render_target_depth_tex.get(), m_render_target_normal.get());
+		if (!plan.roads.empty() && bindLightTargets())
+			RenderStreetLights(plan.roads, sceneState, m_render_target_depth_tex.get(), m_render_target_normal.get());
 
 		if (bMrtBound)
 		{

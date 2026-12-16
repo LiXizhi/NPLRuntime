@@ -4,12 +4,14 @@
 #include "Framework/Interface/Render/IBlockSkyRayTracer.h"
 #include <chrono>
 #include <deque>
+#include <memory>
 #include <unordered_map>
 #include "effect_file.h"
 #include "3dengine/SoftwareOcclusionBuffer.h"
 
 namespace ParaEngine
 {
+	struct DeferredLightPlan;
 	class BlockRegion;
 	class RenderableChunk;
 	class BlockRenderTask;
@@ -470,6 +472,7 @@ namespace ParaEngine
 
 		/** deferred light geometry for {D3DLIGHT_POINT, D3DLIGHT_SPOT, D3DLIGHT_DIRECTIONAL} */
 		asset_ptr<CEffectFile> m_lightgeometry_effects[3];
+		std::unique_ptr<DeferredLightPlan> m_deferredLights;
 		ParaVertexBuffer m_lightSphereVB;
 		ParaIndexBuffer m_lightSphereIB;
 		uint32_t m_lightSphereVertCount = 0;

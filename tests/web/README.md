@@ -107,3 +107,13 @@ performance entries. Override `maxFrames` and `maxEvents` in `start()` for longe
 
 Run `node --test tests/web/test_distant_frame_profile.js` for deterministic
 timing, visibility, correlation and resource cleanup checks using simulated APIs.
+
+### Deferred light budgets
+
+Open Project 530 in a fresh WebGL2 session with the local build. Once the world has loaded,
+evaluate `tests/web/test_deferred_lights.js` as a script and await the returned promise.
+With Python Playwright use `page.evaluate(Path("tests/web/test_deferred_lights.js").read_text())`.
+The test places 1,024 temporary NPL lights, checks draw counts for sparse and crowded views,
+then checks daylight and an empty light list. It removes the lights and restores WebGL methods.
+Use a disposable tab since the test also moves the camera and changes the shader and time.
+For performance measurements use a separate session without the draw counters.
