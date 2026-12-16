@@ -352,6 +352,8 @@ namespace ParaEngine
 
 		//-- virtual function from baseObject
 		virtual HRESULT Draw(SceneState* sceneState);
+		int EstimateDrawTriangles(const SceneState& sceneState, float distance);
+		void RecordDrawTriangles(int triangles) { if (triangles > 0) m_lastDrawTriangles = triangles; }
 		virtual void Animate(double dTimeDelta, int nRenderNumber = 0);
 
 
@@ -924,6 +926,8 @@ namespace ParaEngine
 		asset_ptr<AssetEntity>			m_pMultiAnimationEntity;
 		/// animation instance
 		ref_ptr<CAnimInstanceBase>		m_pAI;
+		int m_lastDrawTriangles = 0;
+		int m_drawLod = -1;
 
 
 		/** how biped move according to the physics of its environment. */

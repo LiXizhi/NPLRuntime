@@ -5709,6 +5709,26 @@ int ParaEngine::CBipedObject::GetStaticActorCount()
 	return (int)m_staticActors.size();
 }
 
+int CBipedObject::EstimateDrawTriangles(const SceneState& sceneState, float distance)
+{
+	auto* asset = GetParaXEntity();
+	const int lod = asset && sceneState.IsGlobalLODEnabled() && IsLODEnabled()
+		? asset->GetLodIndex(distance, GetScaling()) : 0;
+	if (lod != m_drawLod)
+	{
+		m_drawLod = lod;
+		m_lastDrawTriangles = 0;
+	}
+	// Submitted triangles include equipment and exclude hidden geosets. Only
+	// estimate from the loaded base mesh until the first draw at this LOD.
+	if (m_lastDrawTriangles == 0 && asset)
+	{
+		if (auto* model = asset->TryGetModel(lod))
+			m_lastDrawTriangles = model->GetPolyCount();
+	}
+	return m_lastDrawTriangles;
+}
+
 ParaEngine::ParaXEntity* ParaEngine::CBipedObject::GetParaXEntity()
 {
 	auto pAsset = GetPrimaryAsset();
@@ -6165,6 +6185,7 @@ void CBipedObject::ResetBaseModel(AssetEntity* assetCharBaseModel)
 		// change from female to male model, etc without losing CCS like before. However, the new code is simpler and less error prone. 
 		DeleteAnimInstance();
 		m_pMultiAnimationEntity = assetCharBaseModel;
+		m_lastDrawTriangles = 0;
 
 		// try create a new one
 		CharModelInstance* pChar = GetCharModelInstance();
@@ -6192,6 +6213,7 @@ void ParaEngine::CBipedObject::SetAssetFileName(const std::string& sFilename)
 		else
 		{
 			m_pMultiAnimationEntity = pNewModel;
+			m_lastDrawTriangles = 0;
 			SetPrimaryTechniqueHandle(pNewModel->GetPrimaryTechniqueHandle());
 			SetParamsFromAsset();
 
