@@ -63,6 +63,14 @@ float QualityLevel = 4.0f;
 #ifdef FILM_EFFECTS
 // Fill intensity, wave amplitude, wave speed, bevel radius in blocks.
 float4 FilmSettings = float4(1.0, 1.0, 1.0, 0.055);
+// FancyV1 resolves the palette before drawing. The fourth components pack
+// sky falloff, glow, clear distance, side fill and the two Fresnel coefficients.
+float4 FilmHorizon = float4(0.72,0.81,1.0,5.0);
+float4 FilmZenith = float4(0.045,0.24,0.56,0.0);
+float4 FilmSunTint = float4(0,0,0,9.0);
+float4 FilmAmbient = float4(0.30,0.34,0.44,1.0);
+float4 FilmShallow = float4(0.008,0.185,0.21,0.16);
+float4 FilmDeep = float4(0.005,0.084,0.173,0.76);
 #endif
 float SkyVisibilityView = 0.0f;
 float TransparentSky = 0.0f;
@@ -543,14 +551,11 @@ float WaveNoise(float2 p)
 // Keep the actual sky texture for cloud detail, stars and the solar disc.
 float3 FilmSky(float3 ray)
 {
-	float dusk = 1.0 - smoothstep(0.04, 0.55, timeNoon);
-	float night = smoothstep(0.0, 0.34, timeMidnight);
-	float3 horizon = lerp(float3(0.72,0.81,1.0), float3(1.24,0.43,0.235), dusk);
-	float3 zenith = lerp(float3(0.045,0.24,0.56), float3(0.12,0.11,0.33), dusk);
-	horizon = lerp(horizon, float3(0.115,0.049,0.14), night);
-	zenith = lerp(zenith, float3(0.004,0.009,0.038), night);
-	float3 sky = lerp(zenith, horizon, exp(-max(ray.y,0.0) * (5.0 + 2.0 * night)));
-	float glow = pow(saturate(dot(ray,sunDirection)), 14.0) * dusk * (1.0 - night);
+	// Keep the opposite shore cool. Use the same bearing for sky, fog and water.
+	float towardSun = saturate(dot(ray, sunDirection));
+	float3 horizon = FilmHorizon.rgb + FilmSunTint.rgb * (towardSun * towardSun);
+	float3 sky = lerp(FilmZenith.rgb, horizon, exp(-max(ray.y,0.0) * FilmHorizon.w));
+	float glow = pow(towardSun, 14.0) * FilmZenith.w;
 	return sky + float3(1.2,0.45,0.14) * glow;
 }
 #endif
@@ -1736,8 +1741,12 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	{
 		// Hemispherical sky and warm ground bounce, still occluded by roofs and AO.
 		float night = smoothstep(0.0,0.32,timeMidnight);
-		float3 fill = lerp(float3(0.138,0.105,0.134), float3(0.35,0.34,0.415),
+		float3 fill = lerp(float3(0.138,0.105,0.134), FilmAmbient.rgb,
 			saturate(surface.normal.y * 0.5 + 0.5));
+		// A world-space side fill separates adjacent walls even in shadow.
+		// Zero on horizontal faces, continuous around bevels, independent of the camera.
+		float side = dot(surface.normal.xz, float2(-0.6, 0.8));
+		fill += float3(0.064,0.044,0.018) * side * FilmAmbient.w;
 		fill *= lerp(float3(1,1,1), float3(0.19,0.22,0.38), night);
 		float cover = sqrt(rawLightmap.sky) * ambientAO * (1.0 - 0.45 * rainStrength);
 		lightmap.skylight = fill * (FilmSettings.x * cover / 0.068);
@@ -1902,15 +1911,23 @@ void ApplyFilmWater(inout SurfaceStruct2 surface, float skyLight, float waterPat
 		(max(screenParam.y * viewportScale.y, 1.0) * max(abs(normalize(ray).y), 0.08));
 	float2 p = (WaterView.zw + ray.xz) * float2(2.6,0.85);
 	float t = WaterView.y * (0.83 * FilmSettings.z);
-	float a = WaveNoise(p + float2(t,-t)) - 0.5;
-	float b = WaveNoise(p + float2(-t,2.0*t)) - 0.5;
-	a += 0.47 * (WaveNoise(p * 2.75 - t) - 0.5) * (1.0 - smoothstep(0.04,0.23,footprint));
-	a += 0.23 * (WaveNoise(p * 6.0 + float2(t,0)) - 0.5) * (1.0 - smoothstep(0.02,0.10,footprint));
 	float fade = FilmSettings.y * (1.0 - smoothstep(0.14,0.72,footprint));
+	float a = 0.0, b = 0.0;
+	// Skip only bands whose filter has reached zero. The footprint varies
+	// smoothly over the plane, so distant pixels take the same path.
+	[branch] if (fade > 0.0)
+	{
+		a = WaveNoise(p + float2(t,-t)) - 0.5;
+		b = WaveNoise(p + float2(-t,2.0*t)) - 0.5;
+		[branch] if (footprint < 0.23)
+			a += 0.47 * (WaveNoise(p * 2.75 - t) - 0.5) * (1.0 - smoothstep(0.04,0.23,footprint));
+		[branch] if (footprint < 0.10)
+			a += 0.23 * (WaveNoise(p * 6.0 + float2(t,0)) - 0.5) * (1.0 - smoothstep(0.02,0.10,footprint));
+	}
 	float3 slope = float3(0.21*b,0,0.14*a) * fade;
 	surface.normal = normalize(lerp(float3(0,1,0),surface.normal,0.15) + slope);
-	float night = smoothstep(0.0,0.34,timeMidnight);
-	float3 body = lerp(float3(0.005,0.189,0.218), float3(0.006,0.032,0.078), night);
+	// Reuse the bed path from transmission, not distance to a fixed shore.
+	float3 body = lerp(FilmShallow.rgb, FilmDeep.rgb, smoothstep(1.0,11.0,waterPath));
 	float energy = saturate(skyLight) * (1.0 - 0.6 * rainStrength);
 	body *= (0.95 + 0.46*a*fade) * energy;
 	surface.color = lerp(surface.color, body, 0.86 * smoothstep(0.0,4.0,waterPath) * energy);
@@ -2031,7 +2048,9 @@ void CalculateSpecularReflections(inout SurfaceStruct2 surface)
 			float3 ray = mul(reflect(-cameraSpaceViewDir,cameraSpaceNormal),(float3x3)matViewInverse);
 			float3 sky = lerp(FilmSky(ray),fakeSkyReflection.rgb,saturate(rainStrength + CloudThickness));
 			reflectedColor = lerp(sky * surface.skyLight,reflection.rgb,reflection.a);
-			reflectBlend = min(0.95, 0.30 + 0.70 * pow(1.0 - saturate(dot(cameraSpaceViewDir,cameraSpaceNormal)),3.0));
+			// Reveal the bed face-on and keep the reflected skyline at grazing angles.
+			float grazing = saturate(1.0 - dot(cameraSpaceViewDir,cameraSpaceNormal));
+			reflectBlend = min(0.95, FilmShallow.w + FilmDeep.w * grazing * grazing * grazing);
 		}
 #endif
 		float3 fallback = lerp(surface.color.xyz, reflectedColor, reflectBlend);
@@ -2841,10 +2860,12 @@ float4 FinalPS(VSOutput input) :COLOR
 			float3 viewWorld = mul(input.CameraEye,(float3x3)matViewInverse);
 			float heightFalloff = QualityLevel >= 7 ? exp(clamp(-viewWorld.y*depth*0.018,-1.5,1.25)) : 1;
 			float density = (0.055 + 0.16*rainStrength + 0.11*HistoryOptions.w) * heightFalloff;
-			haze = 1 - (1-haze)*exp(-density*distanceToEye/max(FogEnd,1));
 #ifdef FILM_EFFECTS
-			float opticalDepth = distanceToEye * 0.0045;
-			haze = 1.0 - (1.0-haze)*exp(-opticalDepth*opticalDepth);
+			// Keep nearby textures clear. Combine both extinction terms before exp.
+			float opticalDepth = max(distanceToEye - FilmSunTint.w, 0.0) * 0.0045;
+			haze = 1.0 - (1.0-haze)*exp(-density*distanceToEye/max(FogEnd,1) - opticalDepth*opticalDepth);
+#else
+			haze = 1 - (1-haze)*exp(-density*distanceToEye/max(FogEnd,1));
 #endif
 			if (haze > 0.0001f)
 			{
