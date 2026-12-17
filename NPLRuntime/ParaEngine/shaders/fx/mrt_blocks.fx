@@ -94,6 +94,10 @@ sampler normalSampler = sampler_state
 
 struct BasicBlockVSOut
 {
+#ifdef REALWORLD_DETAIL
+	float4 detail : TEXCOORD2;
+	float2 sourceUV : TEXCOORD3;
+#endif
 	float4 pos		: POSITION;
 	float2 texcoord : TEXCOORD0;
 	float3 normal   : TEXCOORD1;
@@ -130,6 +134,26 @@ struct BlockPSOut
 // basic cube or solid blocks 
 ///////////////////////////////////////////////////////////////////////////////
 
+#ifdef REALWORLD_DETAIL
+struct WindowVSOut
+{
+	float4 pos : POSITION;
+	float4 pane : TEXCOORD0;
+	float4 reflection : TEXCOORD1;
+	float3 cover : TEXCOORD2;
+};
+WindowVSOut WindowVS(float4 position:POSITION, float3 normal:NORMAL, half4 color:COLOR0, float2 uv:TEXCOORD0);
+float4 WindowPS(WindowVSOut input) : COLOR0;
+float2 DetailUV(float2 uv);
+float2 SourceUV(float2 uv);
+float4 DetailPosition(float3 p, float2 uv, float variation);
+float3 MeadowMotion(float3 p, float key, float2 uv);
+float3 CanopyLight(float key, float3 normal, float3 eye, float sky);
+float4 DetailCutout(BasicBlockVSOut input, float4 texel);
+float DetailShadow(float2 uv, float key, float alpha);
+BlockPSOut DetailSurface(BasicBlockVSOut input);
+#endif
+
 BasicBlockVSOut BasicBlockVS(	float4 position	: POSITION,
 							float3	Norm	: NORMAL,
 							half4 color		: COLOR0,
@@ -137,6 +161,12 @@ BasicBlockVSOut BasicBlockVS(	float4 position	: POSITION,
 							float2 texcoord	: TEXCOORD0)
 {
 	BasicBlockVSOut output;
+#ifdef REALWORLD_DETAIL
+	output.detail = DetailPosition(position.xyz,texcoord,color2.w);
+	output.sourceUV = SourceUV(texcoord);
+	texcoord = DetailUV(texcoord);
+	position.xyz = MeadowMotion(position.xyz,output.detail.w,texcoord);
+#endif
 
 	output.pos = mul(position, mWorldViewProj);
 	output.normal = Norm*0.5+0.5;
@@ -168,6 +198,9 @@ BasicBlockVSOut BasicBlockVS(	float4 position	: POSITION,
 
 BlockPSOut BasicBlockPS(BasicBlockVSOut input)
 {
+#ifdef REALWORLD_DETAIL
+	[branch] if (input.detail.w > .5) return DetailSurface(input);
+#endif
 	BlockPSOut o;
 	float4 albedoColor = tex2D(tex0Sampler,input.texcoord);
 	o.Color = albedoColor * input.color;
@@ -192,6 +225,11 @@ BasicBlockVSOut TransparentEntityVS(	float4 position	: POSITION,
 							float2 texcoord	: TEXCOORD0)
 {
 	BasicBlockVSOut output;
+#ifdef REALWORLD_DETAIL
+	output.detail = DetailPosition(position.xyz,texcoord,color2.w);
+	output.sourceUV = SourceUV(texcoord);
+	texcoord = DetailUV(texcoord);
+#endif
 	output.normal = Norm*0.5+0.5;
 	// category id for block types 
 	int category_id = (int)(color.z * 255.0 + 0.4);
@@ -233,6 +271,10 @@ BasicBlockVSOut TransparentEntityVS(	float4 position	: POSITION,
 
 #ifdef WAVING_LEAVES
 	//Leaves//
+#ifdef REALWORLD_DETAIL
+	if (output.detail.w > .5) position.xyz = MeadowMotion(position.xyz,output.detail.w,texcoord);
+	else
+#endif
 	if (category_id == 18) {
 		float speed = 1.0;
 		float magnitude = (sin((world_pos.y + world_pos.x + worldTime / ((28.0) * speed))) * 0.15 + 0.15) * 0.20;
@@ -271,13 +313,20 @@ BasicBlockVSOut TransparentEntityVS(	float4 position	: POSITION,
 	float4 viewPos = mul(position, mWorldView);
 	output.depth.a = viewPos.z;
 
+#ifdef REALWORLD_DETAIL
+	output.color.xyz *= CanopyLight(output.detail.w, Norm, viewPos.xyz, sun_light_strength);
+#endif
 	return output;
 }
 
 BlockPSOut TransparentEntityPS(BasicBlockVSOut input)
 {
 	BlockPSOut o;
+#ifdef REALWORLD_DETAIL
+	float4 albedoColor = DetailCutout(input,tex2D(tex0Sampler,input.sourceUV));
+#else
 	float4 albedoColor = tex2D(tex0Sampler,input.texcoord);
+#endif
 	clip(albedoColor.w-ALPHA_TESTING_REF);
 	o.Color = albedoColor * input.color;
 	o.BlockInfo = float4(input.depth.rgb, 0);
@@ -289,7 +338,11 @@ BlockPSOut TransparentEntityPS(BasicBlockVSOut input)
 BlockPSOut WetGlassBlockPS(BasicBlockVSOut input)
 {
 	BlockPSOut o;
+#ifdef REALWORLD_DETAIL
+	float4 albedoColor = DetailCutout(input,tex2D(tex0Sampler, input.sourceUV));
+#else
 	float4 albedoColor = tex2D(tex0Sampler, input.texcoord);
+#endif
 	if (wetGlassWeather.x > 0.0 && input.depth.a < 5.0)
 	{
 		float bead = WetGlassCoverage(input.texcoord, input.normal * 2.0 - 1.0,
@@ -452,6 +505,10 @@ BlockPSOut WaterPS(WaterBlockVSOut input)
 
 struct BumpBlockVSOut
 {
+#ifdef REALWORLD_DETAIL
+	float4 detail : TEXCOORD4;
+	float2 shape : TEXCOORD5;
+#endif
 	float4 pos		: POSITION;
 	float2 texcoord : TEXCOORD0;
 	float3 normal   : TEXCOORD1;
@@ -468,6 +525,12 @@ BumpBlockVSOut BumpBlockVS(float4 position	: POSITION,
 	float2 texcoord : TEXCOORD0)
 {
 	BumpBlockVSOut output;
+#ifdef REALWORLD_DETAIL
+	output.detail = DetailPosition(position.xyz,texcoord,color2.w);
+	output.shape = DetailUV(texcoord);
+	texcoord = SourceUV(texcoord);
+	position.xyz = MeadowMotion(position.xyz,output.detail.w,output.shape);
+#endif
 
 	output.pos = mul(position, mWorldViewProj);
 	float3 normal = Norm;
@@ -534,6 +597,9 @@ BumpBlockVSOut BumpBlockVS(float4 position	: POSITION,
 	return output;
 }
 
+#ifdef REALWORLD_DETAIL
+BlockPSOut DetailBump(BumpBlockVSOut input, float4 albedo, float4 normalColor);
+#endif
 BlockPSOut BumpBlockPS(BumpBlockVSOut input)
 {
 	BlockPSOut o;
@@ -551,6 +617,9 @@ BlockPSOut BumpBlockPS(BumpBlockVSOut input)
 
 	// normal map 
 	float4 normalColor = tex2D(normalSampler, input.texcoord.xy);
+#ifdef REALWORLD_DETAIL
+	[branch] if (input.detail.w > .5) return DetailBump(input, o.Color, normalColor);
+#endif
 	float3 bumpNormal = mul((normalColor.xyz * 2.0 - 1.0), tbnMatrix);
 	normal = normalize(bumpNormal);
 	normal = normal*0.5 + 0.5;
@@ -569,6 +638,10 @@ BumpBlockVSOut MaterialMainVS(float4 position	: POSITION,
 	float2 texcoord : TEXCOORD0)
 {
 	BumpBlockVSOut output;
+#ifdef REALWORLD_DETAIL
+	output.detail = 0;
+	output.shape = 0;
+#endif
 
 	output.pos = mul(position, mWorldViewProj);
 	float3 normal = Norm;
@@ -721,14 +794,25 @@ void VertShadow(	float4 position	: POSITION,
                  out float4 oPos	: POSITION,
                  out float4	outTex	: TEXCOORD0)
 {
+#ifdef REALWORLD_DETAIL
+	outTex.xy = DetailUV(texcoord);
+	outTex.w = DetailPosition(position.xyz,texcoord,color2.w).w;
+	position.xyz = MeadowMotion(position.xyz,outTex.w,outTex.xy);
+	oPos = mul(position,mWorldViewProj);
+	outTex.z = oPos.z;
+#else
     oPos = mul( position, mWorldViewProj );
 	outTex.xy = texcoord;
     outTex.zw = oPos.zw;
+#endif
 }
 
 float4 PixShadow( float4	inTex		: TEXCOORD0) : COLOR
 {
 	half alpha = tex2D(tex0Sampler, inTex.xy).w;
+#ifdef REALWORLD_DETAIL
+	alpha = DetailShadow(inTex.xy,inTex.w,alpha);
+#endif
 	// alpha testing
 	clip(alpha-ALPHA_TESTING_REF);
 	
@@ -787,6 +871,14 @@ technique SimpleMesh_vs30_ps30
 		PixelShader = compile ps_3_0 WetGlassBlockPS();
 		FogEnable = false;
 	}
+#ifdef REALWORLD_DETAIL
+	pass P8
+	{
+		VertexShader = compile vs_3_0 WindowVS();
+		PixelShader = compile ps_3_0 WindowPS();
+		FogEnable = false;
+	}
+#endif
 }
 
 technique GenShadowMap

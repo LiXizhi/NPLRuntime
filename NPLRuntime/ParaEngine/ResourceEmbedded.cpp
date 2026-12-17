@@ -62,6 +62,12 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_FX_GUI_BATCH", GuiBatch_fx);
 	ADD_RESOURCE(":IDR_FX_GUI_TEXT", GuiTextEffect_fx);
 	ADD_RESOURCE(":IDR_FX_MRT_BLOCKS", mrt_blocks_fx);
+#ifdef PARA_REALWORLD_GLSL120
+	ADD_RESOURCE(":IDR_FX_MRT_REALWORLD", mrt_realworld_pfxz);
+#else
+	ADD_RESOURCE(":IDR_FX_MRT_REALWORLD", mrt_realworld_fx);
+	ADD_RESOURCE(":IDR_SHADER_INC_REALWORLD_DETAIL", realworld_detail_h);
+#endif
 	ADD_RESOURCE(":IDR_FX_MRT_BMAX_MODEL", mrt_bmax_model_fx);
 	ADD_RESOURCE(":IDR_FX_MRT_BMAX_MODEL_SKINNED", mrt_bmax_model_skinned_fx);
 	ADD_RESOURCE(":IDR_FX_MRT_CHARACTER_SKINNED", mrt_character_skinned_fx);

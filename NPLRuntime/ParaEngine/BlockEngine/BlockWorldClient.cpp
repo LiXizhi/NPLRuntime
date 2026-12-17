@@ -7,6 +7,9 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include "BlockIndex.h"
+#include "RealWorldGeometry.h"
+#include <bitset>
+#include <sstream>
 #include "SceneObject.h"
 #include "BipedObject.h"
 #include "ParaXAnimInstance.h"
@@ -224,6 +227,7 @@ namespace ParaEngine
 		ReleaseBlockGI();
 		m_reflectionTexture.reset();
 		m_skySpans.clear();
+		std::vector<BlockRayQuad>().swap(m_skyQuads);
 		ClearWaterRipples();
 		m_rainHeights.reset();
 		m_rainColumns.clear();
@@ -244,6 +248,7 @@ namespace ParaEngine
 		m_damageTexture.reset();
 
 		m_block_effect_fancy.reset();
+		m_block_effect_real.reset();
 		m_normal_mesh_effect_fancy.reset();
 		m_bmax_model_effect_fancy.reset();
 		m_character_skinned_fancy.reset();
@@ -269,6 +274,23 @@ namespace ParaEngine
 		ChunkVertexBuilderManager::GetInstance().Cleanup();
 		Scoped_WriteLock<BlockReadWriteLock> lock_(GetReadWriteLock());
 		Cleanup();
+		SetRealWorldMode(0);
+		if (m_canopyLoaded)
+		{
+			CParaFile file;
+			if (file.CreateNewFile((CParaFile::GetWritablePath() + "temp/realworld-canopy-v1.bin").c_str()))
+			{
+				std::ostringstream out(std::ios::binary);
+				RealWorld::recipes().save(out);
+				const auto data = out.str();
+				file.write(data.data(), (int)data.size());
+			}
+			m_canopyLoaded = false;
+		}
+		m_realWorldFaces = m_realWorldPending = 0;
+		m_realWorldWear = 100;
+		m_drawRealWorld = false;
+		m_realWorldCache.reset();
 		CBlockWorld::LeaveWorld();
 		m_pMultiFrameRenderer->m_impostors->Reset();
 		m_distantTerrain.Clear();
@@ -360,9 +382,33 @@ namespace ParaEngine
 			}
 			g_lastTime = curTime;
 #endif
-			for (uint32 i = 0; i < m_visibleChunks.size(); i++)
+			// While switching back, a few sections can still use the detail
+			// encoding. Keep their material until the last visible one swaps.
+			if (!m_realWorldCache)
 			{
-				m_visibleChunks[i]->FillRenderQueue(this, renderOfs, verticalOffset);
+				for (auto* chunk : m_visibleChunks)
+					chunk->FillRenderQueue(this, renderOfs, verticalOffset);
+			}
+			else
+			{
+				int faces = 0, pending = 0;
+				for (auto* chunk : m_visibleChunks)
+				{
+					// A direct fallback to the standard renderer can bypass the
+					// preset transition. Never give it a packed detail vertex.
+					const int generated = chunk->RealWorldFaces();
+					if (!generated || m_dwBlockRenderMethod == BLOCK_RENDER_FANCY_SHADER)
+						chunk->FillRenderQueue(this, renderOfs, verticalOffset);
+					faces += generated;
+					if (chunk->DetailPending() && chunk->GetChunk()) ++pending;
+				}
+				m_drawRealWorld = faces != 0;
+				if (!bIsShadowPass)
+				{
+					if (m_realWorldPending && !pending) m_nextSkyScan = {};
+					m_realWorldFaces = faces;
+					m_realWorldPending = pending;
+				}
 			}
 		}
 
@@ -550,6 +596,13 @@ namespace ParaEngine
 							vWorldMatrix._42 = vMinPos.y * fBlockSize - renderOfs.y + verticalOffset;
 							vWorldMatrix._43 = (vMinPos.z - renderBlockOfs.z) * fBlockSize - renderBlockOfs_remain.z;
 
+							if (pEffect == m_block_effect_real.get())
+							{
+								// Use the same wind phase for the branch and its shadow.
+								Vector4 origin(renderOfs.x + vWorldMatrix._41, renderOfs.y + vWorldMatrix._42,
+									renderOfs.z + vWorldMatrix._43, fBlockSize);
+								pEffect->setParameter(CEffectFile::k_worldPos, &origin);
+							}
 							vWorldMatrix = vWorldMatrix * matViewProj;
 
 							pEffect->setMatrix(CEffectFile::k_worldViewProjMatrix, &vWorldMatrix);
@@ -575,6 +628,11 @@ namespace ParaEngine
 	}
 
 	void BlockWorldClient::Render(BlockRenderPass nRenderPass, std::vector<BlockRenderTask*>* pCurRenderQueue, int nRenderMethod)
+	{
+		RenderQueue(nRenderPass, pCurRenderQueue, nRenderMethod, false);
+	}
+
+	void BlockWorldClient::RenderQueue(BlockRenderPass nRenderPass, std::vector<BlockRenderTask*>* pCurRenderQueue, int nRenderMethod, bool glazing)
 	{
 		BlockRenderMethod dwRenderMethod = (nRenderMethod < 0) ? GetBlockRenderMethod() : (BlockRenderMethod)nRenderMethod;
 		if (!pCurRenderQueue)
@@ -625,7 +683,12 @@ namespace ParaEngine
 			CEffectFile* pEffect = NULL;
 			if (dwRenderMethod == BLOCK_RENDER_FANCY_SHADER)
 			{
-				if (nRenderPass != BlockRenderPass_AlphaBlended)
+				if (glazing)
+				{
+					pEffectManager->BeginEffect(TECH_BLOCK_FANCY, &pEffect);
+					if (!pEffect || pEffect != m_block_effect_real.get()) return;
+				}
+				else if (nRenderPass != BlockRenderPass_AlphaBlended)
 				{
 					if (!PrepareAllRenderTargets())
 					{
@@ -689,10 +752,29 @@ namespace ParaEngine
 				// time -= ((int)(time / (2*MATH_PI)))*(2*MATH_PI);
 				time = (int)(time * 1000) % 1000000;
 				Vector4 v4((float)time, 0.f, 0.f, 0.f);
-				pEffect->setParameter(CEffectFile::k_ConstVector1, v4.ptr());
 				const bool bFancyEffect = (dwRenderMethod == BLOCK_RENDER_FANCY_SHADER && nRenderPass != BlockRenderPass_AlphaBlended);
 				const bool bWetGlassActive = bFancyEffect && IsBlockWetGlassActive(pEffect);
 				const bool writeSurfaceCodes = bFancyEffect && nRenderPass == BlockRenderPass_Opaque;
+				const bool detailPass = bFancyEffect && pEffect == m_block_effect_real.get();
+				const bool detailMaterial = writeSurfaceCodes && detailPass;
+				// The transparent pass reserves y for rain and wind.
+				if (detailMaterial) v4.y = .01f * m_realWorldWear;
+				else if (detailPass) v4.z = .01f * m_realWorldWear;
+				if (glazing || (detailPass && nRenderPass == BlockRenderPass_AlphaTest))
+				{
+					auto& light = CGlobals::GetScene()->GetSunLight();
+					Vector3 sun = -light.GetSunDirection();
+					Vector4 daylight(sun.x, sun.y, sun.z, (std::max)(0.f, 1.f - fabsf(light.GetTimeOfDaySTD()) * 2.f));
+					if (glazing)
+					{
+						v4 = daylight;
+						pDevice->SetRenderState(ERenderState::ZWRITEENABLE, FALSE);
+					}
+					else pEffect->setParameter(CEffectFile::k_sunVector, &daylight);
+				}
+				pEffect->setParameter(CEffectFile::k_ConstVector1, v4.ptr());
+				float textureWidth = 0.f, layout = 0.f, neighborWidth = 0.f;
+				TextureEntity* groundNeighbor = nullptr;
 				int32_t finishCode = 0;
 				int32_t curSurfaceCode = 0;
 
@@ -777,6 +859,53 @@ namespace ParaEngine
 					{
 						curTemplateId = pRenderTask->GetTemplateId();
 						curMaterialId = pRenderTask->GetMaterialId();
+						if (detailMaterial)
+						{
+							// Classify layouts once per template. Preserve native UVs
+							// on custom materials, tiled blocks and special layouts.
+							layout = 0.f;
+							if (curMaterialId <= 0 && !pTemplate->IsMatchAttribute(
+								BlockTemplate::batt_pos_tiling | BlockTemplate::batt_random_tiling |
+								BlockTemplate::batt_fourSideTex | BlockTemplate::batt_sixSideTex))
+								layout = pTemplate->IsMatchAttribute(BlockTemplate::batt_threeSideTex) ? -1.f : 1.f;
+							// Share the existing pack across a mixed shoreline. Never
+							// trigger a load for a neighbor, or displace a second layer.
+							groundNeighbor = nullptr;
+							neighborWidth = 0.f;
+							const auto kind = RealWorld::classify(curTemplateId);
+							if (layout && (kind == RealWorld::Grass || kind == RealWorld::Sand || curTemplateId == 160) &&
+								!pTemplate->GetTexture1() && !pTemplate->GetNormalMap())
+							{
+								const bool grass = kind != RealWorld::Grass;
+								auto other = GetBlockTemplate(grass ? 62 : 51);
+								if (other && other->IsMatchAttribute(BlockTemplate::batt_threeSideTex) == grass &&
+									!other->IsMatchAttribute(BlockTemplate::batt_pos_tiling | BlockTemplate::batt_random_tiling |
+										BlockTemplate::batt_fourSideTex | BlockTemplate::batt_sixSideTex))
+								{
+									auto tex = other->GetTexture0(0);
+									// IsLoaded() itself calls GetTexture() and can start a load.
+									auto gpu = tex && tex->IsInitialized() && !tex->IsLocked() ? tex->GetTexture() : nullptr;
+									if (gpu && gpu->GetWidth() == gpu->GetHeight() && gpu->GetWidth() >= 8 && gpu->GetWidth() <= 128)
+									{
+										groundNeighbor = tex;
+										neighborWidth = float(gpu->GetWidth());
+									}
+								}
+							}
+						}
+						else if (detailPass)
+						{
+							// Search for pigment through transparent pixels only on
+							// standalone sprites. Never cross into another atlas tile.
+							float single = curMaterialId <= 0 && !pTemplate->IsMatchAttribute(
+								BlockTemplate::batt_pos_tiling | BlockTemplate::batt_random_tiling | BlockTemplate::batt_threeSideTex |
+								BlockTemplate::batt_fourSideTex | BlockTemplate::batt_sixSideTex) ? 1.f : 0.f;
+							if (v4.w != single)
+							{
+								v4.w = single;
+								pEffect->setParameter(CEffectFile::k_ConstVector1, v4.ptr());
+							}
+						}
 						// Reuse the MRT terrain byte on non-terrain blocks. Keep custom
 						// materials in charge of their own finish (mrt_blocks.fx).
 						finishCode = 0;
@@ -794,7 +923,9 @@ namespace ParaEngine
 							case 142: finishCode = 250; break; // gold
 							}
 						}
-						if (curMaterialId > 0) {
+						if (glazing)
+							passId = 8; // opt-in window pass in mrt_blocks.fx
+						else if (curMaterialId > 0) {
 							if (bFancyEffect)
 							{
 								passId = g_materialFancyPass;
@@ -1077,10 +1208,12 @@ namespace ParaEngine
 							{
 								pCurTex0 = curTex;
 								pEffect->setTexture(0, pTexEntity);
+								if (detailMaterial)
+									textureWidth = curTex->GetWidth() == curTex->GetHeight() ? float(curTex->GetWidth()) : 0.f;
 							}
 						}
 
-						pTexEntity = pTemplate->GetTexture1();
+						pTexEntity = groundNeighbor ? groundNeighbor : pTemplate->GetTexture1();
 						if (pTexEntity)
 						{
 							auto curTex = pTexEntity->GetTexture();
@@ -1143,10 +1276,13 @@ namespace ParaEngine
 					{
 						const int32_t blendCode = finishCode || !m_terrainZigZagEnabled ? finishCode :
 							ComputeTerrainZigZagBlendCode(pTemplate, curMaterialId, pRenderTask->GetUserData());
-						if (blendCode != curSurfaceCode)
+						// Negative z is private to the procedural opaque pass.
+						if (blendCode != curSurfaceCode || (detailMaterial && (v4.w != layout * textureWidth ||
+							(neighborWidth > 0.f ? v4.z != -neighborWidth : v4.z < 0.f))))
 						{
 							curSurfaceCode = blendCode;
-							v4.z = (float)blendCode / 255.0f;
+							v4.z = neighborWidth > 0.f ? -neighborWidth : (float)blendCode / 255.0f;
+							v4.w = layout * textureWidth;
 							pEffect->setParameter(CEffectFile::k_ConstVector1, v4.ptr());
 						}
 					}
@@ -1174,6 +1310,7 @@ namespace ParaEngine
 				}
 
 				pEffect->end();
+				if (glazing) pDevice->SetRenderState(ERenderState::ZWRITEENABLE, TRUE);
 				if (pCurVB != 0)
 				{
 					// unbind buffer if any, this fixed a crash bug with OpenGL multi-frame renderer
@@ -2292,10 +2429,79 @@ namespace ParaEngine
 				m_render_target_depth_tex.reset();
 				m_render_target_normal.reset();
 			}
+			// The general tessellator uses identical block vertices for
+			// standard and deferred rendering. Keep them during a temporary
+			// RealWorld promotion. Fixed function has baked lighting.
+			const bool share = m_realWorldCache && method != BLOCK_RENDER_FIXED_FUNCTION
+				&& m_dwBlockRenderMethod != BLOCK_RENDER_FIXED_FUNCTION;
 			m_dwBlockRenderMethod = method;
-
-			ClearBlockRenderCache();
+			if (m_realWorldMode && method != BLOCK_RENDER_FANCY_SHADER)
+				SetRealWorldMode(0);
+			if (share)
+				m_isVisibleChunkDirty = true;
+			else
+				ClearBlockRenderCache();
 		}
+	}
+
+	void BlockWorldClient::SetRealWorldCacheMB(int mb)
+	{
+		m_realWorldCacheMB = (std::min)(64, (std::max)(0, mb));
+		if (m_realWorldCache)
+		{
+			auto& cache = *m_realWorldCache;
+			cache.limit = (std::min)(m_realWorldCacheMB * 1024 * 1024, (std::max)(0, GetVertexBufferSizeLimit() / 6));
+			cache.Trim(cache.limit);
+		}
+	}
+
+	int BlockWorldClient::GetRealWorldCacheBytes() const
+	{
+		return m_realWorldCache ? (int)m_realWorldCache->bytes : 0;
+	}
+
+	int BlockWorldClient::GetRealWorldCacheHits() const
+	{
+		return m_realWorldCache ? (int)m_realWorldCache->hits : 0;
+	}
+
+	void BlockWorldClient::SetRealWorldMode(int mode)
+	{
+		if (mode < 0 || mode > 255 || (mode && !(mode & RealWorld::Enabled)) || mode == m_realWorldMode)
+			return;
+		if (mode && !m_block_effect_real)
+		{
+			// Load this variant only on demand. Block-only games compile and
+			// render the original shader without the extra varying or branches.
+			m_block_effect_real = CGlobals::GetAssetManager()->LoadEffectFile("blockRealWorld", ":IDR_FX_MRT_REALWORLD");
+			if (!m_block_effect_real) return;
+			m_block_effect_real->LoadAsset();
+			if (!m_block_effect_real->IsValid())
+			{
+				m_block_effect_real.reset();
+				return;
+			}
+		}
+		if (mode && !m_realWorldCache)
+		{
+			m_realWorldCache = std::make_shared<RealWorldMeshCache>();
+			SetRealWorldCacheMB(m_realWorldCacheMB);
+		}
+		if ((mode & RealWorld::Learned) && !m_canopyLoaded)
+		{
+			CParaFile file;
+			const auto path = CParaFile::GetWritablePath() + "temp/realworld-canopy-v1.bin";
+			if (file.OpenFile(path.c_str(), true, nullptr, false, FILE_ON_DISK)
+				&& file.getSize() == RealWorld::recipes().fileBytes())
+			{
+				std::istringstream in(std::string(file.getBuffer(), file.getSize()), std::ios::binary);
+				RealWorld::recipes().restore(in);
+			}
+			m_canopyLoaded = true;
+		}
+		m_realWorldMode = mode;
+		m_isVisibleChunkDirty = true;
+		m_nextSkyScan = {};
 	}
 
 	void BlockWorldClient::ClearBlockRenderCache()
@@ -2722,6 +2928,20 @@ namespace ParaEngine
 				}
 				if (IsInBlockWorld())
 					RenderDynamicBlocks();
+				if (m_drawRealWorld && m_block_effect_real && !(m_realWorldMode & (RealWorld::Semantics | RealWorld::Geometry)))
+				{
+					// Reuse the existing pane vertices after deferred lighting.
+					// Draw the thin reflective surface over the visible interior.
+					// The ordinary alpha test and all stock queues stay intact.
+					for (auto* task : m_alphaTestRenderTasks)
+						if (task->GetTemplateId() == 95 && task->GetMaterialId() <= 0 && !task->GetTemplate()->GetNormalMap())
+							m_windowSurfaces.push_back(task);
+					if (!m_windowSurfaces.empty())
+					{
+						RenderQueue(BlockRenderPass_AlphaBlended, &m_windowSurfaces, BLOCK_RENDER_FANCY_SHADER, true);
+						m_windowSurfaces.clear();
+					}
+				}
 				RestoreNormalShader();
 			}
 			else if (nRenderPass == BlockRenderPass_AlphaBlended)
@@ -2776,7 +2996,12 @@ namespace ParaEngine
 				m_render_target_normal->LoadAsset();
 			}
 
-			CGlobals::GetEffectManager()->MapHandleToEffect(TECH_BLOCK_FANCY, m_block_effect_fancy.get());
+			// Start using the variant when a worker has produced the first
+			// detailed section. A shadow-only view may see none of the main
+			// camera's sections. Keep both passes on the same effect then.
+			bool detail = m_drawRealWorld || (m_realWorldMode && m_realWorldFaces);
+			CGlobals::GetEffectManager()->MapHandleToEffect(TECH_BLOCK_FANCY,
+				detail && m_block_effect_real ? m_block_effect_real.get() : m_block_effect_fancy.get());
 
 			if (m_normal_mesh_effect_fancy == 0)
 			{
@@ -3075,7 +3300,11 @@ namespace ParaEngine
 		auto now = std::chrono::steady_clock::now();
 		if (target != m_lastSkyTexture || origin != m_skyOrigin || now >= m_nextSkyScan)
 		{
+			// Use the last published raster mesh. Unloaded and unmodified
+			// cells retain the compact cube spans. Never trace both at once.
+			std::vector<BlockRayQuad> quads;
 			std::vector<BlockSkySpan> spans;
+			auto collectSpans = [&](const auto& replaced)
 			{
 				Scoped_ReadLock<BlockReadWriteLock> lock(GetReadWriteLock());
 				for (int y = 0; y < Tracer::Side; ++y)
@@ -3086,7 +3315,7 @@ namespace ParaEngine
 						for (int x = 0; x <= Tracer::Side; ++x)
 						{
 							auto* block = x < Tracer::Side ? GetBlockTemplate(origin.x + x, origin.y + y, origin.z + z) : nullptr;
-							bool solid = block && block->IsFullyOpaque() && block->IsMatchAttribute(BlockTemplate::batt_cubeModel)
+							bool solid = block && !replaced((y*32+z)*32+x) && block->IsFullyOpaque() && block->IsMatchAttribute(BlockTemplate::batt_cubeModel)
 								&& !block->IsMatchAttribute(BlockTemplate::batt_customModel | BlockTemplate::batt_alphaTestTexture | BlockTemplate::batt_blendedTexture);
 							uint32_t material = 0;
 							if (solid)
@@ -3103,13 +3332,47 @@ namespace ParaEngine
 							if (solid && start < 0) { start = x; runMaterial = material; }
 						}
 					}
-			}
-			if (target != m_lastSkyTexture || spans != m_skySpans)
+			};
+			if (m_realWorldMode & RealWorld::Ray)
 			{
-				if (!tracer->TraceBlockSky(spans, target))
+				std::bitset<Tracer::Side*Tracer::Side*Tracer::Side> covered;
+				// Match the block tracer's material source. The raster pass
+				// samples the active texture and rays use its block map tint.
+				quads.reserve(m_skyQuads.size());
+				for (int cy=origin.y>>4; cy<=((origin.y+31)>>4); ++cy)
+				for (int cz=origin.z>>4; cz<=((origin.z+31)>>4); ++cz)
+				for (int cx=origin.x>>4; cx<=((origin.x+31)>>4); ++cx)
+				{
+					auto* chunk = GetRenderableChunk(Int16x3(cx,cy,cz));
+					if (!chunk) continue;
+					const int dx=cx*16-origin.x, dy=cy*16-origin.y, dz=cz*16-origin.z;
+					for (const auto& q : chunk->RealWorldRays())
+					{
+						int x=dx+(q.source&15), y=dy+(q.source>>8), z=dz+((q.source>>4)&15);
+						if (x<0 || y<0 || z<0 || x>=32 || y>=32 || z>=32) continue;
+						covered.set((y*32+z)*32+x);
+						quads.emplace_back();
+						auto& out = quads.back();
+						out.surface = q.rgb | (uint32_t(q.face) << 24);
+						for (int j = 0; j < 12; j += 3)
+						{
+							out.xyz[j] = dx + q.xyz[j];
+							out.xyz[j+1] = dy + q.xyz[j+1];
+							out.xyz[j+2] = dz + q.xyz[j+2];
+						}
+					}
+				}
+				collectSpans([&](int index) { return covered[index]; });
+			}
+			else
+				collectSpans([](int) { return false; });
+			if (target != m_lastSkyTexture || spans != m_skySpans || quads != m_skyQuads)
+			{
+				if (!tracer->TraceBlockSky(spans, target, quads))
 					return Vector4(0, 0, 0, 0);
 				m_giPhase = 0;
 				m_skySpans.swap(spans);
+				m_skyQuads.swap(quads);
 				m_lastSkyTexture = target;
 			}
 			m_skyOrigin = origin;
@@ -4096,6 +4359,8 @@ namespace ParaEngine
 
 	void BlockWorldClient::AddToVisibleChunk(RenderableChunk& chunk, int nViewDist, int nRenderFrameCount)
 	{
+		if (m_realWorldMode || (m_realWorldCache && chunk.HasRequestedDetail()))
+			chunk.SetRealWorldDetail(m_dwBlockRenderMethod == BLOCK_RENDER_FANCY_SHADER ? m_realWorldMode : 0, nViewDist, m_realWorldCache);
 		chunk.SetChunkViewDistance((int16)nViewDist);
 		chunk.SetViewIndex(static_cast<int>(m_visibleChunks.size()));
 		chunk.SetRenderFrameCount(nRenderFrameCount);
@@ -4131,6 +4396,20 @@ namespace ParaEngine
 		int nUsedBytes = (int)(RenderableChunk::GetVertexBufferPool()->GetTotalBufferBytes());
 
 		int nBytesToRemove = nUsedBytes - GetVertexBufferSizeLimit();
+		if (nBytesToRemove > 0 && m_realWorldCache)
+		{
+			// ReleaseBuffer returns storage to the unused pool. Reclaim it
+			// before counting bytes again or visible blocks can be evicted
+			// even when dropping standby meshes freed enough space.
+			auto pool = RenderableChunk::GetVertexBufferPool();
+			pool->TrimUnusedBuffers(0);
+			if (pool->GetTotalBufferBytes() > size_t(GetVertexBufferSizeLimit()) && m_realWorldCache->bytes)
+			{
+				m_realWorldCache->Trim(0);
+				pool->TrimUnusedBuffers(0);
+			}
+			nBytesToRemove = (int)pool->GetTotalBufferBytes() - GetVertexBufferSizeLimit();
+		}
 		if (nBytesToRemove > 0)
 		{
 			if (bIsShadowPass)
@@ -4240,6 +4519,8 @@ namespace ParaEngine
 				}
 				else if (pRenderChunk->ShouldRebuildRenderBuffer(this, false, true))
 				{
+					if (m_realWorldCache && pRenderChunk->DetailPending() && pRenderChunk->RestoreMeshIfReady(*pChunk))
+						continue;
 					// check update buffer.
 					int nLastDelayTick = pRenderChunk->GetDelayedRebuildTick();
 					int nViewDist = pRenderChunk->GetChunkViewDistance();
@@ -4272,7 +4553,9 @@ namespace ParaEngine
 					OUTPUT_LOG("rebuild chunk: pos(%d %d %d) ViewDist:%d  DelayCount:%d\n", pRenderChunk->GetChunkPosWs().x, pRenderChunk->GetChunkPosWs().y, pRenderChunk->GetChunkPosWs().z, pRenderChunk->GetChunkViewDistance(), pRenderChunk->GetDelayedRebuildTick());
 #endif
 				m_nBufferRebuildCountThisTick++;
-				if (pRenderChunk->GetChunkViewDistance() > GetNearCameraChunkDist())
+				if (bAsyncMode && pRenderChunk->HasRealWorldState() && pRenderChunk->DetailPending() && !pRenderChunk->IsDirty())
+					nMaxBufferRebuildPerTick = (std::max)(16, GetMaxBufferRebuildPerTick());
+				else if (pRenderChunk->GetChunkViewDistance() > GetNearCameraChunkDist())
 				{
 					// for far away blocks, we will only rebuild 1 per tick, instead of 3. just in case the view distance is set really high.
 					nMaxBufferRebuildPerTick = GetMaxBufferRebuildPerTick_FarChunk();
@@ -4372,6 +4655,7 @@ namespace ParaEngine
 	void BlockWorldClient::SetVertexBufferSizeLimit(int val)
 	{
 		m_nVertexBufferSizeLimit = val;
+		if (m_realWorldCache) SetRealWorldCacheMB(m_realWorldCacheMB);
 	}
 
 	IAttributeFields* BlockWorldClient::GetChildAttributeObject(const char * sName)
@@ -5045,6 +5329,13 @@ namespace ParaEngine
 		pClass->AddField("UpdateWaterRipples", FieldType_Vector4, NULL, (void*)UpdateWaterRipples_s, NULL, NULL, bOverride);
 		pClass->AddField("UpdateRainHeightMap", FieldType_Vector4, NULL, (void*)UpdateRainHeightMap_s, NULL, NULL, bOverride);
 		pClass->AddField("UpdateWaterView", FieldType_Vector4, NULL, (void*)UpdateWaterView_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldMode", FieldType_Int, (void*)SetRealWorldMode_s, (void*)GetRealWorldMode_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldWear", FieldType_Int, (void*)SetRealWorldWear_s, (void*)GetRealWorldWear_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldPending", FieldType_Int, NULL, (void*)GetRealWorldPending_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldCacheMB", FieldType_Int, (void*)SetRealWorldCacheMB_s, (void*)GetRealWorldCacheMB_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldCacheBytes", FieldType_Int, NULL, (void*)GetRealWorldCacheBytes_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldCacheHits", FieldType_Int, NULL, (void*)GetRealWorldCacheHits_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldFaces", FieldType_Int, NULL, (void*)GetRealWorldFaces_s, NULL, NULL, bOverride);
 		pClass->AddField("UpdateRayTracedSky", FieldType_Vector4, NULL, (void*)UpdateRayTracedSky_s, NULL, NULL, bOverride);
 		pClass->AddField("NearBlockGridOrigin", FieldType_Vector4, NULL, (void*)GetNearBlockGridOrigin_s, NULL, NULL, bOverride);
 		pClass->AddField("TerrainZigZagEnabled", FieldType_Bool, (void*)SetTerrainZigZagEnabled_s, NULL, NULL, NULL, bOverride);

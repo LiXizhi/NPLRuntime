@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -14,6 +15,34 @@ namespace ParaEngine
 		bool operator==(const BlockSkySpan& rhs) const
 		{
 			return x == rhs.x && y == rhs.y && z == rhs.z && length == rhs.length && material == rhs.material;
+		}
+	};
+
+	// Opaque reconstructed faces share one acceleration structure. The two
+	// consecutive triangles of a quad use the same entry in the hit buffer.
+	struct BlockRayQuad
+	{
+		float xyz[12]; // Four corners relative to the probe volume.
+		uint32_t surface; // Low 24 bits are RGB, high byte is the dominant face.
+		static constexpr unsigned VertexCount = 6;
+		static constexpr unsigned VertexBytes = VertexCount * 3 * sizeof(float);
+		static constexpr unsigned InstanceTag = 16; // Cube spans use 0..15 for light.
+
+		bool operator==(const BlockRayQuad& rhs) const
+		{
+			return surface == rhs.surface && std::equal(xyz, xyz + 12, rhs.xyz);
+		}
+
+		static void WriteTriangles(const std::vector<BlockRayQuad>& quads, void* vertices, void* surfaces)
+		{
+			auto* pos = static_cast<float*>(vertices);
+			auto* hit = static_cast<uint32_t*>(surfaces);
+			for (const auto& q : quads)
+			{
+				*hit++ = q.surface;
+				for (int i : {0, 1, 3, 1, 2, 3})
+					pos = std::copy_n(q.xyz + 3 * i, 3, pos);
+			}
 		}
 	};
 
@@ -57,7 +86,7 @@ namespace ParaEngine
 		virtual bool TraceBlockIrradiance(IRHITexture*, const float*, unsigned) { return false; }
 		virtual void ReleaseBlockIrradiance() {}
 		virtual bool SupportsBlockSkyTracing() = 0;
-		virtual bool TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas) = 0;
+		virtual bool TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas, const std::vector<BlockRayQuad>& quads = {}) = 0;
 		virtual bool TraceBlockReflections(const BlockReflectionView& view, IRHITexture* depth, IRHITexture* normal,
 			IRHITexture* material, IRHITexture* sceneColor, IRHITexture* output, const PlayerReflectionMesh* player = nullptr) = 0;
 	protected:

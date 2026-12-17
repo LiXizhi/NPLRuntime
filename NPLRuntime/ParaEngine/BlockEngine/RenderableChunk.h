@@ -1,5 +1,7 @@
 ﻿#pragma once
 #include <atomic>
+#include <list>
+#include <memory>
 #include <unordered_map>
 #include "BlockRenderTask.h"
 #include "BlockCommon.h"
@@ -16,6 +18,18 @@ namespace ParaEngine
 	class CBlockWorld;
 	class ParaVertexBufferPool;
 	class BlockGeneralTessellator;
+
+	class RenderableChunk;
+
+	// Render-thread only. Alternate buffers count against the existing vertex
+	// pool as well as this smaller budget. The active mesh is never evicted here.
+	struct RealWorldMeshCache
+	{
+		std::list<RenderableChunk*> age;
+		size_t bytes = 0, limit = 0;
+		unsigned hits = 0;
+		void Trim(size_t target);
+	};
 
 	class RenderableChunk
 	{
@@ -37,6 +51,27 @@ namespace ParaEngine
 
 		RenderableChunk();
 		~RenderableChunk();
+
+		struct RayQuad
+		{
+			uint16_t source;
+			uint8_t face;
+			uint32_t rgb;
+			float xyz[12];
+		};
+		void SetRealWorldDetail(int mode, int distance, const std::shared_ptr<RealWorldMeshCache>& cache);
+		bool HasRealWorldState() const { return m_retained != nullptr; }
+		bool HasRequestedDetail() const { return m_detailMode.load(std::memory_order_relaxed) > 0; }
+		bool DetailPending() const
+		{
+			int requested = m_detailMode.load(std::memory_order_relaxed);
+			return requested >= 0 && requested != m_activeMode;
+		}
+		bool RestoreMeshIfReady(const BlockChunk& chunk);
+		void DropCachedMesh(bool deviceLost = false);
+		using RayList = std::vector<RayQuad>;
+		const RayList& RealWorldRays() const;
+		int RealWorldFaces() const;
 
 		void ReuseChunk(BlockRegion* m_ownerBlockRegion,int32_t chunkIndex);
 
@@ -232,6 +267,7 @@ namespace ParaEngine
 
 	protected:
 		void BuildRenderGroup();
+		void BuildRealWorld(BlockChunk*, int mode, Scoped_ReadLock<BlockReadWriteLock>* lock, int* yields);
 
 		void ResetInstanceGroups();
 
@@ -253,6 +289,10 @@ namespace ParaEngine
 		int16_t m_regionX, m_regionZ;
 		int32_t m_packedChunkID;
 		std::atomic<bool> m_isDirty;
+		bool m_pendingClean = false;
+		// -1 until first use, 0 for a return to blocks, otherwise the
+		// requested detail flags. Workers never dereference m_retained.
+		std::atomic<int16_t> m_detailMode{-1};
 		int32 m_nRenderFrameCount;
 		int32 m_nLastVertexBufferBytes;
 		/** how many render ticks that this chunk has been delayed from buffer rebuilding. 
@@ -260,6 +300,7 @@ namespace ParaEngine
 		int32 m_nDelayedRebuildTick;
 		/** distance to current camera in chunk space. */
 		int16 m_nChunkViewDistance;
+		uint16_t m_pendingMode = 0;
 		/** each chunk has a unique view index, the smaller the closer to the current view center. */
 		int m_nViewIndex;
 		
@@ -282,5 +323,13 @@ namespace ParaEngine
 		bool m_bIsMainRenderer : 1;
 		/** whether dirty by block change when this chunk is added.*/
 		bool m_bIsDirtyByBlockChange : 1;
+		uint16_t m_activeMode = 0;
+		int m_pendingDetailFaces = 0;
+		std::unique_ptr<RayList> m_pendingRays;
+		struct RetainedMesh;
+		std::unique_ptr<RetainedMesh> m_retained;
+		void ExchangeMesh();
+		void PrepareMeshUpload();
+		void ResetActiveDetail();
 	};
 }

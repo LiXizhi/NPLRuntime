@@ -17,6 +17,7 @@
 #include "BlockWorld.h"
 #include "BlockCommon.h"
 #include "BlockTessellators.h"
+#include "RealWorldGeometry.h"
 #include "VertexFVF.h"
 #include "ChunkVertexBuilderManager.h"
 
@@ -24,6 +25,141 @@
 namespace ParaEngine
 {
 	int RenderableChunk::s_nTotalRenderableChunks = 0;
+
+	struct RenderableChunk::RetainedMesh
+	{
+		std::shared_ptr<RealWorldMeshCache> cache;
+		std::list<RenderableChunk*>::iterator entry;
+		std::vector<ParaVertexBuffer*> buffers;
+		std::vector<BlockRenderTask*> tasks;
+		std::unique_ptr<RayList> rays, activeRays;
+		uint16_t mode = 0;
+		int detailFaces = 0, activeDetailFaces = 0;
+		size_t bytes = 0;
+	};
+
+	void RealWorldMeshCache::Trim(size_t target)
+	{
+		while (bytes > target && !age.empty())
+		{
+			// Prefer distant details over a block mesh still needed to finish
+			// the current switch. Bound the search even on a long fly-through.
+			auto* victim = age.front();
+			if (target)
+			{
+				int remaining = 32;
+				const int now = age.back()->GetRenderFrameCount();
+				auto cost = [now](RenderableChunk* c) {
+					if (now - c->GetRenderFrameCount() > 3) return -2;
+					if (c->DetailPending()) return 3;
+					if (!c->RealWorldFaces() && c->GetChunkViewDistance() > 3) return -1;
+					return c->RealWorldFaces() ? 2 : 1;
+				};
+				for (auto* chunk : age)
+				{
+					if (cost(chunk) < cost(victim)) victim = chunk;
+					if (cost(victim) < 0 || --remaining == 0) break;
+				}
+			}
+			victim->DropCachedMesh();
+		}
+	}
+
+	const RenderableChunk::RayList& RenderableChunk::RealWorldRays() const
+	{
+		static const RayList empty;
+		return m_retained && m_retained->activeRays ? *m_retained->activeRays : empty;
+	}
+
+	int RenderableChunk::RealWorldFaces() const
+	{
+		return m_retained ? m_retained->activeDetailFaces : 0;
+	}
+
+	void RenderableChunk::DropCachedMesh(bool deviceLost)
+	{
+		if (!m_retained || !m_retained->bytes) return;
+		auto& saved = *m_retained;
+		saved.cache->age.erase(saved.entry);
+		saved.cache->bytes -= saved.bytes;
+		saved.bytes = 0;
+		for (auto* task : saved.tasks) BlockRenderTask::ReleaseTask(task);
+		if (!deviceLost)
+		{
+			auto* pool = GetVertexBufferPool();
+			for (auto* buffer : saved.buffers) pool->ReleaseBuffer(buffer);
+		}
+		std::vector<BlockRenderTask*>().swap(saved.tasks);
+		std::vector<ParaVertexBuffer*>().swap(saved.buffers);
+		saved.rays.reset();
+		saved.mode = saved.detailFaces = 0;
+	}
+
+	// Move the GPU buffers, their weak task references and ray geometry as
+	// one unit. No buffer copies, model inference or uploads on a cache hit.
+	void RenderableChunk::ExchangeMesh()
+	{
+		auto& saved = *m_retained;
+		auto& cache = *saved.cache;
+		if (saved.bytes)
+		{
+			cache.age.erase(saved.entry);
+			cache.bytes -= saved.bytes;
+		}
+		std::swap(saved.mode, m_activeMode);
+		std::swap(saved.detailFaces, saved.activeDetailFaces);
+		saved.buffers.swap(m_vertexBuffers);
+		saved.tasks.swap(m_renderTasks);
+		saved.rays.swap(saved.activeRays);
+		saved.bytes = sizeof(RetainedMesh) + saved.buffers.capacity() * sizeof(ParaVertexBuffer*)
+			+ saved.tasks.capacity() * sizeof(BlockRenderTask*) + saved.tasks.size() * sizeof(BlockRenderTask);
+		for (auto* buffer : saved.buffers) saved.bytes += buffer->GetBufferSize();
+		if (saved.rays) saved.bytes += saved.rays->capacity() * sizeof(RayQuad);
+		cache.bytes += saved.bytes;
+		saved.entry = cache.age.insert(cache.age.end(), this);
+		const size_t cap = cache.limit;
+		if (saved.bytes > cap) DropCachedMesh();
+		else cache.Trim(cap);
+	}
+
+	bool RenderableChunk::RestoreMeshIfReady(const BlockChunk& chunk)
+	{
+		if (!m_retained || !m_retained->bytes || GetChunkBuildState() != ChunkBuild_Ready)
+			return false;
+		auto* owner = m_pWorld ? m_pWorld->GetRegion(m_regionX, m_regionZ) : nullptr;
+		if (IsDirty() || chunk.IsDirty() || !owner || owner->IsLocked())
+		{
+			DropCachedMesh();
+			return false;
+		}
+		const int requested = m_detailMode.load(std::memory_order_relaxed);
+		if (m_activeMode == requested || m_retained->mode != requested)
+			return false;
+		ExchangeMesh();
+		++m_retained->cache->hits;
+		m_totalFaceCount = 0;
+		for (auto* task : m_renderTasks) m_totalFaceCount += task->GetPrimitiveCount()/2;
+		m_nDelayedRebuildTick = 0;
+		return true;
+	}
+
+	void RenderableChunk::PrepareMeshUpload()
+	{
+		if (!m_retained) return;
+		// A rebuild triggered by data, neighbor or light dirtiness invalidates
+		// both representations. Only a clean mode change may retain the old one.
+		if (!m_pendingClean || IsDirty())
+		{
+			DropCachedMesh();
+			return;
+		}
+		if ((m_activeMode == 0) != (m_pendingMode == 0) && !m_renderTasks.empty() && m_retained->cache->limit)
+		{
+			DropCachedMesh();
+			ExchangeMesh();
+		}
+	}
+
 
 	RenderableChunk::RenderableChunk()
 		:m_pWorld(NULL), m_chunkBuildState(ChunkBuild_empty), m_nDelayedRebuildTick(0), m_nChunkViewDistance(0), m_nViewIndex(0), m_nRenderFrameCount(0), m_nLastVertexBufferBytes(0), m_dwShaderID(-1), m_cachedVisGraph(BlockChunk::kVisGraphAllConnected), m_cachedOpaqueLayerMask(0), m_bIsMainRenderer(true), m_bIsDirtyByBlockChange(true)
@@ -54,7 +190,7 @@ namespace ParaEngine
 			m_pWorld = pOwnerBlockRegion->GetBlockWorld();
 
 		return ((bNewBuffer && m_isDirty) ||
-			(bUpdatedBuffer && pOwnerBlockRegion->IsChunkDirty(m_packedChunkID))) && !IsBuildingBuffer();
+			(bUpdatedBuffer && ((m_retained && DetailPending()) || pOwnerBlockRegion->IsChunkDirty(m_packedChunkID)))) && !IsBuildingBuffer();
 	}
 
 	bool RenderableChunk::RebuildRenderBuffer(CBlockWorld* pWorld, bool bAsyncMode)
@@ -164,6 +300,325 @@ namespace ParaEngine
 		return m_totalFaceCount;
 	}
 
+	void RenderableChunk::SetRealWorldDetail(int mode, int distance, const std::shared_ptr<RealWorldMeshCache>& cache)
+	{
+		if (!m_retained)
+		{
+			if (!mode) return;
+			m_retained.reset(new RetainedMesh);
+			m_retained->cache = cache;
+		}
+		const int previous = m_detailMode.load(std::memory_order_relaxed);
+		const int lod = previous > 0 ? previous : m_retained->mode;
+		if (mode)
+		{
+			// Keep a one-section hysteresis band. Surface positions are the
+			// same in both tiers, only small features change.
+			int radius = (mode & RealWorld::High) ? 2 : 1;
+			if (distance <= radius + ((lod & RealWorld::Near) ? 1 : 0))
+				mode |= RealWorld::Near;
+			if ((mode & RealWorld::Ray) && distance <= 2) mode |= RealWorld::Trace;
+			// Only the trace radius needs additional CPU triangles.
+			mode &= ~RealWorld::Ray;
+		}
+		if (previous == mode) return;
+		m_detailMode = int16_t(mode);
+		// Empty, fully occluded sections have no surfaces to convert.
+		if (m_renderTasks.empty() && !IsDirty() && GetChunkBuildState() == ChunkBuild_Ready)
+			m_activeMode = uint16_t(mode);
+	}
+
+	// Keep the original tessellator's face visibility, AO, texture routing and
+	// lighting. Generated faces have variable counts, so flush by actual size
+	// instead of allocating from each template's cube face count.
+	void RenderableChunk::BuildRealWorld(BlockChunk* chunk, int mode, Scoped_ReadLock<BlockReadWriteLock>* lock, int* yields)
+	{
+		using namespace RealWorld;
+		auto& tess = GetBlockTessellator();
+		auto& origin = chunk->m_minBlockId_ws;
+		Builder builder;
+		std::vector<BlockVertexCompressed> batch;
+		// Rounding a log exposes the previously culled top of its support.
+		// Group these quads by the support's actual material, not by tree.
+		struct RootBatch
+		{
+			BlockTemplate* block;
+			uint16_t data;
+			std::vector<BlockVertexCompressed> vertices;
+		};
+		std::vector<RootBatch> covers;
+		const size_t capacity = 4 * BlockConfig::g_maxFaceCountPerBatch;
+		batch.reserve((std::min)(capacity, size_t(4096)));
+		m_totalFaceCount = 0;
+		auto flush = [&]() {
+			if (batch.empty()) return true;
+			int index = 0, faces = int(batch.size()/4);
+			auto buf = RequestMemoryBuffer(faces, &index);
+			if (!buf.IsValid()) { SetChunkDirty(true); return false; }
+			void* dest = nullptr;
+			buf.Lock(&dest);
+			memcpy(dest, batch.data(), batch.size()*sizeof(batch[0]));
+			m_memoryBuffers[index].SetUsedSize(batch.size()*sizeof(batch[0]));
+			buf.Unlock();
+			m_totalFaceCount += faces;
+			batch.clear();
+			return true;
+		};
+
+		for (auto group : GetInstanceGroups())
+		{
+			if (group->instances.empty()) break;
+			BlockRenderTask* task = nullptr;
+			const auto id = group->m_pTemplate->GetID();
+			const Kind kind = classify(id);
+			for (uint16_t packed : group->instances)
+			{
+				if (lock && lock->mutex().HasWaitingWriters())
+				{
+					if (yields) ++*yields;
+					lock->unlock();
+					lock->lock();
+					if (!m_pWorld->IsInBlockWorld() || IsDirty()) return;
+				}
+				BlockVertexCompressed* vertices = nullptr;
+				int count = tess.TessellateBlock(chunk, packed, BLOCK_RENDER_FANCY_SHADER, &vertices, group->m_materialId);
+				if (!count) continue;
+				Uint16x3 pos;
+				UnpackBlockIndex(packed, pos.x, pos.y, pos.z);
+				Point base{float(pos.x),float(pos.y),float(pos.z)};
+				builder.faces.clear();
+				bool post = false;
+				Block* support = nullptr;
+				RootTile tile;
+				const auto pass = group->m_pTemplate->GetRenderPass();
+				if (kind != Original && group->m_materialId <= 0 && !chunk->HasBlockMaterial(packed) &&
+					!group->m_pTemplate->IsMatchAttribute(BlockTemplate::batt_twoTexture) &&
+					(pass == BlockRenderPass_Opaque || (pass == BlockRenderPass_AlphaTest && (kind == Crown || kind == Pane))))
+				{
+					// A checkerboard of brick walls can otherwise amplify one
+					// section into hundreds of thousands of bevels.
+					int detail = m_pendingDetailFaces < 16384 ? mode : mode & ~Near;
+					Cell cell{origin.x+pos.x,origin.y+pos.y,origin.z+pos.z,detail};
+					Block* blocks[27] = {};
+					chunk->QueryNeighborBlockData(pos,blocks);
+					for (int i=0;i<27;++i)
+					{
+						const auto& d=BlockCommon::NeighborOfsTable[i];
+						auto* adjacent = blocks[i] ? blocks[i]->GetTemplate() : nullptr;
+						if (!adjacent) continue;
+						int neighbor = adjacent->GetID();
+						// Match the unmodified edge of painted or layered
+						// ground and logs, including across section boundaries.
+						bool below = kind==Bark && !d.x && d.y==-1 && !d.z && terrain(classify(neighbor));
+						if (below || (terrain(kind) && terrain(classify(neighbor))) ||
+							(kind==Bark && classify(neighbor)==Bark))
+						{
+							auto index = m_pWorld->GetBlockIndex(cell.x+d.x, cell.y+d.y, cell.z+d.z, false);
+							if (adjacent->GetRenderPass()!=BlockRenderPass_Opaque || adjacent->IsMatchAttribute(BlockTemplate::batt_twoTexture)
+								|| (index.m_pChunk && index.m_pChunk->HasBlockMaterial(index.m_nChunkBlockIndex)))
+								neighbor = -1;
+						}
+						if (below && neighbor>0)
+						{
+							// Match the atlas transform of TessellateStdCube. A painted,
+							// layered or non-cube support keeps a square contact instead.
+							auto data=blocks[i]->GetUserData();
+							auto& model=adjacent->GetBlockModelByData(data);
+							int size=1,u=0,v=0;
+							if (adjacent->IsMatchAttribute(BlockTemplate::batt_pos_tiling | BlockTemplate::batt_random_tiling))
+							{
+								size=(std::max)(1,int(adjacent->getTileSize()));
+								bool spatial=adjacent->IsMatchAttribute(BlockTemplate::batt_pos_tiling);
+								u=spatial ? pos.x%size : data%size;
+								v=spatial ? pos.z%size : data/size;
+							}
+							if (model.GetFaceCount()>0 && tile.read(model.GetVerticesConst(),model.GetFaceCount(),size,u,v))
+								support=blocks[i];
+							else neighbor=-1;
+						}
+						cell.at(d.x,d.y,d.z) = neighbor;
+					}
+					cell.at(0,0,0)=id;
+					post=cell.timberPost();
+					builder.build(cell,count,[&](int f) {
+						Quad q{};
+						for (int j=0;j<4;++j)
+						{
+							auto& v=vertices[4*f+j];
+							q.p[j]=Point{v.position[0],v.position[1],v.position[2]}-base;
+							q.n[j]={v.normal[0],v.normal[1],v.normal[2]};
+						}
+						return q;
+					});
+				}
+				const bool generated=!builder.faces.empty();
+				TrunkLight lighting;
+				const bool trunk=generated && kind==Bark && builder.faces.front().mix[0];
+				if (trunk) lighting.gather(vertices,count*4,base);
+				int faces=generated ? int(builder.faces.size()) : count;
+				// Reserve an entire cell or leave it to the block tracer.
+				bool trace = (mode & Trace) && (!m_pendingRays || m_pendingRays->size() + faces <= 16384);
+				for (int i=0;i<faces;++i)
+				{
+					const bool cover = trunk && support && terrain(builder.faces[i].kind);
+					if (batch.size()==capacity)
+					{
+						if (!flush()) return;
+						task=nullptr;
+					}
+					if (!cover && !task)
+					{
+						task=BlockRenderTask::CreateTask();
+						task->Init(group->m_pTemplate, group->m_blockData, uint32_t(batch.size()), origin, int(m_memoryBuffers.size()));
+						task->SetMaterialId(group->m_materialId);
+						m_builder_tasks.push_back(task);
+					}
+					if (!cover) task->AddRectFace(1);
+					if (!generated)
+					{
+						batch.insert(batch.end(),vertices+4*i,vertices+4*i+4);
+						continue;
+					}
+					const auto& q=builder.faces[i];
+					++m_pendingDetailFaces;
+					auto* dest=&batch;
+					uint32_t diffuse=0xffffffff;
+					if (cover)
+					{
+						auto* block=support->GetTemplate();
+						diffuse=block->GetDiffuseColor(support->GetUserData());
+						uint16_t data=block->HasColorData() ? 0 : uint16_t(support->GetUserData());
+						auto it=std::find_if(covers.begin(),covers.end(),[&](const RootBatch& b) {
+							return b.block==block && b.data==data;
+						});
+						if (it==covers.end())
+						{
+							covers.push_back({block,data,{}});
+							it=covers.end()-1;
+						}
+						dest=&it->vertices;
+					}
+					const bool opaque=group->m_pTemplate->GetRenderPass()==BlockRenderPass_Opaque;
+					RayQuad* ray=nullptr;
+					if (trace && opaque && !herb(q.kind))
+					{
+						if (!m_pendingRays) m_pendingRays.reset(new RayList);
+						m_pendingRays->emplace_back();
+						ray=&m_pendingRays->back();
+						ray->source=packed;
+						ray->rgb=tint(q.kind,mode,cover ? support->GetTemplate()->GetBlockColor(support->GetUserData())
+							: group->m_pTemplate->GetBlockColor(group->m_blockData));
+						ray->face=uint8_t(dominant(q.n[0]));
+					}
+					bool blend=(kind==Brick || kind==Stone || kind==Board || kind==Pane || terrain(kind))
+						&& id!=101 && id!=160 && (q.kind==kind || herb(q.kind) || q.kind==Trim || q.kind==Beam ||
+							q.kind==Gravel || q.kind==Soil);
+					Point start{},u{},vAxis{};
+					uint32_t light[4]={};
+					if (blend)
+					{
+						auto* src=vertices+4*q.source;
+						auto point=[&](int k){auto p=src[k].position; return Point{p[0],p[1],p[2]};};
+						start=point(0);
+						u=point(1)-start;
+						vAxis=point(3)-start;
+						for(int k=0;k<4;++k) light[k]=src[k].color;
+					}
+					for (int j=0;j<4;++j)
+					{
+						auto v=vertices[4*q.source+j];
+						const Point p=q.p[j]+base;
+						if (trunk) v.color=lighting.sample(q.p[j]);
+						else if (blend) v.color=faceLight(light,dot(p-start,u),dot(p-start,vAxis));
+						v.SetPosition(p.x,p.y,p.z);
+						v.SetNormal(q.n[j].x,q.n[j].y,q.n[j].z);
+						if (opaque || q.kind==Pane || q.kind==Crown || q.kind==Trim)
+						{
+							int flags=(mode & (Semantics|Geometry)) ? 32 : (mode & Grid) ? 64 : 0;
+							if ((q.kind==Crown && id==91) || post) flags|=128; // spruce or vertical timber
+							// The back face reverses winding. Keep the same leaf
+							// cutout at a given point when viewed from either side.
+							int corner = q.reverse ? 3-j : j;
+							bool earth=q.kind==Grass || q.kind==Soil || q.kind==Sand;
+							if ((earth || herb(q.kind)) && (mode & Autumn)) flags|=128;
+							if (q.kind==Crown) flags=(flags&~64)|((mode & Autumn) ? 64 : 0);
+							const uint16_t mix=earth || q.kind==Crown || q.kind==Frond || builtSurface(q.kind) ? q.mix[j] : cardUV(corner);
+							auto* src=vertices+4*q.source;
+							PackedUV st=groundUV(q.patch,corner);
+							if (blend && (!terrain(q.kind) || herb(q.kind)))
+								st={dot(p-start,u),dot(p-start,vAxis)};
+							else if(q.kind==Crown)
+								st={1.f-(mix%128)/127.f,(mix/128)/127.f};
+							else if(q.kind==Lantern && q.mix[0])
+								st={(q.mix[j]/128)/127.f,(q.mix[j]%128)/127.f};
+							auto original=faceUV(src,st.x,st.y);
+							if (cover)
+							{
+								original=tile.uv[j];
+								v.SetCategoryID(support->GetTemplate()->GetCategoryID());
+								v.SetBlockColor(diffuse==0xffffffff ? tile.color[j] : diffuse);
+							}
+							else if (q.kind==Roof && q.variation)
+							{
+								float s=(q.mix[j]/128)/127.f,t=(q.mix[j]%128)/127.f;
+								if (group->m_pTemplate->IsMatchAttribute(BlockTemplate::batt_pos_tiling | BlockTemplate::batt_random_tiling |
+									BlockTemplate::batt_threeSideTex | BlockTemplate::batt_fourSideTex | BlockTemplate::batt_sixSideTex))
+									original=faceUV(src,1.f-t,s);
+								else
+									original={s,t};
+							}
+							else if (q.kind==Bark && q.mix[0])
+							{
+								// The first exposed face can be an end cap. Read bark
+								// from the side tile of a standard three-face log.
+								float s=(q.mix[j]/128)/127.f,t=(q.mix[j]%128)/127.f;
+								if (group->m_pTemplate->IsMatchAttribute(BlockTemplate::batt_threeSideTex)
+									&& !group->m_pTemplate->IsMatchAttribute(BlockTemplate::batt_pos_tiling | BlockTemplate::batt_random_tiling))
+									original={.005f+.49f*s,.505f+.49f*t};
+								else
+									original=faceUV(src,t,s);
+							}
+							const auto packedUV=packUV(int(q.kind)+flags,mix,original.x,original.y);
+							v.SetTexcoord(packedUV.x,packedUV.y);
+							v.SetBlockColor((uint32_t(q.variation)<<24)|tint(q.kind,mode,v.color2));
+							// Reconstructed slopes already have continuous normals.
+							// Retain some voxel occlusion, soften the dark stair edges.
+							if (earth || q.kind==Rock || q.kind==Gravel)
+								v.SetColorStrength(uint8_t(153+(v.color>>24)*2/5));
+							if (q.kind==Trim && opaque) { v.SetCategoryID(0); v.color &= 0xffff00ffu; }
+							if (herb(q.kind)) v.SetCategoryID(31);
+							if (q.kind==Crown)
+							{
+								v.SetCategoryID(18);
+								// Block AO otherwise blacks out the inside of layered sprays.
+								v.SetColorStrength(uint8_t(104+(v.color>>24)*151/255));
+							}
+						}
+						if (ray) std::copy_n(v.position,3,ray->xyz+j*3);
+						dest->push_back(v);
+					}
+				}
+			}
+		}
+		for (auto& cover : covers)
+		{
+			auto it=cover.vertices.begin();
+			while (it!=cover.vertices.end())
+			{
+				if (batch.size()==capacity && !flush()) return;
+				auto n=(std::min)(capacity-batch.size(),size_t(cover.vertices.end()-it));
+				auto* task=BlockRenderTask::CreateTask();
+				task->Init(cover.block,cover.data,uint32_t(batch.size()),origin,int(m_memoryBuffers.size()));
+				task->SetMaterialId(-1);
+				task->AddRectFace(int(n/4));
+				m_builder_tasks.push_back(task);
+				batch.insert(batch.end(),it,it+n);
+				it+=n;
+			}
+		}
+		flush();
+	}
+
 	void RenderableChunk::BuildRenderGroup()
 	{
 		if (!m_pWorld)
@@ -173,9 +628,9 @@ namespace ParaEngine
 		if (!pOwnerBlockRegion)
 			return;
 
-		ClearRenderTasks();
 		ClearBuilderBuffer();
-		ReleaseVertexBuffers();
+		const int requested = m_detailMode.load();
+		m_pendingClean = requested >= 0 && !IsDirty() && !pOwnerBlockRegion->IsChunkDirty(m_packedChunkID);
 		BlockChunk* pChunk = pOwnerBlockRegion->GetChunk(m_packedChunkID, false);
 		if (!pChunk)
 		{
@@ -188,6 +643,7 @@ namespace ParaEngine
 
 		//------------------------------------------------------------------------
 		//fill instance group
+		m_pendingMode = uint16_t((std::max)(0, requested));
 		ResetInstanceGroups();
 		int32 totalFaceCount = BuildInstanceGroupsByIdAndData(pChunk);
 
@@ -203,6 +659,12 @@ namespace ParaEngine
 		//2.create staging memory buffer; UploadFromMemoryToDeviceBuffer allocates compact GPU VB
 		BlockRenderMethod dwShaderID = (BlockRenderMethod)GetShaderID();
 
+		const int detail = m_pendingMode;
+		if (detail && dwShaderID == BLOCK_RENDER_FANCY_SHADER)
+		{
+			BuildRealWorld(pChunk, detail, nullptr, nullptr);
+			return;
+		}
 		m_totalFaceCount = totalFaceCount;
 		int32 nFaceCountCompleted = 0;
 
@@ -341,18 +803,23 @@ namespace ParaEngine
 	void RenderableChunk::OnLeaveWorld()
 	{
 		DeleteDeviceObjects();
+		m_retained.reset();
+		m_detailMode = -1;
 		ClearBuilderBuffer();
 		Reset();
 	}
 
 	void RenderableChunk::DeleteDeviceObjects()
 	{
+		DropCachedMesh();
 		ClearRenderTasks();
 		ReleaseVertexBuffers();
 	}
 
 	void RenderableChunk::RendererRecreated()
 	{
+		DropCachedMesh(true);
+		ResetActiveDetail();
 		ClearRenderTasks();
 		m_vertexBuffers.clear();
 	}
@@ -470,6 +937,10 @@ namespace ParaEngine
 
 	void RenderableChunk::ClearBuilderBuffer()
 	{
+		m_pendingMode = 0;
+		m_pendingClean = false;
+		m_pendingRays.reset();
+		m_pendingDetailFaces = 0;
 		for (auto& task : m_builder_tasks)
 			BlockRenderTask::ReleaseTask(task);
 		m_builder_tasks.clear();
@@ -488,8 +959,19 @@ namespace ParaEngine
 		m_renderTasks.clear();
 	}
 
+	void RenderableChunk::ResetActiveDetail()
+	{
+		if (m_retained)
+		{
+			m_retained->activeRays.reset();
+			m_retained->activeDetailFaces = 0;
+		}
+		m_activeMode = 0;
+	}
+
 	void RenderableChunk::ReleaseVertexBuffers()
 	{
+		ResetActiveDetail();
 		ParaVertexBufferPool* pPool = GetVertexBufferPool();
 
 		for (auto vertexBuffer : m_vertexBuffers)
@@ -507,7 +989,11 @@ namespace ParaEngine
 
 	ParaVertexBuffer* RenderableChunk::RequestVertexBuffer(int32 nFreeFaceCountInVertexBuffer)
 	{
-		ParaVertexBuffer* pVertexBuffer = GetVertexBufferPool()->CreateBuffer(nFreeFaceCountInVertexBuffer * sizeof(BlockVertexCompressed) * 4, block_vertex::FVF, D3DUSAGE_WRITEONLY);
+		auto* pool = GetVertexBufferPool();
+		const uint32 bytes = nFreeFaceCountInVertexBuffer * sizeof(BlockVertexCompressed) * 4;
+		ParaVertexBuffer* pVertexBuffer = m_pendingMode ?
+			pool->CreateCompactBuffer(bytes, 32 * 4 * sizeof(BlockVertexCompressed), block_vertex::FVF, D3DUSAGE_WRITEONLY) :
+			pool->CreateBuffer(bytes, block_vertex::FVF, D3DUSAGE_WRITEONLY);
 		if (pVertexBuffer && pVertexBuffer->IsValid())
 		{
 			m_vertexBuffers.push_back(pVertexBuffer);
@@ -736,12 +1222,15 @@ namespace ParaEngine
 
 		// make chunk not dirty anymore, safe to call, since main thread has write lock that will 
 		// not modify the block world when this function is being executed. 
+		const int requested = m_detailMode.load();
+		bool clean = requested >= 0 && !IsDirty() && !pOwnerBlockRegion->IsChunkDirty(m_packedChunkID);
 		m_isDirty = false;
 
 		if (IsMainRenderer())
 			pOwnerBlockRegion->SetChunkDirty(m_packedChunkID, false);
 
 		ClearBuilderBuffer();
+		m_pendingClean = clean;
 
 		BlockChunk* pChunk = pOwnerBlockRegion->GetChunk(m_packedChunkID, false);
 		if (!pChunk)
@@ -755,6 +1244,7 @@ namespace ParaEngine
 		int nCpuYieldCount = 0;
 		//------------------------------------------------------------------------
 		//fill instance group
+		m_pendingMode = uint16_t((std::max)(0, requested));
 		ResetInstanceGroups();
 		CHECK_YIELD_CPU_TO_WRITER;
 		int32 totalFaceCount = BuildInstanceGroupsByIdAndData(pChunk);
@@ -774,6 +1264,12 @@ namespace ParaEngine
 
 		BlockRenderMethod dwShaderID = (BlockRenderMethod)GetShaderID();
 
+		const int detail = m_pendingMode;
+		if (detail && dwShaderID == BLOCK_RENDER_FANCY_SHADER)
+		{
+			BuildRealWorld(pChunk, detail, Lock_, pnCpuYieldCount);
+			return;
+		}
 		m_totalFaceCount = totalFaceCount;
 		int32 nFaceCountCompleted = 0;
 
@@ -920,8 +1416,19 @@ namespace ParaEngine
 
 	void RenderableChunk::UploadFromMemoryToDeviceBuffer()
 	{
+		// A second toggle can arrive before the asynchronous build finishes.
+		// Preserve the current mesh if it is already the requested clean one.
+		if (m_pendingClean && m_activeMode != m_pendingMode && !DetailPending() && !IsDirty())
+		{
+			ClearBuilderBuffer();
+			m_totalFaceCount = 0;
+			for (auto* task : m_renderTasks) m_totalFaceCount += task->GetPrimitiveCount()/2;
+			return;
+		}
+		PrepareMeshUpload();
 		ReleaseVertexBuffers();
 		ClearRenderTasks();
+		m_activeMode = m_pendingMode;
 
 		if (!m_memoryBuffers.empty())
 		{
@@ -959,6 +1466,11 @@ namespace ParaEngine
 				{
 					BlockRenderTask::ReleaseTask(pTask);
 				}
+			}
+			if (m_retained)
+			{
+				m_retained->activeRays.swap(m_pendingRays);
+				m_retained->activeDetailFaces = m_pendingDetailFaces;
 			}
 			m_builder_tasks.clear();
 			ClearBuilderBuffer();
@@ -1109,6 +1621,9 @@ namespace ParaEngine
 
 	void RenderableChunk::ClearChunkData()
 	{
+		DropCachedMesh();
+		m_retained.reset();
+		m_detailMode = -1;
 		SetChunkDirty(true);
 		m_nDelayedRebuildTick = 0;
 		m_cachedVisGraph = BlockChunk::kVisGraphAllConnected;

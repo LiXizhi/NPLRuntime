@@ -17,6 +17,10 @@
 #include "RenderSystem/shader_compiler/FxCompiler.h"
 #include "RenderSystem/shader_compiler/FxParserV2.h"
 
+#ifdef PARA_REALWORLD_GLSL120
+#include <zlib.h>
+#endif
+
 #ifdef PARA_ENABLE_OPENGL
 #include "OpenGLWrapper/GLProgram.h"
 #endif
@@ -189,6 +193,11 @@ namespace ParaEngine
 				size_t slash = incLower.find_last_of("/\\");
 				if (slash != std::string::npos)
 					incLower = incLower.substr(slash + 1);
+
+				if (incLower == "mrt_blocks.fx" && TryReadParaFile(":IDR_FX_MRT_BLOCKS", outContent))
+					return true;
+				if (incLower == "realworld_detail.h" && TryReadParaFile(":IDR_SHADER_INC_REALWORLD_DETAIL", outContent))
+					return true;
 
 				if (incLower == "wet_glass.h" && TryReadParaFile(":IDR_SHADER_INC_WET_GLASS", outContent))
 					return true;
@@ -574,6 +583,24 @@ namespace ParaEngine
 			return E_FAIL;
 		}
 
+#ifdef PARA_REALWORLD_GLSL120
+		// Only the built-in desktop effect uses the compressed PFXZ wrapper.
+		// Unpack on first activation, with a hard limit before allocation.
+		if (resolvedName == ":IDR_FX_MRT_REALWORLD")
+		{
+			uint32_t size = 0;
+			if (fileBytes.size() <= sizeof(size)) return E_FAIL;
+			std::memcpy(&size, fileBytes.data(), sizeof(size));
+			if (!size || size > 1024 * 1024) return E_FAIL;
+			std::string decoded(size, '\0');
+			uLongf written = size;
+			if (uncompress(reinterpret_cast<Bytef*>(&decoded[0]), &written,
+				reinterpret_cast<const Bytef*>(fileBytes.data() + sizeof(size)), fileBytes.size() - sizeof(size)) != Z_OK ||
+				written != size || !IsPfxBinary(decoded))
+				return E_FAIL;
+			fileBytes.swap(decoded);
+		}
+#endif
 		const ERHIBackend backend = pDevice->GetBackendType();
 		const EShaderTarget target = SelectTargetForDevice(pDevice);
 
@@ -838,6 +865,10 @@ namespace ParaEngine
 								prog->setUniformLocationWith1i(loc, sd.registerIndex);
 						}
 					}
+					// updateUniforms() binds this program. Flush the sampler
+					// assignments here, even when a lazy effect will not draw
+					// until a subsequent frame.
+					prog->commit();
 					rtPass.glProgram = prog;
 
 					// Create bindings for all effect slots present in this GLProgram

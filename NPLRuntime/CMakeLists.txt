@@ -374,6 +374,9 @@ if (NPLRUNTIME_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/rhi_tes
 		add_executable(MidiPlaybackTest tests/MidiPlaybackTest.cpp
 			Platform/Midi/MidiPlayback.cpp Platform/Midi/MidiSequence.cpp)
 		add_test(NAME midi_playback_unit COMMAND MidiPlaybackTest)
+		add_executable(RealWorldGeometryTest tests/RealWorldGeometryTest.cpp)
+		target_include_directories(RealWorldGeometryTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ParaEngine)
+		add_test(NAME realworld_geometry COMMAND RealWorldGeometryTest)
 		add_executable(FramePacingTest tests/FramePacingTest.cpp)
 		target_include_directories(FramePacingTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ParaEngine)
 		add_test(NAME frame_pacing_unit COMMAND FramePacingTest)

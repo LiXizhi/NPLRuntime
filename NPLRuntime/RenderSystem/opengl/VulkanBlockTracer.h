@@ -11,7 +11,7 @@ namespace ParaEngine
 		VulkanBlockTracer();
 		~VulkanBlockTracer() override;
 		bool SupportsBlockSkyTracing() override;
-		bool TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas) override;
+		bool TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas, const std::vector<BlockRayQuad>& quads = {}) override;
 		bool TraceBlockReflections(const BlockReflectionView& view, IRHITexture* depth, IRHITexture* normal,
 			IRHITexture* material, IRHITexture* sceneColor, IRHITexture* output, const PlayerReflectionMesh* player) override;
 

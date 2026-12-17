@@ -1716,7 +1716,7 @@ namespace ParaEngine
 		m_gpuSrvOffset += descriptorCount;
 		auto table = m_gpuSrvHeap->GetGPUDescriptorHandleForHeapStart();
 		table.ptr += UINT64(base) * m_gpuSrvDescriptorSize;
-		cmd->SetComputeRootSignature(m_reflectionRoot.Get());
+		cmd->SetComputeRootSignature(m_detailBLAS ? m_detailReflectionRoot.Get() : m_reflectionRoot.Get());
 		cmd->SetComputeRootDescriptorTable(1, table);
 		return true;
 	}

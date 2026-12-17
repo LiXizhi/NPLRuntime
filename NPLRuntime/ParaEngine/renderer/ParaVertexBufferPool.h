@@ -48,6 +48,9 @@ namespace ParaEngine
 		* @return: never delete the returned buffer, instead one should call ReleaseBuffer. 
 		*/
 		ParaVertexBuffer* CreateBuffer(uint32 nBufferSize, DWORD dwFormat = 0, DWORD dwUsage = 0, EPoolType dwPool = EPoolType::Managed);
+		// Finer buckets for long-lived generated meshes. The standard pool
+		// keeps its existing power-of-two reuse policy.
+		ParaVertexBuffer* CreateCompactBuffer(uint32 bytes, uint32 step, DWORD format, DWORD usage);
 
 		/** release the buffer. If it is a full sized buffer we will not release it but add it to a pool for reuse. 
 		*/
@@ -55,6 +58,8 @@ namespace ParaEngine
 
 		/** called between render tick to release some cached pool object if needed. */
 		void TickCache();
+		// Reclaim pooled allocations before a memory limit evicts live meshes.
+		void TrimUnusedBuffers(size_t maxUnusedBytes);
 
 		/** clear all pooled objects. */
 		virtual void Cleanup();
@@ -63,6 +68,8 @@ namespace ParaEngine
 		virtual HRESULT RendererRecreated();
 		
 		
+	private:
+		ParaVertexBuffer* AcquireBucket(uint32 bytes, DWORD format, DWORD usage, EPoolType pool);
 	protected:
 		uint32 RoundUpBucketSize(uint32 nBufferSize) const;
 

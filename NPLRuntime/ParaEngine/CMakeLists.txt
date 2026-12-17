@@ -126,6 +126,27 @@ else ()
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/*.h
     )
     set(EmbeddedResource_Files_RHI)
+    # Desktop OpenGL consumes GLSL 1.20 in SelectTargetForDevice. Embed a
+    # single translated effect here, just as the Windows build precompiles
+    # D3D effects. Cross builds and multi-backend clients keep the FX source.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING
+        AND NOT PARAENGINE_CLIENT_DLL AND NPLRUNTIME_ENABLE_OPENGL
+        AND NOT NPLRUNTIME_ENABLE_VULKAN AND NOT NPLRUNTIME_ENABLE_WEBGPU)
+        set(realworld_fx "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/mrt_realworld.fx")
+        set(realworld_gl "${CMAKE_CURRENT_BINARY_DIR}/mrt_realworld.pfxz")
+        add_custom_command(OUTPUT "${realworld_gl}"
+            COMMAND parafxc --target glsl120 "${realworld_fx}" -o "${realworld_gl}"
+            DEPENDS parafxc "${realworld_fx}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/mrt_blocks.fx"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/realworld_detail.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/wet_glass.h"
+            COMMENT "Precompiling RealWorld for desktop OpenGL" VERBATIM)
+        # The translated effect already contains the procedural shader.
+        list(REMOVE_ITEM SHADER_FX_FILES "${realworld_fx}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/realworld_detail.h")
+        list(APPEND SHADER_FX_FILES "${realworld_gl}")
+        set_property(SOURCE ResourceEmbedded.cpp renderer/effect_file_RHI.cpp
+            APPEND PROPERTY COMPILE_DEFINITIONS PARA_REALWORLD_GLSL120)
+    endif()
     foreach(src_file ${SHADER_FX_FILES})
         embed_resources_abs(Resource ${src_file})
         list(APPEND EmbeddedResource_Files_RHI ${Resource})

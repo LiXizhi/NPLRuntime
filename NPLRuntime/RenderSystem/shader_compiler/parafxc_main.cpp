@@ -10,10 +10,8 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
 #include <cstring>
 #include <zlib.h>
-#endif
 
 namespace fs = std::filesystem;
 using namespace ParaEngine;
@@ -58,8 +56,7 @@ namespace
 		};
 	}
 
-#ifdef _WIN32
-	// Each PE resource holds one complete PFX, prefixed by its uncompressed size.
+	// Each PFXZ resource holds one complete PFX, prefixed by its uncompressed size.
 	bool WriteCompressedEffect(const fs::path& path, const std::vector<uint8_t>& bytes)
 	{
 		if (bytes.empty() || bytes.size() > UINT32_MAX)
@@ -74,6 +71,7 @@ namespace
 		return WriteBytesToFile(path, compressed);
 	}
 
+#ifdef _WIN32
 	bool WriteWindowsResources(const fs::path& rcPath, int count, char** inputs)
 	{
 		const std::vector<EShaderTarget> targets = { EShaderTarget::DXIL_SM60, EShaderTarget::DXBC_SM50,
@@ -277,6 +275,7 @@ int main(int argc, char** argv)
 			<< "  parafxc --windows-resources <output.rc> <input.fx>...\n"
 #endif
 			<< "  parafxc --verify-dir <shaders/fx>\n"
+			<< "  parafxc --target <glsl120|glsl330|essl100|essl300|msl|wgsl> <input.fx> -o <output.pfx|output.pfxz>\n"
 			<< "  parafxc <input.fx> -o <output.pfx>\n";
 		return 1;
 	}
@@ -290,7 +289,12 @@ int main(int argc, char** argv)
 	{
 		return VerifyDirectory(fs::path(argv[2]));
 	}
-	if (arg1 == "--dump-target" && argc >= 4)
+	if (arg1 == "--target" && (argc != 6 || std::string(argv[4]) != "-o"))
+	{
+		std::cerr << "[parafxc] Expected --target <target> <input.fx> -o <output.pfx>\n";
+		return 1;
+	}
+	if ((arg1 == "--dump-target" || arg1 == "--target") && argc >= 4)
 	{
 		std::string tname = argv[2];
 		EShaderTarget tgt = EShaderTarget::MSL_2_0;
@@ -300,6 +304,11 @@ int main(int argc, char** argv)
 		else if (tname == "glsl120" || tname == "GLSL_120") tgt = EShaderTarget::GLSL_120;
 		else if (tname == "essl300" || tname == "ESSL_300") tgt = EShaderTarget::ESSL_300;
 		else if (tname == "essl100" || tname == "ESSL_100") tgt = EShaderTarget::ESSL_100;
+		else
+		{
+			std::cerr << "[parafxc] Unknown target: " << tname << "\n";
+			return 1;
+		}
 
 		fs::path inFx(argv[3]);
 		std::string rawSrc;
@@ -314,6 +323,18 @@ int main(int argc, char** argv)
 		{
 			std::cerr << "[parafxc] Compile failed: " << err << "\n";
 			return 1;
+		}
+		if (arg1 == "--target")
+		{
+			std::vector<uint8_t> bytes;
+			const fs::path output(argv[5]);
+			const auto write = output.extension() == ".pfxz" ? WriteCompressedEffect : WriteBytesToFile;
+			if (!eff.SerializeToPFX(bytes) || !write(output, bytes))
+			{
+				std::cerr << "[parafxc] Failed to write " << argv[5] << "\n";
+				return 1;
+			}
+			return 0;
 		}
 		for (const auto& tech : eff.techniques)
 		{

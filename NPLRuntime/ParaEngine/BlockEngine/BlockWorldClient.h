@@ -12,6 +12,7 @@
 namespace ParaEngine
 {
 	struct DeferredLightPlan;
+	struct RealWorldMeshCache;
 	class BlockRegion;
 	class RenderableChunk;
 	class BlockRenderTask;
@@ -243,6 +244,20 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(BlockWorldClient, SetWaterDepthEnabled_s, bool) { cls->m_waterDepthEnabled = p1; return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, HasWaterSceneDepth_s, bool*) { *p1 = cls->m_hasWaterSceneDepth; return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, UpdateWaterView_s, Vector4*) { *p1 = cls->UpdateWaterView(); return S_OK; }
+		void SetRealWorldMode(int mode);
+		void SetRealWorldCacheMB(int mb);
+		int GetRealWorldCacheBytes() const;
+		int GetRealWorldCacheHits() const;
+		ATTRIBUTE_METHOD1(BlockWorldClient, SetRealWorldCacheMB_s, int) { cls->SetRealWorldCacheMB(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldCacheMB_s, int*) { *p1 = cls->m_realWorldCacheMB; return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldCacheBytes_s, int*) { *p1 = cls->GetRealWorldCacheBytes(); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldCacheHits_s, int*) { *p1 = cls->GetRealWorldCacheHits(); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldPending_s, int*) { *p1 = cls->m_realWorldPending; return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldMode_s, int*) { *p1 = cls->m_realWorldMode; return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, SetRealWorldWear_s, int) { cls->m_realWorldWear = p1 < 0 ? 0 : p1 > 100 ? 100 : p1; return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldWear_s, int*) { *p1 = cls->m_realWorldWear; return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, SetRealWorldMode_s, int) { cls->SetRealWorldMode(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldFaces_s, int*) { *p1 = cls->m_realWorldFaces; return S_OK; }
 		Vector4 UpdateRayTracedSky();
 		Vector4 GetNearBlockGridOrigin();
 		Vector4 UpdateTerrainZigZagVolume();
@@ -385,6 +400,8 @@ namespace ParaEngine
 		std::vector<BlockRenderTask*> m_alphaTestRenderTasks;
 		std::vector<BlockRenderTask*> m_alphaBlendRenderTasks;
 		std::vector<BlockRenderTask*> m_reflectedWaterRenderTasks;
+		void RenderQueue(BlockRenderPass pass, std::vector<BlockRenderTask*>* tasks, int method, bool glazing);
+		std::vector<BlockRenderTask*> m_windowSurfaces;
 
 
 		std::vector<float> m_selectBlockInstData;
@@ -410,6 +427,12 @@ namespace ParaEngine
 		IRHITexture* m_lastSkyTexture = nullptr;
 		Uint16x3 m_skyOrigin;
 		std::vector<BlockSkySpan> m_skySpans;
+		std::vector<BlockRayQuad> m_skyQuads;
+		int m_realWorldMode = 0, m_realWorldFaces = 0, m_realWorldPending = 0;
+		int m_realWorldCacheMB = 48;
+		int m_realWorldWear = 100;
+		bool m_drawRealWorld = false, m_canopyLoaded = false;
+		std::shared_ptr<RealWorldMeshCache> m_realWorldCache;
 		bool m_terrainZigZagEnabled = false;
 		bool m_blockBevelEnabled = false;
 		using RippleClock = std::chrono::steady_clock;
@@ -455,6 +478,7 @@ namespace ParaEngine
 
 		/** block effect used for rendering fancy effect. */
 		asset_ptr<CEffectFile> m_block_effect_fancy;
+		asset_ptr<CEffectFile> m_block_effect_real;
 		asset_ptr<CEffectFile> m_normal_mesh_effect_fancy;
 		asset_ptr<CEffectFile> m_bmax_model_effect_fancy;
 		asset_ptr<CEffectFile> m_character_skinned_fancy;

@@ -1,6 +1,9 @@
 // One probe per cell. Four interleaved strata converge in four updates.
 // RGB holds linear diffuse lighting. Alpha measures local free space.
 RaytracingAccelerationStructure scene : register(t0);
+#ifdef REALWORLD_DETAIL
+ByteAddressBuffer blockSurfaces : register(t27);
+#endif
 RWByteAddressBuffer atlas : register(u0);
 cbuffer Lighting : register(b0) { float4 sun; uint phase; };
 
@@ -18,7 +21,11 @@ float Unoccluded(float3 origin, float3 direction)
     return q.CommittedStatus() == COMMITTED_NOTHING ? 1 : 0;
 }
 
+#ifdef REALWORLD_DETAIL
+[RootSignature("SRV(t0), UAV(u0), RootConstants(num32BitConstants=5, b0), SRV(t27)")]
+#else
 [RootSignature("SRV(t0), UAV(u0), RootConstants(num32BitConstants=5, b0)")]
+#endif
 [numthreads(4,4,4)]
 void main(uint3 cell : SV_DispatchThreadID)
 {
@@ -39,14 +46,29 @@ void main(uint3 cell : SV_DispatchThreadID)
         q.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
         while (q.Proceed()) {}
         if (q.CommittedStatus() == COMMITTED_NOTHING) { sum.a += 1; continue; }
+#ifdef REALWORLD_DETAIL
+        uint tag = q.CommittedInstanceContributionToHitGroupIndex();
+        uint quad = q.CommittedPrimitiveIndex()/2;
+        uint surface = 0;
+        [branch] if (tag == 16) surface = blockSurfaces.Load(quad * 4);
+        float3 n = faceNormals[tag == 16 ? surface >> 24 : quad];
+#else
         float3 n = faceNormals[q.CommittedPrimitiveIndex()/2];
+#endif
         // Back faces are exits from a solid span containing this cell.
         if (dot(n,dir) > 0) { sum = 0; break; }
         float t = q.CommittedRayT();
         float3 hit = center + t*dir + n*0.025;
         uint rgb = q.CommittedInstanceID();
+#ifdef REALWORLD_DETAIL
+        if (tag == 16) rgb = surface & 0xffffff;
+#endif
         float3 albedo = pow(float3(rgb>>16, (rgb>>8)&255, rgb&255)/255.0, 2.2);
+#ifdef REALWORLD_DETAIL
+        float emission = saturate((tag & 15)/15.0);
+#else
         float emission = saturate(q.CommittedInstanceContributionToHitGroupIndex()/15.0);
+#endif
         float direct = saturate(dot(n,sun.xyz)) * sun.w;
         if (direct > 0) direct *= Unoccluded(hit, sun.xyz);
         // Vary the sky connection across the strata. Keep it above the

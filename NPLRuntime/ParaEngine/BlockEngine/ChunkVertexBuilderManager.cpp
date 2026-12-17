@@ -42,7 +42,11 @@ ChunkVertexBuilderManager& ParaEngine::ChunkVertexBuilderManager::GetInstance()
 bool ParaEngine::ChunkVertexBuilderManager::AddChunk(RenderableChunk* pChunk)
 {
 	std::unique_lock<std::mutex> Lock_(m_mutex);
-	if (!m_bChunkThreadStarted || (int)m_pendingChunks.size() >= m_nMaxPendingChunks || (int)m_pendingUploadChunks.size() >= m_nMaxUploadingChunks)
+	// Keep the normal block and edit queues unchanged. During a clean
+	// conversion the worker may run ahead, still under the upload budget.
+	const int extra = pChunk && pChunk->HasRealWorldState() && pChunk->DetailPending() && !pChunk->IsDirty() ? 12 : 0;
+	if (!m_bChunkThreadStarted || (int)m_pendingChunks.size() >= m_nMaxPendingChunks + extra ||
+		(int)m_pendingUploadChunks.size() >= m_nMaxUploadingChunks + extra)
 		return false;
 	// An upload deferred by the frame budget still owns the builder buffer.
 	// A reused chunk may already be dirty again when the old upload retires.
@@ -114,6 +118,9 @@ void ParaEngine::ChunkVertexBuilderManager::UploadPendingChunksToDevice()
 {
 	int nChunkCount = 0;
 	int nByteCount = 0;
+	// Only use the short burst for clean mode conversions on desktop defaults.
+	// Explicit streaming budgets and edits keep their original limits.
+	bool burst = m_nMaxChunksToUploadPerTick == 8 && m_nMaxBytesToUploadPerTick == 4*1024*1024;
 #ifdef PRINT_CHUNK_LOG
 	int64 nFromTime = GetTimeUS();
 #endif
@@ -186,6 +193,7 @@ void ParaEngine::ChunkVertexBuilderManager::UploadPendingChunksToDevice()
 			Uint16x3 posChunk = pChunk->GetChunkPosWs();
 			OUTPUT_LOG("UploadPendingChunksToDevice: %d %d %d \n", posChunk.x, posChunk.y, posChunk.z);
 #endif
+			burst = burst && pChunk->HasRealWorldState() && pChunk->DetailPending() && !pChunk->IsDirtyByBlockChange();
 			if (!pChunk->IsDirty() && pChunk->GetChunkBuildState() == RenderableChunk::ChunkBuild_RequestBufferUpload)
 			{
 				// only upload when the chunk is not dirty. 
@@ -205,7 +213,8 @@ void ParaEngine::ChunkVertexBuilderManager::UploadPendingChunksToDevice()
 			pChunk->SetChunkBuildState(RenderableChunk::ChunkBuild_Ready);
 			nByteCount += pChunk->GetVertexBufferBytes();
 			++nChunkCount;
-			if (nChunkCount >= m_nMaxChunksToUploadPerTick || nByteCount >= m_nMaxBytesToUploadPerTick)
+			const int scale = burst ? 2 : 1;
+			if (nChunkCount >= m_nMaxChunksToUploadPerTick * scale || nByteCount >= m_nMaxBytesToUploadPerTick * scale)
 				break;
 		}
 		else

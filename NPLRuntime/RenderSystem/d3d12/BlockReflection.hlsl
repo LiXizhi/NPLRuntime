@@ -1,4 +1,7 @@
 RaytracingAccelerationStructure scene : register(t0);
+#ifdef REALWORLD_DETAIL
+ByteAddressBuffer blockSurfaces : register(t27);
+#endif
 Texture2D<float> depth : register(t1);
 Texture2D<float4> normals : register(t2);
 Texture2D<float4> materials : register(t3);
@@ -88,8 +91,21 @@ uint TraceReflection(uint2 pixel, float2 uv, float z, uint category, uint2 size)
     if (blockHit)
     {
         color = UnpackRGB(query.CommittedInstanceID());
+#ifdef REALWORLD_DETAIL
+        uint tag = query.CommittedInstanceContributionToHitGroupIndex();
+        emission = saturate((tag & 15) / 15.0);
+        uint quad = query.CommittedPrimitiveIndex() / 2;
+        [branch] if (tag == 16)
+        {
+            uint surface = blockSurfaces.Load(quad * 4);
+            color = UnpackRGB(surface & 0xffffff);
+            face = faceNormals[surface >> 24];
+        }
+        else face = faceNormals[quad];
+#else
         emission = saturate(query.CommittedInstanceContributionToHitGroupIndex() / 15.0);
         face = faceNormals[query.CommittedPrimitiveIndex() / 2];
+#endif
     }
     if (hasPlayer > 0)
     {
@@ -178,7 +194,12 @@ uint TraceReflection(uint2 pixel, float2 uv, float z, uint category, uint2 size)
     return lit.r | (lit.g << 8) | (lit.b << 16) | (uint(round(weight * 255)) << 24);
 }
 
-[RootSignature("SRV(t0),DescriptorTable(SRV(t1,numDescriptors=4),SRV(t8,numDescriptors=16)),UAV(u0),RootConstants(num32BitConstants=32,b0),SRV(t5),SRV(t6),SRV(t7),StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_WRAP, addressV=TEXTURE_ADDRESS_WRAP)")]
+#define REFLECTION_ROOT "SRV(t0),DescriptorTable(SRV(t1,numDescriptors=4),SRV(t8,numDescriptors=16)),UAV(u0),RootConstants(num32BitConstants=32,b0),SRV(t5),SRV(t6),SRV(t7),StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_WRAP, addressV=TEXTURE_ADDRESS_WRAP)"
+#ifdef REALWORLD_DETAIL
+[RootSignature(REFLECTION_ROOT ",SRV(t27)")]
+#else
+[RootSignature(REFLECTION_ROOT)]
+#endif
 [numthreads(8,8,1)]
 void main(uint3 id : SV_DispatchThreadID)
 {

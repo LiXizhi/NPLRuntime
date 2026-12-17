@@ -3,6 +3,8 @@
 #include "BlockSkyDXIL.h"
 #include "BlockIrradianceDXIL.h"
 #include "BlockReflectionDXIL.h"
+#include "RealWorldReflectionDXIL.h"
+#include "RealWorldIrradianceDXIL.h"
 #include <algorithm>
 #include <cstring>
 #endif
@@ -56,6 +58,19 @@ namespace ParaEngine
 			ComPtr<ID3D12Resource> buffer;
 			device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&buffer));
 			return buffer;
+		}
+
+		// Only the reconstructed variant has a per-face hit buffer. The regular
+		// pipelines keep their original signatures and compiled shaders.
+		bool CreateDetailPipeline(ID3D12Device* device, D3D12_SHADER_BYTECODE shader,
+			ComPtr<ID3D12RootSignature>& root, ComPtr<ID3D12PipelineState>& pipeline)
+		{
+			if (!root && FAILED(device->CreateRootSignature(0, shader.pShaderBytecode,
+				shader.BytecodeLength, IID_PPV_ARGS(&root)))) return false;
+			D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+			desc.pRootSignature = root.Get();
+			desc.CS = shader;
+			return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)));
 		}
 
 		void OrderUavWrites(ID3D12GraphicsCommandList* cmd)
@@ -159,11 +174,14 @@ namespace ParaEngine
 			m_reflectionBuffer = buffer;
 			m_reflectionBufferState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 		}
+		if (m_detailBLAS && !m_detailReflection && !CreateDetailPipeline(m_device.Get(),
+			{ g_realWorldReflectionDXIL, sizeof(g_realWorldReflectionDXIL) }, m_detailReflectionRoot, m_detailReflection)) return false;
 		if (!BindReflectionInputs(depth, normal, material, sceneColor, player)) return false;
 		auto* cmd = EnsureRecording();
 		TransitionResource(m_reflectionBuffer.Get(), m_reflectionBufferState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		static_assert(sizeof(view) == 32 * sizeof(float), "reflection shader constant layout");
-		cmd->SetPipelineState(m_reflectionPipeline.Get());
+		cmd->SetPipelineState(m_detailBLAS ? m_detailReflection.Get() : m_reflectionPipeline.Get());
+		if (m_detailBLAS) cmd->SetComputeRootShaderResourceView(7, m_detailSurfaces->GetGPUVirtualAddress());
 		cmd->SetComputeRootShaderResourceView(0, m_blockTLAS->GetGPUVirtualAddress());
 		cmd->SetComputeRootUnorderedAccessView(2, m_reflectionBuffer->GetGPUVirtualAddress());
 		D3D12_GPU_VIRTUAL_ADDRESS vertices = 0, indices = 0;
@@ -218,8 +236,11 @@ namespace ParaEngine
 			m_giBuffer = CreateSkyBuffer(m_device.Get(), AtlasWidth * AtlasHeight * 8, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			if (!m_giBuffer) return false;
 		}
-		cmd->SetComputeRootSignature(m_giRoot.Get());
-		cmd->SetPipelineState(m_giPipeline.Get());
+		if (m_detailBLAS && !m_detailIrradiance && !CreateDetailPipeline(m_device.Get(),
+			{ g_realWorldIrradianceDXIL, sizeof(g_realWorldIrradianceDXIL) }, m_detailIrradianceRoot, m_detailIrradiance)) return false;
+		cmd->SetComputeRootSignature(m_detailBLAS ? m_detailIrradianceRoot.Get() : m_giRoot.Get());
+		cmd->SetPipelineState(m_detailBLAS ? m_detailIrradiance.Get() : m_giPipeline.Get());
+		if (m_detailBLAS) cmd->SetComputeRootShaderResourceView(3, m_detailSurfaces->GetGPUVirtualAddress());
 		cmd->SetComputeRootShaderResourceView(0, m_blockTLAS->GetGPUVirtualAddress());
 		cmd->SetComputeRootUnorderedAccessView(1, m_giBuffer->GetGPUVirtualAddress());
 		cmd->SetComputeRoot32BitConstants(2, 4, sun, 0);
@@ -235,7 +256,7 @@ namespace ParaEngine
 #endif
 	}
 
-	bool RenderDeviceD3D12::TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas)
+	bool RenderDeviceD3D12::TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas, const std::vector<BlockRayQuad>& quads)
 	{
 #ifdef PE_BLOCK_SKY_DXR
 		if (!atlas || atlas->GetWidth() != AtlasWidth || atlas->GetHeight() != AtlasHeight || atlas->GetFormat() != PixelFormat::R32F || !SupportsBlockSkyTracing() || spans.size() > Side * Side * Side)
@@ -275,7 +296,8 @@ namespace ParaEngine
 		bottom.Inputs.NumDescs = 1;
 		bottom.Inputs.pGeometryDescs = &geometry;
 		top.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-		top.Inputs.NumDescs = (std::max)(1u, static_cast<UINT>(spans.size()));
+		const UINT extra = quads.empty() ? 0 : 1;
+		top.Inputs.NumDescs = (std::max)(1u, static_cast<UINT>(spans.size()) + extra);
 		if (!AllocateUpload(top.Inputs.NumDescs * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), 16, cpu, instancesVA, upload, offset))
 			return false;
 		top.Inputs.InstanceDescs = instancesVA;
@@ -289,7 +311,7 @@ namespace ParaEngine
 		if (!blas || !tlas || !scratch || !result)
 			return false;
 		auto* instances = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(cpu);
-		for (UINT i = 0; i < top.Inputs.NumDescs; ++i)
+		for (UINT i = 0; i < top.Inputs.NumDescs - extra; ++i)
 		{
 			const BlockSkySpan span = spans.empty() ? BlockSkySpan{0,0,0,1} : spans[i];
 			D3D12_RAYTRACING_INSTANCE_DESC instance = {};
@@ -305,6 +327,47 @@ namespace ParaEngine
 			instances[i] = instance;
 		}
 
+		// One BLAS for all reconstructed geometry. The input triangles are
+		// transient. The hit buffer must outlive this frame's upload page.
+		ComPtr<ID3D12Resource> detail, surfaces;
+		if (!quads.empty())
+		{
+			if (quads.size() > UINT32_MAX / (BlockRayQuad::VertexBytes + sizeof(uint32_t))) return false;
+			const auto count = static_cast<UINT>(quads.size());
+			const UINT vb = count * BlockRayQuad::VertexBytes;
+			const UINT mb = count * sizeof(uint32_t);
+			if (!AllocateUpload(vb + mb, 16, cpu, meshVA, upload, offset)) return false;
+			BlockRayQuad::WriteTriangles(quads, cpu, static_cast<char*>(cpu) + vb);
+			D3D12_RAYTRACING_GEOMETRY_DESC g = {};
+			g.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+			g.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+			g.Triangles.VertexBuffer = { meshVA, 3 * sizeof(float) };
+			g.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+			g.Triangles.VertexCount = count * BlockRayQuad::VertexCount;
+			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC b = {};
+			b.Inputs = bottom.Inputs;
+			b.Inputs.pGeometryDescs = &g;
+			device->GetRaytracingAccelerationStructurePrebuildInfo(&b.Inputs, &bi);
+			detail = CreateSkyBuffer(device.Get(), bi.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+			D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
+			surfaces = CreateSkyBuffer(device.Get(), mb, state);
+			if (!detail || !surfaces) return false;
+			if (bi.ScratchDataSizeInBytes > scratch->GetDesc().Width)
+				scratch = CreateSkyBuffer(device.Get(), bi.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			if (!scratch) return false;
+			b.DestAccelerationStructureData = detail->GetGPUVirtualAddress();
+			D3D12_RAYTRACING_INSTANCE_DESC instance = {};
+			for (int axis = 0; axis < 3; ++axis) instance.Transform[axis][axis] = 1;
+			instance.InstanceContributionToHitGroupIndex = BlockRayQuad::InstanceTag;
+			instance.InstanceMask = 255;
+			instance.AccelerationStructure = b.DestAccelerationStructureData;
+			instances[spans.size()] = instance;
+			cmd->CopyBufferRegion(surfaces.Get(), 0, upload, offset + vb, mb);
+			TransitionResource(surfaces.Get(), state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			b.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+			cmd->BuildRaytracingAccelerationStructure(&b, 0, nullptr);
+			OrderUavWrites(cmd.Get());
+		}
 		bottom.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
 		top.DestAccelerationStructureData = tlas->GetGPUVirtualAddress();
 		bottom.ScratchAccelerationStructureData = top.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
@@ -322,6 +385,10 @@ namespace ParaEngine
 		const bool copied = CopyRayBuffer(result.Get(), atlas, AtlasWidth * sizeof(float));
 		DeferRelease(m_blockBLAS.Get());
 		DeferRelease(m_blockTLAS.Get());
+		DeferRelease(m_detailBLAS.Get());
+		DeferRelease(m_detailSurfaces.Get());
+		m_detailBLAS = detail;
+		m_detailSurfaces = surfaces;
 		m_blockBLAS = blas;
 		m_blockTLAS = tlas;
 		DeferRelease(scratch.Get());

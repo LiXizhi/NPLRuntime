@@ -171,6 +171,11 @@ HRESULT ParaEngine::ParaVertexBufferPool::RendererRecreated()
 void ParaEngine::ParaVertexBufferPool::TickCache()
 {
 	const size_t maxUnusedBytes = (size_t)GetMaxPooledCount() * (size_t)(GetFullSizedBufferSize() > 0 ? GetFullSizedBufferSize() : 65536u);
+	TrimUnusedBuffers(maxUnusedBytes);
+}
+
+void ParaEngine::ParaVertexBufferPool::TrimUnusedBuffers(size_t maxUnusedBytes)
+{
 	while (m_nUnusedBufferBytes > maxUnusedBytes && !m_unusedBuckets.empty())
 	{
 		// Evict largest unused buffers first to reclaim VRAM quickly.
@@ -217,7 +222,21 @@ ParaVertexBuffer* ParaEngine::ParaVertexBufferPool::CreateBuffer(uint32 nBufferS
 {
 	if (nBufferSize == 0)
 		return NULL;
-	const uint32 bucketSize = RoundUpBucketSize(nBufferSize);
+	return AcquireBucket(RoundUpBucketSize(nBufferSize), dwFormat, dwUsage, dwPool);
+}
+
+ParaVertexBuffer* ParaEngine::ParaVertexBufferPool::CreateCompactBuffer(uint32 bytes, uint32 step, DWORD format, DWORD usage)
+{
+	if (!bytes || !step) return nullptr;
+	// Keep full buckets compatible with the regular pool. Never round down.
+	uint32 rounded = ((bytes - 1) / step + 1) * step;
+	if (rounded < bytes) rounded = bytes;
+	if (bytes <= GetFullSizedBufferSize()) rounded = (std::min)(rounded, GetFullSizedBufferSize());
+	return AcquireBucket(rounded, format, usage, EPoolType::Managed);
+}
+
+ParaVertexBuffer* ParaEngine::ParaVertexBufferPool::AcquireBucket(uint32 bucketSize, DWORD dwFormat, DWORD dwUsage, EPoolType dwPool)
+{
 	auto bucketIter = m_unusedBuckets.find(bucketSize);
 	if (bucketIter != m_unusedBuckets.end())
 	{

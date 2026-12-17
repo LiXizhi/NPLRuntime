@@ -36,5 +36,5 @@ if (NOT ANDROID AND NOT IOS AND NOT HARMONY_OS AND NOT EMSCRIPTEN AND (WIN32 OR 
     add_executable(parafxc
         parafxc_main.cpp
     )
-    target_link_libraries(parafxc PRIVATE RenderSystemShaderCompiler)
+    target_link_libraries(parafxc PRIVATE RenderSystemShaderCompiler zlib)
 endif()

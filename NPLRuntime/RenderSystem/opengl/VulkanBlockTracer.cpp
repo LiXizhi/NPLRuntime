@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include "BlockSky.spv.h"
 #include "BlockReflection.spv.h"
+#include "RealWorldReflection.spv.h"
 
 namespace ParaEngine
 {
@@ -134,9 +135,12 @@ struct VulkanBlockTracer::State
     vk::PhysicalDeviceMemoryProperties memory;
     vk::DeviceSize scratchAlignment = 0;
     Pass sky, reflection;
+    R::Pipeline detailReflection{nullptr};
     Buffer cubeVertices, cubeIndices, instances, atlas, result, constants;
     Buffer playerVertices, playerIndices, playerInstance;
     Structure cube, world, character, posed;
+    struct Detail { Buffer vertices, surfaces; Structure geometry; };
+    std::unique_ptr<Detail> detail;
     Texture frame[4], skin[skins];
     std::unique_ptr<VulkanGLTransfer> shared;
     R::Fence finished{nullptr};
@@ -225,17 +229,22 @@ struct VulkanBlockTracer::State
         pass.bindings = R::DescriptorSetLayout(device, vk::DescriptorSetLayoutCreateInfo({}, bindings));
         pass.set = std::move(device.allocateDescriptorSets({*descriptors, *pass.bindings}).front());
         pass.layout = R::PipelineLayout(device, vk::PipelineLayoutCreateInfo({}, *pass.bindings));
+        pass.pipeline = makePipeline(pass, bytes, size);
+    }
+
+    R::Pipeline makePipeline(const Pass& pass, const unsigned char* bytes, size_t size)
+    {
         std::vector<uint32_t> words(size / 4);
         std::memcpy(words.data(), bytes, size);
         R::ShaderModule shader(device, vk::ShaderModuleCreateInfo({}, size, words.data()));
         vk::PipelineShaderStageCreateInfo stage({}, compute, *shader, "main");
-        pass.pipeline = R::Pipeline(device, nullptr, vk::ComputePipelineCreateInfo({}, stage, *pass.layout));
+        return R::Pipeline(device, nullptr, vk::ComputePipelineCreateInfo({}, stage, *pass.layout));
     }
 
     void createPasses()
     {
         vk::DescriptorPoolSize sizes[] = {
-            {Type::eAccelerationStructureKHR, 3}, {Type::eStorageBuffer, 4}, {Type::eUniformBuffer, 1},
+            {Type::eAccelerationStructureKHR, 3}, {Type::eStorageBuffer, 5}, {Type::eUniformBuffer, 1},
             {Type::eSampledImage, 4 + skins}, {Type::eSampler, 1}
         };
         descriptors = R::DescriptorPool(device, vk::DescriptorPoolCreateInfo(vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, 2, sizes));
@@ -250,7 +259,8 @@ struct VulkanBlockTracer::State
             {5, Type::eAccelerationStructureKHR, 1, compute},
             {6, Type::eStorageBuffer, 1, compute}, {7, Type::eStorageBuffer, 1, compute},
             {8, Type::eSampledImage, skins, compute}, {24, Type::eSampler, 1, compute},
-            {25, Type::eStorageBuffer, 1, compute}, {26, Type::eUniformBuffer, 1, compute}
+            {25, Type::eStorageBuffer, 1, compute}, {26, Type::eUniformBuffer, 1, compute},
+            {27, Type::eStorageBuffer, 1, compute}
         }, BlockReflectionSpirv, sizeof(BlockReflectionSpirv));
     }
 
@@ -319,7 +329,8 @@ struct VulkanBlockTracer::State
 
     void dispatch(const Pass& pass, unsigned x, unsigned y, unsigned z)
     {
-        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pass.pipeline);
+        const bool useDetail = &pass == &reflection && detail;
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, useDetail ? *detailReflection : *pass.pipeline);
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pass.layout, 0, *pass.set, {});
         cmd.dispatch(x, y, z);
         const bool external = shared && &pass == &reflection;
@@ -364,7 +375,7 @@ struct VulkanBlockTracer::State
         return device.getAccelerationStructureAddressKHR({*dst.handle});
     }
 
-    vk::DeviceAddress triangles(Structure& dst, Buffer& vertices, Buffer& indices, uint32_t stride,
+    vk::DeviceAddress triangles(Structure& dst, Buffer& vertices, const Buffer* indices, uint32_t stride,
                                 uint32_t vertexCount, uint32_t triangleCount, bool opaque)
     {
         vk::AccelerationStructureGeometryTrianglesDataKHR tri;
@@ -372,8 +383,8 @@ struct VulkanBlockTracer::State
         tri.vertexData.deviceAddress = vertices.address;
         tri.vertexStride = stride;
         tri.maxVertex = vertexCount - 1;
-        tri.indexType = vk::IndexType::eUint32;
-        tri.indexData.deviceAddress = indices.address;
+        tri.indexType = indices ? vk::IndexType::eUint32 : vk::IndexType::eNoneKHR;
+        tri.indexData.deviceAddress = indices ? indices->address : 0;
         vk::AccelerationStructureGeometryKHR geometry;
         geometry.geometryType = vk::GeometryTypeKHR::eTriangles;
         geometry.geometry.triangles = tri;
@@ -391,7 +402,7 @@ struct VulkanBlockTracer::State
         build(dst, ASType::eTopLevel, geometry, count);
     }
 
-    void traceSky(const std::vector<BlockSkySpan>& spans, IRHITexture* target)
+    void traceSky(const std::vector<BlockSkySpan>& spans, IRHITexture* target, const std::vector<BlockRayQuad>& quads)
     {
         PixelTransfer transfer;
         PixelTransfer::bind(target);
@@ -410,14 +421,37 @@ struct VulkanBlockTracer::State
             ensure(cubeIndices, sizeof(indices), buildInput);
             std::memcpy(cubeVertices.mapped, vertices, sizeof(vertices));
             std::memcpy(cubeIndices.mapped, indices, sizeof(indices));
-            triangles(cube, cubeVertices, cubeIndices, sizeof(vertices[0]), 8, 12, true);
+            triangles(cube, cubeVertices, &cubeIndices, sizeof(vertices[0]), 8, 12, true);
         }
         auto cubeAddress = device.getAccelerationStructureAddressKHR({*cube.handle});
-        uint32_t count = std::max(1u, uint32_t(spans.size()));
+        const uint32_t extra = quads.empty() ? 0 : 1;
+        uint32_t count = std::max(1u, uint32_t(spans.size()) + extra);
         using Instance = vk::AccelerationStructureInstanceKHR;
         ensure(instances, count * sizeof(Instance), buildInput);
         std::vector<Instance> records(count);
-        for (unsigned i = 0; i < count; ++i)
+        if (quads.empty())
+            detail.reset();
+        else
+        {
+            if (!*detailReflection)
+                detailReflection = makePipeline(reflection, RealWorldReflectionSpirv, sizeof(RealWorldReflectionSpirv));
+            if (!detail) detail = std::make_unique<Detail>();
+            // Grouping by material produced overlapping acceleration structures
+            // and a barrier per material. One triangle list keeps the input
+            // order for the hit shader, including when the atlas moves.
+            const auto n = uint32_t(quads.size()) * BlockRayQuad::VertexCount;
+            ensure(detail->vertices, quads.size() * BlockRayQuad::VertexBytes, buildInput);
+            ensure(detail->surfaces, quads.size() * sizeof(uint32_t), storage);
+            BlockRayQuad::WriteTriangles(quads, detail->vertices.mapped, detail->surfaces.mapped);
+            auto& item = records.back();
+            auto& m = item.transform.matrix;
+            m[0][0] = m[1][1] = m[2][2] = 1;
+            item.instanceShaderBindingTableRecordOffset = BlockRayQuad::InstanceTag;
+            item.mask = 255;
+            item.accelerationStructureReference = triangles(detail->geometry, detail->vertices, nullptr,
+                3 * sizeof(float), n, n / 3, true);
+        }
+        for (unsigned i = 0; i < count - extra; ++i)
         {
             auto& item = records[i];
             auto span = spans.empty() ? BlockSkySpan{0, 0, 0, 1, 0} : spans[i];
@@ -437,9 +471,11 @@ struct VulkanBlockTracer::State
         ensure(atlas, AtlasWidth * AtlasHeight * sizeof(float), storage);
         vk::WriteDescriptorSetAccelerationStructureKHR scene(*world.handle);
         auto out = atlas.descriptor();
+        auto surfaces = detail ? detail->surfaces.descriptor() : out;
         vk::WriteDescriptorSet writes[] = {
             {*sky.set, 0, 0, 1, Type::eAccelerationStructureKHR, nullptr, nullptr, nullptr, &scene},
-            {*sky.set, 1, 0, 1, Type::eStorageBuffer, nullptr, &out}
+            {*sky.set, 1, 0, 1, Type::eStorageBuffer, nullptr, &out},
+            {*reflection.set, 27, 0, 1, Type::eStorageBuffer, nullptr, &surfaces}
         };
         device.updateDescriptorSets(writes, {});
         dispatch(sky, Side / 4, Side / 4, Side / 4);
@@ -468,7 +504,7 @@ struct VulkanBlockTracer::State
         std::memcpy(playerIndices.mapped, mesh->indices.data(), ib);
         std::memcpy(static_cast<char*>(playerIndices.mapped) + ib, mesh->materials.data(), mb);
         vk::AccelerationStructureInstanceKHR pose{};
-        pose.accelerationStructureReference = triangles(character, playerVertices, playerIndices, sizeof(ReflectionVertex),
+        pose.accelerationStructureReference = triangles(character, playerVertices, &playerIndices, sizeof(ReflectionVertex),
             uint32_t(mesh->vertices.size()), uint32_t(mesh->materials.size()), false);
         pose.mask = 255;
         for (int i = 0; i < 3; ++i)
@@ -688,12 +724,12 @@ bool VulkanBlockTracer::SupportsBlockSkyTracing()
     return bool(state);
 }
 
-bool VulkanBlockTracer::TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas)
+bool VulkanBlockTracer::TraceBlockSky(const std::vector<BlockSkySpan>& spans, IRHITexture* atlas, const std::vector<BlockRayQuad>& quads)
 {
     if (!state || !atlas || atlas->GetWidth() != AtlasWidth || atlas->GetHeight() != AtlasHeight) return false;
     try
     {
-        state->traceSky(spans, atlas);
+        state->traceSky(spans, atlas, quads);
         return true;
     }
     catch (const std::exception& e)
