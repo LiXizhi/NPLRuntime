@@ -475,13 +475,13 @@ BlockPSOut DetailCity(BumpBlockVSOut input,BlockPSOut o)
         float run=Grain(uv*float2(7.25,.48));
         float2 seam=abs(frac(uv+.5)-.5);
         float margin=min(seam.x,seam.y);
-        float line=1-smoothstep(.004,.014+footprint*.38,margin+rough*.006);
+        float seamLine=1-smoothstep(.004,.014+footprint*.38,margin+rough*.006);
         float chips=(1-smoothstep(.008,.052,margin))*saturate(.36-rough*1.8);
         float concrete=slot==105 || slot==118 ? 1 : 0;
         float panel=concrete+((slot==119 || slot==120 || slot==121) ? .64 : 0);
         float drift=(GrainHash(floor(uv))-.5)*panel;
         value+=drift*.127+close*pits*.18;
-        value-=medium*(line*.39+chips*.17)*panel;
+        value-=medium*(seamLine*.39+chips*.17)*panel;
         value+=close*(1-smoothstep(0,.019,abs(margin-.018)))*panel*.087;
         stain=saturate((.53-run+cloud*.32)*(.38+chips*.4));
         value-=stain*.245;
