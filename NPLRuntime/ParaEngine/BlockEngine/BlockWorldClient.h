@@ -13,6 +13,7 @@ namespace ParaEngine
 {
 	struct DeferredLightPlan;
 	struct RealWorldMeshCache;
+	namespace RealWorld { class ModelCache; }
 	class BlockRegion;
 	class RenderableChunk;
 	class BlockRenderTask;
@@ -232,6 +233,11 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD(BlockWorldClient, ReleaseBlockGI_s) { cls->ReleaseBlockGI(); return S_OK; }
 		Vector4 UpdateWaterView();
 		Vector4 UpdateRainHeightMap();
+		bool IsRealWorldBMaxEffect(CEffectFile* effect, bool skinned) const
+		{
+			return effect && effect == (skinned ? m_realWorldBMaxSkinned.get() : m_realWorldBMax.get());
+		}
+		void ApplyRealWorldPaint(CEffectFile* effect);
 		bool WaterRipplesEnabled() const { return m_waterRipplesEnabled; }
 		void SetWaterRipplesEnabled(bool enabled);
 		bool RecordRainImpact(float x, float y, float z);
@@ -245,6 +251,16 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(BlockWorldClient, HasWaterSceneDepth_s, bool*) { *p1 = cls->m_hasWaterSceneDepth; return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, UpdateWaterView_s, Vector4*) { *p1 = cls->UpdateWaterView(); return S_OK; }
 		void SetRealWorldMode(int mode);
+		void SetRealWorldModels(int style);
+		int GetRealWorldModelStat(int stat) const;
+		ATTRIBUTE_METHOD1(BlockWorldClient, SetRealWorldModels_s, int) { cls->SetRealWorldModels(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModels_s, int*) { *p1 = cls->m_realWorldModelStyle; return S_OK; }
+		// Capability for profiles, editable volumes and their render passes.
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelVersion_s, int*) { *p1 = 1; return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelCount_s, int*) { *p1 = cls->GetRealWorldModelStat(0); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelPending_s, int*) { *p1 = cls->GetRealWorldModelStat(1); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelBytes_s, int*) { *p1 = cls->GetRealWorldModelStat(2); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelBuilds_s, int*) { *p1 = cls->GetRealWorldModelStat(3); return S_OK; }
 		void SetRealWorldCacheMB(int mb);
 		int GetRealWorldCacheBytes() const;
 		int GetRealWorldCacheHits() const;
@@ -433,6 +449,8 @@ namespace ParaEngine
 		int m_realWorldWear = 100;
 		bool m_drawRealWorld = false, m_canopyLoaded = false;
 		std::shared_ptr<RealWorldMeshCache> m_realWorldCache;
+		std::shared_ptr<RealWorld::ModelCache> m_realWorldModels;
+		int m_realWorldModelStyle = 1;
 		bool m_terrainZigZagEnabled = false;
 		bool m_blockBevelEnabled = false;
 		using RippleClock = std::chrono::steady_clock;
@@ -481,6 +499,9 @@ namespace ParaEngine
 		asset_ptr<CEffectFile> m_block_effect_real;
 		asset_ptr<CEffectFile> m_normal_mesh_effect_fancy;
 		asset_ptr<CEffectFile> m_bmax_model_effect_fancy;
+		CEffectFile* GetBMaxEffect(bool skinned);
+		asset_ptr<CEffectFile> m_realWorldBMax;
+		asset_ptr<CEffectFile> m_realWorldBMaxSkinned;
 		asset_ptr<CEffectFile> m_character_skinned_fancy;
 		asset_ptr<CEffectFile> m_bmax_skinned_fancy;
 		asset_ptr<CEffectFile> m_mesh_instanced_fancy;

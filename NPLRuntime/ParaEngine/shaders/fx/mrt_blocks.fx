@@ -141,6 +141,7 @@ struct WindowVSOut
 	float4 pane : TEXCOORD0;
 	float4 reflection : TEXCOORD1;
 	float3 cover : TEXCOORD2;
+	float3 column : TEXCOORD3;
 };
 WindowVSOut WindowVS(float4 position:POSITION, float3 normal:NORMAL, half4 color:COLOR0, float2 uv:TEXCOORD0);
 float4 WindowPS(WindowVSOut input) : COLOR0;
@@ -639,8 +640,9 @@ BumpBlockVSOut MaterialMainVS(float4 position	: POSITION,
 {
 	BumpBlockVSOut output;
 #ifdef REALWORLD_DETAIL
-	output.detail = 0;
-	output.shape = 0;
+	output.detail = DetailPosition(position.xyz,texcoord,0);
+	output.detail.w = g_parameter0.w;
+	output.shape = float2(max(color2.r,max(color2.g,color2.b)),min(color2.r,min(color2.g,color2.b)));
 #endif
 
 	output.pos = mul(position, mWorldViewProj);
@@ -730,6 +732,10 @@ BumpBlockVSOut MaterialMainVS(float4 position	: POSITION,
 	return output;
 }
 
+#ifdef REALWORLD_DETAIL
+BlockPSOut DetailCity(BumpBlockVSOut input, BlockPSOut o);
+#endif
+
 BlockPSOut MaterialMainPS(BumpBlockVSOut input)
 {
 	BlockPSOut o;
@@ -776,6 +782,10 @@ BlockPSOut MaterialMainPS(BumpBlockVSOut input)
 		o.Normal = float4(input.normal.xyz, invSpec);
 	}
 
+#ifdef REALWORLD_DETAIL
+	if (input.detail.w > 103.5 && g_parameter0.y > 0)
+		return DetailCity(input,o);
+#endif
 	return o;
 }
 

@@ -3,4 +3,5 @@
 #define REALWORLD_DETAIL 1
 float4 realWorldSun : sunvector;
 #include "mrt_blocks.fx"
+#include "realworld_paint.h"
 #include "realworld_detail.h"

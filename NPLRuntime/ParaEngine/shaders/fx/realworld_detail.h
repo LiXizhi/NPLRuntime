@@ -220,9 +220,10 @@ float4 LeafSample(float2 uv,float key,float depth)
     }
     return float4(lerp(tone*light,float3(.62,.47,.36),twig),step(.5,mask));
 }
-float PaneMask(float2 uv)
+float PaneMask(float2 uv,bool storefront)
 {
     float2 edge=min(uv,1-uv);
+    if(storefront) return 1-step(.013,min(edge.x,edge.y));
     float frame=1-step(.034,min(edge.x,edge.y));
     float mullion=1-step(.012,min(abs(uv.x-.5),abs(uv.y-.5)));
     return max(frame,mullion);
@@ -239,13 +240,16 @@ WindowVSOut WindowVS(float4 position:POSITION,float3 normal:NORMAL,half4 color:C
     float3 dir=normalize(mul(eye,(float3x3)mWorldView));
     o.pane=float4(DetailUV(uv),SourceUV(uv));
     o.reflection=float4(reflect(dir,normal),-dot(dir,normal));
+    // Subtract the integer column origin at the vertex, before interpolation.
+    o.column=position.xyz+floor(vWorldPos.xyz/vWorldPos.w-light_params.xyz+.5)+normal*.51;
     float key=uv.x>-65536 ? 0 : floor(-uv.x/65536.0);
-    o.cover=float3(DetailKind(key)==13 ? 1 : 0,color.x,eye.z);
+    o.cover=float3(DetailKind(key)==13 ? (key>=128 ? 2 : 1) : 0,color.x,eye.z);
     return o;
 }
 float4 WindowPS(WindowVSOut input) : COLOR0
 {
-    clip(input.cover.x-.5-PaneMask(input.pane.xy));
+    bool storefront=input.cover.x>1.5;
+    clip(min(input.cover.x,1)-.5-PaneMask(input.pane.xy,storefront));
     float3 r=normalize(input.reflection.xyz);
     float edge=1-saturate(input.reflection.w);
     float fresnel=.126+.53*edge*edge*edge*edge*edge;
@@ -260,6 +264,20 @@ float4 WindowPS(WindowVSOut input) : COLOR0
     float edgeDust=1-smoothstep(.36,.46,max(abs(input.pane.x-.5),abs(input.pane.y-.5)));
     float smudge=Grain(input.pane.xy*float2(37,6))*(.012+.038*(1-edgeDust));
     float alpha=(fresnel+smudge+.34*pow(sun,196.0))*saturate(.46+input.cover.y);
+    if(storefront)
+    {
+        float glare=Grain(r.xz*12+float2(0,r.y*2));
+        reflected=lerp(reflected,horizon,(.12+.31*glare)*daylight*saturate(r.y*3));
+        alpha+=.078*daylight+.063*edge;
+    }
+    [branch] if(light_params.w>.5 && input.cover.z<39)
+    {
+        float shadow=RoofVisibility(input.column,r)*(1-smoothstep(29,39,input.cover.z));
+        float3 shade=lerp(float3(.055,.073,.094),float3(.153,.178,.212),daylight);
+        shade*=.74+.56*Grain(r.xz*float2(13,17)+r.y*6);
+        reflected=lerp(reflected,shade,shadow*(storefront ? .87 : .64));
+        alpha*=1-.28*shadow;
+    }
     alpha*=1-smoothstep(22,42,input.cover.z);
     return float4(lerp(reflected,glass.rgb,.08*glass.a),saturate(alpha));
 }
@@ -303,7 +321,18 @@ float4 DetailCutout(BasicBlockVSOut input,float4 texel)
     if(kind==15 || kind==13)
     {
         float3 frame=CutoutPigment(input.sourceUV,texel,true)*lerp(.77,.47,g_parameter0.z);
-        return float4(frame,kind==15 ? 1 : PaneMask(input.texcoord));
+        if(key>=128 && kind==15)
+        {
+            // The same pack pigment drives the seal, drip edge, stone
+            // ledge and metal extrusion. They share the pane's draw call.
+            float role=DetailSeed(key);
+            float3 p=input.detail.xyz;
+            float weather=Grain(float2(p.x+p.z,p.y*.17)*8.1)-.5;
+            float value=role<.37 ? .41 : role<.63 ? .74 : role<.87 ? 2.37 : 1.31;
+            float edge=role>.63 && role<.87 ? .081 : .013;
+            frame=lerp(frame,frame*(value+weather*.14)+edge,g_parameter0.z);
+        }
+        return float4(frame,kind==15 ? 1 : PaneMask(input.texcoord,key>=128));
     }
     return texel;
 }
@@ -311,7 +340,7 @@ float DetailShadow(float2 uv,float key,float alpha)
 {
     float kind=DetailKind(key);
     if(kind==9) return LeafSample(uv,key,16).a;
-    if(kind==13) return PaneMask(uv);
+    if(kind==13) return PaneMask(uv,key>=128);
     if(kind==15) return 1;
     if(IsSpray(kind)) return SpraySample(uv,kind,DetailSeed(key)).a;
     return alpha;
@@ -372,6 +401,113 @@ float3 PackColor(float2 uv,float3 p,float kind,bool post)
 // An authored normal map supplies the complete finish. Reconstruct
 // the tangent frame on the actual slope, bevel or cylinder, using the
 // same oriented UVs for both maps. Edge lips can have degenerate UVs.
+// Age the pack's own albedo and normal, in world units. Leave the painted
+// street symbols, material roughness, glow and lighting channels intact.
+BlockPSOut DetailCity(BumpBlockVSOut input,BlockPSOut o)
+{
+    float slot=floor(input.detail.w+.5);
+    float wear=saturate(g_parameter0.y);
+    float3 p=input.detail.xyz;
+    p.xz=SurfaceXZ(p.xz);
+    float2 uv=float2(dot(abs(input.tangent),p),dot(abs(input.binormal),p));
+    float footprint=max(length(ddx(uv)),length(ddy(uv)));
+    float close=1-smoothstep(.007,.039,footprint);
+    float medium=1-smoothstep(.026,.135,footprint);
+    float cloud=Grain(uv*.63)-.5;
+    float pits=GrainHash(floor(uv*76))-.5;
+    float rough=Grain(uv*6.3)-.5;
+    float value=1+cloud*.172+rough*.084*medium;
+    // On generated city faces the fallback block colour repeats part of
+    // the texture's own value. Recover luminance without changing its hue.
+    float gain=1/max(.252,input.shape.x);
+    float relief=.057;
+    float stain=0;
+    float3 bevel=0;
+    [branch] if (slot<=116 && slot!=105)
+    {
+        // Softer gilded aggregate and long polished runs, parallel to traffic.
+        float2 along=frac(slot*.5)>.25 ? uv : uv.yx;
+        float tracks=Grain(along*float2(4.65,.39));
+        float tire=smoothstep(.44,.89,tracks+rough*.21);
+        float marking=slot>=109 && slot<=114 ? 1 : 0;
+        float chalk=marking*smoothstep(.26,.64,max(o.Color.r,o.Color.g));
+        value+=.069-tire*.171+(.56-.28*chalk)*pits*close;
+        value-=chalk*smoothstep(.26,.53,rough+pits*.42)*.31*medium;
+        value*=lerp(1,gain,.93*saturate(1.1-(input.shape.x-input.shape.y)*2));
+        stain=saturate((.4-tracks+cloud)*.46);
+        relief=.149;
+        o.Normal.w=saturate(o.Normal.w-wear*tire*.063*(1-chalk));
+    }
+    else if(slot>=123)
+    {
+        // Match the generated pack UVs. Preserve individual colours on
+        // the stock shelves and plaques, including their original signs.
+        float2 tile=frac(input.texcoord/materialUV.xy);
+        tile.y=1-tile.y;
+        if(slot==123)
+        {
+            float slat=frac(tile.y*16);
+            float shade=1-smoothstep(.013,.23,slat);
+            value*=1+close*(.27*slat-.33*shade);
+            bevel=input.binormal*(.32*shade-.116);
+        }
+        else if(slot==124)
+        {
+            float shelf=frac(tile.y*4);
+            float led=1-smoothstep(.095,.178,shelf);
+            float lit=saturate(o.BlockInfo.b*2);
+            value*=lerp(1,gain,.84)*(1+medium*(.21*led*lit-.078*shelf));
+            o.BlockInfo.b=saturate(o.BlockInfo.b+wear*lit*led*.12*medium);
+        }
+        else
+        {
+            float2 edge=min(tile,1-tile);
+            float rim=min(edge.x,edge.y);
+            value*=lerp(1,min(2.17,gain),.61);
+            value*=1+medium*(.13*smoothstep(.008,.024,rim)-.23*(1-smoothstep(.013,.037,rim)));
+        }
+        relief=.017;
+    }
+    else
+    {
+        // Concrete control joints and soft rain streaks. Fade fine detail as
+        // soon as the groove becomes narrower than a pixel.
+        float run=Grain(uv*float2(7.25,.48));
+        float2 seam=abs(frac(uv+.5)-.5);
+        float margin=min(seam.x,seam.y);
+        float line=1-smoothstep(.004,.014+footprint*.38,margin+rough*.006);
+        float chips=(1-smoothstep(.008,.052,margin))*saturate(.36-rough*1.8);
+        float concrete=slot==105 || slot==118 ? 1 : 0;
+        float panel=concrete+((slot==119 || slot==120 || slot==121) ? .64 : 0);
+        float drift=(GrainHash(floor(uv))-.5)*panel;
+        value+=drift*.127+close*pits*.18;
+        value-=medium*(line*.39+chips*.17)*panel;
+        value+=close*(1-smoothstep(0,.019,abs(margin-.018)))*panel*.087;
+        stain=saturate((.53-run+cloud*.32)*(.38+chips*.4));
+        value-=stain*.245;
+        value*=lerp(1,min(gain,1.86),.68);
+        if (slot==117)
+        {
+            // Align firing variations and chipped edges with the running
+            // bond in SimCity's four-by-eight clinker tile.
+            float2 tile=input.texcoord/materialUV.xy*float2(4,-8);
+            tile.x+=.5*floor(tile.y);
+            float2 offset=frac(tile+.5)-.5;
+            float2 lip=1-smoothstep(float2(.013,.026),float2(.071,.142),abs(offset));
+            bevel=-(input.tangent*sign(offset.x)*lip.x+input.binormal*sign(offset.y)*lip.y)*.33;
+            value*=.93+(GrainHash(floor(tile)+floor(uv*.5))-.5)*.207;
+            value-=.076*max(lip.x,lip.y)*close;
+        }
+        if (slot==122) { value=lerp(1,value,.38); relief=.011; }
+    }
+    float3 tint=value*(1+stain*float3(.039,.002,-.058));
+    o.Color.rgb*=lerp(float3(1,1,1),tint,wear);
+    float3 normal=o.Normal.xyz*2-1;
+    normal+=wear*(relief*(input.tangent*pits+input.binormal*(rough-pits*.4))+bevel)*close;
+    o.Normal.xyz=normalize(normal)*.5+.5;
+    return o;
+}
+
 BlockPSOut DetailBump(BumpBlockVSOut input,float4 albedo,float4 normalColor)
 {
     BlockPSOut o;

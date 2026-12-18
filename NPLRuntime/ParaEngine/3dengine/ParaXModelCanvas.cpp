@@ -10,6 +10,7 @@
 #include "ParaXModel/ParaXModel.h"
 #include "ParaXModel/AnimTable.h"
 #include "ParaXEntity.h"
+#include "BMaxModel/RealWorldModels.h"
 #include "SceneState.h"
 #include "MeshEntity.h"
 #include "MeshObject.h"
@@ -432,18 +433,28 @@ void CanvasAttachment::draw(SceneState * sceneState, ParaXModelCanvas *c, CParam
 	if (model != 0)
 	{
 		float fLodScale = (sceneState && sceneState->GetCurrentSceneObject()) ? sceneState->GetCurrentSceneObject()->GetScaling() : 1.f;
-	int nIndex = (sceneState && sceneState->IsLODEnabled()) ? model->GetLodIndex(fCameraToObjectDist, fLodScale) : 0;
+		int nIndex = (sceneState && sceneState->IsLODEnabled()) ? model->GetLodIndex(fCameraToObjectDist, fLodScale) : 0;
 		CParaXModel* pModel = model->GetModel(nIndex);
 
 		if (pModel)
 		{
+			CParaXModel* accents = nullptr;
+			// Use the existing distance LOD for small silhouettes as well as
+			// authored LODs. Keep nearby wheel and attachment sets together.
+			if (RealWorld::ModelCache::active && !nIndex && sceneState && pModel->IsBmaxModel() && !pModel->m_pVoxelModel &&
+				(!sceneState->IsLODEnabled() || fCameraToObjectDist < 14.f ||
+				 fCameraToObjectDist < 48.f * fLodScale * pModel->GetBoundingRadius()))
+				pModel = RealWorld::ModelCache::active->render(*model, pModel, sceneState->GetRenderFrameCount(), accents);
 			for (auto const & tex_pair : texReplaceables)
 			{
 				pModel->replaceTextures[tex_pair.first] = tex_pair.second.get();
 			}
 
 			if (reflection)
+			{
 				pModel->AppendReflectionMesh(mat, *reflection);
+				if (accents) accents->AppendReflectionMesh(mat, *reflection);
+			}
 			else
 			{
 				CParameterBlock * param_block = materialParams;
@@ -458,7 +469,8 @@ void CanvasAttachment::draw(SceneState * sceneState, ParaXModelCanvas *c, CParam
 					param_block = GetParamBlock();
 				}
 
-				pModel->draw(sceneState, param_block);
+				pModel->draw(sceneState, param_block, -1, accents != nullptr);
+				if (accents) accents->draw(sceneState, param_block);
 
 				if (materialParams && GetParamBlock())
 					delete param_block;

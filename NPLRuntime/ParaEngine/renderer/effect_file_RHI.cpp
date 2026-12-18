@@ -196,6 +196,14 @@ namespace ParaEngine
 
 				if (incLower == "mrt_blocks.fx" && TryReadParaFile(":IDR_FX_MRT_BLOCKS", outContent))
 					return true;
+				if (incLower == "mrt_bmax_model.fx" && TryReadParaFile(":IDR_FX_MRT_BMAX_MODEL", outContent))
+					return true;
+				if (incLower == "mrt_bmax_model_skinned.fx" && TryReadParaFile(":IDR_FX_MRT_BMAX_MODEL_SKINNED", outContent))
+					return true;
+				if (incLower == "realworld_paint.h" && TryReadParaFile(":IDR_SHADER_INC_REALWORLD_PAINT", outContent))
+					return true;
+				if (incLower == "realworld_coat.h" && TryReadParaFile(":IDR_SHADER_INC_REALWORLD_COAT", outContent))
+					return true;
 				if (incLower == "realworld_detail.h" && TryReadParaFile(":IDR_SHADER_INC_REALWORLD_DETAIL", outContent))
 					return true;
 
@@ -584,9 +592,10 @@ namespace ParaEngine
 		}
 
 #ifdef PARA_REALWORLD_GLSL120
-		// Only the built-in desktop effect uses the compressed PFXZ wrapper.
+		// Only the built-in desktop variants use the compressed PFXZ wrapper.
 		// Unpack on first activation, with a hard limit before allocation.
-		if (resolvedName == ":IDR_FX_MRT_REALWORLD")
+		if (resolvedName == ":IDR_FX_MRT_REALWORLD" || resolvedName == ":IDR_FX_MRT_REALWORLD_BMAX" ||
+			resolvedName == ":IDR_FX_MRT_REALWORLD_BMAX_SKINNED")
 		{
 			uint32_t size = 0;
 			if (fileBytes.size() <= sizeof(size)) return E_FAIL;

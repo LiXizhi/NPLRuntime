@@ -19,6 +19,7 @@ Internal architecture and component reference for the NPLRuntime / ParaEngine co
 | [npl-runtime.md](npl-runtime.md) | NPL language runtime: activation, threading, networking |
 | [paraengine-subsystems.md](paraengine-subsystems.md) | ParaEngine modules: 3D, 2D, terrain, blocks, assets, IO |
 | [render-system.md](render-system.md) | Render backends (OpenGL, D3D9, Null) and draw pipeline |
+| [realworld-models.md](realworld-models.md) | Opt-in BMax and voxel surfaces, procedural pack models, editing and cache limits |
 | [platform.md](platform.md) | Platform entry points and bootstrap per OS |
 | [plugins.md](plugins.md) | Optional plugins: physics, audio, SQLite, Mono |
 | [conventions.md](conventions.md) | Naming, memory, threading, and API binding patterns |

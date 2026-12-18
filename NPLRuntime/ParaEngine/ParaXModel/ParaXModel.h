@@ -144,14 +144,14 @@ namespace ParaEngine
 		*/
 		bool SetupTransformByID(int nID);
 
-		void drawModel(SceneState* pSceneState, CParameterBlock* pMaterialParam = NULL, int nRenderMethod = -1);
+		void drawModel(SceneState* pSceneState, CParameterBlock* pMaterialParam = NULL, int nRenderMethod = -1, bool paintedBase = false);
 
 		/** animate the entire model according to the current animation and blending settings.
 		* @param pPose: it will override the poses defined in the model.:*/
 		void animate(SceneState* pSceneState, CharacterPose* pPose, IAttributeFields* pAnimInstance = NULL);
 
 		/** render the model, according to the current animation states. make sure to call animate before calling this functions.*/
-		void draw(SceneState* pSceneState, CParameterBlock* materialParams = NULL, int nRenderMethod = -1);
+		void draw(SceneState* pSceneState, CParameterBlock* materialParams = NULL, int nRenderMethod = -1, bool paintedBase = false);
 
 		/** Build Shadow Volume*/
 		void BuildShadowVolume(ShadowVolume* pShadowVolume, LightParams* pLight, Matrix4* mxWorld);
@@ -239,9 +239,9 @@ namespace ParaEngine
 		void RenderSoftAnim(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL);
 		void RenderSoftNoAnim(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL);
 		void RenderShaderAnim(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL);
-		void RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL);
-		void RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL);
-		void RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL);
+		void RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL, bool paintedBase = false);
+		void RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL, bool paintedBase = false);
+		void RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock* pMaterialParams = NULL, bool paintedBase = false);
 		void DetectRigidBodyPasses();
 		bool CanUseRigidBodyGpuBuffers() const;
 		bool EnsureRigidBodyGpuBuffers();

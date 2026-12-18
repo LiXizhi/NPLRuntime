@@ -8,6 +8,8 @@
 #include "ParaEngine.h"
 #include "BlockIndex.h"
 #include "RealWorldGeometry.h"
+#include "RealWorldCity.h"
+#include "BMaxModel/RealWorldModels.h"
 #include <bitset>
 #include <sstream>
 #include "SceneObject.h"
@@ -291,6 +293,8 @@ namespace ParaEngine
 		m_realWorldWear = 100;
 		m_drawRealWorld = false;
 		m_realWorldCache.reset();
+		m_realWorldModels.reset();
+		m_realWorldModelStyle = 1;
 		CBlockWorld::LeaveWorld();
 		m_pMultiFrameRenderer->m_impostors->Reset();
 		m_distantTerrain.Clear();
@@ -773,7 +777,7 @@ namespace ParaEngine
 					else pEffect->setParameter(CEffectFile::k_sunVector, &daylight);
 				}
 				pEffect->setParameter(CEffectFile::k_ConstVector1, v4.ptr());
-				float textureWidth = 0.f, layout = 0.f, neighborWidth = 0.f;
+				float textureWidth = 0.f, layout = 0.f, neighborWidth = 0.f, citySlot = 0.f;
 				TextureEntity* groundNeighbor = nullptr;
 				int32_t finishCode = 0;
 				int32_t curSurfaceCode = 0;
@@ -838,6 +842,16 @@ namespace ParaEngine
 
 				/** block light params and sun intensity*/
 				Vector4 vLightParams(m_vBlockLightColor.r, m_vBlockLightColor.g, m_vBlockLightColor.b, m_sunIntensity);
+				if (glazing)
+				{
+					// The separate window pass has no emissive layer. Reuse
+					// the rain system's live 64 x 64 roof heights for its sky
+					// occlusion, including buildings behind the camera.
+					vLightParams = Vector4(0,0,0,0);
+					if ((m_realWorldMode & RealWorld::High) && UpdateRainHeightMap().w > 0.f)
+						vLightParams = Vector4(float(m_rainOrigin.x), BlockConfig::MinBlockY + verticalOffset/fBlockSize,
+							float(m_rainOrigin.z), 1.f);
+				}
 				pEffect->setParameter(CEffectFile::k_ConstVector0, (const void*)(&vLightParams));
 				Uint16x3 lastMinPos(0xffff, 0xffff, 0xffff);
 				bool bHasLastMinPos = false;
@@ -864,6 +878,7 @@ namespace ParaEngine
 							// Classify layouts once per template. Preserve native UVs
 							// on custom materials, tiled blocks and special layouts.
 							layout = 0.f;
+							citySlot = 0.f;
 							if (curMaterialId <= 0 && !pTemplate->IsMatchAttribute(
 								BlockTemplate::batt_pos_tiling | BlockTemplate::batt_random_tiling |
 								BlockTemplate::batt_fourSideTex | BlockTemplate::batt_sixSideTex))
@@ -1037,6 +1052,7 @@ namespace ParaEngine
 
 								bool bHasDiffuseTex = false;
 								const std::string& sDiffuseFile = material->GetTexturePath(CBlockMaterial::TextureChannel::Diffuse);
+								if (detailMaterial) citySlot = (float)RealWorld::cityMaterial(curMaterialId, sDiffuseFile);
 								if (!sDiffuseFile.empty())
 								{
 									auto tex = CGlobals::GetAssetManager()->GetTexture(sDiffuseFile);
@@ -1213,7 +1229,7 @@ namespace ParaEngine
 							}
 						}
 
-						pTexEntity = groundNeighbor ? groundNeighbor : pTemplate->GetTexture1();
+						pTexEntity = glazing ? m_rainHeights.get() : (groundNeighbor ? groundNeighbor : pTemplate->GetTexture1());
 						if (pTexEntity)
 						{
 							auto curTex = pTexEntity->GetTexture();
@@ -1277,12 +1293,13 @@ namespace ParaEngine
 						const int32_t blendCode = finishCode || !m_terrainZigZagEnabled ? finishCode :
 							ComputeTerrainZigZagBlendCode(pTemplate, curMaterialId, pRenderTask->GetUserData());
 						// Negative z is private to the procedural opaque pass.
-						if (blendCode != curSurfaceCode || (detailMaterial && (v4.w != layout * textureWidth ||
+						const float surfaceLayout = detailMaterial ? (citySlot > 0.f ? citySlot : layout * textureWidth) : 0.f;
+						if (blendCode != curSurfaceCode || (detailMaterial && (v4.w != surfaceLayout ||
 							(neighborWidth > 0.f ? v4.z != -neighborWidth : v4.z < 0.f))))
 						{
 							curSurfaceCode = blendCode;
 							v4.z = neighborWidth > 0.f ? -neighborWidth : (float)blendCode / 255.0f;
-							v4.w = layout * textureWidth;
+							v4.w = surfaceLayout;
 							pEffect->setParameter(CEffectFile::k_ConstVector1, v4.ptr());
 						}
 					}
@@ -2188,6 +2205,7 @@ namespace ParaEngine
 	}
 	void BlockWorldClient::DeleteDeviceObjects()
 	{
+		if (m_realWorldModels) m_realWorldModels->clear();
 		m_distantTerrain.ReleaseGraphics();
 		m_sharedIndexBuffer.ReleaseBuffer();
 		m_deferredLights.reset();
@@ -2204,6 +2222,7 @@ namespace ParaEngine
 
 	void BlockWorldClient::RendererRecreated()
 	{
+		if (m_realWorldModels) m_realWorldModels->clear(true);
 		m_distantTerrain.ReleaseGraphics();
 		m_sharedIndexBuffer.RendererRecreated();
 		m_deferredLights.reset();
@@ -2389,14 +2408,14 @@ namespace ParaEngine
 				}
 				if (m_bmax_model_effect_fancy)
 				{
-					CGlobals::GetEffectManager()->MapHandleToEffect(TECH_BMAX_MODEL, m_bmax_model_effect_fancy.get());
+					CGlobals::GetEffectManager()->MapHandleToEffect(TECH_BMAX_MODEL, GetBMaxEffect(false));
 				}
 				if (!CGlobals::GetSettings().IsLowEndRenderDevice() && pRenderDevice && pRenderDevice->GetCaps().GetMaxGpuSkinningBones() > 0)
 				{
 					if (m_character_skinned_fancy)
 						CGlobals::GetEffectManager()->MapHandleToEffect(TECH_CHARACTER_SKINNED, m_character_skinned_fancy.get());
 					if (m_bmax_skinned_fancy)
-						CGlobals::GetEffectManager()->MapHandleToEffect(TECH_BMAX_SKINNED, m_bmax_skinned_fancy.get());
+						CGlobals::GetEffectManager()->MapHandleToEffect(TECH_BMAX_SKINNED, GetBMaxEffect(true));
 				}
 			}
 			else
@@ -2447,6 +2466,8 @@ namespace ParaEngine
 	void BlockWorldClient::SetRealWorldCacheMB(int mb)
 	{
 		m_realWorldCacheMB = (std::min)(64, (std::max)(0, mb));
+		if (m_realWorldModels)
+			m_realWorldModels->configure(m_realWorldModelStyle, m_realWorldMode != 0, m_realWorldCacheMB);
 		if (m_realWorldCache)
 		{
 			auto& cache = *m_realWorldCache;
@@ -2463,6 +2484,62 @@ namespace ParaEngine
 	int BlockWorldClient::GetRealWorldCacheHits() const
 	{
 		return m_realWorldCache ? (int)m_realWorldCache->hits : 0;
+	}
+
+	void BlockWorldClient::ApplyRealWorldPaint(CEffectFile* effect)
+	{
+		// Called only on entry to the opt-in lacquer pass. Use the exact
+		// same live columns as the windows. No probe render or asset load.
+		Vector4 grid(0,0,0,0);
+		if (m_realWorldMode & RealWorld::High)
+		{
+			grid = UpdateRainHeightMap();
+			if (grid.w > 0.f && !effect->setTexture(3, m_rainHeights.get()))
+				grid.w = 0.f;
+		}
+		effect->setParameter(CEffectFile::k_ConstVector0, &grid);
+		auto& light = CGlobals::GetScene()->GetSunLight();
+		const Vector3 sun = -light.GetSunDirection();
+		Vector4 daylight(sun.x, sun.y, sun.z, (std::max)(0.f, 1.f - fabsf(light.GetTimeOfDaySTD()) * 2.f));
+		effect->setParameter(CEffectFile::k_sunVector, &daylight);
+	}
+
+	CEffectFile* BlockWorldClient::GetBMaxEffect(bool skinned)
+	{
+		auto* stock = skinned ? m_bmax_skinned_fancy.get() : m_bmax_model_effect_fancy.get();
+		// Only automatic mode uses profiles and author-selected finishes.
+		// Neither shader is loaded by a block-only session.
+		if (!m_realWorldMode || m_realWorldModelStyle != 1) return stock;
+		auto& effect = skinned ? m_realWorldBMaxSkinned : m_realWorldBMax;
+		if (!effect)
+		{
+			effect = skinned ? CGlobals::GetAssetManager()->LoadEffectFile("realWorldBMaxSkinned", ":IDR_FX_MRT_REALWORLD_BMAX_SKINNED")
+				: CGlobals::GetAssetManager()->LoadEffectFile("realWorldBMax", ":IDR_FX_MRT_REALWORLD_BMAX");
+			if (effect) effect->LoadAsset();
+		}
+		return effect && effect->IsValid() ? effect.get() : stock;
+	}
+
+	void BlockWorldClient::SetRealWorldModels(int style)
+	{
+		if (style < 0 || style > 3) return;
+		m_realWorldModelStyle = style;
+		if (m_realWorldMode && style && !m_realWorldModels)
+			m_realWorldModels = std::make_shared<RealWorld::ModelCache>();
+		if (m_realWorldModels)
+			m_realWorldModels->configure(style, m_realWorldMode != 0, m_realWorldCacheMB);
+	}
+
+	int BlockWorldClient::GetRealWorldModelStat(int stat) const
+	{
+		if (!m_realWorldModels) return 0;
+		switch (stat)
+		{
+		case 0: return m_realWorldModels->ready();
+		case 1: return m_realWorldModels->pending();
+		case 2: return m_realWorldModels->bytes();
+		default: return m_realWorldModels->builds();
+		}
 	}
 
 	void BlockWorldClient::SetRealWorldMode(int mode)
@@ -2500,6 +2577,7 @@ namespace ParaEngine
 			m_canopyLoaded = true;
 		}
 		m_realWorldMode = mode;
+		SetRealWorldModels(m_realWorldModelStyle);
 		m_isVisibleChunkDirty = true;
 		m_nextSkyScan = {};
 	}
@@ -3057,7 +3135,7 @@ namespace ParaEngine
 					return false;
 				}
 			}
-			CGlobals::GetEffectManager()->MapHandleToEffect(TECH_BMAX_MODEL, m_bmax_model_effect_fancy.get());
+			CGlobals::GetEffectManager()->MapHandleToEffect(TECH_BMAX_MODEL, GetBMaxEffect(false));
 
 			if (!CGlobals::GetSettings().IsLowEndRenderDevice() && pDevice->GetCaps().GetMaxGpuSkinningBones() > 0)
 			{
@@ -3078,7 +3156,7 @@ namespace ParaEngine
 				}
 				if (m_bmax_skinned_fancy && m_bmax_skinned_fancy->IsValid())
 				{
-					CGlobals::GetEffectManager()->MapHandleToEffect(TECH_BMAX_SKINNED, m_bmax_skinned_fancy.get());
+					CGlobals::GetEffectManager()->MapHandleToEffect(TECH_BMAX_SKINNED, GetBMaxEffect(true));
 				}
 			}
 
@@ -5330,6 +5408,12 @@ namespace ParaEngine
 		pClass->AddField("UpdateRainHeightMap", FieldType_Vector4, NULL, (void*)UpdateRainHeightMap_s, NULL, NULL, bOverride);
 		pClass->AddField("UpdateWaterView", FieldType_Vector4, NULL, (void*)UpdateWaterView_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldMode", FieldType_Int, (void*)SetRealWorldMode_s, (void*)GetRealWorldMode_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldModels", FieldType_Int, (void*)SetRealWorldModels_s, (void*)GetRealWorldModels_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldModelVersion", FieldType_Int, NULL, (void*)GetRealWorldModelVersion_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldModelCount", FieldType_Int, NULL, (void*)GetRealWorldModelCount_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldModelPending", FieldType_Int, NULL, (void*)GetRealWorldModelPending_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldModelBytes", FieldType_Int, NULL, (void*)GetRealWorldModelBytes_s, NULL, NULL, bOverride);
+		pClass->AddField("RealWorldModelBuilds", FieldType_Int, NULL, (void*)GetRealWorldModelBuilds_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldWear", FieldType_Int, (void*)SetRealWorldWear_s, (void*)GetRealWorldWear_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldPending", FieldType_Int, NULL, (void*)GetRealWorldPending_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldCacheMB", FieldType_Int, (void*)SetRealWorldCacheMB_s, (void*)GetRealWorldCacheMB_s, NULL, NULL, bOverride);

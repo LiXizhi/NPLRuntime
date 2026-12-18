@@ -26,6 +26,8 @@
 #include "BlockEngine/BlockDirection.h"
 #include "BMaxAnimGenerator.h"
 #include "BMaxParser.h"
+#include "VoxelSurfaceCage.h"
+#include "RealWorldLoft.h"
 
 #include "ZipArchive.h"
 #include "UrlLoaders.h"
@@ -136,10 +138,13 @@ namespace ParaEngine
 			{
 
 				const char* value = blocks_element->GetText();
+				if (m_realWorldStyle < 0 || !value) return;
 				ParseBlocks_Internal(value);
+				if (m_realWorldStyle && (m_nodes.empty() || m_nodes.size() > 65536 || m_bones.size() > 256))
+					return;
 				ParseBlockFrames();
 				CalculateBoneWeights();
-				if (UsesMarchingCubes()) {
+				if (m_realWorldStyle || UsesMarchingCubes()) {
 					ParseVisibleBlocks();
 				}
 				else if (m_bMergeCoplanerBlockFace) {
@@ -174,6 +179,9 @@ namespace ParaEngine
 			{
 				if (template_id == BlockModelBlockId)
 				{
+					// A child asset can have its own transforms and materials.
+					// Leave composite models entirely on their original path.
+					if (m_realWorldStyle) { m_realWorldStyle = -1; return; }
 					if (block[6].GetType() == NPL::NPLObjectBase::NPLObjectType_Table)
 					{
 						NPL::NPLObjectProxy& entityData = block[6];
@@ -358,9 +366,9 @@ namespace ParaEngine
 			BMaxNode* node = item.second.get();
 			if (node != NULL)
 			{
-				if (node->template_id == TransparentBlockId || (UsesMarchingCubes() && node->isSolid()))
+				if (node->template_id == TransparentBlockId || ((m_realWorldStyle || UsesMarchingCubes()) && node->isSolid()))
 				{
-					// Connectors are invisible. Marching cubes handles solid nodes directly.
+					// Connectors are invisible. Surface builders read solid nodes directly.
 				}
 				else
 				{
@@ -465,6 +473,22 @@ namespace ParaEngine
 				m_sourceBlockSize = sourceSize;
 			if (m_renderMode == BMaxRenderMode::FileDefault)
 				m_renderMode = DeclaredRenderMode(element);
+			if (m_realWorldStyle)
+			{
+				std::string hint;
+				ReadValue(element, "realworld", hint);
+				if (hint == "off") m_realWorldStyle = -1;
+				else if (m_realWorldStyle == RealWorld::Surface::Auto)
+				{
+					if (hint == "organic") m_realWorldStyle = RealWorld::Surface::Organic;
+					else if (hint == "hard") m_realWorldStyle = RealWorld::Surface::Hard;
+					std::string finish;
+					ReadValue(element, "realworld_finish", finish);
+					if (finish == "coat") m_realWorldFinish = ModelRenderPass::BMaxDrawingCoat;
+					else if (finish == "scales") m_realWorldFinish = ModelRenderPass::BMaxDrawingScales;
+					else if (finish == "paint") m_realWorldFinish = ModelRenderPass::BMaxPaintCategory;
+				}
+			}
 			std::string auto_scale;
 			ReadValue(element, "auto_scale", auto_scale);
 			if (auto_scale == "false" || auto_scale == "False")
@@ -486,6 +510,99 @@ namespace ParaEngine
 				}
 			}
 		}
+	}
+
+	CParaXModel* BMaxParser::ParseRealWorld(const char* data, int32 size, int style)
+	{
+		if (!data || size <= 0 || size > 3*1024*1024 || style < 1 || style > 3) return nullptr;
+		m_realWorldStyle = style;
+		m_renderMode = BMaxRenderMode::Standard;
+		Load(data, size);
+		if (m_realWorldStyle <= 0 || m_nodes.empty() || m_nodes.size() > 65536 || m_bones.size() > 256)
+			return nullptr;
+		FillVerticesAndIndices();
+		if (m_vertices.empty()) return nullptr;
+		ParaXHeaderDef header;
+		auto* mesh = new CParaXModel(header);
+		FillParaXModelData(mesh, 0);
+		mesh->SetBmaxModel();
+		return mesh;
+	}
+
+	CParaXModel* BMaxParser::ParseRealWorldRig(const std::vector<ModelVertex>& rest, int bones, int style)
+	{
+		if (bones <= 0 || bones > 256 || rest.size() < 24 || rest.size()%4 || style < 1 || style > 3)
+			return nullptr;
+		for (const auto& v : rest)
+			if (v.bones[0] >= bones) return nullptr;
+		m_realWorldStyle = style == RealWorld::Surface::Auto ? RealWorld::Surface::Organic : style;
+		m_realWorldRest = &rest;
+		FillVerticesAndIndices();
+		m_realWorldRest = nullptr;
+		return CreateRealWorldMesh(bones);
+	}
+
+	CParaXModel* BMaxParser::ParseRealWorldProfile(const std::string& profile, int bones, bool& additive)
+	{
+		RealWorld::Surface::Loft loft;
+		if (!loft.build(profile,bones)) return nullptr;
+		additive = loft.additive;
+		CShapeAABB box;
+		m_vertices.reserve(loft.vertices.size());
+		for (const auto& v : loft.vertices)
+		{
+			ModelVertex mv{};
+			mv.pos = Vector3(v.p.x,v.p.y,v.p.z);
+			mv.normal = Vector3(v.n.x,v.n.y,v.n.z);
+			mv.color0 = v.color;
+			for (int k = 0; k < 2; ++k)
+			{
+				mv.bones[k] = v.bones[k];
+				mv.weights[k] = v.weights[k];
+			}
+			m_vertices.push_back(mv);
+			box.Extend(mv.pos);
+		}
+		box.GetMin(m_minExtent);
+		box.GetMax(m_maxExtent);
+		auto* geo = AddGeoset();
+		for (int mat = 0; mat < 3; ++mat)
+		{
+			const auto& part = loft.indices[mat];
+			if (part.empty()) continue;
+			auto* pass = AddRenderPass();
+			pass->geoset = geo->id;
+			pass->SetStartIndex((int)m_indices.size());
+			pass->SetCategoryId(mat == 1 ? ModelRenderPass::BMaxPaintCategory : mat == 2 ? ModelRenderPass::BMaxGlassCategory :
+				loft.coated ? ModelRenderPass::BMaxCoatCategory : loft.scales ? ModelRenderPass::BMaxScaleCategory : 0);
+			pass->indexCount = (uint16)part.size();
+			if (mat == 2)
+			{
+				pass->blendmode = BM_ALPHA_BLEND;
+				pass->nozwrite = true;
+				pass->force_local_tranparency = true;
+			}
+			m_indices.insert(m_indices.end(),part.begin(),part.end());
+		}
+		geo->icount = (uint16)m_indices.size();
+		return CreateRealWorldMesh(bones);
+	}
+
+	CParaXModel* BMaxParser::CreateRealWorldMesh(int bones)
+	{
+		if (m_vertices.empty()) return nullptr;
+		ParaXHeaderDef header;
+		auto* mesh = new CParaXModel(header);
+		FillParaXModelData(mesh, 0);
+		mesh->SetBmaxModel();
+		// Only transforms are used. The source rig owns all animation data.
+		mesh->m_objNum.nBones = bones;
+		if (bones)
+		{
+			mesh->bones = new Bone[bones];
+			mesh->animated = mesh->animBones = true;
+		}
+		return mesh;
 	}
 
 	CParaXModel* BMaxParser::ParseParaXModel()
@@ -1102,6 +1219,116 @@ namespace ParaEngine
 		}
 	}
 
+	template <typename Emit>
+	bool BMaxParser::BuildRealWorldSurface(Emit emit)
+	{
+		using namespace RealWorld::Surface;
+		Style style = static_cast<Style>(m_realWorldStyle);
+		std::vector<Face> faces;
+		if (m_realWorldRest)
+		{
+			// Nature and AnimModel are already exported as axis-aligned
+			// rectangles with one owner bone per rectangle. Recover their
+			// common lattice without changing the artist's bind transforms.
+			const auto& rest = *m_realWorldRest;
+			Vector3 lo = rest[0].pos;
+			float pitch = FLT_MAX;
+			for (size_t i = 0; i < rest.size(); ++i)
+			{
+				const auto& v = rest[i];
+				const auto& base = rest[i & ~size_t(3)];
+				if (v.weights[0] != 255 || v.bones[0] != base.bones[0])
+					return false;
+				Vector3 d = v.pos - rest[(i & ~size_t(3)) | ((i+1)&3)].pos;
+				int axes = 0;
+				for (int k = 0; k < 3; ++k)
+				{
+					if (!std::isfinite(v.pos[k]) || !std::isfinite(v.normal[k])) return false;
+					lo[k] = (std::min)(lo[k],v.pos[k]);
+					if (std::abs(d[k]) > .00001f)
+					{
+						pitch = (std::min)(pitch,std::abs(d[k]));
+						++axes;
+					}
+				}
+				if (axes != 1) return false;
+			}
+			m_centerPos = lo*(-1.f/pitch);
+			m_fScale = pitch;
+			for (size_t i = 0; i < rest.size(); i+=4)
+			{
+				const auto& base = rest[i];
+				int low[] = {65536,65536,65536}, high[] = {0,0,0};
+				for (int k = 0; k < 4; ++k)
+				{
+					for (int a = 0; a < 3; ++a)
+					{
+						float p = (rest[i+k].pos[a]-lo[a])/pitch;
+						if (!(p >= 0.f && p <= 65535.f) || std::abs(p-std::round(p)) > .001f) return false;
+						int cell = int(p+.5f);
+						low[a] = (std::min)(low[a],cell);
+						high[a] = (std::max)(high[a],cell);
+					}
+				}
+				int axis = low[0] == high[0] ? 0 : low[1] == high[1] ? 1 : 2;
+				int u = (axis+1)%3, v = (axis+2)%3;
+				if (low[axis] != high[axis] || std::abs(base.normal[axis]) < .999f ||
+					low[u] == high[u] || low[v] == high[v]) return false;
+				bool positive = base.normal[axis] > 0;
+				int side = axis*2+int(positive);
+				// The exporter bakes occlusion into the four corner colors.
+				// Recover the paint from their brightest sample. Applying all
+				// four dark corners to the entire patch double-counts creases.
+				uint32_t paint = 0xff000000u;
+				for (int shift : {0,8,16})
+				{
+					uint32_t brightest = 0;
+					for (int k = 0; k < 4; ++k)
+						brightest = (std::max)(brightest,uint32_t((rest[i+k].color0>>shift)&255u));
+					paint |= brightest << shift;
+				}
+				for (int x = low[u]; x < high[u]; ++x)
+					for (int y = low[v]; y < high[v]; ++y)
+					{
+						if (faces.size() >= MaxFaces) return false;
+						Face f = {{0,0,0},paint,(uint8)side,base.bones[0],0};
+						f.cell[axis] = low[axis]-int(positive);
+						f.cell[u] = x; f.cell[v] = y;
+						faces.push_back(f);
+					}
+			}
+			if (style == Organic && !joinParts(faces)) return false;
+			if (style == Organic) stitchLimbs(faces);
+			return Cage(faces).build(style,emit) != 0;
+		}
+		if (style == Auto)
+		{
+			for (const auto& pair : m_nodes)
+				if (pair.second->materialCategory != 0) { style = Hard; break; }
+			if (style == Auto && !m_bones.empty()) style = Organic;
+		}
+		for (auto& pair : m_nodes)
+		{
+			auto* node = pair.second.get();
+			if (!node->isSolid()) continue;
+			const int bone = (std::max)(0,node->GetBoneIndex());
+			for (int side = 0; side < 6; ++side)
+			{
+				int pos[] = {node->x, node->y, node->z};
+				pos[side/2] += (side&1) ? 1 : -1;
+				auto* neighbor = GetBMaxNode(pos[0],pos[1],pos[2]);
+				// Moving mechanical parts need their own closed end caps.
+				if (neighbor && neighbor->isSolid() && (style != Hard ||
+					bone == (std::max)(0,neighbor->GetBoneIndex()))) continue;
+				if (faces.size() >= MaxFaces) return false;
+				faces.push_back({{node->x,node->y,node->z},node->GetColor(),
+					(uint8)side,(uint8)bone,(uint8)node->materialCategory});
+			}
+		}
+		if (style == Organic) stitchLimbs(faces);
+		return Cage(faces).build(style,emit) != 0;
+	}
+
 	void BMaxParser::FillVerticesAndIndices(int32 nMaxTriangleCount)
 	{
 		ModelGeoset* geoset = AddGeoset();
@@ -1120,7 +1347,9 @@ namespace ParaEngine
 				auto* pass = AddRenderPass();
 				pass->geoset = geoset->id;
 				pass->SetStartIndex((int)m_indices.size());
-				pass->SetCategoryId(category);
+				// A finish applies only to ordinary vertex paint. Keep all
+				// explicit glass and metal passes from the source model.
+				pass->SetCategoryId(category ? category : m_realWorldFinish);
 				pass->indexCount = (uint16)indices.size();
 				if (category == ModelRenderPass::BMaxGlassCategory)
 				{
@@ -1138,7 +1367,43 @@ namespace ParaEngine
 		int total_count = 0;
 		int nStartVertex = 0;
 
-		if (UsesMarchingCubes())
+		if (m_realWorldStyle)
+		{
+			using RealWorld::Surface::Vertex;
+			RealWorld::Surface::VertexIndex corners;
+			if (!BuildRealWorldSurface([&](const Vertex& a, const Vertex& b, const Vertex& c, const Vertex& d, int category) {
+				if (geoset->icount + 6 >= 0xffff)
+				{
+					flush();
+					corners.clear();
+					geoset = AddGeoset();
+					geoset->SetVertexStart((int)m_vertices.size());
+				}
+				auto& indices = indicesFor(category);
+				uint16 quad[4];
+				int corner = 0;
+				for (const auto* v : {&a,&b,&c,&d})
+				{
+					auto entry = corners.insert(*v);
+					quad[corner++] = entry.first;
+					if (!entry.second) continue;
+					ModelVertex mv{};
+					mv.pos = (Vector3(v->p.x,v->p.y,v->p.z)-m_centerPos)*m_fScale;
+					mv.normal = Vector3(v->n.x,v->n.y,v->n.z);
+					mv.color0 = v->color;
+					for (int k = 0; k < 4; ++k)
+					{
+						mv.bones[k] = v->bones[k];
+						mv.weights[k] = v->weights[k];
+					}
+					m_vertices.push_back(mv);
+					aabb.Extend(mv.pos);
+				}
+				for (int k : {0,1,2,0,2,3}) indices.push_back(quad[k]);
+				geoset->icount += 6;
+			})) return;
+		}
+		else if (UsesMarchingCubes())
 		{
 			MarchSolidBlocks([&](const ModelVertex& a, const ModelVertex& b, const ModelVertex& c, int category) {
 				if (geoset->icount + 3 >= 0xffff)

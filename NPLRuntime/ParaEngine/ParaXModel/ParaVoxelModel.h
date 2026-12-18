@@ -1,11 +1,13 @@
 #pragma once
 #include "IAttributeFields.h"
+#include <memory>
 
 namespace ParaEngine
 {
 	struct SceneState;
 	class VoxelChunk;
 	struct VoxelOctreeNode;
+	namespace RealWorld { class ModelCache; struct ModelSlot; struct ModelJob; }
 
 #pragma pack(push,1)
 	/** a voxel octree data node
@@ -101,7 +103,19 @@ namespace ParaEngine
 
 		inline void MakeEmpty() { isBlockMask = 0; SetFullySolid(false); };
 		inline void MakeFullBlock() { isBlockMask = 0xff; SetFullySolid(true); };
-		inline bool IsChildSameShapeAsParent();
+		inline bool IsChildSameShapeAsParent()
+		{
+			if (!IsLeaf()) return false;
+			auto parentShape = GetVoxelShape();
+			return (childVoxelShape[0] == (parentShape & 0x15)) &&
+				(childVoxelShape[1] == (parentShape & 0x16)) &&
+				(childVoxelShape[2] == (parentShape & 0x19)) &&
+				(childVoxelShape[3] == (parentShape & 0x1a)) &&
+				(childVoxelShape[4] == (parentShape & 0x25)) &&
+				(childVoxelShape[5] == (parentShape & 0x26)) &&
+				(childVoxelShape[6] == (parentShape & 0x29)) &&
+				(childVoxelShape[7] == (parentShape & 0x2a));
+		}
 		inline int GetBlockCountInMask() {
 			int count = 0;
 			uint8_t n = isBlockMask;
@@ -238,6 +252,10 @@ namespace ParaEngine
 	*/
 	class ParaVoxelModel : public IAttributeFields
 	{
+		friend class RealWorld::ModelCache;
+		friend struct RealWorld::ModelJob;
+		std::weak_ptr<RealWorld::ModelSlot> m_realWorldSurface;
+		int m_realWorldFinish = 0;
 	public:
 		ParaVoxelModel();
 		virtual ~ParaVoxelModel();
@@ -253,6 +271,13 @@ namespace ParaEngine
 
 		ATTRIBUTE_METHOD1(ParaVoxelModel, GetMinVoxelPixelSize_s, float*) { *p1 = cls->GetMinVoxelPixelSize(); return S_OK; }
 		ATTRIBUTE_METHOD1(ParaVoxelModel, SetMinVoxelPixelSize_s, float) { cls->SetMinVoxelPixelSize(p1); return S_OK; }
+		// Transient view setting. No change to octree data or mesh identity.
+		int GetRealWorldFinish() const { return m_realWorldFinish; }
+		ATTRIBUTE_METHOD1(ParaVoxelModel, GetRealWorldFinish_s, int*) { *p1 = cls->GetRealWorldFinish(); return S_OK; }
+		ATTRIBUTE_METHOD1(ParaVoxelModel, SetRealWorldFinish_s, int) {
+			if (p1 >= 0 && p1 <= 3) cls->m_realWorldFinish = p1;
+			return S_OK;
+		}
 
 		ATTRIBUTE_METHOD1(ParaVoxelModel, IsEditable_s, bool*) { *p1 = cls->IsEditable(); return S_OK; }
 		ATTRIBUTE_METHOD1(ParaVoxelModel, SetEditable_s, bool) { cls->SetEditable(p1); return S_OK; }

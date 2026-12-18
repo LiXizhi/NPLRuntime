@@ -1,4 +1,5 @@
 #include "BlockEngine/RealWorldGeometry.h"
+#include "BlockEngine/RealWorldCity.h"
 #include "Framework/Interface/Render/IBlockSkyRayTracer.h"
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,20 @@ static Quad front(int)
 
 int main()
 {
+    CHECK(cityMaterial(104,"temp/SimCity/materials/asphalt/base.png")==104);
+    CHECK(cityMaterial(107,"D:\\game\\temp\\SimCity\\materials\\track_ns\\base.png")==107);
+    CHECK(cityMaterial(122,"/root/temp/SimCity/materials/window/base.png")==122);
+    CHECK(cityMaterial(123,"temp/SimCity/materials/roller_blind/base.png")==123);
+    CHECK(cityMaterial(124,"temp/SimCity/materials/stock_shelf/base.png")==124);
+    CHECK(cityMaterial(127,"temp/SimCity/materials/pharmacy_sign/base.png")==127);
+    CHECK(!cityMaterial(127,"temp/SimCity/materials/shop_sign/base.png"));
+    CHECK(!cityMaterial(128,"temp/SimCity/materials/pharmacy_sign/base.png"));
+    CHECK(!cityMaterial(104,"mod/temp/SimCity/materials/concrete/base.png"));
+    CHECK(!cityMaterial(104,"mod/temp/SimCity/materials/asphalt/user.png"));
+    CHECK(!cityMaterial(104,"mytemp/SimCity/materials/asphalt/base.png"));
+    CHECK(!cityMaterial(104,"texture/blocks/stone.png"));
+    CHECK(!cityMaterial(106,"temp/SimCity/materials/porcelain/base.png"));
+    CHECK(!cityMaterial(123,""));
     // Both ray backends fetch the original pigment and dominant face
     // by triangle index / 2, including adjacent and repeated materials.
     {
@@ -513,6 +528,20 @@ int main()
     b.build(cell,2,[](int i){return i==0 ? front(0) : top(0);});
     CHECK(b.faces.front().kind==Pane && b.faces.front().p[0].z==.13f);
     CHECK(std::count_if(b.faces.begin(),b.faces.end(),[](const Quad& q){return q.kind==Pane;})==1);
+    CHECK(b.faces.front().variation==0);
+    cell.at(-1,0,0)=10;
+    b.build(cell,1,front);
+    CHECK(b.faces.front().kind==Pane && b.faces.front().p[0].z==.13f && b.faces.front().variation==255);
+    CHECK(b.faces.size()==26); // pane, sill, jamb and its recessed rubber seal
+    CHECK(std::count_if(b.faces.begin(),b.faces.end(),[](const Quad& q){return q.variation==64;})==5);
+    CHECK(std::count_if(b.faces.begin(),b.faces.end(),[](const Quad& q){return q.variation==192;})==10);
+    std::swap(cell.at(-1,0,0),cell.at(1,0,0));
+    b.build(cell,1,front);
+    CHECK(b.faces.size()==31); // only this side owns the shared jamb
+    std::swap(cell.at(-1,0,0),cell.at(1,0,0));
+    cell.at(-1,0,0)=0;
+    b.build(cell,1,front);
+    CHECK(b.faces.front().variation==0 && b.faces.front().p[0].z==0);
     cell.at(-1,0,0)=cell.at(0,1,0)=0;
     for(int id:{160,101})
     {

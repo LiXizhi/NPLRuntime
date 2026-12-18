@@ -14,6 +14,7 @@
 #include "ContentLoaders.h"
 #include "AsyncLoader.h"
 #include "ParaXEntity.h"
+#include "BMaxModel/RealWorldModels.h"
 
 #include "memdebug.h"
 
@@ -62,6 +63,7 @@ HRESULT ParaXEntity::InitDeviceObjects()
 
 HRESULT ParaXEntity::DeleteDeviceObjects()
 {
+	m_realWorldSurface.reset();
 	m_bIsInitialized = false;
 
 	std::vector<MeshLOD>::iterator iCur, iEnd = m_MeshLODs.end();
@@ -88,6 +90,7 @@ CAnimInstanceBase* ParaXEntity::CreateAnimInstance()
 
 void ParaXEntity::Refresh( const char* sFilename/*=NULL*/,bool bLazyLoad /*= false*/ )
 {
+	if (!m_realWorldSurface.expired()) RealWorld::ModelCache::invalidate(m_realWorldSurface);
 	m_isDeclaredBMaxVariant = false;
 	// TODO: not implemented yet. ParaX does not support remote sync at the moment
 	m_bIsValid = true;
@@ -263,6 +266,8 @@ void ParaXEntity::RemoveLodLevels( void )
 
 void ParaXEntity::Cleanup()
 {
+	m_realWorldSurface.reset();
+	m_realWorldProfile.reset();
 	m_MeshLODs.clear();
 };
 
@@ -332,6 +337,9 @@ int ParaEngine::ParaXEntity::InstallFields(CAttributeClass* pClass, bool bOverri
 	AssetEntity::InstallFields(pClass, bOverride);
 
 	pClass->AddField("FileName", FieldType_String, NULL, (void*)GetFileName_s, NULL, NULL, bOverride);
+	pClass->AddField("RealWorldProfile", FieldType_String, (void*)SetRealWorldProfile_s, NULL, NULL, NULL, bOverride);
+	pClass->AddField("RealWorldProfileBound", FieldType_Bool, NULL, (void*)GetRealWorldProfileBound_s, NULL, NULL, bOverride);
+	pClass->AddField("RealWorldTriangles", FieldType_Int, NULL, (void*)GetRealWorldTriangles_s, NULL, NULL, bOverride);
 	pClass->AddField("TextureUsage", FieldType_String, NULL, (void*)DumpTextureUsage_s, NULL, NULL, bOverride);
 	pClass->AddField("PolyCount", FieldType_Int, NULL, (void*)GetPolyCount_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsCount", FieldType_Int, NULL, (void*)GetPhysicsCount_s, NULL, NULL, bOverride);

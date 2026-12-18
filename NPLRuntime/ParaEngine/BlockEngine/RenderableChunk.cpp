@@ -541,6 +541,7 @@ namespace ParaEngine
 							int corner = q.reverse ? 3-j : j;
 							bool earth=q.kind==Grass || q.kind==Soil || q.kind==Sand;
 							if ((earth || herb(q.kind)) && (mode & Autumn)) flags|=128;
+							if (kind==Pane && q.variation) flags|=128; // narrow shopfront mullions
 							if (q.kind==Crown) flags=(flags&~64)|((mode & Autumn) ? 64 : 0);
 							const uint16_t mix=earth || q.kind==Crown || q.kind==Frond || builtSurface(q.kind) ? q.mix[j] : cardUV(corner);
 							auto* src=vertices+4*q.source;

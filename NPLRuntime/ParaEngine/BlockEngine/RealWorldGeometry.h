@@ -1352,13 +1352,14 @@ struct Builder
         }
         return false;
     }
-    void window(const Cell& c,int src,Point n,float inset)
+    void window(const Cell& c,int src,Point n,float inset,bool storefront)
     {
         // Borders only on the perimeter of a group of panes. Trim is
         // rendered by the glass task and never changes collision or picking.
         Point across{n.z,0,-n.x},up{0,1,0};
         Point a=Point{.5f,0,.5f}+n*(.5f-inset)-across*.5f;
-        auto rail=[&](float x0,float y0,float x1,float y1,float depth) {
+        auto rail=[&](float x0,float y0,float x1,float y1,float depth,uint8_t finish=255) {
+            size_t start=faces.size();
             Point l=a+across*x0+up*y0,r=a+across*x1+up*y0;
             Point h=up*(y1-y0),d=n*depth;
             quad(Trim,src,l+d,r+d,r+h+d,l+h+d);
@@ -1366,7 +1367,39 @@ struct Builder
             quad(Trim,src,l+h+d,r+h+d,r+h,l+h);
             quad(Trim,src,l,l+d,l+h+d,l+h);
             quad(Trim,src,r+d,r,r+h,r+h+d);
+            if(storefront)
+                for(size_t k=start;k<faces.size();++k) faces[k].variation=finish;
         };
+        if(storefront)
+        {
+            // Continuous extrusions across a shopfront. A shared seam
+            // belongs to just one cell. Keep the actual aperture open.
+            if(c.kind(0,-1,0)!=Pane)
+            {
+                rail(0,0,1,.062f,inset+.127f,192);
+                rail(0,.062f,1,.094f,inset+.084f,192);
+                rail(0,.013f,1,.028f,inset+.134f,128);
+            }
+            else rail(0,0,1,.023f,.046f);
+            if(c.kind(0,1,0)!=Pane)
+            {
+                rail(0,.94f,1,1,inset+.026f);
+                rail(0,.964f,1,.995f,inset+.084f,192);
+                rail(0,.684f,1,.708f,.041f);
+            }
+            if(c.kind(-int(across.x),0,-int(across.z))!=Pane)
+            {
+                rail(0,0,.043f,1,inset+.015f);
+                rail(.043f,0,.059f,1,.029f,64);
+            }
+            if(c.kind(int(across.x),0,int(across.z))!=Pane)
+            {
+                rail(.957f,0,1,1,inset+.015f);
+                rail(.941f,0,.957f,1,.029f,64);
+            }
+            else rail(.976f,0,1,1,.063f);
+            return;
+        }
         if(c.kind(0,-1,0)!=Pane)
         {
             rail(0,0,1,.063f,.185f+inset);
@@ -1498,12 +1531,19 @@ struct Builder
                 // panes. Do not put a second silvered sheet inside a window.
                 if(c.kind(int(n.x),int(n.y),int(n.z))==Pane) continue;
                 if(!c.nearDetail() || std::abs(n.y)>.01f) { faces.push_back(q); continue; }
-                auto support=[](Kind s){return s==Pane || s==Board || s==Brick || s==Stone;};
-                float inset=support(c.kind(int(n.z),0,int(-n.x))) &&
-                    support(c.kind(int(-n.z),0,int(n.x))) ? .13f : 0.f;
+                int left=c.at(int(n.z),0,int(-n.x)),right=c.at(int(-n.z),0,int(n.x));
+                auto pier=[](int id){ return id==10 || id==50; };
+                auto support=[&](int id){
+                    Kind s=classify(id);
+                    return pier(id) || s==Pane || s==Board || s==Brick || s==Stone;
+                };
+                bool framed=support(left) && support(right);
+                bool storefront=framed && (pier(left) || pier(right) || pier(c.at(0,-1,0)) || pier(c.at(0,1,0)));
+                float inset=framed ? .13f : 0.f;
                 for(auto& p:q.p) p=p-n*inset;
+                if(storefront) q.variation=255;
                 faces.push_back(q);
-                window(c,f,n,inset);
+                window(c,f,n,inset,storefront);
             }
             else faces.push_back(q);
             if(c.nearDetail() && builtSurface(k)) contacts(c,n,first);

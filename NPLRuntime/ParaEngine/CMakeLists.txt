@@ -31,6 +31,7 @@ set(NPLRUNTIME_LIBS)
 # Pick up new block renderer and WebSocket sources in existing incremental build trees.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/BlockEngine"
+    "${CMAKE_CURRENT_SOURCE_DIR}/BMaxModel"
     "${CMAKE_CURRENT_SOURCE_DIR}/WebSocket")
 
 ucm_add_dirs(
@@ -127,23 +128,27 @@ else ()
     )
     set(EmbeddedResource_Files_RHI)
     # Desktop OpenGL consumes GLSL 1.20 in SelectTargetForDevice. Embed a
-    # single translated effect here, just as the Windows build precompiles
+    # single target per effect here, just as the Windows build precompiles
     # D3D effects. Cross builds and multi-backend clients keep the FX source.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING
         AND NOT PARAENGINE_CLIENT_DLL AND NPLRUNTIME_ENABLE_OPENGL
         AND NOT NPLRUNTIME_ENABLE_VULKAN AND NOT NPLRUNTIME_ENABLE_WEBGPU)
-        set(realworld_fx "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/mrt_realworld.fx")
-        set(realworld_gl "${CMAKE_CURRENT_BINARY_DIR}/mrt_realworld.pfxz")
-        add_custom_command(OUTPUT "${realworld_gl}"
-            COMMAND parafxc --target glsl120 "${realworld_fx}" -o "${realworld_gl}"
-            DEPENDS parafxc "${realworld_fx}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/mrt_blocks.fx"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/realworld_detail.h"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/wet_glass.h"
-            COMMENT "Precompiling RealWorld for desktop OpenGL" VERBATIM)
-        # The translated effect already contains the procedural shader.
-        list(REMOVE_ITEM SHADER_FX_FILES "${realworld_fx}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx/realworld_detail.h")
-        list(APPEND SHADER_FX_FILES "${realworld_gl}")
+        # Precompile only opt-in variants. The base shaders are also inputs
+        # to the variants, and remain available to ordinary block rendering.
+        set(fx_dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx")
+        foreach(effect mrt_realworld mrt_realworld_bmax mrt_realworld_bmax_skinned)
+            set(realworld_fx "${fx_dir}/${effect}.fx")
+            set(realworld_gl "${CMAKE_CURRENT_BINARY_DIR}/${effect}.pfxz")
+            add_custom_command(OUTPUT "${realworld_gl}"
+                COMMAND parafxc --target glsl120 "${realworld_fx}" -o "${realworld_gl}"
+                DEPENDS parafxc "${realworld_fx}" "${fx_dir}/wet_glass.h"
+                    "${fx_dir}/mrt_blocks.fx" "${fx_dir}/realworld_detail.h"
+                    "${fx_dir}/mrt_bmax_model.fx" "${fx_dir}/mrt_bmax_model_skinned.fx" "${fx_dir}/realworld_paint.h" "${fx_dir}/realworld_coat.h"
+                COMMENT "Precompiling ${effect} for desktop OpenGL" VERBATIM)
+            list(REMOVE_ITEM SHADER_FX_FILES "${realworld_fx}")
+            list(APPEND SHADER_FX_FILES "${realworld_gl}")
+        endforeach()
+        list(REMOVE_ITEM SHADER_FX_FILES "${fx_dir}/realworld_detail.h" "${fx_dir}/realworld_paint.h" "${fx_dir}/realworld_coat.h")
         set_property(SOURCE ResourceEmbedded.cpp renderer/effect_file_RHI.cpp
             APPEND PROPERTY COMPILE_DEFINITIONS PARA_REALWORLD_GLSL120)
     endif()

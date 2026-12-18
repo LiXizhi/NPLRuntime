@@ -28,6 +28,8 @@
 #include "ViewportManager.h"
 #include "glTFModelExporter.h"
 #include "ParaVoxelModel.h"
+#include "BMaxModel/RealWorldModels.h"
+#include "BlockEngine/BlockWorldClient.h"
 #include "GltfModel.h"
 #include "ParaEngineSettings.h"
 
@@ -1231,7 +1233,76 @@ static bool IsBMaxWetGlassActive(CEffectFile* effect)
 		((Vector4)(*weather)).x > 0.f;
 }
 
-void CParaXModel::RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMaterialParams)
+// Only the base under an additive profile shares its paint finish. A
+// regular BMax metal pass keeps the material selected by the author.
+static int RealWorldDetailPass(CParaXModel& model, ModelRenderPass& pass, CEffectFile* effect, SceneState* scene, bool skinned, bool paintedBase)
+{
+	if (!pass.has_category_id || !scene || scene->IsShadowPass())
+		return 0;
+	auto* world = BlockWorldClient::GetInstance();
+	if (!world || !world->IsRealWorldBMaxEffect(effect, skinned)) return 0;
+	const int category = pass.GetCategoryId();
+	const bool paint = category == ModelRenderPass::BMaxPaintCategory ||
+		(paintedBase && category == ModelRenderPass::BMaxMetalCategory);
+	if (paint) return 5;
+	if (category == ModelRenderPass::BMaxCoatCategory) return 3;
+	if (category == ModelRenderPass::BMaxScaleCategory) return 4;
+	if (category == ModelRenderPass::BMaxDrawingCoat || category == ModelRenderPass::BMaxDrawingScales)
+	{
+		const auto& bounds = model.GetHeader();
+		const Vector3 size = bounds.maxExtent - bounds.minExtent;
+		const float span = (std::max)(size.x,(std::max)(size.y,size.z));
+		Vector4 surface((float)category, 1.f/(std::max)(span, .001f), 0.f, 0.f);
+		effect->setParameter(CEffectFile::k_ConstVector1, &surface);
+		return category == ModelRenderPass::BMaxDrawingCoat ? 3 : 4;
+	}
+	return 0;
+}
+
+static inline void SwitchBMaxPass(CEffectFile* effect, int desired, int base, int& active)
+{
+	if (desired == active) return;
+	effect->EndPass(true);
+	if (effect->BeginPass(desired, true))
+	{
+		active = desired;
+		if (desired == 5)
+		{
+			auto* world = BlockWorldClient::GetInstance();
+			if (world) world->ApplyRealWorldPaint(effect);
+		}
+	}
+	else
+	{
+		effect->BeginPass(base, true);
+		active = base;
+	}
+}
+
+static void DrawBMaxVoxels(ParaVoxelModel& voxels, SceneState* scene, CEffectFile* effect, int basePass)
+{
+	int activePass = basePass;
+	if (RealWorld::ModelCache::active && !basePass && voxels.GetRealWorldFinish() && !scene->IsShadowPass())
+	{
+		auto* world = BlockWorldClient::GetInstance();
+		if (world && world->IsRealWorldBMaxEffect(effect, false))
+		{
+			// The octree spans one local unit irrespective of its depth.
+			Vector4 surface(0.f,1.f,0.f,0.f);
+			effect->setParameter(CEffectFile::k_ConstVector1, &surface);
+			SwitchBMaxPass(effect, 2+voxels.GetRealWorldFinish(), basePass, activePass);
+		}
+	}
+	CBaseObject* object = scene->GetCurrentSceneObject();
+	if (object) object->ApplyMaterial();
+	effect->setFloat(CEffectFile::k_opacity, 1.f);
+	effect->CommitChanges();
+	voxels.Draw(scene);
+	if (activePass != basePass)
+		SwitchBMaxPass(effect, basePass, basePass, activePass);
+}
+
+void CParaXModel::RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMaterialParams, bool paintedBase)
 {
 	int nPasses = (int)passes.size();
 	if (nPasses <= 0 && m_pVoxelModel == NULL)
@@ -1272,18 +1343,10 @@ void CParaXModel::RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMat
 						BMaxDrawState drawState;
 						if (p.init_bmax_FX(this, pSceneState, drawState, pMaterialParams))
 						{
-							const int desiredPass = (wetGlassActive && p.IsBMaxGlass()) ? 2 : basePass;
-							if (desiredPass != activePass)
-							{
-								pEffect->EndPass(true);
-								if (pEffect->BeginPass(desiredPass, true))
-									activePass = desiredPass;
-								else
-								{
-									pEffect->BeginPass(basePass, true);
-									activePass = basePass;
-								}
-							}
+							int desiredPass = (wetGlassActive && p.IsBMaxGlass()) ? 2 : basePass;
+							if (!desiredPass && RealWorld::ModelCache::active)
+								desiredPass = RealWorldDetailPass(*this, p, pEffect, pSceneState, false, paintedBase);
+							SwitchBMaxPass(pEffect, desiredPass, basePass, activePass);
 							pEffect->CommitChanges();
 							DrawPass_BMax_VB(p, startVB);
 							p.deinit_bmax_FX(drawState);
@@ -1300,13 +1363,7 @@ void CParaXModel::RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMat
 				}
 
 				if (m_pVoxelModel)
-				{
-					CBaseObject* pBaseObj = pSceneState->GetCurrentSceneObject();
-					if (pBaseObj != NULL) pBaseObj->ApplyMaterial();
-					pEffect->setFloat(CEffectFile::k_opacity, 1.f);
-					pEffect->CommitChanges();
-					m_pVoxelModel->Draw(pSceneState);
-				}
+					DrawBMaxVoxels(*m_pVoxelModel, pSceneState, pEffect, basePass);
 
 				pEffect->EndPass();
 			}
@@ -2136,7 +2193,7 @@ void CParaXModel::RenderShaderAnim(SceneState* pSceneState, CParameterBlock* pMa
 	pd3dDevice->SetIndices(0);
 }
 
-void CParaXModel::RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock* pMaterialParams)
+void CParaXModel::RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock* pMaterialParams, bool paintedBase)
 {
 	int nPasses = (int)passes.size();
 	if (nPasses <= 0)
@@ -2170,18 +2227,10 @@ void CParaXModel::RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock*
 					{
 						if (p.indexCount > 0)
 						{
-							const int desiredPass = (wetGlassActive && p.IsBMaxGlass()) ? 2 : nEffectPass;
-							if (desiredPass != activePass)
-							{
-								pEffect->EndPass(true);
-								if (pEffect->BeginPass(desiredPass, true))
-									activePass = desiredPass;
-								else
-								{
-									pEffect->BeginPass(nEffectPass, true);
-									activePass = nEffectPass;
-								}
-							}
+							int desiredPass = (wetGlassActive && p.IsBMaxGlass()) ? 2 : nEffectPass;
+							if (!desiredPass && RealWorld::ModelCache::active)
+								desiredPass = RealWorldDetailPass(*this, p, pEffect, pSceneState, true, paintedBase);
+							SwitchBMaxPass(pEffect, desiredPass, nEffectPass, activePass);
 							pEffect->CommitChanges();
 							int32 vStart = p.GetVertexStart(this);
 							uint32 numVerts = (m_objNum.nVertices > (uint32)vStart) ? (m_objNum.nVertices - (uint32)vStart) : m_objNum.nVertices;
@@ -2373,7 +2422,7 @@ bool CParaXModel::EnsureRigidBodyGpuBuffers()
 	return true;
 }
 
-void CParaXModel::RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock* pMaterialParams)
+void CParaXModel::RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock* pMaterialParams, bool paintedBase)
 {
 	int nPasses = (int)passes.size();
 	if (nPasses <= 0)
@@ -2389,6 +2438,8 @@ void CParaXModel::RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock
 	pd3dDevice->SetIndices(m_pRigidIB.GetDevicePointer());
 
 	int nEffectPass = GetRenderPass(pMaterialParams);
+	int activePass = nEffectPass;
+	const bool detail = bIsBmax && !nEffectPass && RealWorld::ModelCache::active;
 	const bool bForcePassSwitch = (nEffectPass != 0);
 	if (pEffect->begin())
 	{
@@ -2406,6 +2457,8 @@ void CParaXModel::RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock
 						{
 							if (p.indexCount > 0)
 							{
+								if (detail)
+									SwitchBMaxPass(pEffect, RealWorldDetailPass(*this, p, pEffect, pSceneState, false, paintedBase), nEffectPass, activePass);
 								pEffect->CommitChanges();
 								int32 vStart = p.GetVertexStart(this);
 								uint32 numVerts = (m_objNum.nVertices > (uint32)vStart) ? (m_objNum.nVertices - (uint32)vStart) : m_objNum.nVertices;
@@ -2471,6 +2524,8 @@ void CParaXModel::RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock
 					}
 				}
 			}
+			if (activePass != nEffectPass)
+				SwitchBMaxPass(pEffect, nEffectPass, nEffectPass, activePass);
 			pEffect->EndPass(bForcePassSwitch);
 			if (bForcePassSwitch && pEffect->IsInShareMode())
 				pEffect->BeginPass(0, true);
@@ -2480,7 +2535,7 @@ void CParaXModel::RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock
 	pd3dDevice->SetIndices(0);
 }
 
-void CParaXModel::drawModel(SceneState* pSceneState, CParameterBlock* pMaterialParam, int nRenderMethod)
+void CParaXModel::drawModel(SceneState* pSceneState, CParameterBlock* pMaterialParam, int nRenderMethod, bool paintedBase)
 {
 	if (passes.size() == 0 && m_pVoxelModel == NULL)
 		return;
@@ -2663,7 +2718,7 @@ void CParaXModel::drawModel(SceneState* pSceneState, CParameterBlock* pMaterialP
 
 	if (bUseRigidBodyGpu && (nRenderMethod == SOFT_ANIM || nRenderMethod == SHADER_ANIM))
 	{
-		RenderRigidBodyPasses(pSceneState, pMaterialParam);
+		RenderRigidBodyPasses(pSceneState, pMaterialParam, paintedBase);
 		return;
 	}
 
@@ -2682,9 +2737,9 @@ void CParaXModel::drawModel(SceneState* pSceneState, CParameterBlock* pMaterialP
 		if (bUseRigidBodyGpu || bUseBMaxGpuSkin)
 		{
 			if (bUseRigidBodyGpu)
-				RenderRigidBodyPasses(pSceneState, pMaterialParam);
+				RenderRigidBodyPasses(pSceneState, pMaterialParam, paintedBase);
 			else
-				RenderBMaxGpuSkinned(pSceneState, pMaterialParam);
+				RenderBMaxGpuSkinned(pSceneState, pMaterialParam, paintedBase);
 			if (m_pVoxelModel)
 			{
 				if (bSwitchedTech)
@@ -2703,11 +2758,7 @@ void CParaXModel::drawModel(SceneState* pSceneState, CParameterBlock* pMaterialP
 					const bool bForcePassSwitch = (nEffectPass != 0);
 					if (pVoxEffect->BeginPass(nEffectPass, bForcePassSwitch))
 					{
-						CBaseObject* pBaseObj = pSceneState->GetCurrentSceneObject();
-						if (pBaseObj != NULL) pBaseObj->ApplyMaterial();
-						pVoxEffect->setFloat(CEffectFile::k_opacity, 1.f);
-						pVoxEffect->CommitChanges();
-						m_pVoxelModel->Draw(pSceneState);
+						DrawBMaxVoxels(*m_pVoxelModel, pSceneState, pVoxEffect, nEffectPass);
 						pVoxEffect->EndPass(bForcePassSwitch);
 						if (bForcePassSwitch && pVoxEffect->IsInShareMode())
 							pVoxEffect->BeginPass(0, true);
@@ -2718,7 +2769,7 @@ void CParaXModel::drawModel(SceneState* pSceneState, CParameterBlock* pMaterialP
 		}
 		else
 		{
-			RenderBMaxModel(pSceneState, pMaterialParam);
+			RenderBMaxModel(pSceneState, pMaterialParam, paintedBase);
 		}
 		break;
 	default:
@@ -2992,7 +3043,7 @@ void CParaXModel::AppendReflectionMesh(const Matrix4& world, PlayerReflectionMes
 	}
 }
 
-void CParaXModel::draw(SceneState* pSceneState, CParameterBlock* materialParams, int nRenderMethod)
+void CParaXModel::draw(SceneState* pSceneState, CParameterBlock* materialParams, int nRenderMethod, bool paintedBase)
 {
 	if (!m_bIsValid) return;
 
@@ -3001,12 +3052,12 @@ void CParaXModel::draw(SceneState* pSceneState, CParameterBlock* materialParams,
 	if (!animated) {
 		// TODO: maybe a faster way to render using Static mesh interface
 		// so there is no need to go with render passes
-		drawModel(pSceneState, materialParams, nRenderMethod);
+		drawModel(pSceneState, materialParams, nRenderMethod, paintedBase);
 	}
 	else {
 		/// assume that the animate() function has already been called to set the bone matrices
 
-		drawModel(pSceneState, materialParams, nRenderMethod);
+		drawModel(pSceneState, materialParams, nRenderMethod, paintedBase);
 
 		if (!pSceneState->IsIgnoreTransparent())
 		{

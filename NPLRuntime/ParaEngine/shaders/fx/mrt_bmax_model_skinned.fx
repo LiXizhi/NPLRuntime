@@ -147,6 +147,55 @@ BlockPSOut MainPS(VSOut input)
 	return output;
 }
 
+#ifdef REALWORLD_MODELS
+// Dedicated RealWorld coat pass. The rest position follows skinning without
+// swimming, even when the same asset is instanced at different animation times.
+#include "realworld_coat.h"
+
+CoatVSOut CoatVS(float4 pos : POSITION, float3 norm : NORMAL, half4 color : COLOR0,
+	float4 weights : BLENDWEIGHT, float4 indices : BLENDINDICES)
+{
+	VSOut base = MainVS(pos, norm, color, weights, indices);
+	CoatVSOut o;
+	o.pos = base.pos;
+	o.color = base.color;
+	o.normal = base.normal;
+	o.rest = FinishRest(pos.xyz,color.a);
+	return o;
+}
+
+CoatVSOut PaintVS(float4 pos : POSITION, float3 norm : NORMAL, half4 color : COLOR0,
+	float4 weights : BLENDWEIGHT, float4 indices : BLENDINDICES)
+{
+	float4 p;
+	float3 n;
+	SkinVertex(pos.xyz,norm,weights,indices,p,n);
+	CoatVSOut o;
+	o.pos=mul(p,mWorldViewProj);
+	o.color=float4(color.rgb*colorDiffuse,mul(p,mWorldView).z);
+	o.normal=normalize(mul(n,(float3x3)mWorld))*.5+.5;
+	o.rest=float4(mul(p,mWorld).xyz-vPaintEye.xyz,0);
+	return o;
+}
+
+BlockPSOut PaintPS(CoatVSOut input)
+{
+	VSOut base;
+	base.pos=input.pos;
+	base.color=input.color;
+	base.normal=input.normal;
+	BlockPSOut o=MainPS(base);
+	float3 n=normalize(2*input.normal-1);
+	o.Color.rgb=PaintLobe(o.Color.rgb,input.rest.xyz,n,BlockLightStrength.x);
+	// An enamel top coat is a dielectric. Do not apply the bare-metal
+	// diffuse penalty a second time to the original painted body panels.
+	o.BlockInfo.x=1;
+	o.Normal=float4(n*.5+.5,.63);
+	return o;
+}
+
+
+#endif
 struct WetGlassVSOut
 {
 	float4 pos : POSITION;
@@ -194,6 +243,7 @@ BlockPSOut WetGlassPS(WetGlassVSOut input)
 	output.Normal = float4(input.normal.xyz, 0.0);
 	return output;
 }
+
 
 struct MaterialVSOut
 {
@@ -357,6 +407,26 @@ technique SimpleMesh_vs20_ps20
 		PixelShader = compile ps_3_0 WetGlassPS();
 		FogEnable = false;
 	}
+#ifdef REALWORLD_MODELS
+	pass P3
+	{
+		VertexShader = compile vs_3_0 CoatVS();
+		PixelShader = compile ps_3_0 CoatPS();
+		FogEnable = false;
+	}
+	pass P4
+	{
+		VertexShader = compile vs_3_0 CoatVS();
+		PixelShader = compile ps_3_0 ScalePS();
+		FogEnable = false;
+	}
+	pass P5
+	{
+		VertexShader = compile vs_3_0 PaintVS();
+		PixelShader = compile ps_3_0 PaintPS();
+		FogEnable = false;
+	}
+#endif
 }
 
 technique GenShadowMap

@@ -25,6 +25,7 @@
 #include "ParaFile.h"
 #include "ViewportManager.h"
 #include "ParaVoxelModel.h"
+#include "BMaxModel/RealWorldModels.h"
 
 // max octree depth is 12, which is 4096*4096*4096
 #define MAX_VOXEL_DEPTH 12
@@ -53,24 +54,6 @@ bool ParaEngine::VoxelOctreeNode::IsSideSplited(int nSide) {
 	uint8_t mask = SideSolidMask[nSide];
 	uint8_t sideMask = (mask & isBlockMask);
 	return (sideMask) != mask && sideMask != 0;
-}
-
-inline bool ParaEngine::VoxelOctreeNode::IsChildSameShapeAsParent()
-{
-	if (IsLeaf())
-	{
-		auto parentShape = GetVoxelShape();
-		return (childVoxelShape[0] == (parentShape & 0x15)) &&
-			(childVoxelShape[1] == (parentShape & 0x16)) &&
-			(childVoxelShape[2] == (parentShape & 0x19)) &&
-			(childVoxelShape[3] == (parentShape & 0x1a)) &&
-			(childVoxelShape[4] == (parentShape & 0x25)) &&
-			(childVoxelShape[5] == (parentShape & 0x26)) &&
-			(childVoxelShape[6] == (parentShape & 0x29)) &&
-			(childVoxelShape[7] == (parentShape & 0x2a));
-	}
-	else
-		return false;
 }
 
 ParaVoxelModel::ParaVoxelModel()
@@ -107,6 +90,7 @@ int ParaEngine::ParaVoxelModel::InstallFields(CAttributeClass* pClass, bool bOve
 	pClass->AddField("DumpOctree", FieldType_void, (void*)DumpOctree_s, NULL, NULL, NULL, bOverride);
 	pClass->AddField("MinVoxelPixelSize", FieldType_Float, (void*)SetMinVoxelPixelSize_s, (void*)GetMinVoxelPixelSize_s, NULL, NULL, bOverride);
 	pClass->AddField("Editable", FieldType_Bool, (void*)SetEditable_s, (void*)IsEditable_s, NULL, NULL, bOverride);
+	pClass->AddField("RealWorldFinish", FieldType_Int, (void*)SetRealWorldFinish_s, (void*)GetRealWorldFinish_s, NULL, NULL, bOverride);
 	pClass->AddField("RunCommandList", FieldType_String, (void*)RunCommandList_s, NULL, NULL, NULL, bOverride);
 	pClass->AddField("run", FieldType_String, (void*)RunCommandList_s, NULL, NULL, NULL, bOverride);
 	return S_OK;
@@ -114,6 +98,7 @@ int ParaEngine::ParaVoxelModel::InstallFields(CAttributeClass* pClass, bool bOve
 
 bool ParaVoxelModel::Load(const char* pBuffer, int nCount)
 {
+	if (!m_realWorldSurface.expired()) RealWorld::ModelCache::invalidate(m_realWorldSurface);
 	// read chunk count
 	int count = ((uint32_t*)pBuffer)[0];
 	pBuffer += 4;
@@ -388,6 +373,7 @@ void ParaEngine::ParaVoxelModel::DumpOctreeNode(VoxelOctreeNode* pNode, int nDep
 
 void ParaVoxelModel::SetBlock(uint32 x, uint32 y, uint32 z, int level, int color)
 {
+	if (!m_realWorldSurface.expired()) RealWorld::ModelCache::invalidate(m_realWorldSurface);
 	SetEditable(true);
 	int nDepth = LevelToDepth(level);
 	// create get octree node
@@ -523,6 +509,7 @@ bool ParaEngine::ParaVoxelModel::SetNodeAndChildColor(VoxelOctreeNode* pNode, ui
 
 void ParaEngine::ParaVoxelModel::PaintBlock(uint32 x, uint32 y, uint32 z, int level, uint32_t color)
 {
+	if (!m_realWorldSurface.expired()) RealWorld::ModelCache::invalidate(m_realWorldSurface);
 	SetEditable(true);
 	int nDepth = LevelToDepth(level);
 	VoxelOctreeNode* pNode = GetRootNode();
@@ -574,6 +561,7 @@ void ParaEngine::ParaVoxelModel::PaintBlock(uint32 x, uint32 y, uint32 z, int le
 
 void ParaEngine::ParaVoxelModel::PaintBlockFastMode(uint32 x, uint32 y, uint32 z, int level, uint32_t color)
 {
+	if (!m_realWorldSurface.expired()) RealWorld::ModelCache::invalidate(m_realWorldSurface);
 	int nDepth = LevelToDepth(level);
 	VoxelOctreeNode* pNode = GetRootNode();
 	nDepth--;
@@ -1903,6 +1891,9 @@ void ParaVoxelModel::Draw(SceneState* pSceneState)
 	Vector3 scaleX(mat.m[0][0], mat.m[0][1], mat.m[0][2]);
 	float fScaling = scaleX.length();
 	int nMaxDrawDepth = GetLodDepth(pSceneState->GetCameraToCurObjectDistance(), fScaling);
+	if (RealWorld::ModelCache::active && nMaxDrawDepth >= 3 &&
+		RealWorld::ModelCache::active->drawVoxels(*this, pSceneState->GetRenderFrameCount(), nMaxDrawDepth))
+		return;
 
 	const Vector3 rootOrigin(-0.5f, 0.f, -0.5f);
 	const float rootSize = 1.f;

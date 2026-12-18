@@ -1,10 +1,12 @@
 #pragma once
 
 #include "MeshEntity.h"
+#include <memory>
 
 namespace ParaEngine
 {
 	class CParaXModel;
+	namespace RealWorld { class ModelCache; struct ModelSlot; }
 
 	struct ParaXEntity : public AssetEntity
 	{
@@ -22,6 +24,11 @@ namespace ParaEngine
 		virtual IAttributeFields* GetChildAttributeObject(int nRowIndex, int nColumnIndex = 0);
 		
 		ATTRIBUTE_METHOD1(ParaXEntity, GetFileName_s, const char**)	{ *p1 = cls->GetFileName().c_str(); return S_OK; }
+		ATTRIBUTE_METHOD1(ParaXEntity, SetRealWorldProfile_s, const char*) { cls->SetRealWorldProfile(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(ParaXEntity, GetRealWorldProfileBound_s, bool*) { *p1 = !cls->m_realWorldProfile.expired(); return S_OK; }
+		ATTRIBUTE_METHOD1(ParaXEntity, GetRealWorldTriangles_s, int*) { *p1 = cls->GetRealWorldTriangles(); return S_OK; }
+		void SetRealWorldProfile(const char* text);
+		int GetRealWorldTriangles() const;
 
 		ATTRIBUTE_METHOD1(ParaXEntity, DumpTextureUsage_s, const char**)	{ *p1 = cls->DumpTextureUsage(); return S_OK; }
 		ATTRIBUTE_METHOD1(ParaXEntity, GetPolyCount_s, int*)	{ *p1 = cls->GetPolyCount(); return S_OK; }
@@ -30,6 +37,7 @@ namespace ParaEngine
 
 	public:
 		friend class CParaXProcessor;
+		friend class RealWorld::ModelCache;
 		friend class CParaWorldAsset;
 
 		virtual void Cleanup();
@@ -158,6 +166,8 @@ namespace ParaEngine
 		/** an option whether merge coplaner block faces when loading a bmax model*/
 		bool m_bMergeCoplanerBlockFace;
 		bool m_isDeclaredBMaxVariant = false;
+		std::weak_ptr<RealWorld::ModelSlot> m_realWorldSurface;
+		std::weak_ptr<const std::string> m_realWorldProfile;
 	};
 
 	typedef AssetManager<ParaXEntity>  ParaXEntityManager;

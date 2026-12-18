@@ -48,6 +48,12 @@ namespace ParaEngine
 		virtual ~BMaxParser(void);
 		CParaXModel* ParseParaXModel();
 		CParaXModel* ParseParaXModel(uint32 nMaxTriangleCount);
+		// A disposable, full-detail render mesh. The source model still owns
+		// physics, picking, attachments, animation evaluation and export.
+		CParaXModel* ParseRealWorld(const char* data, int32 size, int style);
+		CParaXModel* ParseRealWorldRig(const std::vector<ModelVertex>& rest, int bones, int style);
+		CParaXModel* ParseRealWorldProfile(const std::string& profile, int bones, bool& additive);
+		CParaXModel* CreateRealWorldMesh(int bones);
 
 		const std::string& GetFilename() const;
 		void SetFilename(const std::string& val);
@@ -77,6 +83,7 @@ namespace ParaEngine
 		void FindNeighbourFace(Rectangle* rectangle, uint32 i, uint32 nFaceIndex);
 
 		template <typename Emit> void MarchSolidBlocks(Emit emit);
+		template <typename Emit> bool BuildRealWorldSurface(Emit emit);
 		void CalculateLod(uint32 nMaxTriangleCount);
 		void GetLodTable(uint32 faceCount, vector<uint32>& lodTable);
 		void PerformLod();
@@ -214,6 +221,9 @@ namespace ParaEngine
 		BMaxAnimGenerator* m_pAnimGenerator;
 
 		BMaxRenderMode m_renderMode = BMaxRenderMode::FileDefault;
+		int m_realWorldStyle = 0;
+		int m_realWorldFinish = 0;
+		const std::vector<ModelVertex>* m_realWorldRest = nullptr;
 		bool m_bMergeCoplanerBlockFace;
 		std::string m_sDefaultPhysicsProperty;
 

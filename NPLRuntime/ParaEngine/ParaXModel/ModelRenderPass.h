@@ -16,7 +16,9 @@ namespace ParaEngine
 	struct ModelRenderPass
 	{
 	public:
-		enum { BMaxMetalCategory = 50, BMaxGlassCategory = 73 };
+		// Procedural finishes are render-only, outside the block palette.
+		enum { BMaxMetalCategory = 50, BMaxGlassCategory = 73, BMaxCoatCategory = 257,
+			BMaxPaintCategory = 258, BMaxScaleCategory = 259, BMaxDrawingCoat = 260, BMaxDrawingScales = 261 };
 		ModelRenderPass();
 	public:
 		/** Fix LiXizhi 2010.1.14. we may run out of 65535 vertices. so if indexStart is 0xffff, then we will use m_nIndexStart instead */

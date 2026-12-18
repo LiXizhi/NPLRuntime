@@ -114,6 +114,55 @@ BlockPSOut MainPS(VSOut input)
 	return output;
 }
 
+#ifdef REALWORLD_MODELS
+#include "realworld_coat.h"
+
+CoatVSOut CoatVS(float4 pos : POSITION, float3 norm : NORMAL, half4 color : COLOR0)
+{
+	VSOut base=MainVS(pos,norm,color);
+	CoatVSOut o;
+	o.pos=base.pos;
+	o.color=base.color;
+	o.normal=base.normal;
+	o.rest=FinishRest(pos.xyz,color.a);
+	return o;
+}
+
+// The paint layer belongs to generated parts only. Use the existing scene
+// sunlight, diffuse lighting and deferred highlights without a reflection map.
+struct PaintVSOut
+{
+	float4 pos : POSITION;
+	float4 color : TEXCOORD0;
+	float3 normal : TEXCOORD1;
+	float3 ray : TEXCOORD2;
+};
+
+PaintVSOut PaintVS(float4 pos : POSITION, float3 norm : NORMAL, half4 color : COLOR0)
+{
+	VSOut base = MainVS(pos,norm,color);
+	PaintVSOut o;
+	o.pos = base.pos;
+	o.color = base.color;
+	o.normal = base.normal;
+	o.ray = mul(pos,mWorld).xyz-vPaintEye.xyz;
+	return o;
+}
+
+BlockPSOut PaintPS(PaintVSOut input)
+{
+	VSOut base;
+	base.pos=input.pos;
+	base.color=input.color;
+	base.normal=input.normal;
+	BlockPSOut o=MainPS(base);
+	float3 n=normalize(2.0*input.normal-1.0);
+	o.Color.rgb=PaintLobe(o.Color.rgb,input.ray,n,BlockLightStrength.x);
+	o.BlockInfo.x=1;
+	o.Normal=float4(n*.5+.5,.63);
+	return o;
+}
+#endif
 struct WetGlassVSOut
 {
 	float4 pos	: POSITION;
@@ -329,6 +378,26 @@ technique SimpleMesh_vs20_ps20
 		PixelShader = compile ps_3_0 WetGlassPS();
 		FogEnable = false;
 	}
+#ifdef REALWORLD_MODELS
+	pass P3
+	{
+		VertexShader = compile vs_3_0 CoatVS();
+		PixelShader = compile ps_3_0 CoatPS();
+	}
+
+	pass P4
+	{
+		VertexShader = compile vs_3_0 CoatVS();
+		PixelShader = compile ps_3_0 ScalePS();
+	}
+
+	pass P5
+	{
+		VertexShader = compile vs_3_0 PaintVS();
+		PixelShader = compile ps_3_0 PaintPS();
+		FogEnable = false;
+	}
+#endif
 }
 
 technique GenShadowMap
