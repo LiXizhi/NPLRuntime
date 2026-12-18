@@ -912,12 +912,19 @@ void ParaEngine::CParaEngineAppBase::setIMEKeyboardState(bool bOpen, bool bMoveV
 {
 }
 
-bool ParaEngine::CParaEngineAppBase::RenderAndCapture(const char* filename, int width, int height)
+bool ParaEngine::CParaEngineAppBase::RenderForReadback()
 {
-	if (!filename || !getRenderEnabled() || !m_pRenderDevice || !m_pRenderWindow)
+	if (!getRenderEnabled() || !m_pRenderDevice || !m_pRenderWindow)
 		return false;
 
 	Render();
+	return true;
+}
+
+bool ParaEngine::CParaEngineAppBase::RenderAndCapture(const char* filename, int width, int height)
+{
+	if (!filename || !RenderForReadback())
+		return false;
 	// ReadPixels synchronizes the draw. Flush may present and release the
 	// current drawable, making a subsequent read refer to another frame.
 	return CGlobals::GetMoviePlatform()->TakeScreenShot(filename, width, height);

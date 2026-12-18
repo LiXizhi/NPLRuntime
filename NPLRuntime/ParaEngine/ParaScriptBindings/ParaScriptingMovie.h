@@ -107,6 +107,15 @@ namespace ParaScripting
 		/** Synchronously render and save the current camera before presentation. */
 		static bool RenderAndCapture(const char* filename, int width, int height);
 
+		/** Silent, fixed-rate export from the main render thread. Each explicit
+		 *  WriteMP4Frame renders one frame. Pass 0,0 for back-buffer resolution. */
+		static bool IsMP4Supported();
+		static bool BeginMP4(const std::string& filename, int width, int height, int fps);
+		static bool WriteMP4Frame();
+		static bool EndMP4();
+		static void CancelMP4();
+		static std::string GetMP4Error();
+
 
 		/** 
 		* render the current scene to texture, UI are disabled by default. Aspect ratio are changed according to width/height. 

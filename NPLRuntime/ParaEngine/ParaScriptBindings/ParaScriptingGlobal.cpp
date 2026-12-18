@@ -375,19 +375,23 @@ bool ParaGlobal::IsPortAvailable(const std::string& ip, const int port, lua_Stat
 	using namespace boost::asio;
 	using ip::tcp;
 
+	// The desktop checks its optional local web console while loading NPL.
+	// An offline sandbox can deny socket creation before bind is reached.
+	if (port < 0 || port > 65535)
+		return false;
+	boost::system::error_code ec;
+	const auto address = ip::make_address(ip, ec);
+	if (ec)
+		return false;
+	const tcp::endpoint endpoint(address, static_cast<unsigned short>(port));
 	io_context svc;
 	tcp::acceptor a(svc);
-	boost::system::error_code ec;
-
-	a.open(tcp::v4());
-
-	socket_base::reuse_address option(false);
-	a.set_option(option);
-
-	a.bind(tcp::endpoint(ip::make_address(ip), port), ec);
-	a.close();
-
-	return !(ec == boost::asio::error::address_in_use);
+	a.open(endpoint.protocol(), ec);
+	if (!ec)
+		a.set_option(socket_base::reuse_address(false), ec);
+	if (!ec)
+		a.bind(endpoint, ec);
+	return !ec;
 #else
 	return false;
 #endif

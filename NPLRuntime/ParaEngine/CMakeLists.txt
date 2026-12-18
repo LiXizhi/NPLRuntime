@@ -201,6 +201,24 @@ endif()
 ## Target
 add_library(ParaEngine ${sources_commmon} ${sources_rendersystem})
 
+# Optional desktop encoder. Only this translation unit includes FFmpeg headers.
+# Use shared libraries from the deployment SDK, never an external executable.
+option(NPLRUNTIME_MP4 "Enable the ParaMovie fixed-step MP4 writer (FFmpeg 5+)" OFF)
+if(NPLRUNTIME_MP4)
+    if(EMSCRIPTEN OR NPLRUNTIME_SERVER OR ANDROID OR IOS)
+        message(FATAL_ERROR "NPLRUNTIME_MP4 requires a desktop client")
+    endif()
+    find_path(NPL_AV_INCLUDE libavcodec/avcodec.h HINTS "${FFMPEG_ROOT}/include" REQUIRED)
+    foreach(lib IN ITEMS avformat avcodec swscale avutil)
+        find_library(NPL_${lib}_LIBRARY NAMES ${lib} HINTS "${FFMPEG_ROOT}/lib" REQUIRED)
+        target_link_libraries(ParaEngine PRIVATE "${NPL_${lib}_LIBRARY}")
+    endforeach()
+    set_property(SOURCE ParaScriptBindings/ParaScriptingMP4.cpp APPEND PROPERTY
+        INCLUDE_DIRECTORIES "${NPL_AV_INCLUDE}")
+    set_property(SOURCE ParaScriptBindings/ParaScriptingMP4.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS NPLRUNTIME_MP4=1)
+endif()
+
 if (WIN32 AND MSVC AND NOT NPLRUNTIME_SERVER)
     # Some C++/WinRT SDKs import the Bluetooth activation and error APIs directly.
     # Delay-load them so clients can still start on Windows without WinRT.
