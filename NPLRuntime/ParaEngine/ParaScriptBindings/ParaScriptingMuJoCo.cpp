@@ -126,6 +126,11 @@ double ParaScripting::ParaMuJoCo::GetBodyLinearVelocity(int handle, int bodyId, 
 double ParaScripting::ParaMuJoCo::GetBodyAngularVelocity(int handle, int bodyId, int component) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->GetBodyAngularVelocity(bodyId, component) : 0.0; }
 double ParaScripting::ParaMuJoCo::GetBodyParaLinearVelocity(int handle, int bodyId, int component) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->GetBodyParaLinearVelocity(bodyId, component) : 0.0; }
 double ParaScripting::ParaMuJoCo::GetBodyParaAngularVelocity(int handle, int bodyId, int component) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->GetBodyParaAngularVelocity(bodyId, component) : 0.0; }
+std::string ParaScripting::ParaMuJoCo::CaptureRayImage(int handle, const std::string& camera, const std::string& format)
+{
+	auto simulation = GetSimulation(handle);
+	return simulation ? simulation->CaptureRayImage(camera, format) : std::string();
+}
 double ParaScripting::ParaMuJoCo::RaycastDown(int handle, double x, double y, double z) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->RaycastDown(x, y, z) : -1.0; }
 int ParaScripting::ParaMuJoCo::GetContactGeom1(int handle, int contactIndex) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->GetContactGeom1(contactIndex) : -1; }
 int ParaScripting::ParaMuJoCo::GetContactGeom2(int handle, int contactIndex) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->GetContactGeom2(contactIndex) : -1; }
@@ -209,6 +214,7 @@ void ParaScripting::CNPLScriptingState::LoadHAPI_MuJoCo()
 			def("GetBodyParaLinearVelocity", &ParaMuJoCo::GetBodyParaLinearVelocity),
 			def("GetBodyParaAngularVelocity", &ParaMuJoCo::GetBodyParaAngularVelocity),
 			def("RaycastDown", &ParaMuJoCo::RaycastDown),
+			def("CaptureRayImage", &ParaMuJoCo::CaptureRayImage),
 			def("GetContactGeom1", &ParaMuJoCo::GetContactGeom1),
 			def("GetContactGeom2", &ParaMuJoCo::GetContactGeom2),
 			def("GetContactBody1", &ParaMuJoCo::GetContactBody1),

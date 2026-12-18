@@ -564,6 +564,73 @@ double ParaScripting::MuJoCoSimulation::RaycastDown(double x, double y, double z
 	return mj_ray(m_impl->model, m_impl->data, origin, direction, geomGroup, 1, -1, &geomId, NULL);
 }
 
+// Synchronous, unlit sensor. No GL context, body identifiers, solver
+// updates or dependence on the observer's UI, viewport or camera.
+std::string ParaScripting::MuJoCoSimulation::CaptureRayImage(const std::string& camera, const std::string& format) const
+{
+	const bool rgb = format == "rgb8" || format == "rgbd";
+	const bool depth = format == "depth16" || format == "rgbd";
+	if (!IsValid() || (!rgb && !depth) || camera.empty())
+		return {};
+	const mjModel* m = m_impl->model;
+	const mjData* d = m_impl->data;
+	const int index = mj_name2id(m, mjOBJ_CAMERA, camera.c_str());
+	if (index < 0)
+		return {};
+	const int width = m->cam_resolution[2 * index], height = m->cam_resolution[2 * index + 1];
+	// Bound work before multiplication, including untrusted world files.
+	if (width <= 0 || height <= 0 || width > 1048576 / height)
+		return {};
+	const bool ortho = m->cam_projection[index] == mjPROJ_ORTHOGRAPHIC;
+	// Explicit intrinsic matrices have a different principal-point convention.
+	// Reject them rather than silently returning a miscalibrated image.
+	if (m->cam_sensorsize[2 * index] > 0 || m->cam_sensorsize[2 * index + 1] > 0)
+		return {};
+	const mjtNum fovy = m->cam_fovy[index];
+	if (!std::isfinite(fovy) || fovy <= 0 || (!ortho && fovy >= 180))
+		return {};
+	const mjtNum pitch = (ortho ? fovy : 2 * std::tan(fovy * mjPI / 360)) / height;
+	const mjtNum* center = d->cam_xpos + 3 * index;
+	const mjtNum* axes = d->cam_xmat + 9 * index;
+	const int bytes = (rgb ? 3 : 0) + (depth ? 2 : 0);
+	std::string pixels(width * height * bytes, '\0');
+	for (int y = 0; y < height; ++y)
+	{
+		const mjtNum v = (height * 0.5 - y - 0.5) * pitch;
+		for (int x = 0; x < width; ++x)
+		{
+			const mjtNum u = (x + 0.5 - width * 0.5) * pitch;
+			mjtNum origin[3], direction[3];
+			for (int j = 0; j < 3; ++j)
+			{
+				const mjtNum shift = u * axes[3*j] + v * axes[3*j + 1];
+				origin[j] = center[j] + (ortho ? shift : 0);
+				direction[j] = -axes[3*j + 2] + (ortho ? 0 : shift);
+			}
+			// The ray parameter is axial depth because the forward component
+			// of the direction is one. Black / zero denotes a missed ray.
+			int geom = -1;
+			const mjtNum z = mj_ray(m, d, origin, direction, nullptr, 1, -1, &geom, nullptr);
+			if (geom < 0 || z < 0 || !std::isfinite(z))
+				continue;
+			int pos = (y * width + x) * bytes;
+			if (rgb)
+			{
+				const float* color = m->geom_rgba + 4 * geom;
+				for (int j = 0; j < 3; ++j)
+					pixels[pos++] = static_cast<unsigned char>(255 * std::min(1.f, std::max(0.f, color[j])) + 0.5f);
+			}
+			if (depth)
+			{
+				const int mm = static_cast<int>(std::max(1., std::min(65535., 1000. * z + 0.5)));
+				pixels[pos] = static_cast<char>(mm & 255);
+				pixels[pos+1] = static_cast<char>(mm >> 8);
+			}
+		}
+	}
+	return pixels;
+}
+
 double ParaScripting::MuJoCoSimulation::GetBodyParaLinearVelocity(int bodyId, int component) const
 {
 	if (!IsValid() || bodyId < 0 || bodyId >= m_impl->model->nbody || component < 0 || component >= 3)
