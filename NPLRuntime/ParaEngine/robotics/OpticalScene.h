@@ -166,15 +166,20 @@ struct Buffer {
     std::vector<Hit> hits;
     std::vector<Vertex> projected;
     uint64_t budget=0;
+    V clipNormal;
+    float clipOffset=0;
+    bool oblique=false;
 
     void start(Lens lens,bool shadow) {
         cam=lens;
+        oblique=false;
         depth.assign(cam.w*cam.h,1.e15f);
         if(!shadow) hits.resize(depth.size());
         budget=60000000ull+static_cast<uint64_t>(depth.size())*160;
     }
     float plane(V v,int side) const {
         if(!side) return v.z-cam.nearPlane;
+        if(side==5) return dot(v,clipNormal)+clipOffset;
         float extent=(cam.parallel ? 1.f : v.z)*cam.pitch*.5f;
         if(side<3) {
             float x=v.x+2*extent*cam.shiftX;
@@ -219,11 +224,12 @@ struct Buffer {
     template<bool Shadow>
     bool render(const Solid& shape,const Pose& pose,int index) {
         projected.clear();
-        unsigned outside=31,partial=0;
+        const int planes=oblique ? 6 : 5;
+        unsigned outside=(1u<<planes)-1,partial=0;
         for(const auto& v:shape.mesh) {
             V p=cam.axes.local(pose.point(v.p)-cam.axes.origin);
             unsigned mask=0;
-            for(int i=0;i<5;++i)
+            for(int i=0;i<planes;++i)
                 if(plane(p,i)<0) mask|=1u<<i;
             outside&=mask; partial|=mask;
             projected.push_back({p,pose.dir(v.n)});
@@ -237,12 +243,12 @@ struct Buffer {
                 // Clip in camera space. Distant wall triangles crossing the
                 // focal plane otherwise project millions of pixels away,
                 // leaving holes and unstable edges in single precision.
-                Vertex buffers[2][10];
+                Vertex buffers[2][12];
                 int n=3;
                 Vertex* poly=buffers[0];
                 Vertex* out=buffers[1];
                 poly[0]=a; poly[1]=b; poly[2]=c;
-                for(int i=0;i<5 && n>=3;++i) {
+                for(int i=0;i<planes && n>=3;++i) {
                     if(!(partial&(1u<<i))) continue;
                     int count=0;
                     Vertex prev=poly[n-1];
@@ -255,7 +261,7 @@ struct Buffer {
                             out[count++]={mix(prev.p,cur.p,t),mix(prev.n,cur.n,t)};
                         }
                         if(next>=0) out[count++]=cur;
-                        if(count>8) return false;
+                        if(count>9) return false;
                         prev=cur; last=next;
                     }
                     n=count;
@@ -295,7 +301,108 @@ inline float finish(const Material& m,V p) {
     return 1-m.texture*(fibre+band+.5f*texture(.025f*x,.125f*t));
 }
 
+// One opt-in, finite-roughness planar interface. Anchor and normal are local
+// to the receiver. Only points on that body's plane are coated. The reflected
+// view never alters the primary depth, shadow maps, physics or camera pose.
+struct Coating {
+    int body=-1;
+    V anchor,axis,normal,centre;
+    float normalIncidence=0,spread=0;
+    bool active=false;
+    Lens reflected;
+    std::vector<float> distance;
+    struct Layer {
+        int w=0,h=0;
+        std::vector<V> rgb;
+        void reset(int width,int height) {
+            w=width;h=height;rgb.resize(w*h);
+        }
+        V bilinear(float x,float y) const {
+            x=std::max(0.f,std::min(x,w-1.f)); y=std::max(0.f,std::min(y,h-1.f));
+            int a=(int)x,b=(int)y,c=std::min(w-1,a+1),d=std::min(h-1,b+1);
+            return mix(mix(rgb[b*w+a],rgb[b*w+c],x-a),mix(rgb[d*w+a],rgb[d*w+c],x-a),y-b);
+        }
+    };
+    std::vector<Layer> mip;
+
+    template<class Lookup>
+    bool setup(std::istream& in,Lookup lookup) {
+        std::string name;
+        if(body>=0 || !(in>>name>>anchor>>axis>>normalIncidence>>spread) ||
+           name.size()>256 || !bounded(anchor,-10000,10000) || !bounded(axis,-10,10) ||
+           !(dot(axis,axis)>1.e-8f && normalIncidence>0 && normalIncidence<=1 &&
+             spread>=0 && spread<=1)) return false;
+        axis=unit(axis);
+        body=lookup(name);
+        return body>=0;
+    }
+    // Reflect the whole basis, preserving pixel handedness across the
+    // interface. Clip in the virtual camera so intersecting triangles and
+    // objects on the far side of the interface cannot cover the reflection.
+    bool start(Lens primary,const Pose& receiver,Buffer& buffer,int quality) {
+        active=false;
+        centre=receiver.point(anchor);
+        normal=unit(receiver.dir(axis));
+        float height=dot(normal,primary.axes.origin-centre);
+        if(!(height>.0001f)) return false;
+        auto reflect=[&](V a){return a-normal*(2*dot(a,normal));};
+        primary.axes={primary.axes.origin-normal*(2*height),reflect(primary.axes.x),
+                      reflect(primary.axes.y),reflect(primary.axes.z)};
+        int cap=quality==0 ? 256 : quality==1 ? 512 : 1024;
+        float factor=std::max(1.f,std::max(primary.w,primary.h)/(float)cap);
+        primary.w=(int)std::ceil(primary.w/factor);
+        primary.h=(int)std::ceil(primary.h/factor);
+        primary.pitch*=factor;primary.shiftX/=factor;primary.shiftY/=factor;
+        reflected=primary;
+        buffer.start(reflected,false);
+        buffer.clipNormal=reflected.axes.local(normal);
+        buffer.clipOffset=-height-.00005f;
+        buffer.oblique=true;
+        buffer.hits.assign(buffer.depth.size(),Hit{});
+        return true;
+    }
+    void reduce() {
+        int w=reflected.w,h=reflected.h;
+        size_t k=1;
+        while(w>1 || h>1) {
+            if(mip.size()==k) mip.emplace_back();
+            Layer& next=mip[k];
+            const Layer& last=mip[k-1];
+            w=(w+1)/2;h=(h+1)/2;
+            next.reset(w,h);
+            for(int y=0;y<h;++y) for(int x=0;x<w;++x)
+                next.rgb[y*w+x]=last.bilinear(2*x+.5f,2*y+.5f);
+            ++k;
+        }
+        mip.resize(k);
+        active=true;
+    }
+    V sample(V base,V p,float nv) const {
+        V a=reflected.axes.local(p-reflected.axes.origin);
+        if(a.z<reflected.nearPlane) return base;
+        V q=reflected.project(a);
+        if(q.x<-.5f || q.y<-.5f || q.x>reflected.w-.5f || q.y>reflected.h-.5f) return base;
+        int x=std::min(reflected.w-1,(int)(q.x+.5f)),y=std::min(reflected.h-1,(int)(q.y+.5f));
+        float z=distance[y*reflected.w+x];
+        // Roughness expands the reflected footprint with distance from
+        // the surface. A touching object always keeps a sharp contact.
+        float separation=std::max(0.f,z-a.z);
+        float radius=spread*separation/(reflected.pitch*(reflected.parallel ? 1.f : z));
+        float lod=std::min((float)(mip.size()-1),std::log2(1+radius));
+        int i=(int)lod;
+        auto read=[&](int m) {
+            float r=1.f/(1<<m);
+            return mip[m].bilinear((q.x+.5f)*r-.5f,(q.y+.5f)*r-.5f);
+        };
+        V reflection=read(i);
+        if(i+1<(int)mip.size()) reflection=mix(reflection,read(i+1),lod-i);
+        float fresnel=mix(normalIncidence,1.f,sq(sq(1-nv))*(1-nv));
+        return mix(base,reflection,fresnel);
+    }
+};
+
 struct Scene {
+    Coating coating;
     std::vector<Solid> shapes;
     V direction=unit({-.7f,.35f,1}),sun{.86f,.8f,.72f};
     V sky{.44f,.51f,.58f},ground{.26f,.23f,.22f};
@@ -354,6 +461,10 @@ struct Scene {
             }
             if(kind=="panel") {
                 if(!emitter.setup(input)) return false;
+                continue;
+            }
+            if(kind=="coat") {
+                if(!coating.setup(input,body)) return false;
                 continue;
             }
             if(kind=="ambient") {
@@ -613,7 +724,27 @@ struct Scene {
             V fr=mix(f0,white,sq(sq(1-vh2))*(1-vh2));
             colour=colour+power*(base*(1-m.metal)+fr*(mask*ndf));
         }
+        if(coating.active && shapes[hit.shape].body==coating.body &&
+           dot(n,coating.normal)>.9999f && std::abs(dot(p-coating.centre,coating.normal))<.00005f)
+            colour=coating.sample(colour,p,nv);
         return colour;
+    }
+
+    // Compute secondary colour once at the chief ray, before the primary
+    // pupil integration. Keep the plane projection continuous across taps.
+    bool reflectScene(Lens camera,const Pose& receiver,int quality) {
+        if(!coating.start(camera,receiver,view,quality)) return true;
+        for(int i=0;i<(int)shapes.size();++i)
+            if(!view.render<false>(shapes[i],poses[i],i)) return false;
+        if(emitter.radius>0) prepareLight(quality,1);
+        coating.distance=view.depth;
+        if(coating.mip.empty()) coating.mip.emplace_back();
+        auto& image=coating.mip.front();
+        image.reset(view.cam.w,view.cam.h);
+        for(int j=0;j<image.h;++j) for(int i=0;i<image.w;++i)
+            image.rgb[j*image.w+i]=shadePixel(i,j,quality);
+        coating.reduce();
+        return true;
     }
 
     static unsigned char encode(float value) {
@@ -672,6 +803,10 @@ struct Scene {
             poses[i]=world;
             if(emitter.radius>0 && !emitter.shadow.render<true>(shape,world,i)) return {};
             if(!shade.render<true>(shape,world,i)) return {};
+        }
+        if(coating.body>=0) {
+            Pose receiver;
+            if(!current(coating.body,receiver) || !reflectScene(camera,receiver,quality)) return {};
         }
         std::string data(3*w*h,0);
         std::vector<V> integral;

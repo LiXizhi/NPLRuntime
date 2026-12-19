@@ -140,6 +140,49 @@ int main(int argc, char** argv) try
           "legacy lighting changed after removing lamp");
     check(t == sim.GetTime() && sim.CaptureRayImage("eye", "depth16") == z,
           "observing mutated time or ray depth");
+    // A planar coating must show the moving source at its geometrical mirror
+    // location, independently of what a ray travelling below the plane hits.
+    const std::string diagonal = "lookat 128 96 53.13010235415598 0 -1 1 0 0 0 0 0 1";
+    const std::string glow =
+        "sphere moving 0 0 0 1 0 0 0 .061 .061 .061 0 20 .95 .04 .02 .28 .12 3 0 0\n";
+    const std::string uncoated = "sun -.5 .7 1 1 1 1 0 0 0 1.1 .035\n"
+        "ambient .16 .16 .16 .15 .15 .15\n" + floorShape + glow;
+    const std::string mirror = "coat world 0 0 0 0 0 1 1 0\n";
+    const std::string behind =
+        "box world 0 -.2 -.15 1 0 0 0 .8 .6 .1 .0 10 .02 .85 .01 .35 .1 4 0 0\n";
+    check(sim.SetVisualScene(uncoated), "plain support");
+    auto plain = sim.RenderCamera(diagonal, 0);
+    check(sim.SetVisualScene(mirror + uncoated), "coating");
+    auto coated = sim.RenderCamera(diagonal, 0);
+    check(red(coated,64,58) > red(plain,64,58)+35 &&
+          red(coated,64,34) == red(plain,64,34), "mirror corrupts foreground or misses lamp");
+    check(sim.SetVisualScene(mirror + uncoated + behind), "add occluder behind mirror");
+    for (int q=0;q<=2;++q) {
+        const auto image=sim.RenderCamera(diagonal,q);
+        check(red(image,64,58)>230 && image==sim.RenderCamera(diagonal,q), "reflection unstable");
+        check(sim.RenderCamera("plan",q).size()==a.size(), "orthographic reflection");
+        check(sim.RenderCamera("photo 1.41 .012 .5 1 1 1 "+diagonal,q).size()==a.size(), "reflected aperture");
+    }
+    check(sim.SetVisualScene("coat world 0 0 0 0 0 1 1 .5 "+uncoated), "rough surface");
+    const auto blurred=sim.RenderCamera(diagonal,1);
+    check(red(blurred,64,58)+12<red(coated,64,58), "roughness did not broaden reflection");
+    check(sim.SetVisualScene("coat world 0 0 0 0 0 -1 1 0 "+uncoated) &&
+          sim.RenderCamera(diagonal,0)==plain, "reflecting back of surface");
+    check(sim.SetVisualScene(mirror + uncoated), "restore reflection");
+    for (const auto bad: {"coat missing 0 0 0 0 0 1 1 0 ", "coat world 0 0 0 0 0 0 1 0 ",
+            "coat world 0 0 0 0 0 1 1.1 0 ", "coat world 0 0 0 0 0 1 .3 -1 "})
+        check(!sim.SetVisualScene(bad+uncoated), "accepted malformed coating");
+    check(!sim.SetVisualScene(mirror+mirror+uncoated), "duplicate coating");
+    check(sim.RenderCamera(diagonal,0)==coated, "failed parse changed active coating");
+    check(t==sim.GetTime() && sim.CaptureRayImage("eye","depth16")==z, "coating changed physics");
+    check(sim.SetQPos(0,.24),"translate source");
+    sim.Forward();
+    auto translated=sim.RenderCamera(diagonal,0);
+    check(red(translated,64,58)<140 && red(translated,78,58)>230, "reflection did not move with source");
+    check(sim.SetQPos(0,0),"reset source");
+    sim.Forward();
+    check(sim.SetVisualScene(describe(false)) && sim.RenderCamera("eye", 0) == b,
+          "removing reflection changed optical scene");
     // Move transverse to the light so the new shadow misses the old silhouette.
     check(sim.SetQPos(1, .25), "unavailable test joint");
     sim.Forward();
