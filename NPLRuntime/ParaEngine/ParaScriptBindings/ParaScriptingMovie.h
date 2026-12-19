@@ -112,6 +112,10 @@ namespace ParaScripting
 		static bool IsMP4Supported();
 		static bool BeginMP4(const std::string& filename, int width, int height, int fps);
 		static bool WriteMP4Frame();
+		/** Fixed-size, tightly packed, top-down RGB8 input. Each call consumes
+		 *  one width*height*3 byte NPL string, independent of the back buffer. */
+		static bool BeginMP4RGB(const std::string& filename, int width, int height, int fps);
+		static bool WriteMP4RGBFrame(const std::string& rgb);
 		static bool EndMP4();
 		static void CancelMP4();
 		static std::string GetMP4Error();

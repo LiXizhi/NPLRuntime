@@ -509,6 +509,8 @@ void CNPLScriptingState::LoadHAPI_Globals()
 			def("IsMP4Supported", &ParaScripting::ParaMovie::IsMP4Supported),
 			def("BeginMP4", &ParaScripting::ParaMovie::BeginMP4),
 			def("WriteMP4Frame", &ParaScripting::ParaMovie::WriteMP4Frame),
+			def("BeginMP4RGB", &ParaScripting::ParaMovie::BeginMP4RGB),
+			def("WriteMP4RGBFrame", &ParaScripting::ParaMovie::WriteMP4RGBFrame),
 			def("EndMP4", &ParaScripting::ParaMovie::EndMP4),
 			def("CancelMP4", &ParaScripting::ParaMovie::CancelMP4),
 			def("GetMP4Error", &ParaScripting::ParaMovie::GetMP4Error),

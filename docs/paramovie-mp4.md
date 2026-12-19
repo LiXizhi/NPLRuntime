@@ -39,16 +39,40 @@ end
 
 | API | Contract |
 | --- | --- |
-| `IsMP4Supported()` | Checks the muxer and encoder. Opening the file also requires a live render device. |
+| `IsMP4Supported()` | Checks the muxer and encoder. Screen capture also requires a live render device. |
 | `BeginMP4(path, width, height, fps)` | Begins one session. Use a fresh writable local path ending in `.mp4`. Relative paths resolve below the engine writable directory. Existing final or partial paths are rejected. Use `0,0` for even back-buffer dimensions, or two even integers from 2 through 8192. The full image scales to that size. Use the same aspect ratio. FPS is an integer from 1 through 240. |
 | `WriteMP4Frame()` | Synchronously draws the scene and visible UI, reads RGBA, accounts for framebuffer origin and encodes YUV420P. The first sample is at time zero. A capture failure, including window resize, aborts the session. |
+| `BeginMP4RGB(path, width, height, fps)` | Takes an explicit even width and height. Uses the same filename, frame rate and session rules. The image size is independent of the window. |
+| `WriteMP4RGBFrame(rgb)` | Consumes one top-down, tightly packed RGB8 NPL string of exactly `3 * width * height` bytes, including embedded zero bytes. A length error aborts the session. A write using the other input API is rejected and leaves the current session intact. |
 | `EndMP4()` | Requires at least one frame. Flushes delayed packets and the MP4 trailer, closes and checks the output, then moves `.mp4.part` to `.mp4`. Output is silent H.264. |
 | `CancelMP4()` | Discards the current session and cleans up its partial file. Call this on user cancellation, world unload or controller errors. |
 | `GetMP4Error()` | Read immediately after a failed call. A failed second begin leaves the first session active. |
 
 The engine file abstraction uses signed 32-bit seek offsets. Keep individual clips under 2 GiB. A process crash may leave a partial file. Choose a new name before restarting. Only the caller that successfully began a recording should finish or cancel it.
 
+## Recording a sensor with NPL
+
+Pass the exact camera string to both the consumer and the recorder. For a camera sampled every 100 ms, use 10 fps and one write per exposure. The resulting video is lossy. Keep original bytes or their hashes separately when testing numerical parity.
+
+```lua
+local function record(path,width,height,count,readAndConsume)
+    assert(ParaMovie.BeginMP4RGB(path,width,height,10),ParaMovie.GetMP4Error())
+    local ok,err=pcall(function()
+        for i=1,count do
+            local rgb=readAndConsume(i)
+            assert(ParaMovie.WriteMP4RGBFrame(rgb),ParaMovie.GetMP4Error())
+        end
+        assert(ParaMovie.EndMP4(),ParaMovie.GetMP4Error())
+    end)
+    if not ok then ParaMovie.CancelMP4() error(err) end
+end
+```
+
+The camera can also be a numerical simulation with its own renderer. The RGB path skips framebuffer readback, screen orientation conversion and UI compositing. It shares the desktop encoder, timestamps and atomic file finalization with the screen path.
+
 ## Reproduction
+
+Run `script/apps/Aries/Creator/Game/Tasks/HandLab/test/RGBExportChecks.lua` in a desktop main state with MP4 enabled and call its exported `Run()`. It covers both directions of session mismatch, byte count errors, cancellation, empty input, binary strings and existing files. Decode the returned 130 × 82 sample. The first frame shows red above blue and the second shows green above black. Check for two frames at 10 fps. In a build without MP4, the new entry points return false.
 
 The ParaWorld desktop example is `script/apps/Aries/Creator/Game/Tasks/HandLab/Film.lua`. Its `test/ExportChecks.lua` exercises invalid sizes and rates, wrong suffix, a second begin, empty session, cancellation, an existing file and four frames at a fixed physics tick. Decode the returned sample and check 640 × 360, 25 fps, 4 frames, 0.16 s. The complete HandLab demonstration produces 645 frames in 25.8 s. Verify timestamp `i/25` for every frame, including shot changes, and check that operator-only progress UI stays out of the file.
 

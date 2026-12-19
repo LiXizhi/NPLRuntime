@@ -8,6 +8,7 @@
 #include "ParaFile.h"
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
 extern "C" {
@@ -55,6 +56,7 @@ namespace
 		std::string path, temporary;
 		int64_t cursor = 0, size = 0, frames = 0;
 		int sourceWidth = 0, sourceHeight = 0;
+		bool rgbSource = false;
 		std::vector<uint32_t> pixels;
 		AVFormatContext* format = nullptr;
 		AVIOContext* io = nullptr;
@@ -118,12 +120,12 @@ namespace
 			return offset;
 		}
 
-		bool Open(const std::string& filename, int width, int height, int fps)
+		bool Open(const std::string& filename, int width, int height, int fps, bool fromRGB)
 		{
-			auto* device = CGlobals::GetRenderDevice();
+			rgbSource = fromRGB;
 			const AVCodec* encoder = Encoder();
-			if (!device || !encoder)
-				return Fail("MP4 requires a render device and a CPU H.264 encoder");
+			if (!encoder)
+				return Fail("MP4 requires a CPU H.264 encoder");
 			if (filename.size() < 5 || filename.substr(filename.size()-4) != ".mp4"
 				|| filename.find_first_of("*?") != std::string::npos
 				|| filename.find("://") != std::string::npos
@@ -133,12 +135,23 @@ namespace
 			if (!CParaFile::IsWritablePath(path) || CParaFile::DoesFileExist(path.c_str(), false)
 				|| CParaFile::DoesFileExist((path+".part").c_str(), false))
 				return Fail("MP4 path is not writable or already exists");
-			sourceWidth = static_cast<int>(device->GetBackBufferWidth());
-			sourceHeight = static_cast<int>(device->GetBackBufferHeight());
-			if (width == 0 && height == 0)
+			if (rgbSource)
 			{
-				width = sourceWidth & ~1;
-				height = sourceHeight & ~1;
+				sourceWidth = width;
+				sourceHeight = height;
+			}
+			else
+			{
+				auto* device = CGlobals::GetRenderDevice();
+				if (!device)
+					return Fail("MP4 screen recording requires a render device");
+				sourceWidth = static_cast<int>(device->GetBackBufferWidth());
+				sourceHeight = static_cast<int>(device->GetBackBufferHeight());
+				if (width == 0 && height == 0)
+				{
+					width = sourceWidth & ~1;
+					height = sourceHeight & ~1;
+				}
 			}
 			if (sourceWidth < 2 || sourceHeight < 2 || sourceWidth > 8192 || sourceHeight > 8192
 				|| width < 2 || height < 2 || width > 8192 || height > 8192
@@ -180,11 +193,15 @@ namespace
 			frame->height = height;
 			if ((rc = av_frame_get_buffer(frame, 32)) < 0)
 				return Fail("MP4 frame allocation failed", rc);
-			scaler = sws_getContext(sourceWidth, sourceHeight, AV_PIX_FMT_RGBA, width, height,
+			const auto inputFormat = rgbSource ? AV_PIX_FMT_RGB24 : AV_PIX_FMT_RGBA;
+			scaler = sws_getContext(sourceWidth, sourceHeight, inputFormat, width, height,
 				codec->pix_fmt, SWS_BICUBIC, nullptr, nullptr, nullptr);
 			if (!scaler)
 				return Fail("MP4 pixel conversion unavailable");
-			pixels.resize(size_t(sourceWidth) * sourceHeight);
+			// Keep SIMD padding after the last row. The caller's NPL string may
+			// end at a page boundary and must never be read past its length.
+			const size_t bytes = size_t(sourceWidth) * sourceHeight * (rgbSource ? 3 : 4);
+			pixels.resize((bytes + AV_INPUT_BUFFER_PADDING_SIZE + 3) / 4);
 			constexpr int capacity = 65536;
 			auto* buffer = static_cast<uint8_t*>(av_malloc(capacity));
 			if (buffer)
@@ -234,8 +251,21 @@ namespace
 				return Fail("MP4 back-buffer read failed");
 			const bool flip = !device->GetCaps().topLeftScreenOrigin;
 			const auto* first = pixels.data() + (flip ? size_t(sourceHeight-1)*sourceWidth : 0);
-			const uint8_t* planes[4] = {reinterpret_cast<const uint8_t*>(first)};
-			const int strides[4] = {sourceWidth * (flip ? -4 : 4)};
+			return Convert(reinterpret_cast<const uint8_t*>(first), sourceWidth * (flip ? -4 : 4));
+		}
+
+		bool Emit(const std::string& rgb)
+		{
+			if (rgb.size() != size_t(sourceWidth) * sourceHeight * 3)
+				return Fail("MP4 expected exactly width * height * 3 RGB8 bytes");
+			std::memcpy(pixels.data(), rgb.data(), rgb.size());
+			return Convert(reinterpret_cast<const uint8_t*>(pixels.data()), sourceWidth * 3);
+		}
+
+		bool Convert(const uint8_t* first, int stride)
+		{
+			const uint8_t* planes[4] = {first};
+			const int strides[4] = {stride};
 			int rc = av_frame_make_writable(frame);
 			if (rc < 0 || sws_scale(scaler, planes, strides, 0, sourceHeight, frame->data, frame->linesize) != codec->height)
 				return Fail("MP4 frame conversion failed", rc);
@@ -266,6 +296,33 @@ namespace
 		}
 	};
 	thread_local std::unique_ptr<Movie> active;
+
+	bool Begin(const std::string& path, int width, int height, int fps, bool rgb)
+	{
+		if (active)
+			return Fail("An MP4 recording is already active");
+		lastError.clear();
+		auto movie = std::make_unique<Movie>();
+		if (!movie->Open(path, width, height, fps, rgb))
+			return false;
+		active = std::move(movie);
+		return true;
+	}
+
+	bool WriteFrame(const std::string* rgb)
+	{
+		if (!active || active->rendering)
+			return Fail("No available MP4 session");
+		if (active->rgbSource != (rgb != nullptr))
+			return Fail("Frame type does not match the active MP4 session");
+		lastError.clear();
+		active->rendering = true;
+		const bool ok = rgb ? active->Emit(*rgb) : active->Capture();
+		active->rendering = false;
+		if (!ok)
+			active.reset();
+		return ok;
+	}
 }
 
 bool ParaMovie::IsMP4Supported()
@@ -276,28 +333,16 @@ std::string ParaMovie::GetMP4Error() { return lastError; }
 
 bool ParaMovie::BeginMP4(const std::string& filename, int width, int height, int fps)
 {
-	if (active)
-		return Fail("An MP4 recording is already active");
-	lastError.clear();
-	auto movie = std::make_unique<Movie>();
-	if (!movie->Open(filename, width, height, fps))
-		return false;
-	active = std::move(movie);
-	return true;
+	return Begin(filename, width, height, fps, false);
 }
 
-bool ParaMovie::WriteMP4Frame()
+bool ParaMovie::BeginMP4RGB(const std::string& filename, int width, int height, int fps)
 {
-	if (!active || active->rendering)
-		return Fail("No available MP4 session");
-	lastError.clear();
-	active->rendering = true;
-	const bool ok = active->Capture();
-	active->rendering = false;
-	if (!ok)
-		active.reset();
-	return ok;
+	return Begin(filename, width, height, fps, true);
 }
+
+bool ParaMovie::WriteMP4Frame() { return WriteFrame(nullptr); }
+bool ParaMovie::WriteMP4RGBFrame(const std::string& rgb) { return WriteFrame(&rgb); }
 
 bool ParaMovie::EndMP4()
 {
@@ -320,6 +365,8 @@ bool ParaMovie::IsMP4Supported() { return false; }
 std::string ParaMovie::GetMP4Error() { return "Client built without NPLRUNTIME_MP4"; }
 bool ParaMovie::BeginMP4(const std::string&, int, int, int) { return false; }
 bool ParaMovie::WriteMP4Frame() { return false; }
+bool ParaMovie::BeginMP4RGB(const std::string&, int, int, int) { return false; }
+bool ParaMovie::WriteMP4RGBFrame(const std::string&) { return false; }
 bool ParaMovie::EndMP4() { return false; }
 void ParaMovie::CancelMP4() {}
 #endif
