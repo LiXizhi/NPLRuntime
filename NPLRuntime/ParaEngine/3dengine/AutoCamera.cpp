@@ -74,6 +74,14 @@ The constraint will not allow camera to stay near the water's wave [-amplitude,a
 /** default physics group mask. it will ignore physics group 0 and 2*/
 #define DEFAULT_PHYSICS_GROUP_MASK 0xfffffff2
 
+// Solid blocks rendered as liquids (such as tinted glass) tint the entire view
+// when the eye enters them. Keep them in the camera collision checks.
+static bool IsCameraObstacle(const BlockTemplate* block)
+{
+	return block && block->IsMatchAttribute(BlockTemplate::batt_solid | BlockTemplate::batt_blockcamera)
+		&& (!block->IsMatchAttribute(BlockTemplate::batt_transparent) || block->IsMatchAttributeAll(BlockTemplate::batt_solid | BlockTemplate::batt_liquid));
+}
+
 //-----------------------------------------------------------------------------
 // Name: ConstrainToBoundary
 /// Desc: Clamps pV to lie inside vMinBoundary & MaxBoundary
@@ -1336,15 +1344,13 @@ VOID CAutoCamera::FrameMove(FLOAT fElapsedTime)
 					if (!m_bFirstPerson && IsIgnoreEyeBlockCollisionInSunlight())
 					{
 						// we will ignore collision for floating blocks (4 faces that are exposed to air). 
-						Uint16x3  block_eye;
-						BlockCommon::ConvertToBlockIndex((float)vEye.x, (float)vEye.y, (float)vEye.z, block_eye.x, block_eye.y, block_eye.z);
-						BlockTemplate* pEyeBlock = pBlockWorldClient->GetBlockTemplate(block_eye);
-						bool bIsEyeBlocked = (pEyeBlock && (pEyeBlock->IsMatchAttribute(BlockTemplate::batt_solid | BlockTemplate::batt_blockcamera)) && !pEyeBlock->IsMatchAttribute(BlockTemplate::batt_transparent));
-						if (!bIsEyeBlocked)
+						uint16_t eyeX, eyeZ;
+						int16_t eyeY;
+						BlockCommon::ConvertToBlockIndex((float)vEye.x, (float)vEye.y, (float)vEye.z, eyeX, eyeY, eyeZ);
+						if (!IsCameraObstacle(pBlockWorldClient->GetBlockTemplate(eyeX, eyeY, eyeZ)))
 						{
 							auto blockFilterCallback = [pBlockWorldClient](uint32 bx, int32_t by, uint32 bz, const BlockTemplate* pBlock) -> bool {
-								const DWORD dwSolidBlockAttrs = (BlockTemplate::batt_solid | BlockTemplate::batt_blockcamera);
-								if ((pBlock->GetAttFlag() & dwSolidBlockAttrs) && !(pBlock->IsMatchAttribute(BlockTemplate::batt_transparent)))
+								if (IsCameraObstacle(pBlock))
 								{
 									// check if the block's 6 faces has 4 faces that are all exposed to air or the top side and two others are exposed to air.
 									bool neighbourBlocks[6] = { false, false, false, false, false, false };
@@ -1353,8 +1359,8 @@ VOID CAutoCamera::FrameMove(FLOAT fElapsedTime)
 									{
 										auto side = BlockDirection::GetBlockSide(i);
 										Int32x3 vOffset = BlockDirection::GetOffsetBySide(side);
-										auto pBlockNeighbor = pBlockWorldClient->GetBlockTemplate((uint16_t)(bx + vOffset.x), (uint16_t)(by + vOffset.y), (uint16_t)(bz + vOffset.z));
-										if (pBlockNeighbor && (pBlockNeighbor->GetAttFlag() & dwSolidBlockAttrs) && !(pBlockNeighbor->IsMatchAttribute(BlockTemplate::batt_transparent)))
+										auto pBlockNeighbor = pBlockWorldClient->GetBlockTemplate((uint16_t)(bx + vOffset.x), by + vOffset.y, (uint16_t)(bz + vOffset.z));
+										if (IsCameraObstacle(pBlockNeighbor))
 										{
 											nSolidFaces++;
 											neighbourBlocks[i] = true;
@@ -1491,7 +1497,7 @@ VOID CAutoCamera::FrameMove(FLOAT fElapsedTime)
 									{
 										BlockTemplate* temp = pBlockWorldClient->GetBlockTemplate(templateId);
 										// camera only collide with solid or blockcamera blocks rather than obstruction block. 
-										if (temp && (temp->IsMatchAttribute(BlockTemplate::batt_solid | BlockTemplate::batt_blockcamera)) && !temp->IsMatchAttribute(BlockTemplate::batt_transparent))
+										if (IsCameraObstacle(temp))
 										{
 											obstruction_matrix[i][k][j] = true;
 											bUseMinMaxBox = true;
