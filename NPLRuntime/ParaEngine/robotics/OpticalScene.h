@@ -1,0 +1,512 @@
+// CPU camera for articulated scenes. No display context or solver access.
+// All geometry, viewpoints and surface parameters come from the caller.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <locale>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace ParaEngine { namespace Optics {
+
+constexpr float pi = 3.14159265359f;
+
+struct V {
+    float x = 0, y = 0, z = 0;
+    V operator+(V b) const { return {x+b.x,y+b.y,z+b.z}; }
+    V operator-(V b) const { return {x-b.x,y-b.y,z-b.z}; }
+    V operator*(V b) const { return {x*b.x,y*b.y,z*b.z}; }
+    V operator*(float f) const { return {x*f,y*f,z*f}; }
+};
+
+inline float dot(V a,V b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
+inline V cross(V a,V b) { return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x}; }
+inline V unit(V a) { return a*(1.f/std::sqrt(std::max(1.e-30f,dot(a,a)))); }
+inline float sat(float x) { return std::max(0.f,std::min(1.f,x)); }
+inline float sq(float x) { return x*x; }
+inline float mix(float a,float b,float t) { return a+(b-a)*t; }
+inline V mix(V a,V b,float t) { return a+(b-a)*t; }
+inline bool bounded(V p,float l,float h) {
+    return p.x>=l && p.x<=h && p.y>=l && p.y<=h && p.z>=l && p.z<=h;
+}
+inline std::istream& operator>>(std::istream& in,V& v) { return in>>v.x>>v.y>>v.z; }
+
+struct Pose {
+    V origin,x{1,0,0},y{0,1,0},z{0,0,1};
+    V dir(V a) const { return x*a.x+y*a.y+z*a.z; }
+    V local(V a) const { return {dot(a,x),dot(a,y),dot(a,z)}; }
+    V point(V a) const { return origin+dir(a); }
+    Pose transform(const Pose& b) const { return {point(b.origin),dir(b.x),dir(b.y),dir(b.z)}; }
+
+    bool look(V p,V a,V up) {
+        origin=p; z=unit(a-p);
+        x=unit(cross(z,up)); y=cross(x,z);
+        return dot(y,y)>.999f;
+    }
+    bool orient(float w,V v) {
+        float n=w*w+dot(v,v);
+        if (!(n>.98f && n<1.02f)) return false;
+        auto rotate=[&](V r){ return r+cross(v,cross(v,r)+r*w)*(2/n); };
+        x=rotate({1,0,0}); y=rotate({0,1,0}); z=rotate({0,0,1});
+        return true;
+    }
+};
+
+struct Material {
+    V base;
+    float roughness=.5f, metal=0, luminous=0, texture=0, frequency=0;
+};
+struct Vertex { V p,n; };
+struct Triangle { unsigned a,b,c; };
+
+struct Solid {
+    int body=0;
+    Pose anchor;
+    Material material;
+    std::vector<Vertex> mesh;
+    std::vector<Triangle> indices;
+
+    void quad(unsigned a,unsigned b,unsigned c,unsigned d) {
+        indices.push_back({a,b,c});
+        indices.push_back({a,c,d});
+    }
+
+    // Project six patches to a rounded cuboid. A bevel affects lighting
+    // and silhouette without changing the collision shape.
+    void box(V h,float r) {
+        V sizes[3]={{h.x,0,0},{0,h.y,0},{0,0,h.z}};
+        for (int axis=0;axis<3;++axis) {
+            V u=sizes[(axis+1)%3],v=sizes[(axis+2)%3],s=sizes[axis];
+            float a=1-r/std::sqrt(dot(u,u)),b=1-r/std::sqrt(dot(v,v));
+            float xs[]={-1,-a,a,1},ys[]={-1,-b,b,1};
+            unsigned size=r>0 ? 4 : 2;
+            for(float sign: {-1.f,1.f}) {
+                V outward=unit(s)*sign;
+                for(unsigned j=0;j<size;++j)
+                    for(unsigned i=0;i<size;++i) {
+                        float t=r ? xs[i] : 2.f*i-1, k=r ? ys[j] : 2.f*j-1;
+                        V pos=s*sign+u*t+v*k;
+                        V core=s*sign-outward*r+u*std::max(-a,std::min(a,t))+v*std::max(-b,std::min(b,k));
+                        V n=r ? unit(pos-core) : outward;
+                        mesh.push_back({core+n*r,n});
+                        if(i && j) {
+                            unsigned last=(unsigned)mesh.size()-1;
+                            quad(last-size-1,last-size,last,last-1);
+                        }
+                    }
+            }
+        }
+    }
+    void round(float radius,float half,float bevel,unsigned steps) {
+        auto ring=[&](float z,float r,float nz,float nr){
+            unsigned first=(unsigned)mesh.size();
+            for(unsigned i=0;i<steps;++i) {
+                float ang=2*pi*i/steps,c=std::cos(ang),s=std::sin(ang);
+                mesh.push_back({{r*c,r*s,z},{nr*c,nr*s,nz}});
+                if(first) {
+                    unsigned k=first+i,l=first+(i+1)%steps;
+                    quad(k-steps,l-steps,l,k);
+                }
+            }
+        };
+        float inner=radius-bevel;
+        for(float sign: {-1.f,1.f}) {
+            if(sign<0 && inner>0) ring(-half,0,-1,0);
+            int count=inner>0 ? 1 : 5;
+            for(int i=0;i<=count;++i) {
+                float f=(sign<0 ? count-i : i)*(.5f*pi/count);
+                float y=std::sin(f),x=std::cos(f);
+                ring(sign*(half-bevel+bevel*y),inner+bevel*x,sign*y,x);
+            }
+            if(sign>0 && inner>0) ring(half,0,1,0);
+        }
+    }
+};
+
+struct Lens {
+    Pose axes;
+    int w=0,h=0;
+    float pitch=0,nearPlane=.001f;
+    bool parallel=false;
+
+    bool setup(int width,int height,float fov,bool ortho=false) {
+        if(width<1 || height<1 || width>4096 || height>4096 || width>4194304/height ||
+           !(fov>.0001f && fov<(ortho ? 10000.f : 175.f))) return false;
+        w=width; h=height; parallel=ortho;
+        pitch=(ortho ? fov : 2*std::tan(fov*pi/360))/h;
+        return true;
+    }
+    V at(int x,int y,float depth) const {
+        float step=parallel ? pitch : pitch*depth;
+        return axes.point({(x+.5f-w*.5f)*step,(h*.5f-y-.5f)*step,depth});
+    }
+    V project(V p) const {
+        float r=1/(parallel ? pitch : p.z*pitch);
+        return {w*.5f+p.x*r-.5f,h*.5f-p.y*r-.5f,parallel ? p.z : 1/p.z};
+    }
+};
+
+struct Hit {
+    V normal;
+    int shape=-1;
+};
+
+// Screen-space triangle conversion. The shadow pass stores only depth.
+struct Buffer {
+    Lens cam;
+    std::vector<float> depth;
+    std::vector<Hit> hits;
+    std::vector<Vertex> projected;
+    uint64_t budget=0;
+
+    void start(Lens lens,bool shadow) {
+        cam=lens;
+        depth.assign(cam.w*cam.h,1.e15f);
+        if(!shadow) hits.resize(depth.size());
+        budget=60000000ull+static_cast<uint64_t>(depth.size())*160;
+    }
+    float plane(V v,int side) const {
+        if(!side) return v.z-cam.nearPlane;
+        float extent=(cam.parallel ? 1.f : v.z)*cam.pitch*.5f;
+        if(side<3) return cam.w*extent+(side==1 ? v.x : -v.x);
+        return cam.h*extent+(side==3 ? v.y : -v.y);
+    }
+    template<bool Shadow>
+    bool triangle(const Vertex& va,const Vertex& vb,const Vertex& vc,int index) {
+        V a=cam.project(va.p), b=cam.project(vb.p), c=cam.project(vc.p);
+        float left=std::max(0.f,std::min({a.x,b.x,c.x})),right=std::min(cam.w-1.f,std::max({a.x,b.x,c.x}));
+        float top=std::max(0.f,std::min({a.y,b.y,c.y})),bottom=std::min(cam.h-1.f,std::max({a.y,b.y,c.y}));
+        if(left>right || top>bottom) return true;
+        int x0=(int)std::ceil(left),y0=(int)std::ceil(top), x1=(int)right,y1=(int)bottom;
+        if(x0>x1 || y0>y1) return true;
+        V e=b-a, f=c-a;
+        float det=e.x*f.y-e.y*f.x;
+        if(std::abs(det)<1.e-8f) return true;
+        float dx=f.y/det,dy=-f.x/det,ex=-e.y/det,ey=e.x/det;
+        uint64_t work=(x1-x0+1)*(y1-y0+1);
+        if(work>budget) return false;
+        budget-=work;
+        for(int y=y0;y<=y1;++y) {
+            float u0=(y-a.y)*dy,v0=(y-a.y)*ey;
+            for(int x=x0;x<=x1;++x) {
+                float u=u0+(x-a.x)*dx,v=v0+(x-a.x)*ex,w=1-u-v;
+                if(u<-.00001f || v<-.00001f || w<-.00001f) continue;
+                float z=w*a.z+u*b.z+v*c.z;
+                int k=y*cam.w+x;
+                float d=cam.parallel ? z : 1/z;
+                if(d>=depth[k] || !(d>0)) continue;
+                depth[k]=d;
+                if(!Shadow) {
+                    if(!cam.parallel) { u*=b.z; v*=c.z; w*=a.z; }
+                    hits[k]={unit(va.n*w+vb.n*u+vc.n*v),index};
+                }
+            }
+        }
+        return true;
+    }
+    template<bool Shadow>
+    bool render(const Solid& shape,const Pose& pose,int index) {
+        projected.clear();
+        unsigned outside=31,partial=0;
+        for(const auto& v:shape.mesh) {
+            V p=cam.axes.local(pose.point(v.p)-cam.axes.origin);
+            unsigned mask=0;
+            for(int i=0;i<5;++i)
+                if(plane(p,i)<0) mask|=1u<<i;
+            outside&=mask; partial|=mask;
+            projected.push_back({p,pose.dir(v.n)});
+        }
+        if(outside) return true;
+        for(const auto& f:shape.indices) {
+            auto& a=projected[f.a]; auto& b=projected[f.b]; auto& c=projected[f.c];
+            if(!partial) {
+                if(!triangle<Shadow>(a,b,c,index)) return false;
+            } else {
+                // Clip in camera space. Distant wall triangles crossing the
+                // focal plane otherwise project millions of pixels away,
+                // leaving holes and unstable edges in single precision.
+                Vertex buffers[2][10];
+                int n=3;
+                Vertex* poly=buffers[0];
+                Vertex* out=buffers[1];
+                poly[0]=a; poly[1]=b; poly[2]=c;
+                for(int i=0;i<5 && n>=3;++i) {
+                    if(!(partial&(1u<<i))) continue;
+                    int count=0;
+                    Vertex prev=poly[n-1];
+                    float last=plane(prev.p,i);
+                    for(int j=0;j<n;++j) {
+                        Vertex cur=poly[j];
+                        float next=plane(cur.p,i);
+                        if((next>=0)!=(last>=0)) {
+                            float t=last/(last-next);
+                            out[count++]={mix(prev.p,cur.p,t),mix(prev.n,cur.n,t)};
+                        }
+                        if(next>=0) out[count++]=cur;
+                        if(count>8) return false;
+                        prev=cur; last=next;
+                    }
+                    n=count;
+                    std::swap(poly,out);
+                }
+                for(int i=2;i<n;++i)
+                    if(!triangle<Shadow>(poly[0],poly[i-1],poly[i],index)) return false;
+            }
+        }
+        return true;
+    }
+};
+
+// Stable object-space surface finish. Values are generated independently of
+// camera pose, image location, time and shape index.
+inline float noise(int i,int j) {
+    uint32_t h=static_cast<uint32_t>(i)*0x9e3779b1u+static_cast<uint32_t>(j)*0x27d4eb2du;
+    h^=h>>16; h*=0x85ebca6bu; h^=h>>13;
+    return (h&65535)*(1/65535.f);
+}
+inline float texture(float a,float b) {
+    a=std::fmod(a,1048576.f); b=std::fmod(b,1048576.f);
+    int x=(int)std::floor(a),y=(int)std::floor(b);
+    float dx=a-x,dy=b-y;
+    dx=dx*dx*(3-2*dx); dy=dy*dy*(3-2*dy);
+    return mix(mix(noise(x,y),noise(x+1,y),dx),mix(noise(x,y+1),noise(x+1,y+1),dx),dy)-.5f;
+}
+inline float finish(const Material& m,V p) {
+    if(!m.texture) return 1;
+    float x=p.x*m.frequency, y=(p.y+p.z)*m.frequency;
+    if(m.texture>0)
+        return 1+m.texture*(texture(x,y)+.42f*texture(x*4.2f,y*4.2f));
+    // Long fibres along the surface tangent, varying in direction and tone.
+    float t=y+texture(.055f*x,.063f*y)*2.3f+texture(.015f*x,.01f*y)*5.f;
+    float fibre=texture(.07f*x,1.7f*t)+.62f*texture(.024f*x,.68f*t);
+    float band=std::sin(t*1.6f+fibre*2)*.2f;
+    return 1-m.texture*(fibre+band+.5f*texture(.025f*x,.125f*t));
+}
+
+struct Scene {
+    std::vector<Solid> shapes;
+    V direction=unit({-.7f,.35f,1}),sun{.86f,.8f,.72f};
+    V sky{.44f,.51f,.58f},ground{.26f,.23f,.22f};
+    V centre;
+    float radius=1,angle=.1f,nearPlane=.001f;
+    std::vector<Pose> poses;
+    Buffer shade,view;
+
+    // Text is accepted once, during setup. Each subsequent exposure reads only
+    // current rigid transforms. Parsing and allocation are bounded for shared worlds.
+    template<class Lookup>
+    bool parse(const std::string& text,Lookup body) {
+        if(text.size()>1048576 || text.find('\0')!=std::string::npos) return false;
+        std::istringstream input(text);
+        input.imbue(std::locale::classic());
+        std::string kind;
+        size_t size=0;
+        while(input>>kind) {
+            if(kind=="sun") {
+                if(!(input>>direction>>sun>>centre>>radius>>angle) ||
+                   !bounded(direction,-10,10) || dot(direction,direction)<1.e-8f ||
+                   !bounded(sun,0,12) || !bounded(centre,-10000,10000) ||
+                   !(radius>.001f && radius<=1000 && angle>=0 && angle<=.6f)) return false;
+                direction=unit(direction);
+                continue;
+            }
+            if(kind=="ambient") {
+                if(!(input>>sky>>ground) || !bounded(sky,0,8) || !bounded(ground,0,8)) return false;
+                continue;
+            }
+            if(kind=="near") {
+                if(!(input>>nearPlane) || !(nearPlane>=.0001f && nearPlane<=1000)) return false;
+                continue;
+            }
+            if(shapes.size()>=4096) return false;
+            std::string name;
+            Solid s;
+            Material& m=s.material;
+            V axis,h;
+            float w=0,r=0;
+            int sides=0;
+            if(!(input>>name>>s.anchor.origin>>w>>axis>>h>>r>>sides>>m.base>>
+                 m.roughness>>m.metal>>m.luminous>>m.texture>>m.frequency)) return false;
+            if(name.size()>256 || (s.body=body(name))<0 || !s.anchor.orient(w,axis) ||
+               !bounded(s.anchor.origin,-10000,10000) || !bounded(h,1.e-6f,1000) ||
+               !(r>=0 && r<=std::min({h.x,h.y,h.z})) || sides<6 || sides>64 ||
+               !bounded(m.base,0,1) || !(m.roughness>=.04f && m.roughness<=1 &&
+               m.metal>=0 && m.metal<=1 && m.luminous>=0 && m.luminous<=20 &&
+               m.texture>=-1 && m.texture<=1 && m.frequency>=0 && m.frequency<=100000)) return false;
+            m.base=m.base*m.base;
+            if(kind=="box") s.box(h,r);
+            else if(kind=="cylinder") s.round(h.x,h.z,r,sides);
+            else if(kind=="capsule" && h.z>=h.x) s.round(h.x,h.z,h.x,sides);
+            else if(kind=="sphere") s.round(h.x,h.x,h.x,sides);
+            else return false;
+            size+=s.mesh.size();
+            if(size>400000) return false;
+            shapes.push_back(std::move(s));
+        }
+        poses.resize(shapes.size());
+        return !shapes.empty();
+    }
+
+    // A disk of taps for percentage closer filtering and local occlusion.
+    struct Tap { float x,y; };
+    std::array<Tap,24> taps;
+    Scene() {
+        for(int i=0;i<(int)taps.size();++i) {
+            float a=i*2.39996323f, r=std::sqrt((i+.5f)/taps.size());
+            taps[i]={r*std::cos(a),r*std::sin(a)};
+        }
+    }
+
+    float visibility(V p,V normal,float cosine,int quality) const {
+        const Lens& l=shade.cam;
+        V q=l.project(l.axes.local(p-l.axes.origin));
+        if(q.x<0 || q.x>=l.w-1 || q.y<0 || q.y>=l.h-1) return 1;
+        V a=l.axes.local(normal);
+        float xSlope=a.x/std::max(.12f,cosine),ySlope=-a.y/std::max(.12f,cosine);
+        float bias=l.pitch*(.47f+.24f/(cosine+.13f));
+        // Receiver plane depth at the actual sample, not just its centre.
+        auto probe=[&](float x,float y) {
+            int i=(int)(q.x+x+.5f),j=(int)(q.y+y+.5f);
+            if(i<0 || i>=l.w || j<0 || j>=l.h) return -1.f;
+            float delta=(i-q.x)*xSlope+(j-q.y)*ySlope;
+            return q.z+l.pitch*delta-shade.depth[j*l.w+i]-bias;
+        };
+        float disk=1.1f;
+        if(angle>0) {
+            float scale=std::min(28.f,.5f*angle*l.h),hits=0,blocker=0;
+            for(int i=0;i<6;++i) {
+                float off=i==0 ? 0 : scale;
+                float gap=probe(taps[i].x*off,taps[i].y*off);
+                if(gap>0) { hits+=1; blocker+=gap; }
+            }
+            if(hits>0) disk+=std::min(38.f,angle*blocker/(l.pitch*hits));
+        }
+        // Random rotation is per texel on the light, so it is stationary
+        // relative to the surface when the optical mount turns.
+        float rot=noise((int)q.x,(int)q.y)*2*pi;
+        int n=quality==0 ? 8 : 24;
+        float k=disk*std::sqrt(24.f/n),xx=k*std::cos(rot),yy=k*std::sin(rot);
+        float sum=0;
+        for(int j=0;j<n;++j) {
+            auto t=taps[j];
+            float v=probe(xx*t.x-yy*t.y,yy*t.x+xx*t.y);
+            sum+=sat(.5f-v/l.pitch);
+        }
+        float edge=std::min({q.x,q.y,l.w-1-q.x,l.h-1-q.y});
+        return mix(1.f,sum/n,sat(edge/(.085f*l.w)));
+    }
+
+    float occlusion(int x,int y,V p,V n,float depth,int quality) const {
+        const Lens& lens=view.cam;
+        float pixel=lens.pitch*(lens.parallel ? 1.f : depth);
+        float reach=radius*.09f, k=std::min(90.f,reach/pixel),sum=0;
+        int count=quality ? 18 : 8;
+        for(int i=0;i<count;++i) {
+            float r=(i+.5f)/count;
+            float scale=(1.6f+k*r*r)*std::sqrt(24.f/(i+.5f));
+            auto t=taps[i];
+            int u=x+(int)std::round(t.x*scale),v=y+(int)std::round(t.y*scale);
+            if(u<0 || v<0 || u>=lens.w || v>=lens.h) continue;
+            float z=view.depth[v*lens.w+u];
+            if(std::abs(z-depth)>reach) continue;
+            V d=lens.at(u,v,z)-p;
+            float f=dot(n,d)-pixel*.20f;
+            if(f<=0) continue;
+            float len=dot(d,d);
+            sum+=f*(1/sqrtf(len+1.e-15f))*sat(1-len/(reach*reach));
+        }
+        return std::max(.24f,1-1.94f*sum/count);
+    }
+
+    V shadePixel(int x,int y,int quality) const {
+        const Lens& cam=view.cam;
+        int k=y*cam.w+x;
+        auto hit=view.hits[k];
+        if(hit.shape<0) return mix(sky,ground,(y+.5f)/cam.h);
+        const Material& m=shapes[hit.shape].material;
+        const Pose& model=poses[hit.shape];
+        float z=view.depth[k];
+        V p=cam.at(x,y,z);
+        V n=hit.normal;
+        V v=cam.parallel ? cam.axes.z*(-1) : unit(cam.axes.origin-p);
+        if(dot(n,v)<0) n=n*(-1);
+        float nl=sat(dot(n,direction)),nv=sat(dot(n,v));
+        float ao=occlusion(x,y,p,n,z,quality);
+        float vis=nl>0 ? visibility(p,n,nl,quality) : 0;
+        V base=m.base*finish(m,model.local(p-model.origin));
+        V ambient=mix(ground,sky,.5f+.5f*n.z)*ao;
+        V light=sun*(vis*nl);
+        V diffuse=base*(ambient+light)*(1-m.metal);
+        V half=unit(direction+v);
+        float nh=sat(dot(n,half)),vh=sat(dot(v,half));
+        V f0=mix({.032f,.032f,.032f},base,m.metal);
+        V white={1,1,1};
+        float a2=sq(sq(m.roughness))+.0015f;
+        float distribution=a2/sq(1+(a2-1)*nh*nh);
+        float g=.125f*sq(m.roughness+1);
+        float shadow=1/(4*(nv*(1-g)+g)*(nl*(1-g)+g));
+        V fresnel=mix(f0,white,sq(sq(1-vh))*(1-vh));
+        V reflected=n*(2*nv)-v;
+        float rim=sq(sq(1-nv))*(1-nv);
+        V gloss=mix(f0,white,rim*(1-m.roughness));
+        V fill=mix(ground,sky,sat(.5f+.5f*reflected.z));
+        // Broad reflected softboxes. Narrower highlights on polished surfaces.
+        float spread=.016f+.24f*sq(m.roughness);
+        float a=std::max(0.f,1-dot(reflected,{-0.8427f,-.2408f,.4815f}));
+        float b=std::max(0.f,1-dot(reflected,{.712f,.606f,.354f}));
+        float lobes=1.8f*sq(spread/(spread+a))+.92f*sq(spread/(spread+b));
+        V environment=(fill+white*lobes)*gloss*((1-.53f*m.roughness)*ao);
+        return diffuse+environment+light*fresnel*(distribution*shadow)+base*m.luminous;
+    }
+
+    static unsigned char encode(float value) {
+        if(!(value>0)) return 0;
+        // Keep mid tones linear, compress only the shoulder of the response.
+        if(value>.66f) value=1-.1156f/(value-.32f);
+        return static_cast<unsigned char>(255*std::sqrt(value)+.5f);
+    }
+
+    template<class Transform>
+    std::string render(Lens camera,int quality,Transform current) {
+        if(shapes.empty() || quality<0 || quality>2 || camera.w<1 || camera.h<1) return {};
+        int w=camera.w,h=camera.h;
+        int samples=quality==2 ? 2 : 1;
+        if(samples>1) {
+            if(w>1048576/h) return {};
+            camera.w*=2;camera.h*=2;camera.pitch*=.5f;
+        }
+        Lens map;
+        int res=quality==0 ? 320 : (quality==1 ? 768 : 1200);
+        V up=std::abs(direction.z)<.99f ? V{0,0,1} : V{0,1,0};
+        if(!map.setup(res,res,2*radius,true) || !map.axes.look(centre+direction*(2*radius),centre,up)) return {};
+        shade.start(map,true);
+        view.start(camera,false);
+        view.hits.assign(view.depth.size(),Hit{});
+        for(int i=0;i<(int)shapes.size();++i) {
+            auto& shape=shapes[i];
+            Pose t;
+            if(!current(shape.body,t)) return {};
+            Pose world=t.transform(shape.anchor);
+            if(!bounded(world.origin,-20000,20000)) return {};
+            poses[i]=world;
+            if(!shade.render<true>(shape,world,i) || !view.render<false>(shape,world,i)) return {};
+        }
+        std::string data(3*w*h,0);
+        for(int j=0;j<h;++j) for(int i=0;i<w;++i) {
+            V c;
+            if(samples==1) c=shadePixel(i,j,quality);
+            else {
+                for(int y=2*j;y<=2*j+1;++y) for(int x=2*i;x<=2*i+1;++x)
+                    c=c+shadePixel(x,y,quality)*.25f;
+            }
+            auto k=3*(j*w+i);
+            data[k]=encode(c.x); data[k+1]=encode(c.y); data[k+2]=encode(c.z);
+        }
+        return data;
+    }
+};
+}} // namespace ParaEngine::Optics

@@ -7,6 +7,7 @@
 #ifdef USE_MUJOCO
 
 #include "RobotCoordinateConverter.h"
+#include "OpticalScene.h"
 #include <mujoco/mujoco.h>
 #include "RobotResourcePath.h"
 #include <cmath>
@@ -71,6 +72,7 @@ struct ParaScripting::MuJoCoSimulation::Impl
 	int originalPairs=0;
 	std::unique_ptr<mjData, decltype(&mj_deleteData)> scratch{NULL, mj_deleteData};
 	std::string lastError;
+	std::unique_ptr<ParaEngine::Optics::Scene> visuals;
 	void ApplyPool(const std::vector<BlockBox>& boxes, double friction, double rolling);
 };
 
@@ -103,6 +105,7 @@ bool ParaScripting::MuJoCoSimulation::Load(const std::string& filename)
 	mj_deleteData(m_impl->data);
 	mj_deleteModel(m_impl->model);
 	m_impl->model = model;
+	m_impl->visuals.reset();
 	m_impl->data = data;
 	mj_deleteSpec(m_impl->source);
 	m_impl->source = source.release();
@@ -562,6 +565,63 @@ double ParaScripting::MuJoCoSimulation::RaycastDown(double x, double y, double z
 	const mjtByte geomGroup[] = { 1, 0, 0, 0, 0, 0 };
 	int geomId = -1;
 	return mj_ray(m_impl->model, m_impl->data, origin, direction, geomGroup, 1, -1, &geomId, NULL);
+}
+
+bool ParaScripting::MuJoCoSimulation::SetVisualScene(const std::string& description)
+{
+	if (!IsValid()) return false;
+	if (description.empty())
+	{
+		m_impl->visuals.reset();
+		return true;
+	}
+	std::unique_ptr<ParaEngine::Optics::Scene> scene(new ParaEngine::Optics::Scene);
+	if (!scene->parse(description, [this](const std::string& name) {
+		return name == "world" ? 0 : FindBody(name);
+	})) return false;
+	m_impl->visuals = std::move(scene);
+	return true;
+}
+
+std::string ParaScripting::MuJoCoSimulation::RenderCamera(const std::string& camera, int quality) const
+{
+	using namespace ParaEngine::Optics;
+	if (!IsValid() || !m_impl->visuals || camera.empty() || camera.size() > 1024 ||
+		camera.find('\0') != std::string::npos) return {};
+	const mjModel* m = m_impl->model;
+	const mjData* d = m_impl->data;
+	auto column = [](const mjtNum* r) -> V { return {float(r[0]),float(r[3]),float(r[6])}; };
+	auto point = [](const mjtNum* t) -> V { return {float(t[0]),float(t[1]),float(t[2])}; };
+	Lens lens;
+	if (camera.compare(0, 7, "lookat ") == 0)
+	{
+		std::istringstream in(camera.substr(7));
+		in.imbue(std::locale::classic());
+		int w, h;
+		float fov;
+		V eye, target, up;
+		std::string extra;
+		if (!(in >> w >> h >> fov >> eye >> target >> up) || (in >> extra) ||
+			!bounded(eye,-10000,10000) || !bounded(target,-10000,10000) || !bounded(up,-10,10) ||
+			!lens.setup(w,h,fov) || !lens.axes.look(eye,target,up)) return {};
+	}
+	else
+	{
+		int i = mj_name2id(m, mjOBJ_CAMERA, camera.c_str());
+		if (i < 0 || m->cam_sensorsize[2*i] > 0 || m->cam_sensorsize[2*i+1] > 0) return {};
+		if (!lens.setup(m->cam_resolution[2*i], m->cam_resolution[2*i+1], float(m->cam_fovy[i]),
+			m->cam_projection[i] == mjPROJ_ORTHOGRAPHIC)) return {};
+		auto r = d->cam_xmat + 9*i;
+		lens.axes = {point(d->cam_xpos+3*i),column(r),column(r+1),column(r+2)*(-1.f)};
+		lens.nearPlane = m_impl->visuals->nearPlane;
+	}
+	if (!bounded(lens.axes.origin,-10000,10000)) return {};
+	return m_impl->visuals->render(lens, quality, [&](int id, Pose& pose) {
+		if (id < 0 || id >= m->nbody) return false;
+		auto r = d->xmat + 9*id;
+		pose = {point(d->xpos+3*id),column(r),column(r+1),column(r+2)};
+		return bounded(pose.x,-2,2) && bounded(pose.y,-2,2) && bounded(pose.z,-2,2);
+	});
 }
 
 // Synchronous, unlit sensor. No GL context, body identifiers, solver

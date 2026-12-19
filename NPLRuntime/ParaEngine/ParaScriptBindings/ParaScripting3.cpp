@@ -13,6 +13,8 @@
 #include "ParaScriptingTerrain.h"
 #include "BlockEngine/DistantImpostorRenderer.h"
 #include "ParaScriptingScene.h"
+#include "ParaWorldAsset.h"
+#include "TextureEntity.h"
 
 using namespace ParaEngine;
 
@@ -40,6 +42,21 @@ extern "C"
 
 namespace ParaScripting
 {
+
+// Update an explicitly created dynamic texture on the render thread. The
+// string is binary RGB8, not a path or an encoded image. No file I/O.
+static bool UpdateRGBTexture(const std::string& key, const std::string& bytes, int width, int height)
+{
+	if (key.empty() || width < 1 || height < 1 || width > 4096 || height > 4096 ||
+		width > 4194304 / height || bytes.size() != static_cast<size_t>(width * height * 3))
+		return false;
+	auto manager = CGlobals::GetAssetManager();
+	auto texture = manager ? manager->GetTexture(key) : nullptr;
+	if (!texture || texture->GetSurfaceType() != TextureEntity::DynamicTexture)
+		return false;
+	return texture->LoadUint8Buffer(reinterpret_cast<const uint8*>(bytes.data()),
+		width, height, width * 3, 3) != nullptr;
+}
 
 // Named render targets are resolved on every pass so a resized or replaced
 // texture is never retained by NPL. Keep the temporary asset off the VM heap.
@@ -298,6 +315,7 @@ void CNPLScriptingState::LoadHAPI_ResourceManager()
 				def("LoadDatabase", &ParaAsset::LoadDatabase),
 				def("LoadStaticMesh", &ParaAsset::LoadStaticMesh),
 				def("LoadTexture", &ParaAsset::LoadTexture),
+				def("UpdateRGBTexture", &UpdateRGBTexture),
 				def("LoadRenderTarget", &ParaAsset::LoadRenderTarget),
 				def("LoadPickingBuffer", &ParaAsset::LoadPickingBuffer),
 				def("LoadSpriteFrame", &ParaAsset::LoadSpriteFrame),

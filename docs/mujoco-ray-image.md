@@ -44,3 +44,54 @@ c++ -std=c++17 -O2 -DUSE_MUJOCO -I"$P/ParaScriptBindings" -I"$P/robotics" \
 ```
 
 测试覆盖投影方向、遮挡、轴向深度、颜色顺序、二进制布局、无效输入、时间不变性和运动后的更新。
+
+## 绑定可见外观和带光照的相机
+
+`ParaMuJoCo.SetVisualScene(h,text)` 给一个仿真实例安装可见表面。每个表面跟随刚体当前的世界变换。模型、接触几何、材质摩擦和积分状态保持原样。解析成功才替换旧场景，传空字符串可清空。没有可见场景时 `RenderCamera` 返回空串。重新加载物理模型需要重新安装可见表面。
+
+```lua
+local visual=[[
+sun -.8 .3 1   1 .95 .9   0 0 0   1 .065
+ambient .35 .41 .5   .31 .27 .22
+near .005
+box world 0 0 -.025 1 0 0 0 .65 .45 .025 .003 16 .83 .7 .53 .56 0 0 -.21 165
+sphere moving 0 0 0 1 0 0 0 .07 .07 .07 0 24 .21 .56 .79 .28 .3 0 0 0
+]]
+-- moving 是已存在的刚体名。相机名和分辨率来自 MJCF。
+assert(ParaMuJoCo.SetVisualScene(handle,visual))
+ParaMuJoCo.Forward(handle)
+local eye=ParaMuJoCo.RenderCamera(handle,"side",0)
+assert(#eye==160*100*3)
+local frame=ParaMuJoCo.RenderCamera(handle,"lookat 800 450 42  0 .94 .58  0 0 .13  0 0 1",1)
+assert(#frame==800*450*3)
+```
+
+表项用空白分隔，数值采用米制和小数点。每个光照项可省略。相机和刚体都使用 MuJoCo 坐标。
+
+| 项 | 字段 |
+| --- | --- |
+| `sun` | 指向光源的方向 xyz、线性强度 rgb、投影中心 xyz、正交阴影区域半宽、光源角半径（弧度） |
+| `ambient` | 天空和地面两组三通道环境光 |
+| `near` | 安装相机的近裁剪距离，默认 0.001 米 |
+| `box`、`cylinder`、`sphere`、`capsule` | 刚体名（或 `world`）、局部位置 xyz、单位四元数 wxyz、半尺寸 xyz、倒角、圆周段数、表面 rgb、粗糙度、金属度、自发光、纹理强度、频率 |
+
+球半径和轴对称截面半径取 x，轴向半高取 z。胶囊半高包含两端，至少等于半径。段数 6–64，颜色范围 0–1，粗糙度 0.04–1。正纹理值产生颗粒，负值产生沿局部切向的纤维。近裁剪距离不会改动相机的物理安装点。使用相机时应让镜头避开可见外壳。
+
+`RenderCamera(h,name,quality)` 同步返回从左上开始、行优先、紧排的二进制 RGB8 字符串。只提供可见光，不携带物体编号、碰撞或深度。`CaptureRayImage` 仍只读取物理几何，不能用来代替可见表面的逐像素深度。观察镜头格式是 `lookat 宽 高 垂直视角 机位xyz 目标xyz 上方向xyz`，视角以度为单位。不要以 `lookat ` 为 MJCF 相机名的前缀。
+
+CPU 三角形光栅化包含透视校正、近面裁剪、光源深度遮挡、接触软阴影、环境遮蔽和粗糙度控制的高光。质量 0、1、2 分别使用 320、768、1200 方形阴影图。2 还在每个像素内部采四次样。不同质量的 RGB 可能不同，正式测量要记录实际使用的镜头和质量。每边最多 4096，一帧最多 4,194,304 个内部采样，质量 2 的输出最多 1,048,576 像素。场景文本最多 1 MiB、4096 个表面和 400,000 个网格顶点。无效视角、超预算或不存在的相机返回空串。调用方应检查长度。
+
+### 在客户端显示 RGB
+
+在有图形上下文的主渲染线程创建动态纹理，持有资源引用并复用键。纹理名以 `_texture` 开头。仅支持已实现 `LoadUint8Buffer` 的后端。本轮验证了 SDL2/OpenGL 软件渲染。不要从后台 NPL 线程更新 GUI 资源，也不要并发调用同一个仿真实例。
+
+```lua
+local key="_textureLiveCamera"
+self.texture=ParaAsset.LoadTexture(key,key,11)
+assert(ParaAsset.UpdateRGBTexture(key,frame,800,450))
+panel.background=key
+-- 关闭面板后
+self.texture:UnloadAsset()
+```
+
+`ParaAsset.UpdateRGBTexture` 检查动态纹理类型与二进制长度。它不创建文件，不改变传入的字节。回归测试将上面的编译命令中的 `MuJoCoRayImageTest.cpp` 换为 `MuJoCoOpticalSceneTest.cpp` 即可，覆盖光源换向、刚体随动、相机一致、观测无副作用、无效场景保留旧数据及超限拒绝。

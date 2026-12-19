@@ -63,6 +63,9 @@ namespace ParaScripting
 		double RaycastDown(double x, double y, double z) const;
 		// Read-only, pixel-centred rays from a named MJCF camera.
 		std::string CaptureRayImage(const std::string& camera, const std::string& format) const;
+		// Optional visual geometry, attached to rigid bodies independently of collision.
+		bool SetVisualScene(const std::string& description);
+		std::string RenderCamera(const std::string& camera, int quality) const;
 		int GetContactGeom1(int contactIndex) const;
 		int GetContactGeom2(int contactIndex) const;
 		int GetContactBody1(int contactIndex) const;
@@ -148,6 +151,8 @@ namespace ParaScripting
 		static double GetBodyParaAngularVelocity(int handle, int bodyId, int component);
 		static double RaycastDown(int handle, double x, double y, double z);
 		static std::string CaptureRayImage(int handle, const std::string& camera, const std::string& format);
+		static bool SetVisualScene(int handle, const std::string& description);
+		static std::string RenderCamera(int handle, const std::string& camera, int quality);
 		static int GetContactGeom1(int handle, int contactIndex);
 		static int GetContactGeom2(int handle, int contactIndex);
 		static int GetContactBody1(int handle, int contactIndex);

@@ -131,6 +131,16 @@ std::string ParaScripting::ParaMuJoCo::CaptureRayImage(int handle, const std::st
 	auto simulation = GetSimulation(handle);
 	return simulation ? simulation->CaptureRayImage(camera, format) : std::string();
 }
+bool ParaScripting::ParaMuJoCo::SetVisualScene(int handle, const std::string& description)
+{
+	auto simulation = GetSimulation(handle);
+	return simulation && simulation->SetVisualScene(description);
+}
+std::string ParaScripting::ParaMuJoCo::RenderCamera(int handle, const std::string& camera, int quality)
+{
+	auto simulation = GetSimulation(handle);
+	return simulation ? simulation->RenderCamera(camera, quality) : std::string();
+}
 double ParaScripting::ParaMuJoCo::RaycastDown(int handle, double x, double y, double z) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->RaycastDown(x, y, z) : -1.0; }
 int ParaScripting::ParaMuJoCo::GetContactGeom1(int handle, int contactIndex) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->GetContactGeom1(contactIndex) : -1; }
 int ParaScripting::ParaMuJoCo::GetContactGeom2(int handle, int contactIndex) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->GetContactGeom2(contactIndex) : -1; }
@@ -215,6 +225,8 @@ void ParaScripting::CNPLScriptingState::LoadHAPI_MuJoCo()
 			def("GetBodyParaAngularVelocity", &ParaMuJoCo::GetBodyParaAngularVelocity),
 			def("RaycastDown", &ParaMuJoCo::RaycastDown),
 			def("CaptureRayImage", &ParaMuJoCo::CaptureRayImage),
+			def("SetVisualScene", &ParaMuJoCo::SetVisualScene),
+			def("RenderCamera", &ParaMuJoCo::RenderCamera),
 			def("GetContactGeom1", &ParaMuJoCo::GetContactGeom1),
 			def("GetContactGeom2", &ParaMuJoCo::GetContactGeom2),
 			def("GetContactBody1", &ParaMuJoCo::GetContactBody1),
