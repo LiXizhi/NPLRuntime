@@ -618,10 +618,13 @@ std::string ParaScripting::MuJoCoSimulation::RenderCamera(const std::string& cam
 	auto point = [](const mjtNum* t) -> V { return {float(t[0]),float(t[1]),float(t[2])}; };
 	Lens lens;
 	std::string view = camera;
-	const bool photo = camera.compare(0, 6, "photo ") == 0;
+	// A literal camera name still works when it starts with "sensor ".
+	if (view.compare(0, 7, "sensor ") == 0 && mj_name2id(m, mjOBJ_CAMERA, view.c_str()) < 0 &&
+		!lens.sensor.parse(view)) return {};
+	const bool photo = view.compare(0, 6, "photo ") == 0;
 	if (photo)
 	{
-		std::istringstream in(camera.substr(6));
+		std::istringstream in(view.substr(6));
 		in.imbue(std::locale::classic());
 		if (!(in >> lens.focus >> lens.diameter >> lens.falloff >> lens.exposure) ||
 			!(lens.focus >= .001f && lens.focus <= 10000 &&

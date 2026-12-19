@@ -127,6 +127,8 @@ struct Solid {
     }
 };
 
+#include "CameraSensor.inl"
+
 struct Lens {
     Pose axes;
     int w=0,h=0;
@@ -136,6 +138,7 @@ struct Lens {
     // shifts move the principal point toward the local +X and +Y axes.
     float focus=1,diameter=0,falloff=0,shiftX=0,shiftY=0;
     V exposure{1,1,1};
+    CameraSensor sensor;
 
     bool setup(int width,int height,float fov,bool ortho=false) {
         if(width<1 || height<1 || width>4096 || height>4096 || width>4194304/height ||
@@ -820,6 +823,7 @@ struct Scene {
         int count=camera.diameter>0 ? (quality==2 ? 12 : quality==1 ? 6 : 4) : 1;
         int samples=quality==2 && count==1 ? 2 : 1;
         if(quality==2 && w>1048576/h) return {};
+        if(camera.sensor.mosaic && (w<2 || h<2)) return {};
         if(samples>1) {
             camera.w*=2;camera.h*=2;camera.pitch*=.5f;
         }
@@ -848,7 +852,7 @@ struct Scene {
                 [&](int i,V p,V n) { return indirectHit(i,p,n); })) return {};
         std::string data(3*w*h,0);
         std::vector<V> integral;
-        if(count>1) integral.resize(w*h);
+        if(count>1 || camera.sensor.active) integral.resize(w*h);
         for(int a=0;a<count;++a) {
             view.start(pupil(camera,a,count,quality),false);
             view.hits.assign(view.depth.size(),Hit{});
@@ -873,10 +877,15 @@ struct Scene {
                     c=c*mix(1.f,1.f/sq(1+r2),camera.falloff);
                 }
                 c=c*camera.exposure;
+                if(camera.sensor.active) {
+                    integral[pixel]=c;
+                    continue;
+                }
                 int k=3*pixel;
                 data[k]=encode(c.x); data[k+1]=encode(c.y); data[k+2]=encode(c.z);
             }
         }
+        if(camera.sensor.active) camera.sensor.readout(integral,w,h,data,encode);
         return data;
     }
 };
