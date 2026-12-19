@@ -401,8 +401,11 @@ struct Coating {
     }
 };
 
+#include "OpticalBounce.inl"
+
 struct Scene {
     Coating coating;
+    Bounce bounce;
     std::vector<Solid> shapes;
     V direction=unit({-.7f,.35f,1}),sun{.86f,.8f,.72f};
     V sky{.44f,.51f,.58f},ground{.26f,.23f,.22f};
@@ -461,6 +464,10 @@ struct Scene {
             }
             if(kind=="panel") {
                 if(!emitter.setup(input)) return false;
+                continue;
+            }
+            if(kind=="bounce") {
+                if(!bounce.setup(input)) return false;
                 continue;
             }
             if(kind=="coat") {
@@ -667,6 +674,25 @@ struct Scene {
         if(quality) { smooth(true,2*samples);smooth(false,2*samples); }
     }
 
+    // Incident light from a visible secondary hit. Bound the path here.
+    // Evaluate both light sources using the very same rigid shadow maps.
+    V indirectHit(int index,V p,V n) const {
+        const Material& m=shapes[index].material;
+        V diffuse=mix(ground,sky,.5f+.5f*n.z);
+        float nl=sat(dot(n,direction));
+        if(nl>0) diffuse=diffuse+sun*(nl*visibility(p,n,nl,0));
+        if(emitter.radius>0) {
+            V axis=emitter.pose.origin-p;
+            float attenuation=1/(dot(axis,axis)+sq(emitter.radius));
+            axis=unit(axis);
+            float power=sat(dot(n,axis))*sat(-dot(axis,emitter.pose.z));
+            if(power>0) diffuse=diffuse+emitter.flux*(power*attenuation*areaVisibility(p,n,0));
+        }
+        // Use the average albedo of the patch at the secondary interaction.
+        // Fine surface texture remains in the camera-facing material.
+        return m.base*(diffuse*(1-m.metal)+V{1,1,1}*m.luminous);
+    }
+
     V shadePixel(int x,int y,int quality) const {
         const Lens& cam=view.cam;
         int k=y*cam.w+x;
@@ -704,7 +730,16 @@ struct Scene {
         float a=std::max(0.f,1-dot(reflected,{-0.8427f,-.2408f,.4815f}));
         float b=std::max(0.f,1-dot(reflected,{.712f,.606f,.354f}));
         float lobes=1.8f*sq(spread/(spread+a))+.92f*sq(spread/(spread+b));
-        V environment=(fill+white*lobes)*gloss*((1-.53f*m.roughness)*ao);
+        V incoming=fill+white*lobes;
+        if(bounce.active) {
+            const auto secondary=bounce.sample(p,n,hit.shape);
+            // Intercept part of the distant ambient field instead of adding
+            // the entire near return on top of the distant illumination.
+            ambient=ambient*(1-secondary.cover)+secondary.indirect;
+            diffuse=base*(ambient+light)*(1-m.metal);
+            incoming=incoming*(1-secondary.gloss)+secondary.reflected;
+        }
+        V environment=incoming*gloss*((1-.53f*m.roughness)*ao);
         V colour=diffuse+environment+light*fresnel*(distribution*shadow)+base*m.luminous;
         if(emitter.radius>0 && irradiance[k].y>0) {
             V diff=emitter.pose.origin-p;
@@ -804,10 +839,13 @@ struct Scene {
             if(emitter.radius>0 && !emitter.shadow.render<true>(shape,world,i)) return {};
             if(!shade.render<true>(shape,world,i)) return {};
         }
+        bounce.active=false;
         if(coating.body>=0) {
             Pose receiver;
             if(!current(coating.body,receiver) || !reflectScene(camera,receiver,quality)) return {};
         }
+        if(bounce.radius>0 && !bounce.gather(camera,quality,shapes,poses,
+                [&](int i,V p,V n) { return indirectHit(i,p,n); })) return {};
         std::string data(3*w*h,0);
         std::vector<V> integral;
         if(count>1) integral.resize(w*h);
