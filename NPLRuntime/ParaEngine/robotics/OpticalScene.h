@@ -295,6 +295,36 @@ struct Scene {
     float radius=1,angle=.1f,nearPlane=.001f;
     std::vector<Pose> poses;
     Buffer shade,view;
+    // One finite area source in addition to the directional light. Intensities
+    // specify linear irradiance at unit distance. Its perspective depth buffer
+    // and its penumbra are independent of the viewing camera.
+    struct Emitter {
+        Pose pose;
+        V flux;
+        float radius=0,fov=0;
+        Buffer shadow;
+        bool setup(std::istream& in) {
+            V p,t;
+            if(radius>0 || !(in>>p>>t>>flux>>radius>>fov) ||
+               !bounded(p,-10000,10000) || !bounded(t,-10000,10000) || !bounded(flux,0,1000) ||
+               !(radius>=.0001f && radius<=100 && fov>=1 && fov<=160) ||
+               dot(t-p,t-p)<1.e-8f) return false;
+            V up=std::abs(unit(t-p).z)<.99f ? V{0,0,1} : V{0,1,0};
+            return pose.look(p,t,up);
+        }
+        bool start(int resolution) {
+            Lens cam;
+            if(!cam.setup(resolution,resolution,fov)) return false;
+            cam.axes=pose;
+            cam.nearPlane=std::max(.0001f,.1f*radius);
+            shadow.start(cam,true);
+            return true;
+        }
+    } emitter;
+    // Visibility of the two light sources and local ambient occlusion.
+    // Filter these terms independently of surface colour and specular detail.
+    std::vector<V> irradiance,scratch;
+
 
     // Text is accepted once, during setup. Each subsequent exposure reads only
     // current rigid transforms. Parsing and allocation are bounded for shared worlds.
@@ -312,6 +342,10 @@ struct Scene {
                    !bounded(sun,0,12) || !bounded(centre,-10000,10000) ||
                    !(radius>.001f && radius<=1000 && angle>=0 && angle<=.6f)) return false;
                 direction=unit(direction);
+                continue;
+            }
+            if(kind=="panel") {
+                if(!emitter.setup(input)) return false;
                 continue;
             }
             if(kind=="ambient") {
@@ -422,6 +456,98 @@ struct Scene {
         return std::max(.24f,1-1.94f*sum/count);
     }
 
+    float areaVisibility(V p,V n,int quality) const {
+        const Lens& l=emitter.shadow.cam;
+        V q=l.axes.local(p-l.axes.origin);
+        if(q.z<=l.nearPlane) return 0;
+        V uv=l.project(q);
+        float edge=std::min({uv.x,uv.y,l.w-1-uv.x,l.h-1-uv.y});
+        if(!(edge>0)) return 0;
+        V a=l.axes.local(n);
+        float plane=dot(a,q);
+        if(plane>=0) return 0;
+        float pixel=q.z*l.pitch;
+        float bias=pixel*(.38f+.2f/(.12f-plane/q.z));
+        // On a tilted receiver a neighbouring shadow texel may lie on the
+        // receiver itself. Intersect that ray with the local tangent plane.
+        auto probe=[&](float dx,float dy) {
+            int i=(int)(uv.x+dx+.5f),j=(int)(uv.y+dy+.5f);
+            if(i<0 || i>=l.w || j<0 || j>=l.h) return -1.f;
+            float slope=(i-uv.x)*a.x-(j-uv.y)*a.y;
+            float denominator=plane+pixel*slope;
+            if(denominator>.25f*plane) return -1.f;
+            float d=q.z*plane/denominator-emitter.shadow.depth[j*l.w+i]-bias;
+            return d;
+        };
+        float spread=std::min(44.f,.45f*emitter.radius/pixel),hits=0,depth=0;
+        for(int i=0;i<7;++i) {
+            float k=i==0 ? 0 : spread;
+            float gap=probe(k*taps[i].x,k*taps[i].y);
+            if(gap>0) { ++hits;depth+=gap; }
+        }
+        float disk=1.12f;
+        if(hits>0) {
+            float gap=depth/hits;
+            disk+=std::min(58.f,emitter.radius*gap/(pixel*std::max(l.nearPlane,q.z-gap)));
+        }
+        float rot=2*pi*noise((int)uv.x,(int)uv.y);
+        int count=quality ? 24 : 8;
+        float r=disk*std::sqrt(24.f/count),c=r*std::cos(rot),s=r*std::sin(rot);
+        float total=0;
+        for(int i=0;i<count;++i) {
+            auto u=taps[i];
+            total+=sat(.5f-probe(c*u.x-s*u.y,s*u.x+c*u.y)/l.pitch/q.z);
+        }
+        float t=sat(edge/(l.w*.16f));
+        return (total/count)*t*t*(3-2*t);
+    }
+
+    // A small depth- and normal-aware reconstruction for the sparse light
+    // samples. Work in linear light. The raw colour image is never blurred.
+    void prepareLight(int quality,int samples) {
+        const Lens& cam=view.cam;
+        irradiance.resize(view.depth.size());
+        scratch.resize(view.depth.size());
+        for(int y=0;y<cam.h;++y) for(int x=0;x<cam.w;++x) {
+            int i=y*cam.w+x;
+            const Hit& hit=view.hits[i];
+            if(hit.shape<0) { irradiance[i]={}; continue; }
+            float d=view.depth[i];
+            V p=cam.at(x,y,d),n=hit.normal;
+            if(dot(n,cam.parallel ? cam.axes.z : p-cam.axes.origin)>0) n=n*(-1);
+            float nl=dot(n,direction);
+            irradiance[i]={nl>0 ? visibility(p,n,nl,quality) : 0,
+                           areaVisibility(p,n,quality),occlusion(x,y,p,n,d,quality)};
+        }
+        auto smooth=[&](bool horizontal,int stride) {
+            for(int y=0;y<cam.h;++y) for(int x=0;x<cam.w;++x) {
+                int i=y*cam.w+x;
+                const Hit& hit=view.hits[i];
+                if(hit.shape<0) { scratch[i]={};continue; }
+                float d=view.depth[i];
+                float radius=2.4f*stride*cam.pitch*(cam.parallel ? 1.f : d);
+                V sum=irradiance[i]*6;
+                float weight=6;
+                for(int j=-2;j<=2;++j) {
+                    if(!j) continue;
+                    int u=x+(horizontal ? j*stride : 0), v=y+(horizontal ? 0 : j*stride);
+                    if(u<0 || v<0 || u>=cam.w || v>=cam.h) continue;
+                    int k=v*cam.w+u;
+                    if(view.hits[k].shape!=hit.shape) continue;
+                    float s=dot(hit.normal,view.hits[k].normal);
+                    float z=(d-view.depth[k])/radius;
+                    float w=(std::abs(j)==1 ? 4.f : 1.f)*sat((s-.78f)*5.f)/(1+z*z);
+                    sum=sum+irradiance[k]*w;
+                    weight+=w;
+                }
+                scratch[i]=sum*(1/weight);
+            }
+            scratch.swap(irradiance);
+        };
+        smooth(true,1);smooth(false,1);
+        if(quality) { smooth(true,2*samples);smooth(false,2*samples); }
+    }
+
     V shadePixel(int x,int y,int quality) const {
         const Lens& cam=view.cam;
         int k=y*cam.w+x;
@@ -435,8 +561,8 @@ struct Scene {
         V v=cam.parallel ? cam.axes.z*(-1) : unit(cam.axes.origin-p);
         if(dot(n,v)<0) n=n*(-1);
         float nl=sat(dot(n,direction)),nv=sat(dot(n,v));
-        float ao=occlusion(x,y,p,n,z,quality);
-        float vis=nl>0 ? visibility(p,n,nl,quality) : 0;
+        float ao=emitter.radius>0 ? irradiance[k].z : occlusion(x,y,p,n,z,quality);
+        float vis=emitter.radius>0 ? irradiance[k].x : (nl>0 ? visibility(p,n,nl,quality) : 0);
         V base=m.base*finish(m,model.local(p-model.origin));
         V ambient=mix(ground,sky,.5f+.5f*n.z)*ao;
         V light=sun*(vis*nl);
@@ -460,7 +586,26 @@ struct Scene {
         float b=std::max(0.f,1-dot(reflected,{.712f,.606f,.354f}));
         float lobes=1.8f*sq(spread/(spread+a))+.92f*sq(spread/(spread+b));
         V environment=(fill+white*lobes)*gloss*((1-.53f*m.roughness)*ao);
-        return diffuse+environment+light*fresnel*(distribution*shadow)+base*m.luminous;
+        V colour=diffuse+environment+light*fresnel*(distribution*shadow)+base*m.luminous;
+        if(emitter.radius>0 && irradiance[k].y>0) {
+            V diff=emitter.pose.origin-p;
+            float distance2=dot(diff,diff);
+            V axis=unit(diff);
+            float facing=sat(-dot(axis,emitter.pose.z));
+            float cosI=sat(dot(n,axis));
+            float attenuation=1/(distance2+sq(emitter.radius));
+            V power=emitter.flux*(cosI*facing*attenuation*irradiance[k].y);
+            V bisect=unit(axis+v);
+            float nh2=sat(dot(n,bisect)),vh2=sat(dot(v,bisect));
+            // Approximate the finite emitter by broadening the specular lobe
+            // according to its subtended angle, not by clipping highlights.
+            float alpha=std::min(1.f,a2+sq(emitter.radius)*attenuation*.25f);
+            float ndf=alpha/sq(1+(alpha-1)*sq(nh2));
+            float mask=1/(4*(nv*(1-g)+g)*(cosI*(1-g)+g));
+            V fr=mix(f0,white,sq(sq(1-vh2))*(1-vh2));
+            colour=colour+power*(base*(1-m.metal)+fr*(mask*ndf));
+        }
+        return colour;
     }
 
     static unsigned char encode(float value) {
@@ -484,6 +629,7 @@ struct Scene {
         V up=std::abs(direction.z)<.99f ? V{0,0,1} : V{0,1,0};
         if(!map.setup(res,res,2*radius,true) || !map.axes.look(centre+direction*(2*radius),centre,up)) return {};
         shade.start(map,true);
+        if(emitter.radius>0 && !emitter.start(std::max(res,512))) return {};
         view.start(camera,false);
         view.hits.assign(view.depth.size(),Hit{});
         for(int i=0;i<(int)shapes.size();++i) {
@@ -493,8 +639,10 @@ struct Scene {
             Pose world=t.transform(shape.anchor);
             if(!bounded(world.origin,-20000,20000)) return {};
             poses[i]=world;
+            if(emitter.radius>0 && !emitter.shadow.render<true>(shape,world,i)) return {};
             if(!shade.render<true>(shape,world,i) || !view.render<false>(shape,world,i)) return {};
         }
+        if(emitter.radius>0) prepareLight(quality,samples);
         std::string data(3*w*h,0);
         for(int j=0;j<h;++j) for(int i=0;i<w;++i) {
             V c;

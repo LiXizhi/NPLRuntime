@@ -77,6 +77,37 @@ int main(int argc, char** argv) try
     check(sim.RenderCamera("lookat 128 96 53 0 0 1 0 0 1 0 0 1", 0).empty(), "degenerate axes");
     check(sim.RenderCamera("eye", -1).empty() && sim.RenderCamera("eye", 3).empty(), "quality");
     check(sim.RenderCamera("eye", 0) == b, "invalid replacement damaged scene");
+    const std::string dim = "sun 0 0 1 0 0 0 0 0 0 1.1 .05\nambient .08 .08 .08 .05 .05 .05\n";
+    auto fixture = [&](const char* x, const char* radius) {
+        return dim + "panel " + x + " 0 1 0 0 0 1.9 1.9 1.9 " + radius + " 110\n";
+    };
+    const auto left = fixture("-.76", ".04");
+    const auto right = fixture(".76", ".04");
+    check(sim.SetVisualScene(left + floorShape), "area light without caster");
+    const auto floor = sim.RenderCamera("eye", 1);
+    check(red(floor, 21, 48) > red(floor, 117, 48) + 25, "local light has no falloff");
+    check(sim.SetVisualScene(left + floorShape + ball), "area light with caster");
+    const auto area = sim.RenderCamera("eye", 1);
+    check(red(area, 87, 48) + 35 < red(floor, 87, 48), "missing area shadow");
+    check(area == sim.RenderCamera(observer, 1), "camera binding changed projected light");
+    check(sim.SetVisualScene(right + floorShape + ball), "area light mirrored");
+    for (int quality = 0; quality <= 2; ++quality) {
+        auto reversed = sim.RenderCamera("eye", quality);
+        check(red(reversed, 87, 48) > red(reversed, 41, 48) + 35, "area shadow not mirrored");
+        check(sim.RenderCamera("plan", quality).size() == area.size(), "orthographic panel");
+        check(sim.RenderCamera("eye", quality) == reversed, "stale light or view buffer");
+    }
+    check(sim.SetVisualScene(fixture("-.76", ".49") + floorShape + ball), "large area light");
+    const auto broad = sim.RenderCamera("eye", 1);
+    check(red(broad, 87, 48) > red(area, 87, 48) + 10, "radius did not change penumbra");
+    check(!sim.SetVisualScene(left + right + floorShape), "duplicate panel");
+    check(!sim.SetVisualScene(fixture("0", "-1") + floorShape), "negative emitter radius");
+    check(!sim.SetVisualScene("panel 0 0 0 0 0 0 1 1 1 .2 60 " + floorShape), "no light axis");
+    check(!sim.SetVisualScene("panel 0 0 1 0 0 0 1 1 1 .2 180 " + floorShape), "invalid cone");
+    check(!sim.SetVisualScene("panel 0 0 1 0 0 0 -1 1 1 .2 60 " + floorShape), "negative energy");
+    check(broad == sim.RenderCamera("eye", 1), "invalid lamp damaged scene");
+    check(sim.SetVisualScene(describe(false)) && sim.RenderCamera("eye", 0) == b,
+          "legacy lighting changed after removing lamp");
     check(t == sim.GetTime() && sim.CaptureRayImage("eye", "depth16") == z,
           "observing mutated time or ray depth");
     // Move transverse to the light so the new shadow misses the old silhouette.
