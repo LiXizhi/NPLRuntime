@@ -6,6 +6,7 @@
 #include "ParaEngine.h"
 #include "Core/ParaEngineAppBase.h"
 #include "ParaWorldAsset.h"
+#include "3dengine/BaseObject.h"
 #include "SceneState.h"
 #include "ParaXModel/ParaXModel.h"
 #include "ParaXModel/ParaXBone.h"
@@ -234,9 +235,9 @@ namespace
 
 	void TestZeroRateSilenceAndEmitterShapes()
 	{
+		CBaseObject owner;
 		SceneState sceneState;
-		char dummyObjA = 0;
-		sceneState.SetCurrentSceneObject(reinterpret_cast<CBaseObject*>(&dummyObjA));
+		sceneState.SetCurrentSceneObject(&owner);
 
 		// 1. Regression check: rate == 0 with empty particles must spawn ZERO particles
 		ParticleSystem silentSys;
@@ -335,6 +336,21 @@ namespace
 			Particle p = coneSys.emitter->newParticle(0, 0);
 			TEST_CHECK(p.speed.y > 11.5f);
 		}
+
+		// The scene object's multipliers apply when the system spawns particles.
+		InitConstAnim(coneSys.rate, 40.0f);
+		owner.SetParticleEmissionScale(2.0f);
+		owner.SetParticleVelocityScale(0.5f);
+		coneSys.setup(&sceneState, 0, 0);
+		coneSys.update(&sceneState, 0.05f);
+		ParticleList* scaled = coneSys.GetCurrentInstance(&sceneState, false);
+		TEST_CHECK(scaled && scaled->particles.size() == 4);
+		if (scaled)
+		{
+			for (const Particle& p : scaled->particles)
+				TEST_CHECK(std::fabs(p.speed.length() - 6.0f) < 0.05f);
+		}
+		sceneState.SetCurrentSceneObject(nullptr);
 	}
 
 	CParaXModel* CreateSampleFireworkAndRibbonModel()
@@ -468,12 +484,12 @@ namespace
 
 	void TestFireworkCascadeAndRibbonSimulation()
 	{
-		ref_ptr<CParaXModel> m(CreateSampleFireworkAndRibbonModel());
+		CBaseObject ownerA;
+		CBaseObject ownerB;
 		SceneState sceneState;
-		char ownerA = 0;
-		char ownerB = 0;
+		ref_ptr<CParaXModel> m(CreateSampleFireworkAndRibbonModel());
 
-		sceneState.SetCurrentSceneObject(reinterpret_cast<CBaseObject*>(&ownerA));
+		sceneState.SetCurrentSceneObject(&ownerA);
 		ParticleSystem& rocketSys = m->particleSystems[0];
 		ParticleSystem& trailSys = m->particleSystems[1];
 		ParticleSystem& shellSys = m->particleSystems[2];
@@ -522,7 +538,7 @@ namespace
 		for (int step = 0; step <= 10; ++step)
 		{
 			// Owner A moves along +X
-			sceneState.SetCurrentSceneObject(reinterpret_cast<CBaseObject*>(&ownerA));
+			sceneState.SetCurrentSceneObject(&ownerA);
 			m->bones[0].mat = Matrix4::IDENTITY;
 			m->bones[0].mat.setTrans(Vector3(step * 0.2f, 0.0f, 0.0f));
 			RibbonInstance* instA = rb.GetCurrentInstance(&sceneState, true);
@@ -531,7 +547,7 @@ namespace
 			rb.update(&sceneState, 0.02f);
 
 			// Owner B stays stationary at (0, 5, 0)
-			sceneState.SetCurrentSceneObject(reinterpret_cast<CBaseObject*>(&ownerB));
+			sceneState.SetCurrentSceneObject(&ownerB);
 			m->bones[0].mat = Matrix4::IDENTITY;
 			m->bones[0].mat.setTrans(Vector3(0.0f, 5.0f, 0.0f));
 			RibbonInstance* instB = rb.GetCurrentInstance(&sceneState, true);
@@ -540,9 +556,9 @@ namespace
 			rb.update(&sceneState, 0.02f);
 		}
 
-		sceneState.SetCurrentSceneObject(reinterpret_cast<CBaseObject*>(&ownerA));
+		sceneState.SetCurrentSceneObject(&ownerA);
 		RibbonInstance* instA = rb.GetCurrentInstance(&sceneState, false);
-		sceneState.SetCurrentSceneObject(reinterpret_cast<CBaseObject*>(&ownerB));
+		sceneState.SetCurrentSceneObject(&ownerB);
 		RibbonInstance* instB = rb.GetCurrentInstance(&sceneState, false);
 
 		TEST_CHECK(instA != nullptr && instB != nullptr && instA != instB);
@@ -555,7 +571,7 @@ namespace
 		TEST_CHECK((topEdge - botEdge).length() > 0.4f);
 
 		// Teleport Owner A beyond maxStepDist (6.0f) -> ribbon breaks cleanly
-		sceneState.SetCurrentSceneObject(reinterpret_cast<CBaseObject*>(&ownerA));
+		sceneState.SetCurrentSceneObject(&ownerA);
 		m->bones[0].mat = Matrix4::IDENTITY;
 		m->bones[0].mat.setTrans(Vector3(25.0f, 0.0f, 0.0f));
 		instA->m_bUpdated = false;
@@ -575,6 +591,7 @@ namespace
 			alive = rb.AnimateExistingSegments(0.15f, Vector3(0, 0, 0), instA);
 		TEST_CHECK(!alive);
 		TEST_CHECK(instA->segs.size() < 2);
+		sceneState.SetCurrentSceneObject(nullptr);
 	}
 
 	void VerifyRoundTrippedModel(CParaXModel* loaded, const char* label)
