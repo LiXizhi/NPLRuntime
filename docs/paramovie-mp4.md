@@ -72,8 +72,13 @@ The camera can also be a numerical simulation with its own renderer. The RGB pat
 
 ## Reproduction
 
-Run `script/apps/Aries/Creator/Game/Tasks/HandLab/test/RGBExportChecks.lua` in a desktop main state with MP4 enabled and call its exported `Run()`. It covers both directions of session mismatch, byte count errors, cancellation, empty input, binary strings and existing files. Decode the returned 130 × 82 sample. The first frame shows red above blue and the second shows green above black. Check for two frames at 10 fps. In a build without MP4, the new entry points return false.
+Load [test_paramovie_mp4.lua](../NPLRuntime/tests/test_paramovie_mp4.lua) from the desktop NPL main state with an active render window, MP4 enabled and no other capture in progress. Call its exported `Run()` once. The test uses unique paths under `temp/ParaMovie/`. It checks invalid sizes, rates and suffixes, mixed input types, incorrect byte counts, empty recordings, cancellation and existing files.
 
-The ParaWorld desktop example is `script/apps/Aries/Creator/Game/Tasks/HandLab/Film.lua`. Its `test/ExportChecks.lua` exercises invalid sizes and rates, wrong suffix, a second begin, empty session, cancellation, an existing file and four frames at a fixed physics tick. Decode the returned sample and check 640 × 360, 25 fps, 4 frames, 0.16 s. The complete HandLab demonstration produces 645 frames in 25.8 s. Verify timestamp `i/25` for every frame, including shot changes, and check that operator-only progress UI stays out of the file.
+Decode the two files returned by the test.
+
+- `rgb` should contain two 130 × 82 frames at 10 fps. The first frame shows red above blue and the second shows green above black.
+- `screen.path` should contain four 640 × 360 frames at 25 fps, lasting 0.16 s. No physics step is requested between frames.
+
+On builds without MP4, check that `IsMP4Supported()` returns false and skip the recordings.
 
 Implementation lives in [ParaScriptingMP4.cpp](../NPLRuntime/ParaEngine/ParaScriptBindings/ParaScriptingMP4.cpp), [ParaScripting5.cpp](../NPLRuntime/ParaEngine/ParaScriptBindings/ParaScripting5.cpp) and [ParaEngineAppBase.cpp](../NPLRuntime/ParaEngine/Core/ParaEngineAppBase.cpp).
