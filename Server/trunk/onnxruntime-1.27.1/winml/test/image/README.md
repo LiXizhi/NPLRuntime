@@ -124,4 +124,4 @@ c. Bind with Property (**TODO**)
 * Gray8
 
 # Implementation
-Googletest's [value parameterized tests](https://github.com/google/googletest/blob/master/googletest/docs/advanced.md#value-parameterized-tests) are used.
+Googletest's [value parameterized tests](https://google.github.io/googletest/advanced.html#value-parameterized-tests) are used.
