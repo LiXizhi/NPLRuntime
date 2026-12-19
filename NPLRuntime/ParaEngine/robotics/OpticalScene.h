@@ -132,6 +132,10 @@ struct Lens {
     int w=0,h=0;
     float pitch=0,nearPlane=.001f;
     bool parallel=false;
+    // Physical lengths use the same units as the camera pose. Positive
+    // shifts move the principal point toward the local +X and +Y axes.
+    float focus=1,diameter=0,falloff=0,shiftX=0,shiftY=0;
+    V exposure{1,1,1};
 
     bool setup(int width,int height,float fov,bool ortho=false) {
         if(width<1 || height<1 || width>4096 || height>4096 || width>4194304/height ||
@@ -142,11 +146,11 @@ struct Lens {
     }
     V at(int x,int y,float depth) const {
         float step=parallel ? pitch : pitch*depth;
-        return axes.point({(x+.5f-w*.5f)*step,(h*.5f-y-.5f)*step,depth});
+        return axes.point({(x+.5f-w*.5f-shiftX)*step,(h*.5f-y-.5f-shiftY)*step,depth});
     }
     V project(V p) const {
         float r=1/(parallel ? pitch : p.z*pitch);
-        return {w*.5f+p.x*r-.5f,h*.5f-p.y*r-.5f,parallel ? p.z : 1/p.z};
+        return {w*.5f+p.x*r-.5f+shiftX,h*.5f-p.y*r-.5f-shiftY,parallel ? p.z : 1/p.z};
     }
 };
 
@@ -172,8 +176,12 @@ struct Buffer {
     float plane(V v,int side) const {
         if(!side) return v.z-cam.nearPlane;
         float extent=(cam.parallel ? 1.f : v.z)*cam.pitch*.5f;
-        if(side<3) return cam.w*extent+(side==1 ? v.x : -v.x);
-        return cam.h*extent+(side==3 ? v.y : -v.y);
+        if(side<3) {
+            float x=v.x+2*extent*cam.shiftX;
+            return cam.w*extent+(side==1 ? x : -x);
+        }
+        float y=v.y+2*extent*cam.shiftY;
+        return cam.h*extent+(side==3 ? y : -y);
     }
     template<bool Shadow>
     bool triangle(const Vertex& va,const Vertex& vb,const Vertex& vc,int index) {
@@ -615,13 +623,38 @@ struct Scene {
         return static_cast<unsigned char>(255*std::sqrt(value)+.5f);
     }
 
+    // Integrate radiance across the entrance pupil. Translate the viewpoint
+    // WITHOUT toe-in, and shift the frustum to hold the focal plane fixed.
+    // Pairs of opposite taps preserve the chief ray. Visibility and specular
+    // reflections are recomputed per tap; the light buffers are shared.
+    static Lens pupil(Lens lens,int i,int count,int quality) {
+        if(count==1) return lens;
+        int k=i/2;
+        float angle=.39269908f+2.39996323f*k;
+        float radius=lens.diameter*.5f*std::sqrt((2*k+1.f)/count);
+        if(i%2) radius=-radius;
+        float x=radius*std::cos(angle),y=radius*std::sin(angle);
+        lens.axes.origin=lens.axes.origin+lens.axes.x*x+lens.axes.y*y;
+        lens.shiftX=x/(lens.focus*lens.pitch);
+        lens.shiftY=y/(lens.focus*lens.pitch);
+        if(quality==2) {
+            // Interleave subpixel coverage with aperture sampling. Each
+            // opposite pair also has zero mean offset on the pixel.
+            float j=i%2 ? -.25f : .25f;
+            lens.shiftX+=k%2 ? -j : j;
+            lens.shiftY+=k%4<2 ? j : -j;
+        }
+        return lens;
+    }
+
     template<class Transform>
     std::string render(Lens camera,int quality,Transform current) {
         if(shapes.empty() || quality<0 || quality>2 || camera.w<1 || camera.h<1) return {};
         int w=camera.w,h=camera.h;
-        int samples=quality==2 ? 2 : 1;
+        int count=camera.diameter>0 ? (quality==2 ? 12 : quality==1 ? 6 : 4) : 1;
+        int samples=quality==2 && count==1 ? 2 : 1;
+        if(quality==2 && w>1048576/h) return {};
         if(samples>1) {
-            if(w>1048576/h) return {};
             camera.w*=2;camera.h*=2;camera.pitch*=.5f;
         }
         Lens map;
@@ -630,8 +663,6 @@ struct Scene {
         if(!map.setup(res,res,2*radius,true) || !map.axes.look(centre+direction*(2*radius),centre,up)) return {};
         shade.start(map,true);
         if(emitter.radius>0 && !emitter.start(std::max(res,512))) return {};
-        view.start(camera,false);
-        view.hits.assign(view.depth.size(),Hit{});
         for(int i=0;i<(int)shapes.size();++i) {
             auto& shape=shapes[i];
             Pose t;
@@ -640,19 +671,38 @@ struct Scene {
             if(!bounded(world.origin,-20000,20000)) return {};
             poses[i]=world;
             if(emitter.radius>0 && !emitter.shadow.render<true>(shape,world,i)) return {};
-            if(!shade.render<true>(shape,world,i) || !view.render<false>(shape,world,i)) return {};
+            if(!shade.render<true>(shape,world,i)) return {};
         }
-        if(emitter.radius>0) prepareLight(quality,samples);
         std::string data(3*w*h,0);
-        for(int j=0;j<h;++j) for(int i=0;i<w;++i) {
-            V c;
-            if(samples==1) c=shadePixel(i,j,quality);
-            else {
-                for(int y=2*j;y<=2*j+1;++y) for(int x=2*i;x<=2*i+1;++x)
-                    c=c+shadePixel(x,y,quality)*.25f;
+        std::vector<V> integral;
+        if(count>1) integral.resize(w*h);
+        for(int a=0;a<count;++a) {
+            view.start(pupil(camera,a,count,quality),false);
+            view.hits.assign(view.depth.size(),Hit{});
+            for(int i=0;i<(int)shapes.size();++i)
+                if(!view.render<false>(shapes[i],poses[i],i)) return {};
+            if(emitter.radius>0) prepareLight(quality,samples);
+            for(int j=0;j<h;++j) for(int i=0;i<w;++i) {
+                V c;
+                if(samples==1) c=shadePixel(i,j,quality);
+                else {
+                    for(int y=2*j;y<=2*j+1;++y) for(int x=2*i;x<=2*i+1;++x)
+                        c=c+shadePixel(x,y,quality)*.25f;
+                }
+                int pixel=j*w+i;
+                if(count>1) {
+                    integral[pixel]=integral[pixel]+c;
+                    if(a+1<count) continue;
+                    c=integral[pixel]*(1.f/count);
+                }
+                if(camera.falloff>0) {
+                    float r2=(sq(i+.5f-w*.5f)+sq(j+.5f-h*.5f))*sq(camera.pitch*samples);
+                    c=c*mix(1.f,1.f/sq(1+r2),camera.falloff);
+                }
+                c=c*camera.exposure;
+                int k=3*pixel;
+                data[k]=encode(c.x); data[k+1]=encode(c.y); data[k+2]=encode(c.z);
             }
-            auto k=3*(j*w+i);
-            data[k]=encode(c.x); data[k+1]=encode(c.y); data[k+2]=encode(c.z);
         }
         return data;
     }

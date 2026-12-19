@@ -66,6 +66,36 @@ int main(int argc, char** argv) try
     check(sim.RenderCamera("plan", 1).size() == a.size(), "orthographic view");
     check(sim.RenderCamera(observer, 2).size() == a.size(), "supersampling");
     check(sim.RenderCamera("eye", 0) == b, "render depends on previous camera");
+    check(sim.RenderCamera("photo 1 0 0 1 1 1 eye", 0) == b, "neutral exposure");
+    for (const auto invalid : {"photo 0 0 0 1 1 1 eye", "photo 1 -.01 0 1 1 1 eye",
+            "photo .01 .01 0 1 1 1 eye", "photo 1 .01 1.1 1 1 1 eye",
+            "photo 1 .01 0 -1 1 1 eye", "photo 1 .01 0 1 1 1 plan", "photo 1 .01 0 1 1 1eye",
+            "photo 1 .01 0 1 1 1 ", "photo 1 .01 0 1 1 1 eye\nextra"})
+        check(sim.RenderCamera(invalid, 0).empty(), "invalid photo descriptor");
+    const auto edges = sim.RenderCamera("photo 1 0 1 1 1 1 eye", 1);
+    check(red(edges, 6, 7) + 8 < red(sim.RenderCamera("eye", 1), 6, 7), "missing radial falloff");
+    const auto tint = sim.RenderCamera("photo 1 0 0 0 1 1 eye", 0);
+    for (size_t i=0;i<b.size();i+=3)
+        check(tint[i]==0 && tint[i+1]==b[i+1] && tint[i+2]==b[i+2], "exposure channel crosstalk");
+
+    // A high-contrast edge is exactly one metre from the lens. The edge
+    // must stay sharp there, but cover both sides of the boundary at half
+    // that focus distance. Every subview has a different occlusion test.
+    const std::string chart =
+        "sun 0 0 1 0 0 0 0 0 0 1 .03 ambient .8 .8 .8 .8 .8 .8 "
+        "box world 0 0 -.25 1 0 0 0 1.8 1.8 .05 0 12 .006 .006 .006 .8 0 0 0 0 "
+        "box world -.5 0 -.002 1 0 0 0 .5 1 .002 0 12 1 1 1 .8 0 0 0 0";
+    check(sim.SetVisualScene(chart), "focus chart");
+    for(int quality=0;quality<=2;++quality) {
+        const auto focused=sim.RenderCamera("photo 1 .16 0 1 1 1 eye",quality);
+        const auto blurred=sim.RenderCamera("photo .5 .16 0 1 1 1 eye",quality);
+        check(red(focused,63,48)>red(focused,64,48)+100,"focus plane drift");
+        check(red(blurred,64,48)>red(focused,64,48)+35 &&
+              red(blurred,63,48)+20<red(focused,63,48),"no parallax at occlusion boundary");
+        check(blurred==sim.RenderCamera("photo .5 .16 0 1 1 1 "+observer,quality),"different photo rays");
+        check(blurred==sim.RenderCamera("photo .5 .16 0 1 1 1 eye",quality),"non-deterministic pupil");
+    }
+    check(sim.SetVisualScene(describe(false)) && sim.RenderCamera("eye",0)==b,"stale focus");
     check(!sim.SetVisualScene(floorShape + "box unknown" + ball.substr(ball.find(" 0"))), "missing body");
     check(!sim.SetVisualScene(floorShape + "unknown"), "unknown command");
     check(!sim.SetVisualScene(floorShape + std::string(1, '\0')), "NUL in scene");

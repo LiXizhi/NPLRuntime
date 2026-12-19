@@ -593,9 +593,22 @@ std::string ParaScripting::MuJoCoSimulation::RenderCamera(const std::string& cam
 	auto column = [](const mjtNum* r) -> V { return {float(r[0]),float(r[3]),float(r[6])}; };
 	auto point = [](const mjtNum* t) -> V { return {float(t[0]),float(t[1]),float(t[2])}; };
 	Lens lens;
-	if (camera.compare(0, 7, "lookat ") == 0)
+	std::string view = camera;
+	const bool photo = camera.compare(0, 6, "photo ") == 0;
+	if (photo)
 	{
-		std::istringstream in(camera.substr(7));
+		std::istringstream in(camera.substr(6));
+		in.imbue(std::locale::classic());
+		if (!(in >> lens.focus >> lens.diameter >> lens.falloff >> lens.exposure) ||
+			!(lens.focus >= .001f && lens.focus <= 10000 &&
+			  lens.diameter >= 0 && lens.diameter <= .25f && lens.diameter <= .5f*lens.focus &&
+			  lens.falloff >= 0 && lens.falloff <= 1) ||
+			!bounded(lens.exposure,0,16) || in.peek() != ' ') return {};
+		if (!std::getline(in >> std::ws, view) || view.empty() || !in.eof()) return {};
+	}
+	if (view.compare(0, 7, "lookat ") == 0)
+	{
+		std::istringstream in(view.substr(7));
 		in.imbue(std::locale::classic());
 		int w, h;
 		float fov;
@@ -607,7 +620,7 @@ std::string ParaScripting::MuJoCoSimulation::RenderCamera(const std::string& cam
 	}
 	else
 	{
-		int i = mj_name2id(m, mjOBJ_CAMERA, camera.c_str());
+		int i = mj_name2id(m, mjOBJ_CAMERA, view.c_str());
 		if (i < 0 || m->cam_sensorsize[2*i] > 0 || m->cam_sensorsize[2*i+1] > 0) return {};
 		if (!lens.setup(m->cam_resolution[2*i], m->cam_resolution[2*i+1], float(m->cam_fovy[i]),
 			m->cam_projection[i] == mjPROJ_ORTHOGRAPHIC)) return {};
@@ -616,6 +629,7 @@ std::string ParaScripting::MuJoCoSimulation::RenderCamera(const std::string& cam
 		lens.nearPlane = m_impl->visuals->nearPlane;
 	}
 	if (!bounded(lens.axes.origin,-10000,10000)) return {};
+	if (photo && lens.parallel) return {};
 	return m_impl->visuals->render(lens, quality, [&](int id, Pose& pose) {
 		if (id < 0 || id >= m->nbody) return false;
 		auto r = d->xmat + 9*id;
