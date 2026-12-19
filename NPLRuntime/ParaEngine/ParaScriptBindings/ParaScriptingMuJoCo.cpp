@@ -106,6 +106,18 @@ double ParaScripting::ParaMuJoCo::GetQVel(int handle, int index) { std::shared_p
 bool ParaScripting::ParaMuJoCo::SetQVel(int handle, int index, double value) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation && simulation->SetQVel(index, value); }
 double ParaScripting::ParaMuJoCo::GetControl(int handle, int index) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->GetControl(index) : 0.0; }
 bool ParaScripting::ParaMuJoCo::SetControl(int handle, int index, double value) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation && simulation->SetControl(index, value); }
+bool ParaScripting::ParaMuJoCo::SetBodyWrench(int handle, int bodyId, double fx, double fy, double fz, double tx, double ty, double tz)
+{
+	std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle);
+	return simulation && simulation->SetBodyWrench(bodyId, fx, fy, fz, tx, ty, tz);
+}
+
+double ParaScripting::ParaMuJoCo::GetBodyWrench(int handle, int bodyId, int component)
+{
+	std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle);
+	return simulation ? simulation->GetBodyWrench(bodyId, component) : 0.0;
+}
+
 int ParaScripting::ParaMuJoCo::NameToId(int handle, int objectType, const std::string& name) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->NameToId(objectType, name) : -1; }
 int ParaScripting::ParaMuJoCo::FindBody(int handle, const std::string& name) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->FindBody(name) : -1; }
 int ParaScripting::ParaMuJoCo::FindJoint(int handle, const std::string& name) { std::shared_ptr<MuJoCoSimulation> simulation = GetSimulation(handle); return simulation ? simulation->FindJoint(name) : -1; }
@@ -203,6 +215,8 @@ void ParaScripting::CNPLScriptingState::LoadHAPI_MuJoCo()
 			def("SetQVel", &ParaMuJoCo::SetQVel),
 			def("GetControl", &ParaMuJoCo::GetControl),
 			def("SetControl", &ParaMuJoCo::SetControl),
+			def("SetBodyWrench", &ParaMuJoCo::SetBodyWrench),
+			def("GetBodyWrench", &ParaMuJoCo::GetBodyWrench),
 			def("NameToId", &ParaMuJoCo::NameToId),
 			def("FindBody", &ParaMuJoCo::FindBody),
 			def("FindJoint", &ParaMuJoCo::FindJoint),

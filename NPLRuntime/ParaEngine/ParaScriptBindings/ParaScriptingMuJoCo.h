@@ -40,6 +40,9 @@ namespace ParaScripting
 		bool SetQVel(int index, double value);
 		double GetControl(int index) const;
 		bool SetControl(int index, double value);
+		// MuJoCo world axes, at the selected body's centre of mass. Persistent until replaced or reset.
+		bool SetBodyWrench(int bodyId, double fx, double fy, double fz, double tx, double ty, double tz);
+		double GetBodyWrench(int bodyId, int component) const;
 		int NameToId(int objectType, const std::string& name) const;
 		int FindBody(const std::string& name) const;
 		int FindJoint(const std::string& name) const;
@@ -129,6 +132,8 @@ namespace ParaScripting
 		static bool SetQVel(int handle, int index, double value);
 		static double GetControl(int handle, int index);
 		static bool SetControl(int handle, int index, double value);
+		static bool SetBodyWrench(int handle, int bodyId, double fx, double fy, double fz, double tx, double ty, double tz);
+		static double GetBodyWrench(int handle, int bodyId, int component);
 		static int NameToId(int handle, int objectType, const std::string& name);
 		static int FindBody(int handle, const std::string& name);
 		static int FindJoint(int handle, const std::string& name);

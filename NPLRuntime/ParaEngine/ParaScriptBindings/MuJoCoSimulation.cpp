@@ -426,6 +426,30 @@ bool ParaScripting::MuJoCoSimulation::SetControl(int index, double value)
 	return true;
 }
 
+bool ParaScripting::MuJoCoSimulation::SetBodyWrench(int bodyId, double fx, double fy, double fz, double tx, double ty, double tz)
+{
+	// Validate the entire request before replacing the existing applied load.
+	// Index zero is the fixed world. No control or integration state is advanced.
+	if (!IsValid() || bodyId <= 0 || bodyId >= m_impl->model->nbody)
+		return false;
+	const double values[] = { fx, fy, fz, tx, ty, tz };
+	for (double v : values)
+	{
+		if (!std::isfinite(v) || std::abs(v) > mjMAXVAL)
+			return false;
+	}
+	mjtNum* dst = m_impl->data->xfrc_applied + 6 * bodyId;
+	std::copy(values, values + 6, dst);
+	return true;
+}
+
+double ParaScripting::MuJoCoSimulation::GetBodyWrench(int bodyId, int component) const
+{
+	if (!IsValid() || bodyId <= 0 || bodyId >= m_impl->model->nbody || component < 0 || component >= 6)
+		return 0.0;
+	return m_impl->data->xfrc_applied[6 * bodyId + component];
+}
+
 int ParaScripting::MuJoCoSimulation::NameToId(int objectType, const std::string& name) const
 {
 	return IsValid() ? mj_name2id(m_impl->model, objectType, name.c_str()) : -1;
