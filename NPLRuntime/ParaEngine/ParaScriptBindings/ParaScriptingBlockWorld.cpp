@@ -100,6 +100,36 @@ bool ParaScripting::ParaBlockWorld::RegisterBlockTemplate(const object& pWorld_,
 	return RegisterBlockTemplate_(pWorld, templateId, params);
 }
 
+bool ParaScripting::ParaBlockWorld::UnregisterBlockTemplate(const object& pWorld_, uint16_t templateId)
+{
+	GETBLOCKWORLD(pWorld, pWorld_);
+	if (!pWorld || templateId < CUSTOM_BLOCK_ID_BEGIN)
+		return false;
+	return pWorld->UnregisterTemplate(templateId);
+}
+
+void ParaScripting::ParaBlockWorld::SetBlockIdRemap(const object& pWorld_, const object& remapTable)
+{
+	GETBLOCKWORLD(pWorld, pWorld_);
+	if (!pWorld)
+		return;
+	std::unordered_map<uint16_t, uint16_t> remap;
+	if (type(remapTable) == LUA_TTABLE)
+	{
+		for (luabind::iterator it(remapTable), end; it != end; ++it)
+		{
+			if (type(it.key()) == LUA_TNUMBER && type(*it) == LUA_TNUMBER)
+			{
+				int k = object_cast<int>(it.key());
+				int v = object_cast<int>(*it);
+				if (k > 0 && k < 65536 && v > 0 && v < 65536)
+					remap[static_cast<uint16_t>(k)] = static_cast<uint16_t>(v);
+			}
+		}
+	}
+	pWorld->SetLoadBlockIdRemap(remap);
+}
+
 bool ParaScripting::ParaBlockWorld::RegisterBlockTemplate_(CBlockWorld* pWorld, uint16_t templateId, const object& params)
 {
 	uint32_t attFlag = 0;

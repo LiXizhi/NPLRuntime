@@ -352,7 +352,7 @@ namespace ParaEngine
 		m_totalFaceCount = 0;
 		auto flush = [&]() {
 			if (batch.empty()) return true;
-			int index = 0, faces = int(batch.size()/4);
+			int32 index = 0, faces = int32(batch.size()/4);
 			auto buf = RequestMemoryBuffer(faces, &index);
 			if (!buf.IsValid()) { SetChunkDirty(true); return false; }
 			void* dest = nullptr;

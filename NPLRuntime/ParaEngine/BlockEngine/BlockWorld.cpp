@@ -970,6 +970,29 @@ BlockTemplate* CBlockWorld::RegisterTemplate(uint16_t id, uint32_t attFlag, uint
 	return newTemplate;
 }
 
+bool CBlockWorld::UnregisterTemplate(uint16_t id)
+{
+	if (id < 2000)
+		return false;
+	auto it = m_blockTemplates.find(id);
+	if (it == m_blockTemplates.end())
+		return false;
+	ClearBlockRenderCache();
+	SAFE_DELETE(it->second);
+	m_blockTemplates.erase(it);
+	return true;
+}
+
+void CBlockWorld::SetLoadBlockIdRemap(const std::unordered_map<uint16_t, uint16_t>& remap)
+{
+	m_loadBlockIdRemap = remap;
+}
+
+void CBlockWorld::ClearLoadBlockIdRemap()
+{
+	m_loadBlockIdRemap.clear();
+}
+
 void CBlockWorld::SetBlockTemplateId(float x, float y, float z, uint16_t templateId)
 {
 	Uint16x3 blockIdx;

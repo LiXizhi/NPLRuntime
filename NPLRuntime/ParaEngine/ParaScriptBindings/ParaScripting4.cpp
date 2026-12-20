@@ -197,6 +197,8 @@ namespace ParaScripting
 					def("LoadRegion", &ParaBlockWorld::LoadRegion),
 					def("UnloadRegion", &ParaBlockWorld::UnloadRegion),
 					def("RegisterBlockTemplate", &ParaBlockWorld::RegisterBlockTemplate),
+					def("UnregisterBlockTemplate", &ParaBlockWorld::UnregisterBlockTemplate),
+					def("SetBlockIdRemap", &ParaBlockWorld::SetBlockIdRemap),
 					def("SetBlockWorldYOffset", &ParaBlockWorld::SetBlockWorldYOffset),
 					def("SetBlockId", &ParaBlockWorld::SetBlockId),
 					def("GetBlockId", &ParaBlockWorld::GetBlockId),

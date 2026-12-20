@@ -55,6 +55,8 @@ namespace ParaScripting
 		*/
 		static bool RegisterBlockTemplate(const object& pWorld, uint16_t templateId, const object& params);
 		static bool RegisterBlockTemplate_(CBlockWorld* pWorld, uint16_t templateId, const object& params);
+		static bool UnregisterBlockTemplate(const object& pWorld, uint16_t templateId);
+		static void SetBlockIdRemap(const object& pWorld, const object& remapTable);
 
 		/** set Block world's y offset in real world coordinate. */
 		static void SetBlockWorldYOffset(const object& pWorld, float offset);
