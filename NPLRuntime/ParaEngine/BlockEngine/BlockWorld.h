@@ -294,6 +294,21 @@ namespace ParaEngine
 		//////////////////////////////////////////////////////////////////////////
 		//template related function
 		BlockTemplate* RegisterTemplate(uint16_t id, uint32_t attFlag, uint16_t category_id);
+		/** Unregister a dynamic mod/custom block template (id >= 2000). */
+		bool UnregisterTemplate(uint16_t id);
+		/** Set a load-time block ID remapping table (oldId -> newId) for world migration/collision defense. */
+		void SetLoadBlockIdRemap(const std::unordered_map<uint16_t, uint16_t>& remap);
+		void ClearLoadBlockIdRemap();
+		inline uint16_t RemapLoadedBlockId(uint16_t id) const
+		{
+			if (!m_loadBlockIdRemap.empty())
+			{
+				auto it = m_loadBlockIdRemap.find(id);
+				if (it != m_loadBlockIdRemap.end())
+					return it->second;
+			}
+			return id;
+		}
 
 		/** return true if refresh world is required. */
 		bool SetBlockVisible(uint16_t templateId, bool value, bool bRefreshWorld = true);
@@ -724,6 +739,7 @@ namespace ParaEngine
 		//Block templates
 		std::map<uint16_t, BlockTemplate*> m_blockTemplates;
 		std::vector<BlockTemplate*> m_blockTemplatesArray;
+		std::unordered_map<uint16_t, uint16_t> m_loadBlockIdRemap;
 
 		//save old data to revert
 		struct BlockTemplateVisibleData

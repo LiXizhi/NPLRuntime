@@ -1740,7 +1740,10 @@ namespace ParaEngine
 						if (std::any_of(blockIndices.begin(), blockIndices.end(), [cellLimit](uint16_t cell) { return cell >= cellLimit; })) return;
 						if (nBlockCount > 0)
 						{
-							BlockTemplate *pTemplate = m_pBlockWorld->GetBlockTemplate(nBlockID);
+							uint16_t mappedBlockID = m_pBlockWorld->RemapLoadedBlockId(nBlockID);
+							if (mappedBlockID != nBlockID)
+								SetModified(true);
+							BlockTemplate *pTemplate = m_pBlockWorld->GetBlockTemplate(mappedBlockID);
 							if (pTemplate)
 							{
 								BlockChunk* pChunk = GetChunk(chunkId, true);
@@ -1787,7 +1790,10 @@ namespace ParaEngine
 					{
 						std::pair<uint16_t, uint16_t>& curBlockData = blockData[i];
 						if (curBlockData.first >= cellLimit) return;
-						BlockTemplate *pTemplate = m_pBlockWorld->GetBlockTemplate(curBlockData.second);
+						uint16_t mappedBlockID = m_pBlockWorld->RemapLoadedBlockId(curBlockData.second);
+						if (mappedBlockID != curBlockData.second)
+							SetModified(true);
+						BlockTemplate *pTemplate = m_pBlockWorld->GetBlockTemplate(mappedBlockID);
 						if (pTemplate)
 						{
 							pChunk->LoadBlock(curBlockData.first, pTemplate);
