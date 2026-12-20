@@ -6,6 +6,8 @@
 #include "ParaEngine.h"
 #include "WaterOverlayRenderer.h"
 #include "SceneObject.h"
+#include "BaseCamera.h"
+#include "ShapeAABB.h"
 #include "OceanManager.h"
 #include "EffectManager.h"
 #include "ParaWorldAsset.h"
@@ -84,16 +86,105 @@ bool CWaterOverlayRenderer::SetSplineFromJson(const char* sJson)
 		(float)root.get("b", 1.0).asDouble(),
 		(float)root.get("a", 0.92).asDouble());
 
-	sp.points.reserve(pts.size() / 2);
+	std::vector<Vector2> points;
+	points.reserve(pts.size() / 2);
 	for (unsigned int i = 0; i + 1 < pts.size(); i += 2)
 	{
-		sp.points.push_back(Vector2((float)pts[i].asDouble(), (float)pts[i + 1].asDouble()));
+		points.push_back(Vector2((float)pts[i].asDouble(), (float)pts[i + 1].asDouble()));
 	}
-	if (sp.points.size() < 2)
-		return false;
+	sp.BuildGeometry(points);
 
 	m_splines[id] = std::move(sp);
 	return true;
+}
+
+void WaterSplineOverlay::BuildGeometry(const std::vector<Vector2>& points)
+{
+	worldVertices.clear();
+	const size_t n = points.size();
+	if (n < 2)
+		return;
+
+	const size_t segCount = closed ? n : (n - 1);
+	worldVertices.reserve(segCount * 6);
+
+	const float y = waterY + heightOffset;
+	const float halfW = width * 0.5f;
+	const DWORD col = color;
+
+	// Precompute smooth miter normals once when spline is created/updated
+	std::vector<Vector2> normals(n);
+	boundsMin = boundsMax = Vector3(points[0].x, y, points[0].y);
+	for (size_t i = 0; i < n; ++i)
+	{
+		Vector2 prev = points[(i + n - 1) % n];
+		Vector2 cur = points[i];
+		Vector2 next = points[(i + 1) % n];
+
+		boundsMin.makeFloor(Vector3(cur.x, y, cur.y));
+		boundsMax.makeCeil(Vector3(cur.x, y, cur.y));
+
+		Vector2 d0 = (i == 0 && !closed) ? (next - cur) : (cur - prev);
+		Vector2 d1 = (i + 1 == n && !closed) ? (cur - prev) : (next - cur);
+		float l0 = d0.length();
+		float l1 = d1.length();
+		if (l0 > 1e-4f) d0 /= l0; else d0 = Vector2(1, 0);
+		if (l1 > 1e-4f) d1 /= l1; else d1 = d0;
+
+		Vector2 n0(-d0.y, d0.x);
+		Vector2 n1(-d1.y, d1.x);
+		Vector2 miter = n0 + n1;
+		float ml = miter.length();
+		if (ml < 1e-3f)
+		{
+			normals[i] = n1;
+		}
+		else
+		{
+			miter /= ml;
+			float denom = std::max(0.45f, miter.x * n1.x + miter.y * n1.y);
+			float scale = std::min(1.8f, 1.0f / denom);
+			normals[i] = miter * scale;
+		}
+	}
+	// Joins extend at most 1.8 half-widths from the path.
+	const Vector3 padding(halfW * 1.8f, 0.01f, halfW * 1.8f);
+	boundsMin -= padding;
+	boundsMax += padding;
+
+	float arc = 0.0f;
+	for (size_t i = 0; i < segCount; ++i)
+	{
+		size_t i0 = i;
+		size_t i1 = (i + 1) % n;
+		const Vector2& p0 = points[i0];
+		const Vector2& p1 = points[i1];
+		float segLen = (p1 - p0).length();
+		if (segLen < 1e-4f)
+			continue;
+
+		const Vector2& n0 = normals[i0];
+		const Vector2& n1 = normals[i1];
+
+		SPRITEVERTEX v0L, v0R, v1L, v1R;
+		v0L.p = Vector3(p0.x - n0.x * halfW, y, p0.y - n0.y * halfW);
+		v0L.tu = 0.0f; v0L.tv = arc; v0L.color = col;
+
+		v0R.p = Vector3(p0.x + n0.x * halfW, y, p0.y + n0.y * halfW);
+		v0R.tu = 1.0f; v0R.tv = arc; v0R.color = col;
+
+		float arcNext = arc + segLen;
+		v1L.p = Vector3(p1.x - n1.x * halfW, y, p1.y - n1.y * halfW);
+		v1L.tu = 0.0f; v1L.tv = arcNext; v1L.color = col;
+
+		v1R.p = Vector3(p1.x + n1.x * halfW, y, p1.y + n1.y * halfW);
+		v1R.tu = 1.0f; v1R.tv = arcNext; v1R.color = col;
+
+		worldVertices.push_back(v0L); worldVertices.push_back(v1R); worldVertices.push_back(v0R);
+		worldVertices.push_back(v0L); worldVertices.push_back(v1L); worldVertices.push_back(v1R);
+
+		arc = arcNext;
+	}
 }
 
 bool CWaterOverlayRenderer::SetRingFromJson(const char* sJson)
@@ -198,106 +289,62 @@ void CWaterOverlayRenderer::Render(float fTimeDelta)
 		return;
 	}
 
-	Vector3 vRenderOrigin = CGlobals::GetScene()->GetRenderOrigin();
+	auto* scene = CGlobals::GetScene();
+	const Vector3 vRenderOrigin = scene->GetRenderOrigin();
+	auto* camera = scene->GetCurrentCamera();
+	const auto* frustum = camera ? camera->GetFrustum() : nullptr;
+	auto& verts = m_vertexScratch;
+	verts.clear();
 
-	// 1. Render all water-surface guide splines
-	std::vector<SPRITEVERTEX> verts;
+	// Preserve alpha blending order. Only merge adjacent draws with
+	// identical shader parameters. Colour is stored per vertex.
+	Vector4 batch0, batch1;
+	auto beginBatch = [&](const Vector4& p0, const Vector4& p1)
+	{
+		if (!verts.empty() && (p0 != batch0 || p1 != batch1))
+		{
+			DrawBatch(pEffectFile, verts, batch0, batch1);
+			verts.clear();
+		}
+		batch0 = p0;
+		batch1 = p1;
+	};
+
 	for (const auto& kv : m_splines)
 	{
 		const auto& sp = kv.second;
-		const size_t n = sp.points.size();
-		if (n < 2)
+		if (sp.worldVertices.empty())
 			continue;
-
-		verts.clear();
-		const size_t segCount = sp.closed ? n : (n - 1);
-		verts.reserve(segCount * 6);
-
-		const float y = sp.waterY + sp.heightOffset - vRenderOrigin.y;
-		const float halfW = sp.width * 0.5f;
-		const DWORD col = sp.color;
-
-		// Precompute smooth miter normals at each vertex
-		std::vector<Vector2> normals(n);
-		for (size_t i = 0; i < n; ++i)
+		if (frustum)
 		{
-			Vector2 prev = sp.points[(i + n - 1) % n];
-			Vector2 cur = sp.points[i];
-			Vector2 next = sp.points[(i + 1) % n];
-
-			Vector2 d0 = (i == 0 && !sp.closed) ? (next - cur) : (cur - prev);
-			Vector2 d1 = (i + 1 == n && !sp.closed) ? (cur - prev) : (next - cur);
-			float l0 = d0.length();
-			float l1 = d1.length();
-			if (l0 > 1e-4f) d0 /= l0; else d0 = Vector2(1, 0);
-			if (l1 > 1e-4f) d1 /= l1; else d1 = d0;
-
-			Vector2 n0(-d0.y, d0.x);
-			Vector2 n1(-d1.y, d1.x);
-			Vector2 miter = n0 + n1;
-			float ml = miter.length();
-			if (ml < 1e-3f)
-			{
-				normals[i] = n1;
-			}
-			else
-			{
-				miter /= ml;
-				float denom = std::max(0.45f, miter.x * n1.x + miter.y * n1.y);
-				float scale = std::min(1.8f, 1.0f / denom);
-				normals[i] = miter * scale;
-			}
-		}
-
-		float arc = 0.0f;
-		for (size_t i = 0; i < segCount; ++i)
-		{
-			size_t i0 = i;
-			size_t i1 = (i + 1) % n;
-			const Vector2& p0 = sp.points[i0];
-			const Vector2& p1 = sp.points[i1];
-			float segLen = (p1 - p0).length();
-			if (segLen < 1e-4f)
+			CShapeAABB bounds;
+			bounds.SetMinMax(sp.boundsMin - vRenderOrigin, sp.boundsMax - vRenderOrigin);
+			if (!frustum->TestBox(&bounds))
 				continue;
-
-			const Vector2& n0 = normals[i0];
-			const Vector2& n1 = normals[i1];
-
-			SPRITEVERTEX v0L, v0R, v1L, v1R;
-			v0L.p = Vector3(p0.x - n0.x * halfW - vRenderOrigin.x, y, p0.y - n0.y * halfW - vRenderOrigin.z);
-			v0L.tu = 0.0f; v0L.tv = arc; v0L.color = col;
-
-			v0R.p = Vector3(p0.x + n0.x * halfW - vRenderOrigin.x, y, p0.y + n0.y * halfW - vRenderOrigin.z);
-			v0R.tu = 1.0f; v0R.tv = arc; v0R.color = col;
-
-			float arcNext = arc + segLen;
-			v1L.p = Vector3(p1.x - n1.x * halfW - vRenderOrigin.x, y, p1.y - n1.y * halfW - vRenderOrigin.z);
-			v1L.tu = 0.0f; v1L.tv = arcNext; v1L.color = col;
-
-			v1R.p = Vector3(p1.x + n1.x * halfW - vRenderOrigin.x, y, p1.y + n1.y * halfW - vRenderOrigin.z);
-			v1R.tu = 1.0f; v1R.tv = arcNext; v1R.color = col;
-
-			verts.push_back(v0L); verts.push_back(v1R); verts.push_back(v0R);
-			verts.push_back(v0L); verts.push_back(v1L); verts.push_back(v1R);
-
-			arc = arcNext;
 		}
 
-		Vector4 p0(m_fElapsedTime, (float)sp.mode, sp.dashLen, sp.gapLen);
-		Vector4 p1(sp.scrollSpeed, sp.emissiveGain, 0.14f, 0.0f);
-		DrawBatch(pEffectFile, verts, p0, p1);
+		beginBatch(Vector4(m_fElapsedTime, (float)sp.mode, sp.dashLen, sp.gapLen),
+			Vector4(sp.scrollSpeed, sp.emissiveGain, 0.14f, 0.0f));
+		const size_t start = verts.size();
+		verts.insert(verts.end(), sp.worldVertices.begin(), sp.worldVertices.end());
+		for (size_t i = start; i < verts.size(); ++i)
+			verts[i].p -= vRenderOrigin;
 	}
 
-	// 2. Render glowing water zone rings
 	for (const auto& kv : m_rings)
 	{
 		const auto& rg = kv.second;
-		verts.clear();
-		verts.reserve(6);
-
 		Vector3 c = rg.center - vRenderOrigin;
 		c.y += rg.heightOffset;
 		float r = rg.radius;
+		if (frustum)
+		{
+			CShapeAABB bounds(c, Vector3(r, 0.01f, r));
+			if (!frustum->TestBox(&bounds))
+				continue;
+		}
+		beginBatch(Vector4(m_fElapsedTime, 2.0f, 1.0f, 1.0f),
+			Vector4(0.0f, rg.emissiveGain, rg.thicknessNorm, rg.pulseSpeed));
 		DWORD col = rg.color;
 
 		SPRITEVERTEX v00, v10, v11, v01;
@@ -308,11 +355,9 @@ void CWaterOverlayRenderer::Render(float fTimeDelta)
 
 		verts.push_back(v00); verts.push_back(v11); verts.push_back(v10);
 		verts.push_back(v00); verts.push_back(v01); verts.push_back(v11);
-
-		Vector4 p0(m_fElapsedTime, 2.0f, 1.0f, 1.0f);
-		Vector4 p1(0.0f, rg.emissiveGain, rg.thicknessNorm, rg.pulseSpeed);
-		DrawBatch(pEffectFile, verts, p0, p1);
 	}
+	if (!verts.empty())
+		DrawBatch(pEffectFile, verts, batch0, batch1);
 	CGlobals::GetEffectManager()->EndEffect();
 	CGlobals::GetWorldMatrixStack().pop();
 }

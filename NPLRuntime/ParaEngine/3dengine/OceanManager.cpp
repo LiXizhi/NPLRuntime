@@ -2350,6 +2350,7 @@ namespace ParaEngine
 		pClass->AddField("IsAnimateFFT", FieldType_Bool, (void*)SetAnimateFFT_s, (void*)IsAnimateFFT_s, NULL, NULL, bOverride);
 		pClass->AddField("CleanupTerrainCache", FieldType_void, (void*)CleanupTerrainCache_s, NULL, NULL, NULL, bOverride);
 		pClass->AddField("UpdateWakeTrail", FieldType_String, (void*)UpdateWakeTrail_s, NULL, NULL, "update watercraft foam wake trail from JSON", bOverride);
+		pClass->AddField("UpdateWakeTrails", FieldType_String, (void*)UpdateWakeTrails_s, NULL, NULL, "batch update multiple watercraft foam wake trails from JSON array", bOverride);
 		pClass->AddField("ClearWakeTrail", FieldType_String, (void*)ClearWakeTrail_s, NULL, NULL, "clear watercraft wake trail by id or empty for all", bOverride);
 		pClass->AddField("SetWaterSpline", FieldType_String, (void*)SetWaterSpline_s, NULL, NULL, "set water-surface AR course spline from JSON", bOverride);
 		pClass->AddField("SetWaterRing", FieldType_String, (void*)SetWaterRing_s, NULL, NULL, "set water-surface glowing zone ring from JSON", bOverride);
@@ -2393,6 +2394,11 @@ namespace ParaEngine
 	void COceanManager::UpdateWakeTrail(const char* sJson)
 	{
 		m_waterWake.UpdateFromJson(sJson);
+	}
+
+	void COceanManager::UpdateWakeTrails(const char* sJson)
+	{
+		m_waterWake.UpdateBatchFromJson(sJson);
 	}
 
 	void COceanManager::ClearWakeTrail(const char* sId)

@@ -175,6 +175,7 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD(COceanManager, CleanupTerrainCache_s)	{cls->CleanupTerrainCache(); return S_OK;}
 
 		ATTRIBUTE_METHOD1(COceanManager, UpdateWakeTrail_s, const char*)	{cls->UpdateWakeTrail(p1); return S_OK;}
+		ATTRIBUTE_METHOD1(COceanManager, UpdateWakeTrails_s, const char*)	{cls->UpdateWakeTrails(p1); return S_OK;}
 		ATTRIBUTE_METHOD1(COceanManager, ClearWakeTrail_s, const char*)		{cls->ClearWakeTrail(p1); return S_OK;}
 		ATTRIBUTE_METHOD1(COceanManager, SetWaterSpline_s, const char*)		{cls->SetWaterSpline(p1); return S_OK;}
 		ATTRIBUTE_METHOD1(COceanManager, SetWaterRing_s, const char*)		{cls->SetWaterRing(p1); return S_OK;}
@@ -565,6 +566,7 @@ namespace ParaEngine
 		void SetAnimateFFT(bool bEnable);
 
 		void UpdateWakeTrail(const char* sJson);
+		void UpdateWakeTrails(const char* sJson);
 		void ClearWakeTrail(const char* sId);
 		void SetWaterSpline(const char* sJson);
 		void SetWaterRing(const char* sJson);
