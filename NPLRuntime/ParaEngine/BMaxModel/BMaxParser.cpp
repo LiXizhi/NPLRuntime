@@ -27,6 +27,7 @@
 #include "BMaxAnimGenerator.h"
 #include "BMaxParser.h"
 #include "VoxelSurfaceCage.h"
+#include "AnimalSurface.h"
 #include "RealWorldLoft.h"
 
 #include "ZipArchive.h"
@@ -308,7 +309,14 @@ namespace ParaEngine
 						? obstruction && pBlockTemplate->IsAlphaBlendedTexture() && pBlockTemplate->IsTransparentModel()
 						: template_id == ModelRenderPass::BMaxGlassCategory || template_id == 95;
 					const bool shaped = obstruction && pBlockTemplate->IsMatchAttribute(BlockTemplate::batt_cubeModel);
-					if (template_id == TransparentBlockId || (!solid && !shaped && !glass))
+					if (m_realWorldStyle && RealWorld::Surface::FiberMark::carpetSide(template_id,block_data)>=0)
+					{
+						// Retain the dye and plate orientation on the worker. The
+						// carpet occupies air and must not change the solid mask.
+						BMaxNodePtr node(new BMaxBlockModelNode(this,x,y,z,template_id,block_data));
+						nodes.push_back(node);
+					}
+					else if (template_id == TransparentBlockId || (!solid && !shaped && !glass))
 					{
 						// Invisible connectors still transmit bone weights.
 						BMaxNodePtr node(new BMaxBlockModelNode(this, x, y, z, TransparentBlockId, block_data));
@@ -366,7 +374,8 @@ namespace ParaEngine
 			BMaxNode* node = item.second.get();
 			if (node != NULL)
 			{
-				if (node->template_id == TransparentBlockId || ((m_realWorldStyle || UsesMarchingCubes()) && node->isSolid()))
+				if (node->template_id == TransparentBlockId || ((m_realWorldStyle || UsesMarchingCubes()) && node->isSolid()) ||
+					(m_realWorldStyle && RealWorld::Surface::FiberMark::carpetSide(node->template_id,node->block_data)>=0))
 				{
 					// Connectors are invisible. Surface builders read solid nodes directly.
 				}
@@ -482,6 +491,12 @@ namespace ParaEngine
 				{
 					if (hint == "organic") m_realWorldStyle = RealWorld::Surface::Organic;
 					else if (hint == "hard") m_realWorldStyle = RealWorld::Surface::Hard;
+					else if (hint == "field" || hint == "animal" || hint == "skeleton" || hint == "parts")
+					{
+						m_realWorldStyle = RealWorld::Surface::Organic;
+						m_animalSurface = hint == "field" ? AnimalField : hint == "skeleton" ? AnimalSkeleton :
+							hint == "parts" ? AnimalParts : AnimalAdaptive;
+					}
 					std::string finish;
 					ReadValue(element, "realworld_finish", finish);
 					if (finish == "coat") m_realWorldFinish = ModelRenderPass::BMaxDrawingCoat;
@@ -512,10 +527,11 @@ namespace ParaEngine
 		}
 	}
 
-	CParaXModel* BMaxParser::ParseRealWorld(const char* data, int32 size, int style)
+	CParaXModel* BMaxParser::ParseRealWorld(const char* data, int32 size, int style, const RealWorld::Appearance* plan)
 	{
 		if (!data || size <= 0 || size > 3*1024*1024 || style < 1 || style > 3) return nullptr;
 		m_realWorldStyle = style;
+		m_appearance = plan;
 		m_renderMode = BMaxRenderMode::Standard;
 		Load(data, size);
 		if (m_realWorldStyle <= 0 || m_nodes.empty() || m_nodes.size() > 65536 || m_bones.size() > 256)
@@ -529,13 +545,14 @@ namespace ParaEngine
 		return mesh;
 	}
 
-	CParaXModel* BMaxParser::ParseRealWorldRig(const std::vector<ModelVertex>& rest, int bones, int style)
+	CParaXModel* BMaxParser::ParseRealWorldRig(const std::vector<ModelVertex>& rest, int bones, int style, const RealWorld::Appearance* plan)
 	{
 		if (bones <= 0 || bones > 256 || rest.size() < 24 || rest.size()%4 || style < 1 || style > 3)
 			return nullptr;
 		for (const auto& v : rest)
 			if (v.bones[0] >= bones) return nullptr;
 		m_realWorldStyle = style == RealWorld::Surface::Auto ? RealWorld::Surface::Organic : style;
+		m_appearance = plan;
 		m_realWorldRest = &rest;
 		FillVerticesAndIndices();
 		m_realWorldRest = nullptr;
@@ -1223,7 +1240,32 @@ namespace ParaEngine
 	bool BMaxParser::BuildRealWorldSurface(Emit emit)
 	{
 		using namespace RealWorld::Surface;
+		using RealWorld::Appearance;
 		Style style = static_cast<Style>(m_realWorldStyle);
+		const Appearance* plan = m_appearance;
+		if (plan)
+		{
+			if (plan->kind == Appearance::Original) return false;
+			if (plan->kind != Appearance::Automatic)
+			{
+				style = plan->kind == Appearance::Rigid ? Hard : Organic;
+				m_animalSurface = plan->kind == Appearance::Creature ? AnimalAdaptive : AnimalDefault;
+			}
+			if (plan->finish != Appearance::Inherit)
+				m_realWorldFinish = plan->finish == Appearance::Coat ? ModelRenderPass::BMaxDrawingCoat :
+					plan->finish == Appearance::Scales ? ModelRenderPass::BMaxDrawingScales :
+					plan->finish == Appearance::Paint ? ModelRenderPass::BMaxPaintCategory : 0;
+		}
+		auto animal = [&](const std::vector<Face>& input, AnimalSurface::Mode mode, const std::vector<FiberMark>& marks) {
+			// A geoset can flush during emission. Set its finish before the first quad.
+			const int previous = m_realWorldFinish;
+			if (!previous && (!plan || plan->finish!=Appearance::Plain) &&
+				(mode==AnimalSurface::Detect || mode==AnimalSurface::Adaptive))
+				m_realWorldFinish = ModelRenderPass::BMaxDrawingCoat;
+			m_hasAnimalSurface = AnimalSurface::build(input,mode,emit,marks,MaxQuads,plan);
+			if (!m_hasAnimalSurface) m_realWorldFinish = previous;
+			return m_hasAnimalSurface;
+		};
 		std::vector<Face> faces;
 		if (m_realWorldRest)
 		{
@@ -1299,8 +1341,13 @@ namespace ParaEngine
 			}
 			if (style == Organic && !joinParts(faces)) return false;
 			if (style == Organic) stitchLimbs(faces);
-			return Cage(faces).build(style,emit) != 0;
+			if (style == Organic && plan && (plan->kind==Appearance::Creature || plan->kind==Appearance::Automatic) &&
+				animal(faces,plan->kind==Appearance::Creature ? AnimalSurface::Adaptive : AnimalSurface::Detect,{}))
+				return true;
+			return buildCage(faces,style,emit,MaxQuads,plan) != 0;
 		}
+		const bool detect = style == Auto;
+		std::vector<FiberMark> marks;
 		if (style == Auto)
 		{
 			for (const auto& pair : m_nodes)
@@ -1323,10 +1370,27 @@ namespace ParaEngine
 				if (faces.size() >= MaxFaces) return false;
 				faces.push_back({{node->x,node->y,node->z},node->GetColor(),
 					(uint8)side,(uint8)bone,(uint8)node->materialCategory});
+				if (style!=Hard && (detect || m_animalSurface==AnimalAdaptive))
+				{
+					bool plate=neighbor && FiberMark::carpetSide(neighbor->template_id,neighbor->block_data)==side;
+					if (plate || FiberMark::wool(node->template_id))
+					{
+						const auto& f=faces.back();
+						marks.push_back({(f.corner(0)+f.corner(2))*.5f,f.normal(),
+							plate ? neighbor->GetColor() : f.color,plate});
+					}
+				}
 			}
 		}
 		if (style == Organic) stitchLimbs(faces);
-		return Cage(faces).build(style,emit) != 0;
+		if (style != Hard && (detect || m_animalSurface != AnimalDefault))
+		{
+			auto mode = detect ? AnimalSurface::Detect : m_animalSurface==AnimalSkeleton ? AnimalSurface::Skeleton :
+				m_animalSurface==AnimalParts ? AnimalSurface::Parts :
+				m_animalSurface == AnimalField ? AnimalSurface::Field : AnimalSurface::Adaptive;
+			if (animal(faces,mode,marks)) return true;
+		}
+		return buildCage(faces,style,emit,MaxQuads,plan) != 0;
 	}
 
 	void BMaxParser::FillVerticesAndIndices(int32 nMaxTriangleCount)

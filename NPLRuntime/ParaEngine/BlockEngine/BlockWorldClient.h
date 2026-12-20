@@ -252,11 +252,17 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(BlockWorldClient, UpdateWaterView_s, Vector4*) { *p1 = cls->UpdateWaterView(); return S_OK; }
 		void SetRealWorldMode(int mode);
 		void SetRealWorldModels(int style);
+		RealWorld::ModelCache* GetRefinedModels();
+		int GetRefinedModelStat(int stat) const;
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRefinedModelCount_s, int*) { *p1 = cls->GetRefinedModelStat(0); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRefinedModelPending_s, int*) { *p1 = cls->GetRefinedModelStat(1); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRefinedModelBytes_s, int*) { *p1 = cls->GetRefinedModelStat(2); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRefinedModelBuilds_s, int*) { *p1 = cls->GetRefinedModelStat(3); return S_OK; }
 		int GetRealWorldModelStat(int stat) const;
 		ATTRIBUTE_METHOD1(BlockWorldClient, SetRealWorldModels_s, int) { cls->SetRealWorldModels(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModels_s, int*) { *p1 = cls->m_realWorldModelStyle; return S_OK; }
 		// Capability for profiles, editable volumes and their render passes.
-		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelVersion_s, int*) { *p1 = 1; return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelVersion_s, int*) { *p1 = 2; return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelCount_s, int*) { *p1 = cls->GetRealWorldModelStat(0); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelPending_s, int*) { *p1 = cls->GetRealWorldModelStat(1); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelBytes_s, int*) { *p1 = cls->GetRealWorldModelStat(2); return S_OK; }
@@ -450,6 +456,7 @@ namespace ParaEngine
 		bool m_drawRealWorld = false, m_canopyLoaded = false;
 		std::shared_ptr<RealWorldMeshCache> m_realWorldCache;
 		std::shared_ptr<RealWorld::ModelCache> m_realWorldModels;
+		std::shared_ptr<RealWorld::ModelCache> m_refinedModels;
 		int m_realWorldModelStyle = 1;
 		bool m_terrainZigZagEnabled = false;
 		bool m_blockBevelEnabled = false;

@@ -1,8 +1,12 @@
 #include "ParaEngine.h"
 #include "RealWorldModels.h"
 #include "VoxelSurfaceCage.h"
+#include "AnimalSurface.h"
+#include "VoxelBoundary.h"
 #include "BMaxParser.h"
 #include "3dengine/ParaXEntity.h"
+#include "3dengine/BaseObject.h"
+#include "BlockEngine/BlockWorldClient.h"
 #include "ParaXModel/ParaXModel.h"
 #include "ParaXModel/ParaXBone.h"
 #include "ParaXModel/ParaVoxelModel.h"
@@ -16,16 +20,32 @@ namespace ParaEngine { namespace RealWorld
 {
     ModelCache* ModelCache::active = nullptr;
     static std::atomic<int> outstanding{0};
+    static std::atomic<int> refinedEffects{0};
+
+    ModelLook::ModelLook(Appearance value,const char* text) : plan(std::move(value)),code(text)
+    {
+        if (plan.kind!=Appearance::Original && plan.finish!=Appearance::Plain) ++refinedEffects;
+    }
+
+    ModelLook::~ModelLook()
+    {
+        if (plan.kind!=Appearance::Original && plan.finish!=Appearance::Plain) --refinedEffects;
+    }
+
+    bool ModelLook::needsEffects() { return refinedEffects.load(std::memory_order_relaxed)>0; }
 
     struct ModelSlot
     {
         ModelCache* cache;
+        uint64_t revision = 0;
+        std::string code;
         CParaXModelPtr mesh;
         ParaVertexBuffer voxelVB;
         ParaIndexBuffer voxelIB;
         int lastUse = 0, cost = 0, depth = 0;
         int deferredBytes = 0, lastAttempt = 0;
         bool loading = true;
+        bool animal = false;
         bool additive = false;
 
         ~ModelSlot()
@@ -92,13 +112,21 @@ namespace ParaEngine { namespace RealWorld
         std::vector<std::vector<VoxelOctreeNode>> chunks;
         std::vector<ModelVertex> rest;
         std::string profile;
+        Appearance plan;
+        bool refined = false;
+        bool animal = false;
         bool additive = false;
         int bones = 0;
 
         ModelJob(std::shared_ptr<ModelSlot> slot, int mode, ParaVoxelModel* volume, CParaXModel* rig,
-                 const std::string* recipe)
+                 const std::string* recipe, const ModelLook* look)
             : destination(slot), style(static_cast<Surface::Style>(mode))
         {
+            if (look)
+            {
+                plan=look->plan;
+                refined=true;
+            }
             if (volume)
             {
                 // Only copy the octree. All expansion and meshing happen off
@@ -117,7 +145,7 @@ namespace ParaEngine { namespace RealWorld
         }
         ~ModelJob() override { --outstanding; }
 
-        void buildVolume()
+        bool sparseBoundary(std::vector<Surface::Face>& faces)
         {
             using namespace Surface;
             struct Leaf { int x,y,z,level; uint32_t color; uint8_t shape; };
@@ -149,20 +177,19 @@ namespace ParaEngine { namespace RealWorld
                 }
                 return true;
             };
-            if (chunks[0].empty() || !gather(gather,chunks[0][0],0,0,0,0)) return;
+            if (chunks[0].empty() || !gather(gather,chunks[0][0],0,0,0,0)) return false;
             for (auto& leaf : leaves) depth = (std::max)(depth,leaf.level);
-            if (depth > 8) return;
+            if (depth > 8) return false;
 
             // Split the visible faces of coarse leaves onto the finest used
             // grid. A fine/coarse boundary now shares *all* its edge vertices.
-            std::vector<Face> faces;
             for (auto& leaf : leaves)
             {
                 int w = 1 << (depth-leaf.level);
                 for (int side = 0; side < 6; ++side)
                 {
                     if (!(leaf.shape & (1<<side))) continue;
-                    if (faces.size()+w*w > MaxFaces) return;
+                    if (faces.size()+w*w > MaxFaces) return false;
                     int axis = side/2;
                     for (int u = 0; u < w; ++u) for (int v = 0; v < w; ++v)
                     {
@@ -174,9 +201,17 @@ namespace ParaEngine { namespace RealWorld
                     }
                 }
             }
+            return true;
+        }
+
+        void buildVolume()
+        {
+            using namespace Surface;
+            std::vector<Face> faces;
+            if (!(style==Auto && voxelBoundary(chunks,faces,depth)) && !sparseBoundary(faces)) return;
             const float scale = 1.f/(1<<depth);
             VertexIndex corners;
-            Cage(faces).build(style,[&](const Vertex& a, const Vertex& b, const Vertex& c, const Vertex& d, int) {
+            auto emit=[&](const Vertex& a, const Vertex& b, const Vertex& c, const Vertex& d, int) {
                 uint16 quad[4];
                 int corner = 0;
                 for (const auto* v : {&a,&b,&c,&d})
@@ -188,7 +223,17 @@ namespace ParaEngine { namespace RealWorld
                         {v->n.x,v->n.y,v->n.z},v->color});
                 }
                 for (int k : {0,1,2,0,2,3}) indices.push_back(quad[k]);
-            },8192);
+            };
+            const Appearance* custom=refined ? &plan : nullptr;
+            if (refined && plan.kind==Appearance::Rigid) style=Hard;
+            if (refined && plan.kind==Appearance::Smooth) style=Organic;
+            const bool creature=refined && plan.kind==Appearance::Creature;
+            if (creature) stitchLimbs(faces);
+            // Even four unique vertices per quad must fit a 16-bit index.
+            int budget=refined ? 15360 : 8192;
+            animal=style==Auto && AnimalSurface::build(faces,creature ? AnimalSurface::Adaptive : AnimalSurface::Detect,
+                emit,{},budget,custom);
+            if (!animal) buildCage(faces,creature ? Organic : style,emit,budget,custom);
         }
 
         HRESULT Process(void* data, int size) override
@@ -205,12 +250,14 @@ namespace ParaEngine { namespace RealWorld
                 else if (!rest.empty())
                 {
                     BMaxParser parser;
-                    mesh = parser.ParseRealWorldRig(rest,bones,style);
+                    mesh = parser.ParseRealWorldRig(rest,bones,style,refined ? &plan : nullptr);
+                    animal = parser.HasAnimalSurface();
                 }
                 else if (data && size > 0)
                 {
                     BMaxParser parser;
-                    mesh = parser.ParseRealWorld(static_cast<const char*>(data),size,style);
+                    mesh = parser.ParseRealWorld(static_cast<const char*>(data),size,style,refined ? &plan : nullptr);
+                    animal = parser.HasAnimalSurface();
                 }
             }
             catch (...) { mesh.reset(); vertices.clear(); }
@@ -246,6 +293,7 @@ namespace ParaEngine { namespace RealWorld
                     return S_OK;
                 }
                 slot->mesh = mesh;
+                slot->animal = animal;
                 slot->additive = additive;
                 slot->depth = depth;
                 slot->cost = bytes;
@@ -282,6 +330,21 @@ namespace ParaEngine { namespace RealWorld
             }
         slots.clear();
         used = 0;
+    }
+
+    ModelCache* ModelCache::select(ModelLook* look)
+    {
+        if (!look) return active;
+        if (look->plan.kind==Appearance::Original) return nullptr;
+        auto* world=BlockWorldClient::GetInstance();
+        return world && world->IsInBlockWorld() ? world->GetRefinedModels() : nullptr;
+    }
+
+    void ModelCache::configureRefined()
+    {
+        refined=true;
+        style=Surface::Auto;
+        limit=24*1024*1024;
     }
 
     void ModelCache::configure(int mode, bool enabled, int cacheMB)
@@ -342,7 +405,7 @@ namespace ParaEngine { namespace RealWorld
             for (auto it = slots.begin(); it != slots.end(); ++it)
             {
                 const auto& slot = **it;
-                if (slot.loading || (active && (unsigned(frame)-unsigned(slot.lastUse)) < 3u)) continue;
+                if (slot.loading || ((refined || active) && (unsigned(frame)-unsigned(slot.lastUse)) < 3u)) continue;
                 if (oldest == slots.end() || slot.lastUse < (*oldest)->lastUse) oldest = it;
             }
             if (oldest == slots.end()) return false;
@@ -363,8 +426,26 @@ namespace ParaEngine { namespace RealWorld
         }
     }
 
+    // Allocate an identity only on first manual use. Edits, asset reloads
+    // and octree replacements reset it. Never use a recycled object address
+    // or a filename as the identity of live geometry.
+    void ModelCache::resolve(ModelLook& look, uint64_t& revision)
+    {
+        static uint64_t next=0; // render thread
+        if (!revision) revision=++next;
+        if (look.revision==revision && !look.surface.expired()) return;
+        look.surface.reset();
+        look.revision=revision;
+        for (auto& slot : slots)
+            if (slot->revision==revision && slot->code==look.code)
+            {
+                look.surface=slot;
+                break;
+            }
+    }
+
     ModelSlot* ModelCache::request(std::weak_ptr<ModelSlot>& handle, const char* file, ParaVoxelModel* volume,
-        CParaXModel* rig, const std::string* profile)
+        CParaXModel* rig, const std::string* profile, const ModelLook* look)
     {
         if (auto slot = handle.lock())
         {
@@ -383,25 +464,32 @@ namespace ParaEngine { namespace RealWorld
         if (outstanding.load() >= 2 || !trim(0,true)) return nullptr;
         auto slot = std::make_shared<ModelSlot>();
         slot->cache = this;
+        if (look)
+        {
+            slot->revision=look->revision;
+            slot->code=look->code;
+        }
         slot->lastUse = frame;
         slots.push_back(slot);
         handle = slot;
-        CAsyncLoader::GetSingleton().AddWorkItem(new ModelLoader(file),new ModelJob(slot,style,volume,rig,profile),nullptr,nullptr);
+        CAsyncLoader::GetSingleton().AddWorkItem(new ModelLoader(file),new ModelJob(slot,style,volume,rig,profile,look),nullptr,nullptr);
         return slot.get();
     }
 
-    CParaXModel* ModelCache::render(ParaXEntity& asset, CParaXModel* source, int currentFrame, CParaXModel*& accents)
+    CParaXModel* ModelCache::render(ParaXEntity& asset, CParaXModel* source, int currentFrame, CParaXModel*& accents, ModelLook* look)
     {
         frame = currentFrame;
         CParaXModel* rig = nullptr;
         std::shared_ptr<const std::string> profile;
-        if (asset.m_realWorldSurface.expired())
+        if (look) resolve(*look,asset.m_appearanceRevision);
+        auto& handle=look ? look->surface : asset.m_realWorldSurface;
+        if (handle.expired())
         {
             const auto& key = asset.GetKey();
             const auto& path = asset.GetFileName();
             if (path.empty() || path.find("://") != std::string::npos ||
                 GetBMaxRenderMode(key) != BMaxRenderMode::FileDefault) return source;
-            if (style == Surface::Auto) profile=asset.m_realWorldProfile.lock();
+            if (!look && style == Surface::Auto) profile=asset.m_realWorldProfile.lock();
             if (profile) rig = source;
             else if (!IsBMaxPath(key,key.size()) && !IsBMaxPath(path,path.size()))
             {
@@ -412,7 +500,7 @@ namespace ParaEngine { namespace RealWorld
                 rig = source;
             }
         }
-        auto* slot = request(asset.m_realWorldSurface,rig ? nullptr : asset.GetFileName().c_str(),nullptr,rig,profile.get());
+        auto* slot = request(handle,rig ? nullptr : asset.GetFileName().c_str(),nullptr,rig,profile.get(),look);
         auto* mesh = slot ? slot->mesh.get() : nullptr;
         if (!mesh || mesh->GetObjectNum().nBones != source->GetObjectNum().nBones) return source;
         for (size_t i = 0; source->showGeosets && i < source->geosets.size(); ++i)
@@ -434,11 +522,12 @@ namespace ParaEngine { namespace RealWorld
         return mesh;
     }
 
-    bool ModelCache::drawVoxels(ParaVoxelModel& source, int currentFrame, int depth)
+    bool ModelCache::drawVoxels(ParaVoxelModel& source, int currentFrame, int depth, ModelLook* look)
     {
         frame = currentFrame;
         if (source.m_chunks.empty() || source.m_chunks.size() > 96) return false;
-        auto* slot = request(source.m_realWorldSurface,nullptr,&source);
+        if (look) resolve(*look,source.m_appearanceRevision);
+        auto* slot = request(look ? look->surface : source.m_realWorldSurface,nullptr,&source,nullptr,nullptr,look);
         if (!slot || !slot->voxelVB.IsValid() || !slot->voxelIB.IsValid() || depth < slot->depth) return false;
         // The existing voxel effect is already active. Reuse its declaration
         // and material, with one static indexed draw until the next paint.
@@ -467,10 +556,50 @@ namespace ParaEngine { namespace RealWorld
     }
 }}
 
+bool ParaEngine::CBaseObject::SetRealWorldAppearance(const char* value)
+{
+    if (!value || !value[0]) { m_modelLook.reset(); return true; }
+    if (m_modelLook && m_modelLook->code==value) return true;
+    if (std::strlen(value)>1536) return false;
+    RealWorld::Appearance plan;
+    if (!RealWorld::Appearance::parse(value,plan)) return false;
+    m_modelLook.reset(new RealWorld::ModelLook(std::move(plan),value));
+    return true;
+}
+
+const char* ParaEngine::CBaseObject::GetRealWorldAppearance() const
+{
+    return m_modelLook ? m_modelLook->code.c_str() : "";
+}
+
+int ParaEngine::CBaseObject::GetAppearanceStat(bool triangles) const
+{
+    if (!m_modelLook) return 0;
+    if (m_modelLook->plan.kind==RealWorld::Appearance::Original) return triangles ? 0 : 1;
+    auto slot=m_modelLook->surface.lock();
+    if (!slot || slot->loading || slot->deferredBytes) return triangles ? 0 : 2;
+    if (!slot->cost) return triangles ? 0 : 5;
+    if (!triangles) return slot->animal ? 4 : 3;
+    return slot->mesh ? int(slot->mesh->GetObjectNum().nIndices/3) :
+        int(slot->voxelIB.GetBufferSize()/(3*sizeof(uint16)));
+}
+
 void ParaEngine::ParaXEntity::SetRealWorldProfile(const char* text)
 {
     if (RealWorld::ModelCache::active)
         RealWorld::ModelCache::active->bind(*this,text);
+}
+
+bool ParaEngine::ParaVoxelModel::HasRealWorldAnimal() const
+{
+    auto slot=m_realWorldSurface.lock();
+    return slot && slot->animal && slot->voxelVB.IsValid();
+}
+
+bool ParaEngine::ParaXEntity::HasRealWorldAnimal() const
+{
+    auto slot=m_realWorldSurface.lock();
+    return slot && slot->animal && slot->mesh;
 }
 
 int ParaEngine::ParaXEntity::GetRealWorldTriangles() const

@@ -255,6 +255,7 @@ namespace ParaEngine
 		friend class RealWorld::ModelCache;
 		friend struct RealWorld::ModelJob;
 		std::weak_ptr<RealWorld::ModelSlot> m_realWorldSurface;
+		uint64_t m_appearanceRevision = 0;
 		int m_realWorldFinish = 0;
 	public:
 		ParaVoxelModel();
@@ -273,6 +274,8 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(ParaVoxelModel, SetMinVoxelPixelSize_s, float) { cls->SetMinVoxelPixelSize(p1); return S_OK; }
 		// Transient view setting. No change to octree data or mesh identity.
 		int GetRealWorldFinish() const { return m_realWorldFinish; }
+		bool HasRealWorldAnimal() const;
+		ATTRIBUTE_METHOD1(ParaVoxelModel, HasRealWorldAnimal_s, bool*) { *p1 = cls->HasRealWorldAnimal(); return S_OK; }
 		ATTRIBUTE_METHOD1(ParaVoxelModel, GetRealWorldFinish_s, int*) { *p1 = cls->GetRealWorldFinish(); return S_OK; }
 		ATTRIBUTE_METHOD1(ParaVoxelModel, SetRealWorldFinish_s, int) {
 			if (p1 >= 0 && p1 <= 3) cls->m_realWorldFinish = p1;

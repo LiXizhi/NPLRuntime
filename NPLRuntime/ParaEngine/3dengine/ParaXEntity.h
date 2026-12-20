@@ -27,6 +27,8 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(ParaXEntity, SetRealWorldProfile_s, const char*) { cls->SetRealWorldProfile(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(ParaXEntity, GetRealWorldProfileBound_s, bool*) { *p1 = !cls->m_realWorldProfile.expired(); return S_OK; }
 		ATTRIBUTE_METHOD1(ParaXEntity, GetRealWorldTriangles_s, int*) { *p1 = cls->GetRealWorldTriangles(); return S_OK; }
+		ATTRIBUTE_METHOD1(ParaXEntity, GetRealWorldAnimal_s, bool*) { *p1 = cls->HasRealWorldAnimal(); return S_OK; }
+		bool HasRealWorldAnimal() const;
 		void SetRealWorldProfile(const char* text);
 		int GetRealWorldTriangles() const;
 
@@ -167,6 +169,7 @@ namespace ParaEngine
 		bool m_bMergeCoplanerBlockFace;
 		bool m_isDeclaredBMaxVariant = false;
 		std::weak_ptr<RealWorld::ModelSlot> m_realWorldSurface;
+		uint64_t m_appearanceRevision = 0;
 		std::weak_ptr<const std::string> m_realWorldProfile;
 	};
 

@@ -91,6 +91,7 @@ int ParaEngine::ParaVoxelModel::InstallFields(CAttributeClass* pClass, bool bOve
 	pClass->AddField("MinVoxelPixelSize", FieldType_Float, (void*)SetMinVoxelPixelSize_s, (void*)GetMinVoxelPixelSize_s, NULL, NULL, bOverride);
 	pClass->AddField("Editable", FieldType_Bool, (void*)SetEditable_s, (void*)IsEditable_s, NULL, NULL, bOverride);
 	pClass->AddField("RealWorldFinish", FieldType_Int, (void*)SetRealWorldFinish_s, (void*)GetRealWorldFinish_s, NULL, NULL, bOverride);
+	pClass->AddField("RealWorldAnimal", FieldType_Bool, NULL, (void*)HasRealWorldAnimal_s, NULL, NULL, bOverride);
 	pClass->AddField("RunCommandList", FieldType_String, (void*)RunCommandList_s, NULL, NULL, NULL, bOverride);
 	pClass->AddField("run", FieldType_String, (void*)RunCommandList_s, NULL, NULL, NULL, bOverride);
 	return S_OK;
@@ -99,6 +100,7 @@ int ParaEngine::ParaVoxelModel::InstallFields(CAttributeClass* pClass, bool bOve
 bool ParaVoxelModel::Load(const char* pBuffer, int nCount)
 {
 	if (!m_realWorldSurface.expired()) RealWorld::ModelCache::invalidate(m_realWorldSurface);
+	m_appearanceRevision = 0;
 	// read chunk count
 	int count = ((uint32_t*)pBuffer)[0];
 	pBuffer += 4;
@@ -374,6 +376,7 @@ void ParaEngine::ParaVoxelModel::DumpOctreeNode(VoxelOctreeNode* pNode, int nDep
 void ParaVoxelModel::SetBlock(uint32 x, uint32 y, uint32 z, int level, int color)
 {
 	if (!m_realWorldSurface.expired()) RealWorld::ModelCache::invalidate(m_realWorldSurface);
+	m_appearanceRevision = 0;
 	SetEditable(true);
 	int nDepth = LevelToDepth(level);
 	// create get octree node
@@ -510,6 +513,7 @@ bool ParaEngine::ParaVoxelModel::SetNodeAndChildColor(VoxelOctreeNode* pNode, ui
 void ParaEngine::ParaVoxelModel::PaintBlock(uint32 x, uint32 y, uint32 z, int level, uint32_t color)
 {
 	if (!m_realWorldSurface.expired()) RealWorld::ModelCache::invalidate(m_realWorldSurface);
+	m_appearanceRevision = 0;
 	SetEditable(true);
 	int nDepth = LevelToDepth(level);
 	VoxelOctreeNode* pNode = GetRootNode();
@@ -562,6 +566,7 @@ void ParaEngine::ParaVoxelModel::PaintBlock(uint32 x, uint32 y, uint32 z, int le
 void ParaEngine::ParaVoxelModel::PaintBlockFastMode(uint32 x, uint32 y, uint32 z, int level, uint32_t color)
 {
 	if (!m_realWorldSurface.expired()) RealWorld::ModelCache::invalidate(m_realWorldSurface);
+	m_appearanceRevision = 0;
 	int nDepth = LevelToDepth(level);
 	VoxelOctreeNode* pNode = GetRootNode();
 	nDepth--;
@@ -1891,9 +1896,13 @@ void ParaVoxelModel::Draw(SceneState* pSceneState)
 	Vector3 scaleX(mat.m[0][0], mat.m[0][1], mat.m[0][2]);
 	float fScaling = scaleX.length();
 	int nMaxDrawDepth = GetLodDepth(pSceneState->GetCameraToCurObjectDistance(), fScaling);
-	if (RealWorld::ModelCache::active && nMaxDrawDepth >= 3 &&
-		RealWorld::ModelCache::active->drawVoxels(*this, pSceneState->GetRenderFrameCount(), nMaxDrawDepth))
-		return;
+	auto* look = pBaseObj ? pBaseObj->GetModelLook() : nullptr;
+	if ((RealWorld::ModelCache::active || look) && nMaxDrawDepth >= 3)
+	{
+		auto* cache = RealWorld::ModelCache::select(look);
+		if (cache && cache->drawVoxels(*this, pSceneState->GetRenderFrameCount(), nMaxDrawDepth, look))
+			return;
+	}
 
 	const Vector3 rootOrigin(-0.5f, 0.f, -0.5f);
 	const float rootSize = 1.f;

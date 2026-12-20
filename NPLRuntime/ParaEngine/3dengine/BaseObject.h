@@ -5,6 +5,7 @@
 #include "IHeadOn3D.h"
 #include "IObjectScriptingInterface.h"
 #include <list>
+#include <memory>
 #include <vector>
 #include "unordered_ref_array.h"
 #include "EffectFileHandles.h"
@@ -13,6 +14,7 @@
 namespace ParaEngine
 {
 	struct IParaPhysicsActor;
+	namespace RealWorld { struct ModelLook; }
 	class IParaDebugDraw;
 
 	/** object volume bit fields
@@ -393,6 +395,15 @@ namespace ParaEngine
 
 		ATTRIBUTE_METHOD1(CBaseObject, GetAssetFileName_s, const char**) { *p1 = cls->GetAssetFileName().c_str(); return S_OK; }
 		ATTRIBUTE_METHOD1(CBaseObject, SetAssetFileName_s, const char*) { cls->SetAssetFileName(p1); return S_OK; }
+		// Per-instance render override. The source asset and physics stay shared.
+		RealWorld::ModelLook* GetModelLook() const { return m_modelLook.get(); }
+		const char* GetRealWorldAppearance() const;
+		bool SetRealWorldAppearance(const char* value);
+		int GetAppearanceStat(bool triangles) const;
+		ATTRIBUTE_METHOD1(CBaseObject, SetRealWorldAppearance_s, const char*) { return cls->SetRealWorldAppearance(p1) ? S_OK : E_FAIL; }
+		ATTRIBUTE_METHOD1(CBaseObject, GetRealWorldAppearance_s, const char**) { *p1 = cls->GetRealWorldAppearance(); return S_OK; }
+		ATTRIBUTE_METHOD1(CBaseObject, GetAppearanceState_s, int*) { *p1 = cls->GetAppearanceStat(false); return S_OK; }
+		ATTRIBUTE_METHOD1(CBaseObject, GetAppearanceTriangles_s, int*) { *p1 = cls->GetAppearanceStat(true); return S_OK; }
 
 		ATTRIBUTE_METHOD1(CBaseObject, GetTechHandle_s, int*) { *p1 = cls->GetPrimaryTechniqueHandle(); return S_OK; }
 		ATTRIBUTE_METHOD1(CBaseObject, SetTechHandle_s, int) { cls->SetPrimaryTechniqueHandle(p1); return S_OK; }
@@ -1363,6 +1374,7 @@ namespace ParaEngine
 
 		/** effect param block that should be applied to m_nTechniqueHandle */
 		CParameterBlock* m_pEffectParamBlock;
+		std::unique_ptr<RealWorld::ModelLook> m_modelLook;
 
 		/** whether the shape of the object is dirty, such as model, size, facing, local transform is changed. */
 		bool m_bGeometryDirty : 1;

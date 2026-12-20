@@ -8,6 +8,7 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include "BMaxObject.h"
+#include "RealWorldModels.h"
 #include "ParaWorldAsset.h"
 #include "SceneState.h"
 #include "EffectManager.h"
@@ -493,7 +494,18 @@ namespace ParaEngine
 
 			// just a single standing animation is supported now and looped. 
 			UpdateModel(sceneState);
-			pModel->draw(sceneState, p.GetParamsBlock()); 
+			auto* visual = pModel;
+			CParaXModel* accents = nullptr;
+			auto* look = GetModelLook();
+			if ((RealWorld::ModelCache::active || look) && !nIndex && pModel->IsBmaxModel() && !pModel->m_pVoxelModel)
+			{
+				float distance = sceneState->GetCameraToCurObjectDistance();
+				if (!sceneState->IsLODEnabled() || distance < 14.f || distance < 48.f * GetScaling() * pModel->GetBoundingRadius())
+					if (auto* cache = RealWorld::ModelCache::select(look))
+						visual = cache->render(*m_pAnimatedMesh, pModel, sceneState->GetRenderFrameCount(), accents, look);
+			}
+			visual->draw(sceneState, p.GetParamsBlock(), -1, accents != nullptr);
+			if (accents) accents->draw(sceneState, p.GetParamsBlock());
 		}
 
 		if (nRestoreSpecialTextures >= 0)

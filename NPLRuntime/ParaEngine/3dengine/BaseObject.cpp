@@ -19,6 +19,7 @@
 #include "BaseCamera.h"
 
 #include "BaseObject.h"
+#include "BMaxModel/RealWorldModels.h"
 #include "memdebug.h"
 using namespace ParaEngine;
 
@@ -1288,6 +1289,9 @@ int CBaseObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("render_tech", FieldType_Int, (void*)SetTechHandle_s, (void*)GetTechHandle_s, CAttributeField::GetSimpleSchemaOfInt(0, 2048), "render technique (shader) handle in range [0,2048]", bOverride);
 	pClass->AddField("progress", FieldType_Float, (void*)SetCtorPercentage_s, (void*)GetCtorPercentage_s, NULL, "how much the object is being constructed in percentage range [0,1]", bOverride);
 	pClass->AddField("assetfile", FieldType_String, (void*)SetAssetFileName_s, (void*)GetAssetFileName_s, NULL, NULL, bOverride);
+	pClass->AddField("RealWorldAppearance", FieldType_String, (void*)SetRealWorldAppearance_s, (void*)GetRealWorldAppearance_s, NULL, NULL, bOverride);
+	pClass->AddField("RealWorldAppearanceState", FieldType_Int, NULL, (void*)GetAppearanceState_s, NULL, NULL, bOverride);
+	pClass->AddField("RealWorldAppearanceTriangles", FieldType_Int, NULL, (void*)GetAppearanceTriangles_s, NULL, NULL, bOverride);
 	pClass->AddField("homezone", FieldType_String, (void*)SetHomeZone_s, (void*)GetHomeZone_s, NULL, NULL, bOverride);
 	pClass->AddField("showboundingbox", FieldType_Bool, (void*)SetShowBoundingBox_s, (void*)GetShowBoundingBox_s, NULL, NULL, bOverride);
 	pClass->AddField("PhysicsGroup", FieldType_Int, (void*)SetPhysicsGroup_s, (void*)GetPhysicsGroup_s, NULL, NULL, bOverride);

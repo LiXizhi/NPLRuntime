@@ -441,10 +441,14 @@ void CanvasAttachment::draw(SceneState * sceneState, ParaXModelCanvas *c, CParam
 			CParaXModel* accents = nullptr;
 			// Use the existing distance LOD for small silhouettes as well as
 			// authored LODs. Keep nearby wheel and attachment sets together.
-			if (RealWorld::ModelCache::active && !nIndex && sceneState && pModel->IsBmaxModel() && !pModel->m_pVoxelModel &&
+			auto* owner = sceneState ? sceneState->GetCurrentSceneObject() : nullptr;
+			auto* look = owner ? owner->GetModelLook() : nullptr;
+			if (look && owner->GetPrimaryAsset() != model.get()) look = nullptr;
+			if ((RealWorld::ModelCache::active || look) && !nIndex && sceneState && pModel->IsBmaxModel() && !pModel->m_pVoxelModel &&
 				(!sceneState->IsLODEnabled() || fCameraToObjectDist < 14.f ||
 				 fCameraToObjectDist < 48.f * fLodScale * pModel->GetBoundingRadius()))
-				pModel = RealWorld::ModelCache::active->render(*model, pModel, sceneState->GetRenderFrameCount(), accents);
+				if (auto* cache = RealWorld::ModelCache::select(look))
+					pModel = cache->render(*model, pModel, sceneState->GetRenderFrameCount(), accents, look);
 			for (auto const & tex_pair : texReplaceables)
 			{
 				pModel->replaceTextures[tex_pair.first] = tex_pair.second.get();

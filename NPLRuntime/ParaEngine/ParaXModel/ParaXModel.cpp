@@ -1233,6 +1233,18 @@ static bool IsBMaxWetGlassActive(CEffectFile* effect)
 		((Vector4)(*weather)).x > 0.f;
 }
 
+static inline RealWorld::ModelLook* CurrentModelLook(SceneState* scene)
+{
+	auto* object=scene ? scene->GetCurrentSceneObject() : nullptr;
+	return object ? object->GetModelLook() : nullptr;
+}
+
+static inline float FinishStrength(RealWorld::ModelLook* look)
+{
+	// Relative to the shared automatic finish at 60%.
+	return look ? look->plan.detail/60.f-1.f : 0.f;
+}
+
 // Only the base under an additive profile shares its paint finish. A
 // regular BMax metal pass keeps the material selected by the author.
 static int RealWorldDetailPass(CParaXModel& model, ModelRenderPass& pass, CEffectFile* effect, SceneState* scene, bool skinned, bool paintedBase)
@@ -1252,7 +1264,7 @@ static int RealWorldDetailPass(CParaXModel& model, ModelRenderPass& pass, CEffec
 		const auto& bounds = model.GetHeader();
 		const Vector3 size = bounds.maxExtent - bounds.minExtent;
 		const float span = (std::max)(size.x,(std::max)(size.y,size.z));
-		Vector4 surface((float)category, 1.f/(std::max)(span, .001f), 0.f, 0.f);
+		Vector4 surface((float)category, 1.f/(std::max)(span, .001f), FinishStrength(CurrentModelLook(scene)), 0.f);
 		effect->setParameter(CEffectFile::k_ConstVector1, &surface);
 		return category == ModelRenderPass::BMaxDrawingCoat ? 3 : 4;
 	}
@@ -1282,18 +1294,28 @@ static inline void SwitchBMaxPass(CEffectFile* effect, int desired, int base, in
 static void DrawBMaxVoxels(ParaVoxelModel& voxels, SceneState* scene, CEffectFile* effect, int basePass)
 {
 	int activePass = basePass;
-	if (RealWorld::ModelCache::active && !basePass && voxels.GetRealWorldFinish() && !scene->IsShadowPass())
+	CBaseObject* object = scene->GetCurrentSceneObject();
+	if ((RealWorld::ModelCache::active || (object && object->GetModelLook())) && !basePass && !scene->IsShadowPass())
 	{
+		int finish=voxels.GetRealWorldFinish();
+		auto* look=object ? object->GetModelLook() : nullptr;
+		if (look)
+		{
+			if (look->plan.kind==RealWorld::Appearance::Original || look->plan.finish==RealWorld::Appearance::Plain)
+				finish=0;
+			else if (look->plan.finish) finish=look->plan.finish;
+			else if (!finish && object->GetAppearanceStat(false)==4) finish=1;
+		}
+		else if (!finish && voxels.HasRealWorldAnimal()) finish=1;
 		auto* world = BlockWorldClient::GetInstance();
-		if (world && world->IsRealWorldBMaxEffect(effect, false))
+		if (finish && world && world->IsRealWorldBMaxEffect(effect, false))
 		{
 			// The octree spans one local unit irrespective of its depth.
-			Vector4 surface(0.f,1.f,0.f,0.f);
+			Vector4 surface(0.f,1.f,FinishStrength(look),0.f);
 			effect->setParameter(CEffectFile::k_ConstVector1, &surface);
-			SwitchBMaxPass(effect, 2+voxels.GetRealWorldFinish(), basePass, activePass);
+			SwitchBMaxPass(effect, 2+finish, basePass, activePass);
 		}
 	}
-	CBaseObject* object = scene->GetCurrentSceneObject();
 	if (object) object->ApplyMaterial();
 	effect->setFloat(CEffectFile::k_opacity, 1.f);
 	effect->CommitChanges();
@@ -1344,7 +1366,7 @@ void CParaXModel::RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMat
 						if (p.init_bmax_FX(this, pSceneState, drawState, pMaterialParams))
 						{
 							int desiredPass = (wetGlassActive && p.IsBMaxGlass()) ? 2 : basePass;
-							if (!desiredPass && RealWorld::ModelCache::active)
+							if (!desiredPass && p.has_category_id && (RealWorld::ModelCache::active || CurrentModelLook(pSceneState)))
 								desiredPass = RealWorldDetailPass(*this, p, pEffect, pSceneState, false, paintedBase);
 							SwitchBMaxPass(pEffect, desiredPass, basePass, activePass);
 							pEffect->CommitChanges();
@@ -2228,7 +2250,7 @@ void CParaXModel::RenderBMaxGpuSkinned(SceneState* pSceneState, CParameterBlock*
 						if (p.indexCount > 0)
 						{
 							int desiredPass = (wetGlassActive && p.IsBMaxGlass()) ? 2 : nEffectPass;
-							if (!desiredPass && RealWorld::ModelCache::active)
+							if (!desiredPass && p.has_category_id && (RealWorld::ModelCache::active || CurrentModelLook(pSceneState)))
 								desiredPass = RealWorldDetailPass(*this, p, pEffect, pSceneState, true, paintedBase);
 							SwitchBMaxPass(pEffect, desiredPass, nEffectPass, activePass);
 							pEffect->CommitChanges();
@@ -2439,7 +2461,7 @@ void CParaXModel::RenderRigidBodyPasses(SceneState* pSceneState, CParameterBlock
 
 	int nEffectPass = GetRenderPass(pMaterialParams);
 	int activePass = nEffectPass;
-	const bool detail = bIsBmax && !nEffectPass && RealWorld::ModelCache::active;
+	const bool detail = bIsBmax && !nEffectPass && (RealWorld::ModelCache::active || CurrentModelLook(pSceneState));
 	const bool bForcePassSwitch = (nEffectPass != 0);
 	if (pEffect->begin())
 	{

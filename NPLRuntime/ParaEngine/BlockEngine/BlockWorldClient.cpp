@@ -294,6 +294,7 @@ namespace ParaEngine
 		m_drawRealWorld = false;
 		m_realWorldCache.reset();
 		m_realWorldModels.reset();
+		m_refinedModels.reset();
 		m_realWorldModelStyle = 1;
 		CBlockWorld::LeaveWorld();
 		m_pMultiFrameRenderer->m_impostors->Reset();
@@ -2206,6 +2207,7 @@ namespace ParaEngine
 	void BlockWorldClient::DeleteDeviceObjects()
 	{
 		if (m_realWorldModels) m_realWorldModels->clear();
+		if (m_refinedModels) m_refinedModels->clear();
 		m_distantTerrain.ReleaseGraphics();
 		m_sharedIndexBuffer.ReleaseBuffer();
 		m_deferredLights.reset();
@@ -2223,6 +2225,7 @@ namespace ParaEngine
 	void BlockWorldClient::RendererRecreated()
 	{
 		if (m_realWorldModels) m_realWorldModels->clear(true);
+		if (m_refinedModels) m_refinedModels->clear(true);
 		m_distantTerrain.ReleaseGraphics();
 		m_sharedIndexBuffer.RendererRecreated();
 		m_deferredLights.reset();
@@ -2507,9 +2510,9 @@ namespace ParaEngine
 	CEffectFile* BlockWorldClient::GetBMaxEffect(bool skinned)
 	{
 		auto* stock = skinned ? m_bmax_skinned_fancy.get() : m_bmax_model_effect_fancy.get();
-		// Only automatic mode uses profiles and author-selected finishes.
-		// Neither shader is loaded by a block-only session.
-		if (!m_realWorldMode || m_realWorldModelStyle != 1) return stock;
+		// These effects include the stock passes verbatim. Only an active
+		// automatic world or an individual finish needs the extra passes.
+		if ((!m_realWorldMode || m_realWorldModelStyle != 1) && !RealWorld::ModelLook::needsEffects()) return stock;
 		auto& effect = skinned ? m_realWorldBMaxSkinned : m_realWorldBMax;
 		if (!effect)
 		{
@@ -2518,6 +2521,28 @@ namespace ParaEngine
 			if (effect) effect->LoadAsset();
 		}
 		return effect && effect->IsValid() ? effect.get() : stock;
+	}
+
+	RealWorld::ModelCache* BlockWorldClient::GetRefinedModels()
+	{
+		if (!m_refinedModels)
+		{
+			m_refinedModels = std::make_shared<RealWorld::ModelCache>();
+			m_refinedModels->configureRefined();
+		}
+		return m_refinedModels.get();
+	}
+
+	int BlockWorldClient::GetRefinedModelStat(int stat) const
+	{
+		if (!m_refinedModels) return 0;
+		switch (stat)
+		{
+		case 0: return m_refinedModels->ready();
+		case 1: return m_refinedModels->pending();
+		case 2: return m_refinedModels->bytes();
+		default: return m_refinedModels->builds();
+		}
 	}
 
 	void BlockWorldClient::SetRealWorldModels(int style)
@@ -5410,6 +5435,10 @@ namespace ParaEngine
 		pClass->AddField("RealWorldMode", FieldType_Int, (void*)SetRealWorldMode_s, (void*)GetRealWorldMode_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldModels", FieldType_Int, (void*)SetRealWorldModels_s, (void*)GetRealWorldModels_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldModelVersion", FieldType_Int, NULL, (void*)GetRealWorldModelVersion_s, NULL, NULL, bOverride);
+		pClass->AddField("RefinedModelCount", FieldType_Int, NULL, (void*)GetRefinedModelCount_s, NULL, NULL, bOverride);
+		pClass->AddField("RefinedModelPending", FieldType_Int, NULL, (void*)GetRefinedModelPending_s, NULL, NULL, bOverride);
+		pClass->AddField("RefinedModelBytes", FieldType_Int, NULL, (void*)GetRefinedModelBytes_s, NULL, NULL, bOverride);
+		pClass->AddField("RefinedModelBuilds", FieldType_Int, NULL, (void*)GetRefinedModelBuilds_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldModelCount", FieldType_Int, NULL, (void*)GetRealWorldModelCount_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldModelPending", FieldType_Int, NULL, (void*)GetRealWorldModelPending_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldModelBytes", FieldType_Int, NULL, (void*)GetRealWorldModelBytes_s, NULL, NULL, bOverride);

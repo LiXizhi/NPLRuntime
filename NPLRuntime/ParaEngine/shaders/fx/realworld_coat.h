@@ -11,7 +11,9 @@ struct CoatVSOut
 
 float4 FinishRest(float3 p, float alpha)
 {
-	return bmaxCategory.y>0 ? float4(p*bmaxCategory.y,1.0) : float4(p,255.0*(1.0-alpha));
+	// Drawing eyes and bare patches use alpha 254. Opacity is supplied
+	// separately by the object. Existing profile weights remain unchanged.
+	return bmaxCategory.y>0 ? float4(p*bmaxCategory.y,saturate(1.0-255.0*(1.0-alpha))) : float4(p,255.0*(1.0-alpha));
 }
 
 float CoatHash(float2 p)
@@ -41,7 +43,7 @@ BlockPSOut CoatPS(CoatVSOut input)
 	// Two oblique projections give a continuous direction across flanks,
 	// head and limbs. Fade frequencies above the screen sampling rate.
 	float3 p = input.rest.xyz;
-	float coat = saturate(input.rest.w);
+	float coat = saturate(input.rest.w)*(1.0+bmaxCategory.z);
 	float vertical = saturate((input.rest.w-1.0)*.125);
 	float pixel = max(length(ddx(p)), length(ddy(p)));
 	float2 side = float2(p.x + .28*p.y, p.y - .33*p.x + .43*p.z);
@@ -72,7 +74,7 @@ BlockPSOut ScalePS(CoatVSOut input)
 	BlockPSOut o=MainPS(base);
 	float3 p=input.rest.xyz;
 	float2 uv=float2(p.x*66.0,(p.y+.38*abs(p.z)-.127*p.x)*89.0);
-	float weight=saturate(input.rest.w)*(1-smoothstep(.24,.76,max(length(ddx(uv)),length(ddy(uv)))));
+	float weight=saturate(input.rest.w)*(1.0+bmaxCategory.z)*(1-smoothstep(.24,.76,max(length(ddx(uv)),length(ddy(uv)))));
 	uv.x+=.5*frac(.5*floor(uv.y))*2;
 	float2 f=frac(uv)-.5;
 	float arc=frac(f.x+1.456*f.y*f.y+.634);

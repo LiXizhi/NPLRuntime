@@ -25,6 +25,7 @@ namespace ParaEngine
 	struct ModelAnimation;
 	struct ModelVertex;
 	class BMaxAnimGenerator;
+	namespace RealWorld { struct Appearance; }
 
 	/** Block Max file format parser. For *.bmax
 	*/
@@ -50,8 +51,9 @@ namespace ParaEngine
 		CParaXModel* ParseParaXModel(uint32 nMaxTriangleCount);
 		// A disposable, full-detail render mesh. The source model still owns
 		// physics, picking, attachments, animation evaluation and export.
-		CParaXModel* ParseRealWorld(const char* data, int32 size, int style);
-		CParaXModel* ParseRealWorldRig(const std::vector<ModelVertex>& rest, int bones, int style);
+		CParaXModel* ParseRealWorld(const char* data, int32 size, int style, const RealWorld::Appearance* plan = nullptr);
+		CParaXModel* ParseRealWorldRig(const std::vector<ModelVertex>& rest, int bones, int style, const RealWorld::Appearance* plan = nullptr);
+		bool HasAnimalSurface() const { return m_hasAnimalSurface; }
 		CParaXModel* ParseRealWorldProfile(const std::string& profile, int bones, bool& additive);
 		CParaXModel* CreateRealWorldMesh(int bones);
 
@@ -222,7 +224,10 @@ namespace ParaEngine
 
 		BMaxRenderMode m_renderMode = BMaxRenderMode::FileDefault;
 		int m_realWorldStyle = 0;
+		const RealWorld::Appearance* m_appearance = nullptr;
+		bool m_hasAnimalSurface = false;
 		int m_realWorldFinish = 0;
+		enum { AnimalDefault, AnimalField, AnimalAdaptive, AnimalSkeleton, AnimalParts } m_animalSurface = AnimalDefault;
 		const std::vector<ModelVertex>* m_realWorldRest = nullptr;
 		bool m_bMergeCoplanerBlockFace;
 		std::string m_sDefaultPhysicsProperty;

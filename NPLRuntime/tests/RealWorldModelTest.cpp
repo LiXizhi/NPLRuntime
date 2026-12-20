@@ -1,4 +1,6 @@
 #include "BMaxModel/VoxelSurfaceCage.h"
+#include "BMaxModel/AnimalSurface.h"
+#include "BMaxModel/VoxelBoundary.h"
 #include "BMaxModel/RealWorldLoft.h"
 #include <array>
 #include <map>
@@ -131,8 +133,327 @@ static void checkProfiles(const char* path)
     std::printf("Verified %d native profiles.\n",count);
 }
 
+static void checkVoxelBoundary()
+{
+    // One coarse octant beside one occupied sub-octant. Ignore any
+    // cached face masks, including a fully black voxel at the seam.
+    struct Node
+    {
+        int mask,children;
+        uint8_t childOffsets[8];
+        int GetBaseChunkOffset() const { return 0; }
+        uint32_t GetColor32() const { return children ? 0xa04212u : 0; }
+        bool IsLeaf() const { return !children; }
+        bool IsSolid() const { return mask==255; }
+        bool IsBlockAt(int i) const { return mask&(1<<i); }
+        bool IsChildAt(int i) const { return children&(1<<i); }
+    };
+    std::vector<std::vector<Node>> chunks={{{3,2,{0,1}},{1,0,{}}}};
+    std::vector<Face> faces;
+    int depth=-1;
+    CHECK(voxelBoundary(chunks,faces,depth) && depth==2 && faces.size()==28);
+    int black=0;
+    for (auto& f : faces)
+    {
+        CHECK(!(f.cell[0]==1 && !f.cell[1] && !f.cell[2] && f.side==1));
+        if (f.color==0xff000000u) { CHECK(f.cell[0]==2 && f.side!=0); ++black; }
+    }
+    CHECK(black==5);
+    chunks[0][0].childOffsets[1]=99;
+    CHECK(!voxelBoundary(chunks,faces,depth) && faces.size()==28);
+    chunks[0][0].childOffsets[1]=0;
+    CHECK(!voxelBoundary(chunks,faces,depth));
+}
+
+static void checkAnatomy()
+{
+    CHECK(FiberMark::wool(133) && FiberMark::wool(71) && !FiberMark::wool(10));
+    CHECK(FiberMark::carpetSide(234,0xf301)==5 && FiberMark::carpetSide(249,5)==4);
+    CHECK(FiberMark::carpetSide(74,0)<0 && FiberMark::carpetSide(234,6)<0);
+    auto solid=[](int x,int y,int z) {
+        if (x<0 || z<0 || y<0 || x>=16 || z>=7 || y>=12) return false;
+        if (y<4) return (x==3 || x==9) && (z==1 || z==5);
+        if (y<7) return x>=1 && x<=11 && std::abs(z-3)<=(y==5 ? 3 : 2);
+        if (y<10) return x>=9 && x<=14 && std::abs(z-3)<=(y==8 ? 3 : 2);
+        return x==11 && (z==1 || z==5);
+    };
+    struct Cell { bool solid; };
+    std::vector<Cell> cells;
+    for (int z=0;z<7;++z) for (int y=0;y<12;++y) for (int x=0;x<16;++x)
+        cells.push_back({solid(x,y,z)});
+    const int dims[]={16,12,7},stride[]={1,16,192};
+    AnimalAnatomy graph;
+    graph.trace(cells,dims,stride,2,{12.5f,8.5f,3.5f});
+    CHECK(graph.spine.size()==16 && graph.limbs.size()==6);
+    CHECK(graph.region({9.5f,.5f,1.5f})==AnimalAnatomy::Foot);
+    CHECK(graph.region({11.5f,11.5f,1.5f})==AnimalAnatomy::Ear);
+    CHECK(graph.sculpt({11.5f,11.5f,1.5f},{0,1,0}).y>11.5f);
+    auto faces=sample(16,solid);
+    for (auto& f : faces)
+    {
+        f.material=0;
+        f.color=f.cell[0]==12 && f.cell[1]==8 ? 0xff101010u : 0xffbf7421u;
+    }
+    auto count=[&](AnimalSurface::Mode m,std::vector<FiberMark> hints,int budget) {
+        int n=0;
+        bool ok=AnimalSurface::build(faces,m,[&](Vertex a,Vertex b,Vertex c,Vertex d,int) {
+            ++n;
+            for (auto& v : {a,b,c,d})
+            {
+                CHECK(std::abs(v.n.dot(v.n)-1)<.001f);
+                CHECK(v.weights[0]+v.weights[1]+v.weights[2]+v.weights[3]==255);
+            }
+            CHECK((b.p-a.p).cross(c.p-a.p).dot(a.n+b.n+c.n)>0);
+            CHECK((c.p-a.p).cross(d.p-a.p).dot(a.n+c.n+d.n)>0);
+        },hints,budget);
+        CHECK(ok==(n>0) && n<=budget);
+        return n;
+    };
+    int body=count(AnimalSurface::Parts,{},MaxQuads);
+    int detailed=count(AnimalSurface::Detect,{},MaxQuads);
+    CHECK(body && detailed>body);
+    CHECK(count(AnimalSurface::Skeleton,{},MaxQuads)>0);
+    CHECK(count(AnimalSurface::Detect,{},8192)>0);
+    CHECK(count(AnimalSurface::Detect,{},1)==0);
+    FiberMark marker={{5.5f,5.5f,7},{0,0,1},0xff6986fbu,true};
+    int feather=count(AnimalSurface::Detect,{marker},MaxQuads);
+    marker.feather=false;
+    int wool=count(AnimalSurface::Detect,{marker},MaxQuads);
+    CHECK(feather>wool && wool>detailed);
+}
+
+static void checkFalsePositives()
+{
+    // Furniture with exactly two pairs of vertical supports. Painting a
+    // pair of dots on a round prop must not turn it into a face either.
+    for (bool rotated : {false,true}) for (int object=0;object<4;++object)
+    {
+        auto faces=sample(18,[&](int x,int y,int z) {
+            if (rotated) std::swap(x,z);
+            if (x<0 || y<0 || z<0 || x>=18 || y>=18 || z>=18) return false;
+            if (object==0 || object==1)
+                return x<16 && z<10 && ((y>=7 && y<=7+object*3) ||
+                    (y<7 && (x==3 || x==12) && (z==1 || z==8)));
+            if (object==2) return (x-8)*(x-8)+3*(y-5)*(y-5)+4*(z-4)*(z-4)<=64;
+            bool axle=((x-4)*(x-4)<=1 || (x-13)*(x-13)<=1) && (z<2 || (z>=7 && z<9));
+            return (axle && y<4) || (x<18 && y>=2 && y<6 && z>=1 && z<=7) ||
+                (x>=3 && x<13 && y>=6 && y<=8 && z>=2 && z<=6);
+        });
+        for (auto& f : faces)
+        {
+            int x=f.cell[rotated ? 2 : 0],y=f.cell[1];
+            f.material=0;
+            f.color=(object==2 && x==13 && y==6) || (object==3 && x==11 && y==7) ?
+                0xff111111u : 0xffde9628u;
+        }
+        CHECK(!faces.empty());
+        CHECK(!AnimalSurface::build(faces,AnimalSurface::Detect,
+            [](Vertex,Vertex,Vertex,Vertex,int){ CHECK(false); }));
+    }
+}
+
+static void checkAppearance()
+{
+    using ParaEngine::RealWorld::Appearance;
+    const std::string code="R1 4 1 2 110 4963525 65 80 2 1 783 568 113 844 683 228 1 783 568 796 844 683 911";
+    Appearance p;
+    CHECK(Appearance::parse(code,p));
+    CHECK(p.kind==Appearance::Creature && p.eyes==Appearance::Marked && p.regions.size()==2);
+    for (std::string bad : {"", "R1", "R2 0 0 0 60 12 0 0 0", "R1 -1 0 0 60 12 0 0 0",
+        "R1 5 0 1 60 12 0 0 0","R1 4 0 2 60 12 0 0 0","R1 3 0 1 60 12 0 0 1 2 0 0 0 1 1 1",
+        "R1 4 0 0 161 12 0 0 0","R1 4 0 0 60 16777216 0 0 0","R1 4 0 0 40 0 0 0 33",
+        "R1 4 0 0 40 0 0 0 1 5 1 0 0 1 1 1","R1 4 0 0 40 0 0 0 1 5 1 0 0 2 1 1025"})
+        CHECK(!Appearance::parse(bad,p));
+    CHECK(!Appearance::parse(code+" 0",p) && !Appearance::parse(code+std::string(1536,'0'),p));
+    CHECK(p.regions.size()==2 && p.iris==4963525);
+    // Light paint with no natural eye candidates. Explicit markings are
+    // normalized to *occupied* space, independent of the source pivot.
+    auto faces=sample(18,[](int x,int y,int z) {
+        return (x-8)*(x-8)+3*(y-5)*(y-5)+4*(z-4)*(z-4)<=64;
+    });
+    for (auto& f : faces)
+    {
+        f.color=0xffffbb88u; f.material=0;
+        for (auto& c : f.cell) c+=37;
+    }
+    auto measure=[&](const Appearance& look,bool marked,bool expected=true) {
+        int count=0, glints=0, cool=0;
+        bool ok=AnimalSurface::build(faces,AnimalSurface::Adaptive,[&](Vertex a,Vertex b,Vertex c,Vertex d,int) {
+            ++count;
+            for (Vertex v : {a,b,c,d})
+            {
+                glints+=v.color==0xfffffff9u;
+                cool+=((v.color>>8)&255)>((v.color>>16)&255)+35;
+                CHECK(v.weights[0]+v.weights[1]+v.weights[2]+v.weights[3]==255);
+            }
+        },{},15360,&look);
+        CHECK(ok==expected && ok==(count>0) && (glints>0)==marked && (cool>0)==marked);
+        return count;
+    };
+    const int base=measure(p,true);
+    p.detail=0;
+    const int bare=measure(p,true);
+    p.detail=80;
+    p.regions.push_back({Appearance::Feather,{205,205,720},{540,812,1024}});
+    // Local vanes replace the inferred wings. Tufts add to them.
+    const int feather=measure(p,true);
+    CHECK(feather>bare && feather!=base);
+    p.regions.back().role=Appearance::Fur;
+    CHECK(measure(p,true)>base);
+    p.regions[1]=p.regions[0];
+    measure(p,false,false);
+    p.regions.clear(); p.eyes=Appearance::None;
+    CHECK(measure(p,false)<base);
+    for (int finish : {Appearance::Coat,Appearance::Scales,Appearance::Paint})
+    {
+        p.finish=finish;
+        int shade=0;
+        CHECK(buildCage(faces,Hard,[&](Vertex a,Vertex,Vertex,Vertex,int) {
+            shade+=a.color!=faces.front().color;
+        },8192,&p)>0);
+        CHECK(shade>0);
+    }
+}
+
+static void checkRaisedEyes()
+{
+    using ParaEngine::RealWorld::Appearance;
+    // Fully exposed markers at the ends of two narrow supports have no
+    // horizontal contact normal. Both eyes should face away from the body.
+    for (bool rotated : {false,true})
+    {
+        auto faces=sample(13,[&](int x,int y,int z) {
+            if (rotated) std::swap(x,z);
+            if (x<0 || x>12 || y<0 || z<0 || z>8) return false;
+            if (y<5) return true;
+            for (int side : {2,6})
+                if ((x==11 && z==side && y<=9) ||
+                    (std::abs(x-11)+std::abs(z-side)+std::abs(y-9)<=1)) return true;
+            return false;
+        });
+        for (auto& f : faces) { f.color=0xffffbb88; f.material=0; }
+        Appearance p;
+        p.kind=Appearance::Creature; p.eyes=Appearance::Marked; p.detail=0;
+        p.regions={{Appearance::Eye,{787,744,113},{1024,1024,456}},
+                   {Appearance::Eye,{787,744,568},{1024,1024,911}}};
+        if (rotated) for (auto& r : p.regions)
+        {
+            std::swap(r.low[0],r.low[2]);
+            std::swap(r.high[0],r.high[2]);
+        }
+        int seen[2]={};
+        float forward[2]={}, height[2]={};
+        CHECK(AnimalSurface::build(faces,AnimalSurface::Adaptive,[&](Vertex a,Vertex,Vertex,Vertex,int) {
+            if (a.color!=0xfffffff9u) return;
+            int side=a.p[rotated ? 0 : 2]>4.5f;
+            ++seen[side];
+            forward[side]+=a.p[rotated ? 2 : 0];
+            height[side]+=a.p.y;
+        },{},15360,&p));
+        for (int k=0;k<2;++k)
+            CHECK(seen[k]>0 && forward[k]>11.8f*seen[k] && height[k]<10.5f*seen[k]);
+    }
+}
+
+static void checkAnimals()
+{
+    auto none=[](Vertex,Vertex,Vertex,Vertex,int){ CHECK(false); };
+    // Anonymous two-tone drawing. Swap the horizontal axes and change
+    // paint, offset and bone IDs without any extra metadata.
+    for (bool rotated : {false,true})
+    {
+        auto faces=sample(14,[&](int x,int y,int z) {
+            if (rotated) std::swap(x,z);
+            int a=x-5,b=y-3,c=z-3;
+            return (a*a+2*b*b+2*c*c<=22) || ((x-9)*(x-9)+(y-6)*(y-6)+c*c<=7);
+        });
+        for (auto& f : faces)
+        {
+            int x=f.cell[rotated ? 2 : 0],y=f.cell[1];
+            f.bone=x<6 ? 7 : 202;
+            f.material=0;
+            f.color=x==10 && y==6 ? 0xff111111u : rotated ? 0xff1378bbu : 0xffdc8033u;
+            for (int& k : f.cell) k+=17;
+        }
+        auto run=[&](AnimalSurface::Mode mode,bool expectEyes) {
+            int count=0, highlights=0, blends=0, pigments=0;
+            std::map<std::pair<Coord,Coord>,std::array<int,2>> edges;
+            bool built=AnimalSurface::build(faces,mode,[&](Vertex a,Vertex b,Vertex c,Vertex d,int category) {
+                ++count;
+                CHECK(!category && count<=MaxQuads);
+                Vertex vs[]={a,b,c,d};
+                for (int k=0;k<4;++k)
+                {
+                    auto& v=vs[k];
+                    CHECK(std::abs(v.n.dot(v.n)-1)<.001f);
+                    CHECK(v.p.x>=16 && v.p.y>=16 && v.p.z>=16);
+                    CHECK(v.weights[0]+v.weights[1]==255 && (v.bones[0]==7 || v.bones[0]==202));
+                    blends+=v.weights[1]>0;
+                    highlights+=v.color==0xfffffff9u;
+                    pigments+=v.color==(rotated ? 0xff1378bbu : 0xffdc8033u);
+                    auto p=point(v.p),q=point(vs[(k+1)%4].p);
+                    CHECK(p!=q);
+                    ++edges[std::minmax(p,q)][p<q];
+                }
+                for (int i=1;i<=2;++i)
+                    CHECK((vs[i].p-a.p).cross(vs[i+1].p-a.p).dot(a.n+vs[i].n+vs[i+1].n)>0.f);
+            });
+            CHECK(built && count && blends && pigments && (highlights>0)==expectEyes);
+            for (auto& e : edges) CHECK(e.second[0]==1 && e.second[1]==1);
+            return count;
+        };
+        int automatic=run(AnimalSurface::Detect,true);
+        CHECK(run(AnimalSurface::Adaptive,true)==automatic);
+        // Switching back to the artist's painted eyes must not reshape
+        // the head, body or limbs by discarding the inferred head axis.
+        {
+            using ParaEngine::RealWorld::Appearance;
+            Appearance look;
+            look.detail=0;
+            auto positions=[&](Appearance::Eyes eyes) {
+                look.eyes=eyes;
+                std::vector<Coord> result;
+                CHECK(AnimalSurface::build(faces,AnimalSurface::Detect,[&](Vertex a,Vertex b,Vertex c,Vertex d,int) {
+                    for (auto v : {a,b,c,d}) result.push_back(point(v.p));
+                },{},MaxQuads,&look));
+                return result;
+            };
+            auto withEyes=positions(Appearance::Detect);
+            auto original=positions(Appearance::None);
+            CHECK(withEyes.size()>original.size() && !original.empty());
+            CHECK(std::equal(original.begin(),original.end(),withEyes.begin()));
+        }
+        run(AnimalSurface::Field,false);
+        std::reverse(faces.begin(),faces.end());
+        CHECK(run(AnimalSurface::Detect,true)==automatic);
+        for (auto& f : faces) if (f.color==0xff111111u) f.color=0xffaaaaaau;
+        CHECK(!AnimalSurface::build(faces,AnimalSurface::Detect,none));
+        run(AnimalSurface::Adaptive,false);
+        faces.front().material=1;
+        CHECK(!AnimalSurface::build(faces,AnimalSurface::Adaptive,none));
+        faces.front().material=0;
+        faces.front().cell[1]+=70;
+        CHECK(!AnimalSurface::build(faces,AnimalSurface::Field,none));
+        faces.pop_back();
+        faces.erase(faces.begin());
+        CHECK(!AnimalSurface::build(faces,AnimalSurface::Adaptive,none));
+    }
+    auto box=sample(8,[](int x,int y,int z){return unsigned(x)<8 && unsigned(y)<8 && unsigned(z)<8;});
+    for (auto& f : box) {
+        f.material=0;
+        f.color=f.cell[0]==5 && f.cell[1]==5 ? 0xff000000u : 0xffddddffu;
+    }
+    CHECK(!AnimalSurface::build(box,AnimalSurface::Detect,none));
+}
+
 int main(int argc,char** argv)
 {
+    checkVoxelBoundary();
+    checkAnatomy();
+    checkAnimals();
+    checkFalsePositives();
+    checkAppearance();
+    checkRaisedEyes();
     if (argc==2) checkProfiles(argv[1]);
     {
         const std::string profile =
