@@ -6,6 +6,8 @@
 #include "ParaEngine.h"
 #include "WaterWakeTrail.h"
 #include "SceneObject.h"
+#include "BaseCamera.h"
+#include "ShapeAABB.h"
 #include "OceanManager.h"
 #include "EffectManager.h"
 #include "ParaWorldAsset.h"
@@ -50,7 +52,42 @@ bool CWaterWakeTrailManager::UpdateFromJson(const char* sJson)
 
 	Json::Value root;
 	Json::Reader reader;
-	if (!reader.parse(sJson, root) || !root.isObject())
+	return reader.parse(sJson, root) && ApplyWake(root);
+}
+
+bool CWaterWakeTrailManager::UpdateBatchFromJson(const char* sJson)
+{
+	if (!sJson || !*sJson)
+		return false;
+
+	Json::Value root;
+	Json::Reader reader;
+	if (!reader.parse(sJson, root))
+		return false;
+
+	// F1H2O sends a bare array. Also accept a named list or one sample.
+	if (root.type() == Json::objectValue && !root.isMember("items"))
+		return ApplyWake(root);
+	const auto& items = root.type() == Json::objectValue ? root["items"] : root;
+	if (items.type() != Json::arrayValue)
+		return false;
+
+	bool applied = false;
+	for (unsigned int i = 0; i < items.size(); ++i)
+	{
+		// Never short-circuit after the first boat. An id can appear more
+		// than once, including a reset followed by a fresh sample.
+		if (ApplyWake(items[i]))
+			applied = true;
+	}
+	return applied;
+}
+
+bool CWaterWakeTrailManager::ApplyWake(const Json::Value& root)
+{
+	// The bundled JsonCpp also reports null as an object. Never let
+	// a missing sample create an emitter under the default id.
+	if (root.type() != Json::objectValue || (root.isMember("id") && !root["id"].isString()))
 		return false;
 
 	std::string id = root.get("id", "default").asString();
@@ -61,6 +98,15 @@ bool CWaterWakeTrailManager::UpdateFromJson(const char* sJson)
 	{
 		m_emitters.erase(id);
 		return true;
+	}
+
+	// Reject invalid fields before modifying an existing emitter. JsonCpp
+	// asserts on asDouble() for strings, arrays, and objects.
+	for (const char* key : { "x", "y", "z", "dirX", "dirZ", "speed", "yawRate",
+		"width", "spread", "lifetime", "sampleStep", "heightOffset", "maxSpeed", "r", "g", "b", "a" })
+	{
+		if (!root[key].isConvertibleTo(Json::realValue))
+			return false;
 	}
 
 	auto& em = m_emitters[id];
@@ -188,13 +234,37 @@ void CWaterWakeTrailManager::Render(float fTimeDelta)
 
 	auto& vertices = m_vertexScratch;
 	vertices.clear();
-	Vector3 vRenderOrigin = CGlobals::GetScene()->GetRenderOrigin();
+	auto* scene = CGlobals::GetScene();
+	const Vector3 vRenderOrigin = scene->GetRenderOrigin();
+	auto* camera = scene->GetCurrentCamera();
+	const auto* frustum = camera ? camera->GetFrustum() : nullptr;
 
 	for (const auto& kv : m_emitters)
 	{
 		const auto& em = kv.second;
 		if (em.nodes.size() < 2)
 			continue;
+
+		if (frustum)
+		{
+			// A turn can cross the view with both ends out of frame. Include
+			// every run and the maximum possible spread at its current age.
+			Vector3 lo = em.nodes.front().pos, hi = lo;
+			float margin = 0.0f;
+			for (const auto& n : em.nodes)
+			{
+				lo.makeFloor(n.pos);
+				hi.makeCeil(n.pos);
+				const float age = std::max(0.0f, m_fElapsedTime - n.spawnTime);
+				margin = std::max(margin, n.halfWidth + 1.25f * n.spreadRate * (0.36f * age + 0.36f));
+			}
+			const Vector3 origin = vRenderOrigin - Vector3(0, em.heightOffset, 0);
+			const Vector3 padding(margin, 0.01f, margin);
+			CShapeAABB bounds;
+			bounds.SetMinMax(lo - origin - padding, hi - origin + padding);
+			if (!frustum->TestBox(&bounds))
+				continue;
+		}
 
 		const size_t nNodes = em.nodes.size();
 		size_t stripTip = 0;

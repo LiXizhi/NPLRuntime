@@ -11,7 +11,10 @@ namespace ParaEngine
 	struct WaterSplineOverlay
 	{
 		std::string id;
-		std::vector<Vector2> points; // (x, z) in world coordinates
+		// Static in world space. Only the render origin changes each frame.
+		std::vector<SPRITEVERTEX> worldVertices;
+		Vector3 boundsMin, boundsMax;
+		void BuildGeometry(const std::vector<Vector2>& points);
 		float waterY = 12.0f;
 		float heightOffset = 0.035f;
 		float width = 0.65f;
@@ -58,6 +61,7 @@ namespace ParaEngine
 	private:
 		std::unordered_map<std::string, WaterSplineOverlay> m_splines;
 		std::unordered_map<std::string, WaterRingOverlay> m_rings;
+		std::vector<SPRITEVERTEX> m_vertexScratch;
 		float m_fElapsedTime;
 	};
 }

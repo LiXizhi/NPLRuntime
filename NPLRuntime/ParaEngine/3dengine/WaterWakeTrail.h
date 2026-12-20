@@ -4,6 +4,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace Json { class Value; }
+
 namespace ParaEngine
 {
 	struct SPRITEVERTEX;
@@ -43,6 +45,8 @@ namespace ParaEngine
 		~CWaterWakeTrailManager();
 
 		bool UpdateFromJson(const char* sJson);
+		// Apply an array of wake samples in order, using a single JSON parse.
+		bool UpdateBatchFromJson(const char* sJson);
 		void ClearEmitter(const char* sId);
 		void ClearAll();
 		bool HasActiveWakes() const { return !m_emitters.empty(); }
@@ -50,6 +54,7 @@ namespace ParaEngine
 		void Render(float fTimeDelta);
 
 	private:
+		bool ApplyWake(const Json::Value& root);
 		void PruneExpired();
 
 	private:
