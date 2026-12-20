@@ -198,6 +198,9 @@ void ParaEngine::ChunkVertexBuilderManager::UploadPendingChunksToDevice()
 			{
 				// only upload when the chunk is not dirty. 
 				pChunk->UploadFromMemoryToDeviceBuffer();
+#ifdef PRINT_CHUNK_LOG
+				OUTPUT_LOG("uploaded face count: %d\n", (int)pChunk->GetTotalFaceCount());
+#endif
 			}
 			else
 			{
@@ -286,7 +289,7 @@ int ParaEngine::ChunkVertexBuilderManager::ProcessOneChunk(Scoped_ReadLock<Block
 		pChunkToBuild->RebuildRenderBufferToMemory(&ReadWriteLock_, &nCpuYieldCount);
 #ifdef PRINT_CHUNK_LOG
 		Uint16x3 posChunk = pChunkToBuild->GetChunkPosWs();
-		OUTPUT_LOG("chunk rebuild: %d %d %d time: %d us cpu yieldtime: %d face count:%d\n", (int)posChunk.x, (int)posChunk.y, (int)posChunk.z, (int)(GetTimeUS() - nFromTime), (int)nCpuYieldCount, (int)(pChunkToBuild->GetTotalFaceCount()));
+		OUTPUT_LOG("chunk rebuild: %d %d %d time: %d us cpu yieldtime: %d\n", (int)posChunk.x, (int)posChunk.y, (int)posChunk.z, (int)(GetTimeUS() - nFromTime), (int)nCpuYieldCount);
 #endif
 		{
 			std::lock_guard<std::mutex> Lock_(m_mutex);

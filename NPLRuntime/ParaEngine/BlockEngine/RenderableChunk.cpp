@@ -349,7 +349,6 @@ namespace ParaEngine
 		std::vector<RootBatch> covers;
 		const size_t capacity = 4 * BlockConfig::g_maxFaceCountPerBatch;
 		batch.reserve((std::min)(capacity, size_t(4096)));
-		m_totalFaceCount = 0;
 		auto flush = [&]() {
 			if (batch.empty()) return true;
 			int32 index = 0, faces = int32(batch.size()/4);
@@ -360,7 +359,6 @@ namespace ParaEngine
 			memcpy(dest, batch.data(), batch.size()*sizeof(batch[0]));
 			m_memoryBuffers[index].SetUsedSize(batch.size()*sizeof(batch[0]));
 			buf.Unlock();
-			m_totalFaceCount += faces;
 			batch.clear();
 			return true;
 		};
@@ -649,10 +647,7 @@ namespace ParaEngine
 		int32 totalFaceCount = BuildInstanceGroupsByIdAndData(pChunk);
 
 		if (totalFaceCount <= 0)
-		{
-			m_totalFaceCount = totalFaceCount;
 			return;
-		}
 
 		SortAndMergeInstanceGroupsByTexture();
 
@@ -666,7 +661,6 @@ namespace ParaEngine
 			BuildRealWorld(pChunk, detail, nullptr, nullptr);
 			return;
 		}
-		m_totalFaceCount = totalFaceCount;
 		int32 nFaceCountCompleted = 0;
 
 		const int32 maxFaceCountPerBatch = BlockConfig::g_maxFaceCountPerBatch;
@@ -675,7 +669,7 @@ namespace ParaEngine
 		//-------------------------------------------------------------
 		//3.fill buffer
 
-		int32 nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, m_totalFaceCount - nFaceCountCompleted);
+		int32 nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, totalFaceCount - nFaceCountCompleted);
 		int32 nMemoryBufferIndex = 0;
 		ParaVertexBuffer memoryBuffer = RequestMemoryBuffer(nFreeFaceCountInVertexBuffer, &nMemoryBufferIndex);
 		if (!memoryBuffer.IsValid())
@@ -706,7 +700,7 @@ namespace ParaEngine
 				{
 					m_memoryBuffers[nMemoryBufferIndex].SetUsedSize(vertexOffset * sizeof(BlockVertexCompressed));
 					memoryBuffer.Unlock();
-					nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, m_totalFaceCount - nFaceCountCompleted);
+					nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, totalFaceCount - nFaceCountCompleted);
 					memoryBuffer = RequestMemoryBuffer(nFreeFaceCountInVertexBuffer, &nMemoryBufferIndex);
 					if (!memoryBuffer.IsValid())
 						return;
@@ -744,7 +738,7 @@ namespace ParaEngine
 				{
 					m_memoryBuffers[nMemoryBufferIndex].SetUsedSize(vertexOffset * sizeof(BlockVertexCompressed));
 					memoryBuffer.Unlock();
-					nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, m_totalFaceCount - nFaceCountCompleted);
+					nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, totalFaceCount - nFaceCountCompleted);
 					memoryBuffer = RequestMemoryBuffer(nFreeFaceCountInVertexBuffer, &nMemoryBufferIndex);
 					if (!memoryBuffer.IsValid())
 						return;
@@ -797,7 +791,6 @@ namespace ParaEngine
 		}
 		m_memoryBuffers[nMemoryBufferIndex].SetUsedSize(vertexOffset * sizeof(BlockVertexCompressed));
 		memoryBuffer.Unlock();
-		m_totalFaceCount = nFaceCountCompleted;
 
 	}
 
@@ -955,6 +948,7 @@ namespace ParaEngine
 
 	void RenderableChunk::ClearRenderTasks()
 	{
+		m_totalFaceCount = 0;
 		for (uint32_t i = 0; i < m_renderTasks.size(); i++)
 			BlockRenderTask::ReleaseTask(m_renderTasks[i]);
 		m_renderTasks.clear();
@@ -1251,10 +1245,7 @@ namespace ParaEngine
 		int32 totalFaceCount = BuildInstanceGroupsByIdAndData(pChunk);
 		CHECK_YIELD_CPU_TO_WRITER;
 		if (totalFaceCount <= 0)
-		{
-			m_totalFaceCount = totalFaceCount;
 			return;
-		}
 
 		SortAndMergeInstanceGroupsByTexture();
 		CHECK_YIELD_CPU_TO_WRITER;
@@ -1271,14 +1262,13 @@ namespace ParaEngine
 			BuildRealWorld(pChunk, detail, Lock_, pnCpuYieldCount);
 			return;
 		}
-		m_totalFaceCount = totalFaceCount;
 		int32 nFaceCountCompleted = 0;
 
 		const int32 maxFaceCountPerBatch = BlockConfig::g_maxFaceCountPerBatch;
 		//-------------------------------------------------------------
 		//3.fill buffer
 		BlockGeneralTessellator& tessellator = GetBlockTessellator();
-		int32 nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, m_totalFaceCount - nFaceCountCompleted);
+		int32 nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, totalFaceCount - nFaceCountCompleted);
 		int32 nMemoryBufferIndex = 0;
 		ParaVertexBuffer memoryBuffer = RequestMemoryBuffer(nFreeFaceCountInVertexBuffer, &nMemoryBufferIndex);
 
@@ -1306,7 +1296,7 @@ namespace ParaEngine
 				{
 					m_memoryBuffers[nMemoryBufferIndex].SetUsedSize(vertexOffset * sizeof(BlockVertexCompressed));
 					memoryBuffer.Unlock();
-					nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, m_totalFaceCount - nFaceCountCompleted);
+					nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, totalFaceCount - nFaceCountCompleted);
 					memoryBuffer = RequestMemoryBuffer(nFreeFaceCountInVertexBuffer, &nMemoryBufferIndex);
 					memoryBuffer.Lock((void**)&pVertices);
 					vertexOffset = 0;
@@ -1342,7 +1332,7 @@ namespace ParaEngine
 				{
 					m_memoryBuffers[nMemoryBufferIndex].SetUsedSize(vertexOffset * sizeof(BlockVertexCompressed));
 					memoryBuffer.Unlock();
-					nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, m_totalFaceCount - nFaceCountCompleted);
+					nFreeFaceCountInVertexBuffer = Math::Min(maxFaceCountPerBatch, totalFaceCount - nFaceCountCompleted);
 					memoryBuffer = RequestMemoryBuffer(nFreeFaceCountInVertexBuffer, &nMemoryBufferIndex);
 					memoryBuffer.Lock((void**)&pVertices);
 					vertexOffset = 0;
@@ -1394,7 +1384,6 @@ namespace ParaEngine
 		}
 		m_memoryBuffers[nMemoryBufferIndex].SetUsedSize(vertexOffset * sizeof(BlockVertexCompressed));
 		memoryBuffer.Unlock();
-		m_totalFaceCount = nFaceCountCompleted;
 		if (pnCpuYieldCount)
 			*pnCpuYieldCount = nCpuYieldCount;
 	}
@@ -1422,8 +1411,6 @@ namespace ParaEngine
 		if (m_pendingClean && m_activeMode != m_pendingMode && !DetailPending() && !IsDirty())
 		{
 			ClearBuilderBuffer();
-			m_totalFaceCount = 0;
-			for (auto* task : m_renderTasks) m_totalFaceCount += task->GetPrimitiveCount()/2;
 			return;
 		}
 		PrepareMeshUpload();
@@ -1451,7 +1438,8 @@ namespace ParaEngine
 				}
 			}
 
-			m_renderTasks.clear();
+			// Culling uses the active mesh until this upload, even while the worker
+			// is building the first batch of replacement faces.
 			m_renderTasks.reserve(m_builder_tasks.size());
 			for (BlockRenderTask* pTask : m_builder_tasks)
 			{
@@ -1462,6 +1450,7 @@ namespace ParaEngine
 					// transfer render task ownership from builder task to render task. 
 					pTask->SetVertexBuffer(m_vertexBuffers[mappedIdx]->GetDevicePointer());
 					m_renderTasks.push_back(pTask);
+					m_totalFaceCount += pTask->GetPrimitiveCount() / 2;
 				}
 				else
 				{

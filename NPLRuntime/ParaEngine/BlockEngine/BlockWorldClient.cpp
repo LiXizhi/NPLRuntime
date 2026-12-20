@@ -4442,7 +4442,8 @@ namespace ParaEngine
 				if (!frustum->TestBox(&box) || !bounds.Intersect(sEyeSphere) || (!bIsShadowPass && dist > 1 && m_softwareOccluder.IsRenderAABBOccluded(box))) continue;
 				auto& chunk = GetActiveChunk(x, y, z);
 				if (!chunk.IsNearbyChunksLoaded()) continue;
-				if (chunk.IsDirty() || chunk.GetTotalFaceCount() || chunk.ShouldRebuildRenderBuffer(this, false, true))
+				// Keep new sections in the list through their first upload, which happens after culling.
+				if (chunk.IsDirty() || chunk.GetTotalFaceCount() || !chunk.IsReadyOrEmpty() || chunk.ShouldRebuildRenderBuffer(this, false, true))
 					AddToVisibleChunk(chunk, dist, nRenderFrameCount);
 				if (!bIsShadowPass && dist <= 8 && !chunk.IsDirty())
 				{
