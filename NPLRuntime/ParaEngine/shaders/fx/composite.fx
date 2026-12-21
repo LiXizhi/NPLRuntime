@@ -1013,12 +1013,8 @@ float ApplyRoundedBlockBorders(inout SurfaceStruct surface, inout float sun_ligh
 			if (validSelf)
 			{
 				handledByVoxelGrid = true;
-#ifdef FILM_EFFECTS
-				// Adjacent flush blocks share a narrow joint. Fade before the
-				// 32-cell neighborhood scrolls, just like the silhouette bevel.
-				float joint = 1.0 - smoothstep(0.0,0.038,min(du,dv));
-				surface.albedo *= 1.0 - 0.29 * joint * voxFade;
-#endif
+				// Coplanar faces share a surface. Only exposed edges and concave
+				// corners below should affect lighting; grout belongs to the material.
 
 				// Transform the view origin just like worldRel. Indexing row 3 reads
 				// the transposed axis on WebGL and shifts the bevel across the face.

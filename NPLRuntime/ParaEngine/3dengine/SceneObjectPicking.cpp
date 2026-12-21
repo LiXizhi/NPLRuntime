@@ -8,6 +8,7 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include "BipedObject.h"
+#include "DynamicAttributeField.h"
 #include "AutoCamera.h"
 #include "SelectionManager.h"
 #include "terrain/GlobalTerrain.h"
@@ -499,10 +500,16 @@ namespace ParaEngine
 					obb.mCenter-=vRenderOrigin;
 
 					float fDist;
-					if(rayCollider.Intersect(ray_view, obb, &fDist) && fDist<=fMaxDistance &&
-						// added LXZ 2009.11.10: this is a special requirement, we will only pick a biped object if the camera distance is larger than 1.f (2 times camera near plane). 
-						!(pObj->GetMyType() >=_Biped && fDist<1.f))
+					if(rayCollider.Intersect(ray_view, obb, &fDist) && fDist<=fMaxDistance)
 					{
+						// Keep nearby characters out of the camera's way. Small interactive
+						// props using the same animated model class may explicitly opt in.
+						if (pObj->GetMyType() >= _Biped && fDist < 1.f)
+						{
+							auto* allow = pObj->GetDynamicFieldCount() ? pObj->GetDynamicField("AllowNearPicking") : nullptr;
+							if (!allow || allow->GetType() != FieldType_Bool || !static_cast<bool>(*allow))
+								continue;
+						}
 						// add to collision list
 						float fMinExtent = Math::MinVec3(obb.mExtents);
 						bool bUseCurrent = false;
