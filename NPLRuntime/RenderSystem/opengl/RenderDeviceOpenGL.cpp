@@ -17,9 +17,13 @@
 
 using namespace ParaEngine;
 
+#if defined(__EMSCRIPTEN__) || (defined(__linux__) && defined(__aarch64__) && !defined(ANDROID) && !defined(PARAENGINE_MOBILE))
+#define PE_CACHE_GL_VERTEX_ATTRIBS
+#include "WebGLVertexAttribCache.h"
+#endif
+
 #ifdef __EMSCRIPTEN__
 #include <emscripten/html5_webgl.h>
-#include "WebGLVertexAttribCache.h"
 #define USE_USER_POINTER_VBO
 #elif defined(__APPLE__) && !defined(PARAENGINE_MOBILE)
 #define USE_USER_POINTER_VBO
@@ -76,14 +80,14 @@ namespace ParaEngine
 
 		Stream streams[CVertexDeclaration::MAX_STREAMS];
 		IRHIBuffer* indexBuffer = nullptr;
-#ifdef __EMSCRIPTEN__
+#ifdef PE_CACHE_GL_VERTEX_ATTRIBS
 		WebGLVertexAttribCache attribPointers;
 		bool sceneActive = false;
 #endif
 
 		void Forget(const IRHIBuffer* buffer)
 		{
-#ifdef __EMSCRIPTEN__
+#ifdef PE_CACHE_GL_VERTEX_ATTRIBS
 			attribPointers.ForgetBuffer(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(buffer->GetNativeHandle())));
 #endif
 			for (auto& stream : streams)
@@ -1768,7 +1772,7 @@ namespace ParaEngine
 							m_AttribDivisors[GLProgram::VERTEX_ATTRIB_TEX_COORD] = 0;
 						}
 					}
-#ifdef __EMSCRIPTEN__
+#ifdef PE_CACHE_GL_VERTEX_ATTRIBS
 					// This blit writes the same VAO without applying a declaration.
 					m_BufferBindings->attribPointers.Invalidate();
 #endif
@@ -2268,7 +2272,7 @@ namespace ParaEngine
 				lastBoundVbo = targetVbo;
 			}
 
-#ifdef __EMSCRIPTEN__
+#ifdef PE_CACHE_GL_VERTEX_ATTRIBS
 			// Keep the ARRAY_BUFFER bind above even on a hit. Callers can use the
 			// last stream binding after the declaration has been applied.
 			const uintptr_t offset = reinterpret_cast<uintptr_t>(pointer);
@@ -2471,9 +2475,9 @@ namespace ParaEngine
 
 	bool RenderDeviceOpenGL::BeginScene()
 	{
-#ifdef __EMSCRIPTEN__
-		// The browser owns the context between frames, including WebXR and
-		// context-restoration callbacks. Only reuse pointers within a scene.
+#ifdef PE_CACHE_GL_VERTEX_ATTRIBS
+		// Reuse VBO layouts within one scene only. Raw client pointers and
+		// state left by other users of the GL context must be resubmitted.
 		m_BufferBindings->attribPointers.Invalidate();
 		m_BufferBindings->sceneActive = true;
 #endif
@@ -2508,7 +2512,7 @@ namespace ParaEngine
 
 	bool RenderDeviceOpenGL::EndScene()
 	{
-#ifdef __EMSCRIPTEN__
+#ifdef PE_CACHE_GL_VERTEX_ATTRIBS
 		m_BufferBindings->sceneActive = false;
 #endif
 		return true;

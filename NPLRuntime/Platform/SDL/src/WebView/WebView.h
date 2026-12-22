@@ -5,6 +5,9 @@
 
 namespace ParaEngine
 {
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+	void PumpLinuxWebViews();
+#endif
 #ifdef __EMSCRIPTEN__
 	class ParaEngineWebView : public IParaWebView
 	{

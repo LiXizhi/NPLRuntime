@@ -20,7 +20,11 @@ extern HINSTANCE g_hAppInstance;
 ParaEngine::IRenderWindow *CreateParaRenderWindow(const int width, const int height)
 {
 	auto p = new ParaEngine::RenderWindowDelegate();
-	p->Create(width, height);
+	if (!p->Create(width, height))
+	{
+		delete p;
+		return nullptr;
+	}
 	return p;
 }
 
@@ -367,7 +371,6 @@ namespace ParaEngine
 			}
 		}
 
-		std::cout << "OnSize" << " w: " << w << " h: " << h << std::endl;
 		if (w > 0 && h > 0)
 		{
 			app->SetResolution((float)w, (float)h);

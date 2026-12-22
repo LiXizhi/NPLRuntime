@@ -20,7 +20,7 @@ namespace ParaEngine
 	class RenderWindowSDL2 : public CParaEngineRenderBase
 	{
 	public:
-		char GetKeyChar(unsigned long vk);
+		int GetKeyChar(unsigned long vk);
 		EVirtualKey SDL2VirtualKeyToParaVK(unsigned long vk);
 		unsigned long ParaVKToSDL2VirtualKey(EVirtualKey key);
 	public:
@@ -39,7 +39,8 @@ namespace ParaEngine
 		virtual intptr_t GetNativeHandle() const override;
         bool GetMonitorSize(int& width, int& height) const override;
 
-		bool Create(int defaultWdith, int defaultHeight);
+		bool Create(int defaultWdith, int defaultHeight, bool enableGL = true);
+		void Destroy();
 		bool EnsureGLContext();
 		void SetSize(int w, int h);
 		void SetWindowText(std::string title);
@@ -61,7 +62,7 @@ namespace ParaEngine
 
 		void SetScreenOrientation(int orientation) { m_screen_orientation = orientation; SetSDLWindowSize(m_sdl_window_width, m_sdl_window_height); }
 		int GetScreenOrientation() { return m_screen_orientation; }
-		void SetSDLWindowSize(int width, int height);
+		void SetSDLWindowSize(int width, int height, bool resizeWindow = true);
 		int GetSDLWindowWidth() const { return m_sdl_window_width; }
 		int GetSDLWindowHeight() const { return m_sdl_window_height; }
     	void WindowXYToRenderXY(int window_x, int window_y, int& render_x, int& render_y);
@@ -89,6 +90,13 @@ namespace ParaEngine
 		void InitInput();
 		void ProcessInput();
 		void CheckFocus();
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		void UpdateCursor();
+		std::unordered_map<std::string, SDL_Cursor*> m_cursors;
+		SDL_Cursor* m_systemArrow = nullptr;
+		std::string m_cursorPath;
+		int m_hotX = -1, m_hotY = -1, m_cursorVisible = -1;
+#endif
 		// Key State.
 		EKeyState m_MouseState[(uint32_t)EMouseButton::COUNT];
 		EKeyState m_KeyState[(uint32_t)EVirtualKey::COUNT];

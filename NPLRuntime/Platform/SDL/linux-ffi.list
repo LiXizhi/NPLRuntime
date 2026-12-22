@@ -1,0 +1,7 @@
+{
+	ParaGlobal_*;
+	ParaBlockWorld_*;
+	ParaTerrain_*;
+	ParaPainter_*;
+	ParaScene_*;
+};

@@ -1775,7 +1775,12 @@ intptr_t ParaEngine::ParaEngineSettings::GetAppHWND()
 
 int ParaEngine::ParaEngineSettings::GetWebVersion()
 {
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+	// Version 1 promises bidirectional NPL messaging. The GTK view only displays pages.
+	return 0;
+#else
 	return 1;
+#endif
 }
 
 void ParaEngine::ParaEngineSettings::ResetAudioDevice(const char* deviceName)

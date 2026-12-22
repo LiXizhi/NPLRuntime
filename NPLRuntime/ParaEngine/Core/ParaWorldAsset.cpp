@@ -355,6 +355,23 @@ TextureEntity* CParaWorldAsset::LoadTexture(const string&  sIdentifier, const st
 	{
 		TextureEntity* pNewEntity = res.first;
 		pNewEntity->SetAsyncLoad(IsAsyncLoading());
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		// The desktop assets ship whitedot.PNG. The painter and NPL use .png
+		// for this solid brush. Resolve the spelling once, keeping the asset key.
+		if (sFileName.size() == TextureEntity::DEFAULT_STATIC_TEXTURE.size() &&
+			strcasecmp(sFileName.c_str(), TextureEntity::DEFAULT_STATIC_TEXTURE.c_str()) == 0 &&
+			!CParaFile::DoesFileExist(sFileName.c_str(), true))
+		{
+			for (const char* path : { "Texture/whitedot.png", "Texture/whitedot.PNG" })
+			{
+				if (CParaFile::DoesFileExist(path, true))
+				{
+					pNewEntity->SetLocalFileName(path);
+					break;
+				}
+			}
+		}
+#endif
 		bool bIsRemoteFile = false;
 		{
 			//////////////////////////////////////////////////////////////////////////

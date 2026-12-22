@@ -7,6 +7,7 @@
 // Desc:  Cross platform for both server and client
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include "Core/FrameStageTrace.h"
 
 #include "FileManager.h"
 #include "NPLRuntime.h"
@@ -877,6 +878,7 @@ void CNPLRuntime::SetHostMainStatesInFrameMove(bool bHostMainStatesInFrameMove)
 
 void CNPLRuntime::Run(bool bToEnd)
 {
+	ParaEngine::FrameStageTrace::Breakdown runtimeTrace;
 	/** dispatch events in NPL. */
 	#if !defined(PARAENGINE_MOBILE) && !defined(__EMSCRIPTEN__)
 	ParaEngine::CFileSystemWatcherService::GetInstance()->DispatchEvents();
@@ -931,6 +933,7 @@ void CNPLRuntime::Run(bool bToEnd)
 		m_pWebServiceClient->ProcessUrlRequests();
 	}
 
+	runtimeTrace.Lap("timersNet");
 	PERF1("NPL_PROC");
 
 	if(m_bHostMainStatesInFrameMove)
@@ -951,6 +954,7 @@ void CNPLRuntime::Run(bool bToEnd)
 		{
 			(*itCur)->Process();
 		}
+		runtimeTrace.Lap("nplMain");
 		m_temp_rts_pool.clear();
 	}
 }

@@ -11,7 +11,7 @@ extra=()
 while (( $# )); do
     case "$1" in
         -h|--help)
-            echo "Usage: $0 [--build-only|--run-only] [--nvidia] [auto|opengl] [world_pid] [extra_args...]"
+            echo "Usage: $0 [--build-only|--run-only] [--nvidia] [auto|opengl] [world_pid] [linuxprofile=auto|low|normal] [linuxframestats=true] [extra_args...]"
             echo "Defaults to building and running Project 530. Use --nvidia for Zink on X11."
             exit 0 ;;
         --build-only) mode=build ;;
@@ -29,7 +29,12 @@ done
 deps="${LINUX_DEPS_ROOT:-$root/../.linux-deps/root/usr}"
 if [[ -d "$deps" ]]; then
     deps="$(cd "$deps" && pwd)"
-    lib="$deps/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+    if command -v dpkg-architecture >/dev/null; then
+        multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+    else
+        multiarch="$(cc -print-multiarch 2>/dev/null || true)"
+    fi
+    lib="$deps/lib${multiarch:+/$multiarch}"
     export PATH="$deps/bin:$PATH"
     export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
@@ -53,7 +58,7 @@ fi
 exe="$(realpath "$exe")"
 
 if [[ -z "${PARAWORLD_ROOT:-}" ]]; then
-    for dir in "$root"/../ParaEngine/{ParaWorld,paraworld,Paraworld} "$root/ParaWorld" "$PWD"; do
+    for dir in "$root"/../ParaEngine/{ParaWorld,paraworld,Paraworld} "$root/../paracraft_script" "$root/ParaWorld" "$PWD"; do
         if [[ -d "$dir/script" || -f "$dir/paraengine.sig" ]]; then
             PARAWORLD_ROOT="$dir"
             break
@@ -75,9 +80,9 @@ if (( nvidia )); then
     fi
     export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_KOPPER_DRI2=true
     export SDL_VIDEODRIVER=x11
-elif [[ -n "${WAYLAND_DISPLAY:-}" && -z "${SDL_VIDEODRIVER:-}" ]]; then
-    export SDL_VIDEODRIVER=wayland,x11
 fi
+# Let SDL probe the session unless the caller selected a driver. Older SDL2
+# treats a comma-separated driver list as a single unknown driver name.
 
 echo "Launching Project $project from $PWD with $exe ($renderer)"
 exec "$exe" "--renderer=$renderer" "dev=$PWD" mc=true debug=main isDevEnv=true \

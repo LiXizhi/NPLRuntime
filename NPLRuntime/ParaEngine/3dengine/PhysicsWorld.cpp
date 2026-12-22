@@ -3075,9 +3075,18 @@ const char* ParaEngine::CPhysicsWorld::RaycastWorldStr(const char* queryTableStr
 	short groupMask = (q["GroupMask"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number) ? (short)(int)(double)q["GroupMask"] : (short)-1;
 	bool includeBlocks = (q["IncludeBlocks"].GetType() == NPL::NPLObjectBase::NPLObjectType_Bool) ? (bool)q["IncludeBlocks"] : true;
 
+	return RaycastWorldStr(orig, dir, maxDist, groupMask, includeBlocks);
+}
+
+const char* ParaEngine::CPhysicsWorld::RaycastWorldStr(const PARAVECTOR3& orig, const Vector3& dir, float maxDist, short groupMask, bool includeBlocks)
+{
+	IParaPhysics* pPhysics = GetPhysicsInterface();
+	if (!pPhysics) return "{Hit=false,}";
 	RayCastHitResult hit;
 	IParaPhysicsActor* hitActor = pPhysics->RaycastClosestShapeEx(orig, PARAVECTOR3(dir.x, dir.y, dir.z), 0, hit, groupMask, maxDist, includeBlocks);
-	if (hitActor && hit.m_fDistance <= maxDist)
+	if (!hitActor || !(hit.m_fDistance <= maxDist)) return "{Hit=false,}";
+	static std::string sResult;
+	NPL::NPLObjectProxy outMsg;
 	{
 		outMsg["Hit"] = true;
 		outMsg["Distance"] = (double)hit.m_fDistance;

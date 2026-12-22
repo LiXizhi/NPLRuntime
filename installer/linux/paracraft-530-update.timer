@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Paracraft 530 updates daily when configured
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

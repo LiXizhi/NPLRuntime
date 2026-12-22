@@ -158,7 +158,9 @@ HRESULT ParaEngine::CGUIKeyboardVirtual::ReadImmediateData()
 #ifdef PLATFORM_SDL2
 	SDL_Keymod keymod = SDL_GetModState();
 	m_lastkeystate[(int)EVirtualKey::KEY_NUMLOCK] = (keymod & KMOD_NUM) == 0 ? EKeyState::RELEASE : EKeyState::PRESS;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
 	m_lastkeystate[(int)EVirtualKey::KEY_SCROLL] = (keymod & KMOD_SCROLL) == 0 ? EKeyState::RELEASE : EKeyState::PRESS;
+#endif
 	m_lastkeystate[(int)EVirtualKey::KEY_CAPITAL] = (keymod & KMOD_CAPS) == 0 ? EKeyState::RELEASE : EKeyState::PRESS;
 #endif
 	return S_OK;

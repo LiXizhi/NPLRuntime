@@ -47,6 +47,9 @@
 #include "ObjectManager.h"
 #include "2dengine/GUIHighlight.h"
 #include "SDL2Application.h"
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+#include "Core/FrameStageTrace.h"
+#endif
 #include "RenderWindowDelegate.h"
 #include "DynamicAttributeField.h"
 #include "ParaEngineInfo.h"
@@ -60,6 +63,7 @@
 #ifdef __EMSCRIPTEN__
 #include "emscripten.h"
 #elif defined(__linux__) && !defined(ANDROID)
+#include "WebView/WebView.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -295,6 +299,29 @@ namespace ParaEngine
 
 	void CSDL2Application::GetStats(string &output, DWORD dwFields)
 	{
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		if (dwFields != 0)
+		{
+			output = ParaEngineSettings::GetSingleton().GetSystemInfoString((dwFields & 2) != 0);
+			static const std::string distro = []() {
+				std::ifstream release("/etc/os-release");
+				if (!release)
+					release.open("/usr/lib/os-release");
+				return ReadDistributionID(release);
+			}();
+			if (!distro.empty())
+				output += "DistributionID:" + distro + "\n";
+			return;
+		}
+		if (m_pRenderDevice)
+		{
+			const auto& caps = m_pRenderDevice->GetCaps();
+			output = std::string("Backend: ") + (caps.backendName ? caps.backendName : "Unknown");
+			output += std::string("\nAdapter: ") + (caps.adapterName ? caps.adapterName : "Unknown");
+			output += caps.isSoftwareAdapter ? "\nSoftwareAdapter: 1" : "\nSoftwareAdapter: 0";
+			return;
+		}
+#endif
 		if (dwFields == 0)
 		{
 			output = RHIBackendRegistry::GetBackendName(m_cfg.preferredBackend);
@@ -395,7 +422,16 @@ namespace ParaEngine
 	CSDL2Application::CSDL2Application()
 		: m_bUpdateScreenDevice(false), m_bSizeChanged(false)
 	{
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		// A missing audio or controller driver must not prevent video startup.
+		const Uint32 required = SDL_INIT_VIDEO | SDL_INIT_TIMER | SDL_INIT_EVENTS;
+		if (SDL_Init(required) != 0)
+			SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "SDL video initialization failed: %s", SDL_GetError());
+		else if (SDL_InitSubSystem(SDL_INIT_EVERYTHING & ~required) != 0)
+			SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Optional SDL subsystem unavailable: %s", SDL_GetError());
+#else
 		SDL_Init(SDL_INIT_EVERYTHING);
+#endif
 
 		SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
 		SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
@@ -405,7 +441,9 @@ namespace ParaEngine
 		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 #endif
 
+#ifdef SDL_HINT_TOUCH_MOUSE_EVENTS
 		SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+#endif
 		
 		m_exit = false;
 		m_is_wps_office_app = false;
@@ -417,11 +455,18 @@ namespace ParaEngine
 	CSDL2Application::~CSDL2Application()
 	{
 		CloseSingleInstanceListener();
+		// Release device objects before SDL invalidates the current GL context.
+		CParaEngineAppBase::StopApp();
+		m_renderWindow.Destroy();
 		SDL_Quit();
 	}
 
 	bool CSDL2Application::InitApp(IRenderWindow *pWindow, const char *sCommandLine)
 	{
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		if (!SDL_WasInit(SDL_INIT_VIDEO))
+			return false;
+#endif
 		SetAppCommandLine(sCommandLine);
 		BootStrapAndLoadConfig();
 		LoadAndApplySettings();
@@ -433,9 +478,22 @@ namespace ParaEngine
 		m_cfg.renderWindow = pWinDelegate;
 		m_cfg.preferredBackend = RHIBackendRegistry::GetInstance().ResolvePreferredBackend(sCommandLine);
 		RHIBackendRegistry::GetInstance().SetPreferredBackend(m_cfg.preferredBackend);
-		pWinDelegate->Create(m_cfg.screenWidth, m_cfg.screenHeight);
+		if (!pWinDelegate->Create(m_cfg.screenWidth, m_cfg.screenHeight, m_cfg.preferredBackend != ERHIBackend::Null))
+			return false;
 
-		return CParaEngineAppBase::InitApp(pWinDelegate, sCommandLine);
+		if (!CParaEngineAppBase::InitApp(pWinDelegate, sCommandLine))
+			return false;
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		if (Is3DRenderingEnabled() && m_cfg.preferredBackend != ERHIBackend::Null &&
+			(!m_pRenderDevice || m_pRenderDevice->GetBackendType() == ERHIBackend::Null))
+		{
+			SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "No usable graphics backend. Check the OpenGL driver.");
+			return false;
+		}
+		if (strcmp(GetAppCommandLineByParam("linuxframestats", "false"), "true") == 0)
+			m_frameStats = std::make_unique<LinuxFrameStats>();
+#endif
+		return true;
 	}
 
 	int CSDL2Application::Run()
@@ -448,6 +506,25 @@ namespace ParaEngine
 		return GetReturnCode();
 	}
 
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+	void CSDL2Application::RecordLinuxFrame(bool foreground, bool completed, double nowMs)
+	{
+		if (!foreground || !Is3DRenderingEnabled() || !getRenderEnabled())
+		{
+			m_frameStats->Reset();
+			return;
+		}
+		// A timer tick skipped by the frame controller is not a presentation.
+		if (!completed)
+			return;
+		auto& settings = ParaEngineSettings::GetSingleton();
+		LinuxFrameStats::Report report;
+		if (m_frameStats->Record(nowMs, settings.GetDrawCallCount(), settings.GetTriangleCount(), report))
+			OUTPUT_LOG("LinuxFrameStats frames=%d fps=%.1f medianMs=%.2f p95Ms=%.2f draws=%.1f triangles=%.1f over40Ms=%d\n",
+				LinuxFrameStats::Window, report.fps, report.medianMs, report.p95Ms, report.draws, report.triangles, report.over40Ms);
+	}
+#endif
+
 #ifndef EMSCRIPTEN_SINGLE_THREAD
 	void CSDL2Application::handle_mainloop_timer(const boost::system::error_code &err)
 	{
@@ -456,19 +533,56 @@ namespace ParaEngine
 			auto pWindow = (RenderWindowDelegate *)m_pRenderWindow;
 			assert(pWindow);
 
-			if (!m_exit && !pWindow->ShouldClose())
+			// ParaGlobal.ExitApp() signals the app state without closing the SDL window.
+			if (!m_exit && GetAppState() != PEAppState_Exiting && !pWindow->ShouldClose())
 			{
 				const auto frameStart = std::chrono::steady_clock::now();
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+				FrameStageTrace::Mark("loop");
+#endif
 				PollSingleInstanceSocket();
 				pWindow->PollEvents();
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+				FrameStageTrace::Mark("events");
+				PumpLinuxWebViews();
+				FrameStageTrace::Mark("web");
+#endif
 				UpdateScreenDevice();
-				this->DoWork();
-				if (!m_exit && !pWindow->ShouldClose())
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+				auto& swapPacer = LinuxSwapPacer::Current();
+				const Uint32 frameFlags = SDL_GetWindowFlags(reinterpret_cast<SDL_Window*>(pWindow->GetNativeHandle()));
+				const bool foreground = (frameFlags & (SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) == SDL_WINDOW_INPUT_FOCUS;
+				swapPacer.Begin(GetRefreshTimer() * 1000.0, foreground && getRenderEnabled() && Is3DRenderingEnabled(),
+					ParaEngineSettings::GetSingleton().GetProfileUnlimitedFPS());
+#endif
+				const HRESULT workResult = this->DoWork();
+				if (!m_exit && GetAppState() != PEAppState_Exiting && !pWindow->ShouldClose())
 				{
-					const double elapsed = std::chrono::duration<double>(
-						std::chrono::steady_clock::now() - frameStart).count();
-					NextLoop(GetRemainingFrameDelayMs(GetRefreshTimer(), elapsed, m_profileUnlimitedFPS),
-						&CSDL2Application::handle_mainloop_timer, this);
+					const auto frameEnd = std::chrono::steady_clock::now();
+					double interval = GetRefreshTimer();
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+					const double start = std::chrono::duration<double, std::milli>(frameStart.time_since_epoch()).count();
+					const double now = std::chrono::duration<double, std::milli>(frameEnd.time_since_epoch()).count();
+					const bool lowerFrameRate = m_bAutoLowerFrameRateWhenNotFocused && !m_profileUnlimitedFPS;
+					if (lowerFrameRate || m_frameStats)
+					{
+						const Uint32 flags = frameFlags;
+						const bool focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
+						const bool hidden = (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) != 0;
+						if (lowerFrameRate)
+							interval = LinuxFrameInterval(interval, focused, hidden);
+						if (m_frameStats)
+							RecordLinuxFrame(focused && !hidden, workResult == S_OK, now);
+					}
+					const int delayMs = swapPacer.Swapped() ? 0 :
+						(swapPacer.Enabled() && workResult != S_OK) ? 1 :
+						m_linuxPacer.DelayMs(start, now, interval * 1000.0, m_profileUnlimitedFPS,
+						workResult == S_OK && getRenderEnabled() && Is3DRenderingEnabled());
+#else
+					const double elapsed = std::chrono::duration<double>(frameEnd - frameStart).count();
+					const int delayMs = GetRemainingFrameDelayMs(interval, elapsed, m_profileUnlimitedFPS);
+#endif
+					NextLoop(delayMs, &CSDL2Application::handle_mainloop_timer, this);
 				}
 				else
 				{
@@ -595,10 +709,10 @@ namespace ParaEngine
 		uint32_t _x = (uint32_t)(x);
 		uint32_t _y = (uint32_t)(y);
 
-		m_bSizeChanged = m_cfg.screenWidth != _x || m_cfg.screenHeight != _y;
-
-		if (m_bSizeChanged)
+		// A duplicate notification must not clear a pending device reset.
+		if (m_cfg.screenWidth != _x || m_cfg.screenHeight != _y)
 		{
+			m_bSizeChanged = true;
 			m_cfg.screenWidth = _x;
 			m_cfg.screenHeight = _y;
 
