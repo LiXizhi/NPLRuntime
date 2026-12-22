@@ -197,6 +197,9 @@ bool ParaScripting::ParaBlockWorld::RegisterBlockTemplate_(CBlockWorld* pWorld, 
 			nTile = (int)(object_cast<double> (params["tile"]));
 	}
 
+	// Keep chunk builders and lighting readers out until a reused template,
+	// including its textures and model provider, is fully configured.
+	Scoped_WriteLock<BlockReadWriteLock> lock(pWorld->GetReadWriteLock(), __func__);
 	if (bIsUpdating)
 	{
 		BlockTemplate* pTemplate = pWorld->GetBlockTemplate(templateId);

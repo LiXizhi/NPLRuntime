@@ -36,11 +36,25 @@ namespace ParaEngine
 
 	void BlockTemplate::Init(uint32_t attFlag, uint16_t category_id)
 	{
+		// A dynamic ID can be reused for a different model or a placeholder.
+		// Drop any provider before its model data and reset optional properties.
+		SAFE_DELETE(m_pBlockModelFilter);
+		m_block_models.clear();
+		m_textures0.clear();
+		m_textures1.clear();
+		m_pNormalMap = nullptr;
+		modelName.clear();
+		m_secondTexName.clear();
+		m_normalMapName.clear();
+		m_physics_property.clear();
+		m_bIsShadowCaster = true;
+		m_nTileSize = 1;
+		m_dwMapColor = Color::White;
+		m_UnderWaterColor = 0;
 		m_textures0.resize(1);
 		m_textures1.resize(1);
 
 		m_block_models.resize(1);
-		SAFE_DELETE(m_pBlockModelFilter);
 
 		SetAttFlag(attFlag);
 		SetCategoryID(category_id);

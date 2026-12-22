@@ -700,6 +700,8 @@ void ParaEngine::CBlockWorld::ClearAllBlockTemplates()
 		SAFE_DELETE(it.second);
 	}
 	m_blockTemplates.clear();
+	m_inactiveBlockTemplates.clear();
+	m_blockTemplateVisibleDatas.clear();
 }
 
 
@@ -963,7 +965,19 @@ BlockTemplate* CBlockWorld::RegisterTemplate(uint16_t id, uint32_t attFlag, uint
 	if (GetBlockTemplate(id))
 		return NULL;
 
-	BlockTemplate* newTemplate = new BlockTemplate(id, attFlag, category_id);
+	// Reactivate the same object so blocks already in loaded chunks see the
+	// new definition without rewriting their palette ID or per-block data.
+	BlockTemplate* newTemplate;
+	auto inactive = m_inactiveBlockTemplates.find(id);
+	if (inactive != m_inactiveBlockTemplates.end())
+	{
+		inactive->second->Init(attFlag, category_id);
+		newTemplate = inactive->second.release();
+		m_inactiveBlockTemplates.erase(inactive);
+		ClearBlockRenderCache();
+	}
+	else
+		newTemplate = new BlockTemplate(id, attFlag, category_id);
 	m_blockTemplates.insert(std::pair<uint16_t, BlockTemplate*>(id, newTemplate));
 	if (id < 256)
 		m_blockTemplatesArray[id] = newTemplate;
@@ -974,11 +988,14 @@ bool CBlockWorld::UnregisterTemplate(uint16_t id)
 {
 	if (id < 2000)
 		return false;
+	Scoped_WriteLock<BlockReadWriteLock> lock(GetReadWriteLock(), __func__);
 	auto it = m_blockTemplates.find(id);
 	if (it == m_blockTemplates.end())
 		return false;
 	ClearBlockRenderCache();
-	SAFE_DELETE(it->second);
+	// Marking chunks dirty does not release their Block::m_pTemplate pointers.
+	m_inactiveBlockTemplates[id].reset(it->second);
+	m_blockTemplateVisibleDatas.erase(id);
 	m_blockTemplates.erase(it);
 	return true;
 }

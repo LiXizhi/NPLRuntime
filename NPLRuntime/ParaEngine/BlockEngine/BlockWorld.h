@@ -5,6 +5,7 @@
 #include <vector>
 #include <array>
 #include <map>
+#include <memory>
 #include <unordered_set>
 #ifdef WIN32
 #include "stdint.h"
@@ -738,6 +739,9 @@ namespace ParaEngine
 
 		//Block templates
 		std::map<uint16_t, BlockTemplate*> m_blockTemplates;
+		// Chunks and render tasks borrow these addresses until the world unloads.
+		// Keep at most one inactive definition per dynamic ID, outside lookup and save.
+		std::map<uint16_t, std::unique_ptr<BlockTemplate>> m_inactiveBlockTemplates;
 		std::vector<BlockTemplate*> m_blockTemplatesArray;
 		std::unordered_map<uint16_t, uint16_t> m_loadBlockIdRemap;
 
