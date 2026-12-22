@@ -509,6 +509,7 @@ namespace ParaEngine
 
 		/** Script-friendly raycast against physics world (returns NPL table string). */
 		const char* RaycastWorldStr(const char* queryTableStr);
+		const char* RaycastWorldStr(const PARAVECTOR3& origin, const Vector3& direction, float distance, short mask, bool blocks);
 
 		/** Script-friendly active contact query after StepSimulation (returns NPL table string). */
 		const char* GetActiveContactsStr(const char* queryTableStr = nullptr);

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check signed Paracraft 530 updates
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/paracraft-530/updates/source
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/paracraft-530-update
+TimeoutStartSec=infinity
+Nice=10

@@ -25,6 +25,9 @@
 #endif
 
 #include "BlueTooth.h"
+#ifdef PARA_HAS_BLUEZ
+#include "BlueZClient.h"
+#endif
 
 #if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
 namespace
@@ -390,18 +393,30 @@ extern "C"
 							result["status"] = "unavailable";
 						}
 					}
+#elif defined(PARA_HAS_BLUEZ)
+					ParaEngine::BlueZDiscover(msg, result);
 #endif
 					std::string reply;
 					NPL::NPLHelper::NPLTableToString("msg", result, reply);
 					pState->activate("(main)script/ide/System/os/BluetoothDiscovery.lua", reply.c_str(), (int)reply.size());
 				}
-				else if (cmd == "gattConnect" || cmd == "gattDisconnect" || cmd == "gattStatus" || cmd == "gattWrite")
+#ifdef PARA_HAS_BLUEZ
+				else if (cmd == "gattPump" && pState->GetName() == "BluetoothGatt")
+				{
+					ParaEngine::BlueZPump((double)msg["request"]);
+				}
+#endif
+				else if (cmd == "gattConnect" || cmd == "gattDisconnect" || cmd == "gattStatus" || cmd == "gattWrite"
+#ifdef PARA_HAS_BLUEZ
+					|| cmd == "gattRead"
+#endif
+					)
 				{
 					if (pState->GetName() != "BluetoothGatt") return NPL::NPL_OK;
 					NPL::NPLObjectProxy result;
 					result["request"] = (double)msg["request"];
 					result["channel"] = "gatt";
-					if (cmd == "gattWrite") result["operation"] = (double)msg["operation"];
+					if (cmd == "gattWrite" || cmd == "gattRead") result["operation"] = (double)msg["operation"];
 					result["status"] = "unsupported";
 #if defined(WIN32) && !defined(PARAENGINE_MOBILE) && !defined(NPLRUNTIME_SERVER)
 					thread_local GattClient client;
@@ -421,6 +436,8 @@ extern "C"
 						result["status"] = ex.code() == E_ACCESSDENIED ? "denied" :
 							ex.code() == HRESULT_FROM_WIN32(ERROR_TIMEOUT) ? "timeout" : "unavailable";
 					}
+#elif defined(PARA_HAS_BLUEZ)
+					ParaEngine::BlueZGatt(cmd, msg, result);
 #endif
 					std::string reply;
 					NPL::NPLHelper::NPLTableToString("msg", result, reply);

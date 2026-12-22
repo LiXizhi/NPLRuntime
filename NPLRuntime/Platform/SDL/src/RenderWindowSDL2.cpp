@@ -7,6 +7,12 @@
 #include "ViewportManager.h"
 #include "Globals.h"
 #include "IParaWebXR.h"
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+#include "LinuxDesktop.h"
+#include "2dengine/GUIMouseVirtual.h"
+#include "ParaImage.h"
+#include "ParaFile.h"
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include "emscripten.h"
@@ -81,7 +87,7 @@ namespace ParaEngine
 			s_keymap[SDLK_LEFT] = EVirtualKey::KEY_LEFT;
 			s_keymap[SDLK_DOWN] = EVirtualKey::KEY_DOWN;
 			s_keymap[SDLK_UP] = EVirtualKey::KEY_UP;
-			s_keymap[SDLK_PRIOR] = EVirtualKey::KEY_PERIOD;
+			s_keymap[SDLK_PAGEUP] = EVirtualKey::KEY_PRIOR;
 			s_keymap[SDLK_PAGEDOWN] = EVirtualKey::KEY_NEXT;
 			s_keymap[SDLK_HOME] = EVirtualKey::KEY_HOME;
 			s_keymap[SDLK_END] = EVirtualKey::KEY_END;
@@ -143,14 +149,15 @@ namespace ParaEngine
 		}
 	}
 
-	char RenderWindowSDL2::GetKeyChar(unsigned long vk)
+	// Plain char is unsigned on Linux ARM64. Preserve -1 for non-keypad keys.
+	int RenderWindowSDL2::GetKeyChar(unsigned long vk)
 	{
 		if (vk == SDLK_KP_0) return !m_isNumLockEnabled ? -1 : '0';
 		else if (vk == SDLK_KP_1) return !m_isNumLockEnabled ? -1 : '1';
 		else if (vk == SDLK_KP_2) return !m_isNumLockEnabled ? -1 : '2';
 		else if (vk == SDLK_KP_3) return !m_isNumLockEnabled ? -1 : '3';
 		else if (vk == SDLK_KP_4) return !m_isNumLockEnabled ? -1 : '4';
-		else if (vk == SDLK_KP_5) return '5';
+		else if (vk == SDLK_KP_5) return !m_isNumLockEnabled ? -1 : '5';
 		else if (vk == SDLK_KP_6) return !m_isNumLockEnabled ? -1 : '6';
 		else if (vk == SDLK_KP_7) return !m_isNumLockEnabled ? -1 : '7';
 		else if (vk == SDLK_KP_8) return !m_isNumLockEnabled ? -1 : '8';
@@ -214,13 +221,19 @@ namespace ParaEngine
 		return -1;
 	}
 
-	bool RenderWindowSDL2::Create(int defaultWdith, int defaultHeight)
+	bool RenderWindowSDL2::Create(int defaultWdith, int defaultHeight, bool enableGL)
 	{
 		Uint32 winFlags = SDL_WINDOW_RESIZABLE;
 #ifndef PARA_RHI_HAS_WEBGPU
-		winFlags |= SDL_WINDOW_OPENGL;
+		if (enableGL)
+			winFlags |= SDL_WINDOW_OPENGL;
 #endif
 		m_sdl2_window = SDL_CreateWindow("Paracraft", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, defaultWdith, defaultHeight, winFlags);
+		if (!m_sdl2_window)
+		{
+			SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "SDL_CreateWindow(%dx%d) failed: %s", defaultWdith, defaultHeight, SDL_GetError());
+			return false;
+		}
 		g_WindowMap[m_sdl2_window] = this;
 
 		m_window_width = defaultWdith;
@@ -242,7 +255,11 @@ namespace ParaEngine
 #endif
 
 #ifndef PARA_RHI_HAS_WEBGPU
-		EnsureGLContext();
+		if (enableGL && !EnsureGLContext())
+		{
+			Destroy();
+			return false;
+		}
 #endif
 		return true;
 	}
@@ -300,10 +317,23 @@ namespace ParaEngine
 		}
 #endif
 		if (!m_gl_context)
+		{
+			SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "SDL_GL_CreateContext failed: %s", SDL_GetError());
 			return false;
+		}
 
 #ifndef __EMSCRIPTEN__
-		gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress);
+		// The desktop GL loader only exposes core framebuffer functions from GL 3.0.
+		if (!gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress) ||
+			!glad_glBindFramebuffer || !glad_glGenFramebuffers || !glad_glFramebufferTexture2D)
+		{
+			const auto* version = glad_glGetString ? glad_glGetString(GL_VERSION) : nullptr;
+			SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Desktop OpenGL framebuffer support unavailable (GL_VERSION=%s). Check the graphics driver.",
+				version ? reinterpret_cast<const char*>(version) : "unknown");
+			SDL_GL_DeleteContext(m_gl_context);
+			m_gl_context = nullptr;
+			return false;
+		}
 #endif
 		SDL_GL_SetSwapInterval(1);
 		const GLubyte* verStr = glGetString(GL_VERSION);
@@ -333,10 +363,25 @@ namespace ParaEngine
 
 	RenderWindowSDL2::~RenderWindowSDL2()
 	{
-		if (g_WindowMap.find(m_sdl2_window) != g_WindowMap.end())
+		Destroy();
+	}
+
+	void RenderWindowSDL2::Destroy()
+	{
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		if (m_sdl2_window)
 		{
-			g_WindowMap.erase(m_sdl2_window);
+			SDL_SetCursor(SDL_GetDefaultCursor());
+			SDL_ShowCursor(SDL_ENABLE);
+			for (const auto& item : m_cursors)
+				SDL_FreeCursor(item.second);
+			m_cursors.clear();
+			if (m_systemArrow) SDL_FreeCursor(m_systemArrow);
+			m_systemArrow = nullptr;
+			m_cursorPath.clear();
+			m_hotX = m_hotY = m_cursorVisible = -1;
 		}
+#endif
 		if (m_gl_context)
 		{
 			SDL_GL_DeleteContext(m_gl_context);
@@ -344,6 +389,7 @@ namespace ParaEngine
 		}
 		if (m_sdl2_window)
 		{
+			g_WindowMap.erase(m_sdl2_window);
 			SDL_DestroyWindow(m_sdl2_window);
 			m_sdl2_window = nullptr;
 		}
@@ -374,7 +420,7 @@ namespace ParaEngine
 		// SDL_SetWindowSize(m_sdl2_window, m_sdl_window_width, m_sdl_window_height);
 	}
 
-	void RenderWindowSDL2::SetSDLWindowSize(int width, int height)
+	void RenderWindowSDL2::SetSDLWindowSize(int width, int height, bool resizeWindow)
 	{
 		if (width <= 0 || height <= 0)
 			return;
@@ -392,9 +438,6 @@ namespace ParaEngine
 		m_screen_rotated = m_screen_orientation == s_screen_orientation_landscape && m_sdl_window_width < m_sdl_window_height;
 		m_screen_rotated = m_screen_rotated || (m_screen_orientation == s_screen_orientation_portrait && m_sdl_window_width > m_sdl_window_height);
 
-		// m_screen_rotated = false;  // debug
-		std::cout << "screen_rotated=" << m_screen_rotated << " " << m_sdl_window_width << " " << m_sdl_window_height << std::endl;
-
 		if (m_screen_rotated)
 		{
 			m_window_width = m_sdl_window_height;
@@ -405,7 +448,28 @@ namespace ParaEngine
 			m_window_width = m_sdl_window_width;
 			m_window_height = m_sdl_window_height;
 		}
-		SDL_SetWindowSize(m_sdl2_window, m_sdl_window_width, m_sdl_window_height);
+		if (resizeWindow)
+		{
+			SDL_SetWindowSize(m_sdl2_window, m_sdl_window_width, m_sdl_window_height);
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+			// Keep an enlarged X11 window on the same monitor. Wayland owns placement.
+			const char* driver = SDL_GetCurrentVideoDriver();
+			if (driver && strcmp(driver, "x11") == 0 && !(SDL_GetWindowFlags(m_sdl2_window) &
+				(SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)))
+			{
+				SDL_Rect area;
+				int left, top;
+				const int display = SDL_GetWindowDisplayIndex(m_sdl2_window);
+				if (display >= 0 && SDL_GetDisplayUsableBounds(display, &area) == 0)
+				{
+					SDL_GetWindowPosition(m_sdl2_window, &left, &top);
+					if (left + width > area.x + area.w || top + height > area.y + area.h)
+						SDL_SetWindowPosition(m_sdl2_window, SDL_WINDOWPOS_CENTERED_DISPLAY(display),
+							SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+				}
+			}
+#endif
+		}
 		OnSize(m_window_width, m_window_height);
 	}
 
@@ -424,8 +488,97 @@ namespace ParaEngine
 		}
 	}
 
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+	static SDL_Cursor* LoadColorCursor(const char* path, int x, int y)
+	{
+		// Never wait for an asset download on the input thread.
+		CParaFile file;
+		if (!file.OpenAssetFile(path, false) || file.getSize() < 18)
+			return nullptr;
+		const auto* bytes = reinterpret_cast<const unsigned char*>(file.getBuffer());
+		int width = 0, height = 0;
+		std::vector<unsigned char> rgba;
+		ParaImage image;
+		unsigned char* pixels;
+		if (DecodeCursorTga(bytes, file.getSize(), rgba, width, height))
+			pixels = rgba.data();
+		else
+		{
+			if (!image.initWithImageData(bytes, file.getSize()) ||
+				image.getRenderFormat() != PixelFormat::A8R8G8B8)
+				return nullptr;
+			width = static_cast<int>(image.getWidth());
+			height = static_cast<int>(image.getHeight());
+			if (width < 1 || height < 1 || width > 256 || height > 256 ||
+				image.getDataLen() < width * height * 4)
+				return nullptr;
+			pixels = image.getData();
+		}
+		auto* surface = SDL_CreateRGBSurfaceWithFormatFrom(pixels, width, height, 32, width * 4, SDL_PIXELFORMAT_RGBA32);
+		if (!surface) return nullptr;
+		auto* cursor = SDL_CreateColorCursor(surface, std::clamp(x, 0, width - 1), std::clamp(y, 0, height - 1));
+		SDL_FreeSurface(surface);
+		return cursor;
+	}
+
+	void RenderWindowSDL2::UpdateCursor()
+	{
+		auto* gui = CGUIRoot::GetInstance();
+		auto* mouse = gui ? gui->GetMouse() : nullptr;
+		if (!mouse || SDL_GetMouseFocus() != m_sdl2_window) return;
+		const int visible = mouse->IsCursorVisible() && !mouse->IsLocked() ? SDL_ENABLE : SDL_DISABLE;
+		if (visible != m_cursorVisible)
+		{
+			SDL_ShowCursor(visible);
+			m_cursorVisible = visible;
+		}
+		if (!visible) return;
+		int x = 0, y = 0;
+		const char* path = "";
+		if (!gui->GetUseSystemCursor())
+		{
+			path = mouse->GetCursorFile(&x, &y);
+			if (!*path) path = gui->GetCursor(&x, &y).c_str();
+		}
+		if (m_hotX == x && m_hotY == y && m_cursorPath == path) return;
+		m_cursorPath = path;
+		m_hotX = x;
+		m_hotY = y;
+		// On X11 without a window manager, the inherited default may be an X.
+		SDL_Cursor* cursor = nullptr;
+		if (*path)
+		{
+			const auto key = m_cursorPath + "|" + std::to_string(x) + "|" + std::to_string(y);
+			const auto it = m_cursors.find(key);
+			if (it != m_cursors.end())
+				cursor = it->second;
+			else if (auto* loaded = LoadColorCursor(path, x, y))
+			{
+				if (m_cursors.size() >= 16)
+				{
+					auto victim = m_cursors.begin();
+					SDL_FreeCursor(victim->second);
+					m_cursors.erase(victim);
+				}
+				m_cursors.emplace(key, loaded);
+				cursor = loaded;
+			}
+		}
+		if (!cursor)
+		{
+			if (!m_systemArrow) m_systemArrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
+			cursor = m_systemArrow ? m_systemArrow : SDL_GetDefaultCursor();
+		}
+		SDL_SetCursor(cursor);
+	}
+#endif
+
 	void RenderWindowSDL2::PollEvents()
 	{
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		if (CGlobals::GetApp() && CGlobals::GetApp()->GetAppState() == PEAppState_Ready)
+			UpdateCursor();
+#endif
 		SDL_Event sdl_event;
 #ifdef __EMSCRIPTEN__
 		static bool is_wps_office_app = JS::IsWpsOfficeApp() == 1;
@@ -463,6 +616,10 @@ namespace ParaEngine
 #endif
 		while (SDL_PollEvent(&sdl_event))
 		{
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+			if (sdl_event.type == SDL_KEYDOWN || sdl_event.type == SDL_KEYUP)
+				m_isNumLockEnabled = (sdl_event.key.keysym.mod & KMOD_NUM) != 0;
+#endif
 			if (sdl_event.type == SDL_QUIT)
 			{
 				m_IsQuit = true;
@@ -477,8 +634,6 @@ namespace ParaEngine
 				switch (sdl_event.window.event)
 				{
 				case SDL_WINDOWEVENT_SIZE_CHANGED:
-					std::cout << std::endl
-							  << "Window size changed: " << sdl_event.window.data1 << " " << sdl_event.window.data2 << std::endl;
 #ifdef __EMSCRIPTEN__
 					if (((IParaWebXR *)CGlobals::GetViewportManager()->GetChildAttributeObject("WebXR"))->GetIsXR()) {
 						Vector4 leftView = ((IParaWebXR *)CGlobals::GetViewportManager()->GetChildAttributeObject("WebXR"))->m_webXRLeftView;
@@ -490,6 +645,15 @@ namespace ParaEngine
 						SetSDLWindowSize(
 							EM_ASM_INT({ return Math.ceil(document.documentElement.clientWidth * (window.devicePixelRatio || 1)); }),
 							EM_ASM_INT({ return Math.ceil(document.documentElement.clientHeight * (window.devicePixelRatio || 1)); }));
+					}
+#elif defined(__linux__) && !defined(ANDROID)
+					{
+						// A drag can queue several sizes. Accept the latest one without
+						// requesting a resize back from the X11/Wayland compositor.
+						int width = 0, height = 0;
+						SDL_GetWindowSize(m_sdl2_window, &width, &height);
+						if (width != m_sdl_window_width || height != m_sdl_window_height)
+							SetSDLWindowSize(width, height, false);
 					}
 #else
 					SetSDLWindowSize(sdl_event.window.data1, sdl_event.window.data2);
@@ -559,10 +723,25 @@ namespace ParaEngine
 			}
 			else if (sdl_event.type == SDL_MOUSEWHEEL)
 			{
-				if (int dx = static_cast<int>(sdl_event.wheel.preciseX * 120))
+				float x = static_cast<float>(sdl_event.wheel.x);
+				float y = static_cast<float>(sdl_event.wheel.y);
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+				// A binary built with newer headers can be deployed with an older SDL.
+				static const bool preciseWheel = []() {
+					SDL_version version;
+					SDL_GetVersion(&version);
+					return SDL_VERSIONNUM(version.major, version.minor, version.patch) >= SDL_VERSIONNUM(2, 0, 18);
+				}();
+				if (preciseWheel)
+				{
+					x = sdl_event.wheel.preciseX;
+					y = sdl_event.wheel.preciseY;
+				}
+#endif
+				if (int dx = static_cast<int>(x * 120))
 					OnMouseWheel(m_mouse_x, m_mouse_y, -dx, true);
-				if (sdl_event.wheel.preciseY != 0)
-					OnMouseWheel(m_mouse_x, m_mouse_y, sdl_event.wheel.preciseY * 120);
+				if (y != 0)
+					OnMouseWheel(m_mouse_x, m_mouse_y, y * 120);
 			}
 			else if (sdl_event.type == SDL_KEYDOWN && !is_wps_office_app)
 			{
@@ -576,7 +755,7 @@ namespace ParaEngine
 #ifndef __EMSCRIPTEN__
 				if (bShouldAcceptText && !bShouldEnableIME && (sdl_event.key.keysym.mod & (KMOD_CTRL | KMOD_GUI | KMOD_ALT)) == 0)
 				{
-					char c = GetKeyChar(msgKey);
+					const int c = GetKeyChar(msgKey);
 					if (c >= 0)
 					{
 						OnChar(c);

@@ -1770,7 +1770,11 @@ bool CParaEngineAppBase::FindParaEngineDirectory(const char* sHint)
 
 		if (!packagesDir.empty())
 		{
+#ifdef WIN32
 			m_sPackagesDir = packagesDir + "\\";
+#else
+			m_sPackagesDir = packagesDir + "/";
+#endif
 		}
 	}
 #ifdef WIN32

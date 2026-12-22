@@ -347,6 +347,12 @@ option(NPLRUNTIME_PHYSICS_JOLT "Build Jolt Physics (PhysicsJolt) plugin when NPL
 set(NPLRUNTIME_PHYSICS_DEFAULT "jolt" CACHE STRING "Default physics engine backend: 'jolt' (Jolt Physics) or 'bt' (Bullet)")
 option(NPLRUNTIME_BUILD_TESTS "Enable ParaRHI and NPLRuntime CTest verification suite" ON)
 
+# Linux prebuilt archives are x86-64. The ARM64 host and engine must agree
+# on the target dependencies, including Boost and the NPL runtime.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NPLRUNTIME_SERVER
+    AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AARCH64|ARM64)$")
+    set(NPL_LINUX_ARM64_CLIENT TRUE)
+endif()
 add_subdirectory(externals)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Robotics.cmake)
 add_subdirectory(Plugins)
@@ -356,7 +362,8 @@ add_subdirectory(Platform)
 
 if (NPLRUNTIME_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/rhi_tests/CMakeLists.txt")
 	enable_testing()
-	if (TARGET cAudioEngine AND TARGET OpenAL AND AUDIO_STATICLIB AND NOT CMAKE_CROSSCOMPILING)
+	if (TARGET cAudioEngine AND TARGET OpenAL AND
+		((AUDIO_STATICLIB AND NOT CMAKE_CROSSCOMPILING) OR (TARGET ParaCraftSDL2 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")))
 		add_executable(AudioPlaybackTest tests/AudioPlaybackTest.cpp)
 		target_include_directories(AudioPlaybackTest PRIVATE Plugins/cAudioEngine/cAudio/include
 			Plugins/cAudioEngine/Plugins/mp3Decoder/include ${CMAKE_BINARY_DIR}/include)
@@ -383,6 +390,9 @@ if (NPLRUNTIME_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/rhi_tes
 		add_executable(FramePacingTest tests/FramePacingTest.cpp)
 		target_include_directories(FramePacingTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ParaEngine)
 		add_test(NAME frame_pacing_unit COMMAND FramePacingTest)
+		add_executable(LinuxDesktopTest tests/LinuxDesktopTest.cpp)
+		target_include_directories(LinuxDesktopTest PRIVATE Platform/SDL/src ParaEngine)
+		add_test(NAME linux_desktop_unit COMMAND LinuxDesktopTest)
 		add_executable(AdaptiveCharacterBudgetTest tests/AdaptiveCharacterBudgetTest.cpp)
 		target_include_directories(AdaptiveCharacterBudgetTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ParaEngine)
 		add_test(NAME adaptive_character_budget_unit COMMAND AdaptiveCharacterBudgetTest)

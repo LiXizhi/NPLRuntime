@@ -44,6 +44,9 @@ IF(MSVC)
 ENDIF()
 
 target_include_directories(zlib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(zlib PRIVATE HAVE_UNISTD_H)
+endif()
 
 
 

@@ -26,6 +26,35 @@
 #include "SpriteRendererOpenGL.h"
 #include "FontRendererOpenGL.h"
 
+#ifdef PARA_HAS_FONTCONFIG
+#include <fontconfig/fontconfig.h>
+
+static std::string FindSystemChineseFont()
+{
+	FcPattern* query = FcNameParse(reinterpret_cast<const FcChar8*>("sans-serif:lang=zh-cn:charset=4e2d:scalable=true"));
+	if (!query)
+		return {};
+	FcConfigSubstitute(nullptr, query, FcMatchPattern);
+	FcDefaultSubstitute(query);
+	FcResult result;
+	FcPattern* match = FcFontMatch(nullptr, query, &result);
+	FcPatternDestroy(query);
+	if (!match)
+		return {};
+
+	// Fontconfig can return the closest Latin font when no Chinese font is installed.
+	FcCharSet* chars = nullptr;
+	FcChar8* file = nullptr;
+	std::string path;
+	if (FcPatternGetCharSet(match, FC_CHARSET, 0, &chars) == FcResultMatch &&
+		FcCharSetHasChar(chars, 0x4e2d) &&
+		FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch)
+		path = reinterpret_cast<const char*>(file);
+	FcPatternDestroy(match);
+	return path;
+}
+#endif
+
 using namespace ParaEngine;
 
 ParaEngine::CFontRendererOpenGL::CFontRendererOpenGL()
@@ -96,6 +125,13 @@ CFontRendererOpenGL* ParaEngine::CFontRendererOpenGL::create(const std::string& 
 		"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
 		"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"
 	});
+#ifdef PARA_HAS_FONTCONFIG
+	if (fallbackFontFile.empty())
+	{
+		static const std::string systemChineseFont = FindSystemChineseFont();
+		fallbackFontFile = systemChineseFont;
+	}
+#endif
 	auto pickTahomaOrSimilarSans = [&]() -> std::string {
 		return bBold
 			? pickExistingFile({

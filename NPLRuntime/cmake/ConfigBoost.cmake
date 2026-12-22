@@ -53,7 +53,13 @@ endif()
 
 
 set(Boost_USE_MULTITHREADED ON)
-set(Boost_USE_STATIC_LIBS   ON)
+if (NPL_LINUX_ARM64_CLIENT)
+    # openKylin ships non-PIC static Boost archives that cannot be linked into
+    # a position-independent executable. Allow custom PIC builds to opt in.
+    option(Boost_USE_STATIC_LIBS "Link a locally built PIC static Boost" OFF)
+else()
+    set(Boost_USE_STATIC_LIBS ON)
+endif()
 # set(Boost_DEBUG ON)
 
 if (MSVC)
@@ -81,10 +87,16 @@ elseif(EMSCRIPTEN)
 		message(FATAL_ERROR "BOOST_ROOT must be defined for Emscripten builds")
 	endif()
 else()
+	# Galaxy Kylin Desktop V10.1 ships the 1.71 ARM64 libraries.
+	set(_npl_boost_min 1.74.0)
+	if(NPL_LINUX_ARM64_CLIENT)
+		set(_npl_boost_min 1.71.0)
+	endif()
 	find_package(
-		Boost 1.74.0 REQUIRED 
+		Boost ${_npl_boost_min} REQUIRED
 		COMPONENTS thread date_time filesystem chrono regex serialization iostreams log locale
 	) 
+	unset(_npl_boost_min)
 endif()
 
 # message(STATUS "BOOST_INCLUDE_DIR:" ${Boost_INCLUDE_DIR})

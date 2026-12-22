@@ -191,7 +191,7 @@ namespace ParaEngine
 			return;
 		SendJsCommand("PostMessage", filepath, msg);
 	}
-#else
+#elif !defined(__linux__) || defined(ANDROID)
 	IParaWebView* IParaWebView::createWebView(int x, int y, int w, int h)
 	{
 		(void)x; (void)y; (void)w; (void)h;

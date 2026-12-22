@@ -4,6 +4,7 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include "SoftwareOcclusionBuffer.h"
+#include "math/Arm64VertexMath.h"
 
 #include <algorithm>
 #include <cmath>
@@ -396,6 +397,9 @@ namespace ParaEngine
 		m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(2, 3, 0, 1)));
 		m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(1, 0, 3, 2)));
 		m_coarseMaxDepth[ty * COARSE_WIDTH + tx] = _mm_cvtss_f32(m);
+#elif defined(PARA_LINUX_ARM64_VERTEX_MATH)
+		static_assert(TILE_SIZE == 4, "TileMax processes a 4x4 depth tile");
+		m_coarseMaxDepth[ty * COARSE_WIDTH + tx] = Arm64VertexMath::TileMax(&m_depth[baseY * WIDTH + baseX], WIDTH);
 #else
 		float maxD = 0.0f;
 		for (int dy = 0; dy < TILE_SIZE; ++dy)

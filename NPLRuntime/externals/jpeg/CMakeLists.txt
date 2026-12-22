@@ -20,7 +20,11 @@ elseif(NPLRUNTIME_SERVER OR LINUX)
 	# The bundled Linux headers declare ABI 90 but the archive implements
 	# ABI 62. Use a matched pair for desktop texture and screenshot I/O.
 	if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NPLRUNTIME_SERVER)
-		find_package(JPEG QUIET)
+		if(NPL_LINUX_ARM64_CLIENT)
+			find_package(JPEG REQUIRED)
+		else()
+			find_package(JPEG QUIET)
+		endif()
 		if(TARGET JPEG::JPEG)
 			target_link_libraries(libjpeg INTERFACE JPEG::JPEG)
 			return()

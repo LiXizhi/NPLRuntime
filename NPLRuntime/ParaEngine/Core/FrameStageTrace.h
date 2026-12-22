@@ -2,6 +2,10 @@
 
 #ifdef _WIN64
 #include <cstdio>
+#elif defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #endif
 
 namespace ParaEngine
@@ -160,9 +164,90 @@ private:
         overflow = false;
         requestedMs = 0;
     }
+#elif defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+    // Aggregate on the render thread. Avoid per-frame logging on slow machines.
+    static void Mark(const char* stage, double = 0)
+    {
+        if (Enabled()) Current().Record(stage);
+    }
+
+    static void Presented()
+    {
+        if (!Enabled()) return;
+        auto& t = Current();
+        t.Record("swap");
+        if (++t.frames == 120)
+        {
+            char line[1536] = {};
+            size_t length = 0;
+            for (int i = 0; i < t.used; ++i)
+            {
+                auto& s = t.stages[i];
+                int n = std::snprintf(line + length, sizeof(line) - length, " %s=%.2f/%.2f",
+                    s.name, s.total / t.frames, s.peak);
+                if (n <= 0 || size_t(n) >= sizeof(line) - length) break;
+                length += n;
+            }
+            OUTPUT_LOG("LinuxFrameStages mean/peakMs%s\n", line);
+            t.used = t.frames = 0;
+        }
+    }
+private:
+    using Clock = std::chrono::steady_clock;
+    struct Stage { const char* name; double total, peak; };
+    Stage stages[32];
+    int used = 0, frames = 0;
+    Clock::time_point previous = Clock::now();
+    static bool Enabled()
+    {
+        static const bool enabled = [] {
+            const char* env = std::getenv("PE_LINUX_FRAME_TRACE");
+            return env && env[0] == '1';
+        }();
+        return enabled;
+    }
+    static FrameStageTrace& Current()
+    {
+        static thread_local FrameStageTrace trace;
+        return trace;
+    }
+    void Record(const char* label)
+    {
+        auto now = Clock::now();
+        double ms = std::chrono::duration<double, std::milli>(now - previous).count();
+        previous = now;
+        Add(label, ms);
+    }
+    void Add(const char* label, double ms)
+    {
+        int i = 0;
+        while (i < used && stages[i].name != label) ++i;
+        if (i == 32) return;
+        if (i == used) stages[used++] = { label, 0, 0 };
+        stages[i].total += ms;
+        if (ms > stages[i].peak) stages[i].peak = ms;
+    }
+public:
+    // Subtotals preserve the outer NPL and scene boundaries, even on early returns.
+    class Breakdown
+    {
+        Clock::time_point start;
+    public:
+        Breakdown() { if (Enabled()) start = Clock::now(); }
+        void Lap(const char* name)
+        {
+            if (!Enabled()) return;
+            const auto now = Clock::now();
+            Current().Add(name, std::chrono::duration<double, std::milli>(now - start).count());
+            start = now;
+        }
+    };
 #else
     static void Mark(const char*, double = 0) {}
     static void Presented() {}
+#endif
+#if !defined(__linux__) || defined(ANDROID) || defined(__EMSCRIPTEN__)
+    struct Breakdown { void Lap(const char*) {} };
 #endif
 };
 }

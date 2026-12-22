@@ -90,6 +90,29 @@ int main(int argc, char** argv)
 	}
 	manager->release(loop);
 
+	// Short one-shot effects must stop after exactly one play, including when
+	// replayed using the same source. A partial seek must not reuse the full clip.
+	auto* step = manager->createFromRaw("step", pcm.data(), rate * 3, rate, EAF_16BIT_STEREO);
+	if (!step) return 13;
+	for (int pass = 0; pass < 3; ++pass)
+	{
+		if (!step->play2d() || !waitForTime(*manager, step, 0.06f)) return 14;
+		// The mixer may have just drained its queue. Wait for the manager
+		// to service the voice and reset the clock before starting it again.
+		const auto limit = steady_clock::now() + seconds(2);
+		while ((step->isPlaying() || step->getCurrentAudioTime() != 0.f) && steady_clock::now() < limit)
+		{
+			service(*manager);
+			std::this_thread::sleep_for(milliseconds(5));
+		}
+		service(*manager);
+		if (!step->isStopped() || !nearTime(step, 0.f, 0.001f)) return 15;
+	}
+	if (!step->seek(0.12f, false) || !step->play2d() || !nearTime(step, 0.12f, 0.08f)) return 16;
+	step->stop();
+	if (!step->play2d() || !nearTime(step, 0.f, 0.08f)) return 17;
+	manager->release(step);
+
 #ifdef USE_MINI_MP3
 	if (argc > 1)
 	{

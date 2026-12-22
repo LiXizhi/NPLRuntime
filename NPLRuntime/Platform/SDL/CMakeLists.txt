@@ -31,6 +31,14 @@ endif()
 
 add_executable(${TARGET_NAME} ${app_src} ${app_main_src})
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	# NPL resolves the statically linked engine's C bindings through ffi.C.
+	# Only export those bindings instead of the full C++ client and its dependencies.
+	set(ffi_exports "${CMAKE_CURRENT_SOURCE_DIR}/linux-ffi.list")
+	target_link_options(${TARGET_NAME} PRIVATE "LINKER:--dynamic-list=${ffi_exports}")
+	set_property(TARGET ${TARGET_NAME} APPEND PROPERTY LINK_DEPENDS "${ffi_exports}")
+endif()
+
 if (EMSCRIPTEN)
 	set_property(TARGET ${TARGET_NAME} APPEND_STRING PROPERTY LINK_FLAGS
 		"--js-library ${CMAKE_CURRENT_SOURCE_DIR}/emscripten/library_webxr.js --js-library ${CMAKE_CURRENT_SOURCE_DIR}/emscripten/library_temp_fs.js")
