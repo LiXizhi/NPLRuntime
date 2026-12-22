@@ -20,6 +20,7 @@ Vector3::operator*(const Matrix4): used by ParaXModel for each vertex
 #include "ParaQuaternion.h"
 #include "ParaMathVector.h"
 #include "ParaMathMatrix.h"
+#include "Arm64VertexMath.h"
 
 using namespace ParaEngine;
 
@@ -192,10 +193,17 @@ Vector3* ParaEngine::ParaVec3TransformCoord(Vector3* pOut, const Vector3* pv, co
 Vector3* ParaEngine::ParaVec3TransformCoordArray(Vector3* out, uint32 outstride, const Vector3* in, uint32 instride, const Matrix4* matrix, uint32 elements)
 {
     for (uint32 i = 0; i < elements; ++i) {
+#ifdef PARA_LINUX_ARM64_VERTEX_MATH
+        const auto& v = *reinterpret_cast<const Vector3*>(reinterpret_cast<const char*>(in) + instride * i);
+        const auto p = Arm64VertexMath::Project(matrix->m, v.x, v.y, v.z);
+        *reinterpret_cast<Vector3*>(reinterpret_cast<char*>(out) + outstride * i) =
+            Vector3(vgetq_lane_f32(p, 0), vgetq_lane_f32(p, 1), vgetq_lane_f32(p, 2));
+#else
         ParaVec3TransformCoord(
             (Vector3*)((char*)out + outstride * i),
             (const Vector3*)((const char*)in + instride * i),
             matrix);
+#endif
     }
     return out;
 }

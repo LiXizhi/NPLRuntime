@@ -3,6 +3,10 @@
 #include "Core/MainLoopBase.h"
 #include "Render/IRenderContext.h"
 #include "RenderWindowDelegate.h"
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+#include <memory>
+#include "LinuxDesktop.h"
+#endif
 
 namespace ParaEngine
 {
@@ -119,6 +123,11 @@ namespace ParaEngine
 		void handle_mainloop_timer(const boost::system::error_code& err);
 #endif
 		RenderConfiguration m_cfg;
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		void RecordLinuxFrame(bool foreground, bool completed, double nowMs);
+		std::unique_ptr<LinuxFrameStats> m_frameStats;
+		LinuxFramePacer m_linuxPacer;
+#endif
 
 		bool m_bUpdateScreenDevice;
 		bool m_bSizeChanged;

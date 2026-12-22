@@ -10,7 +10,8 @@ endif()
 ## embed with absolute path
 function(embed_resources_abs out_var)
     set(result)
-    if(ANDROID OR EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "OHOS")
+    if(ANDROID OR EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "OHOS" OR
+       (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CROSSCOMPILING))
         if( ${CMAKE_HOST_SYSTEM_NAME} STREQUAL "Windows")
             set(TOOL ${PROJECT_SOURCE_DIR}/externals/EmbedResource/prebuild/win32/embed-resource.exe)
         elseif (${CMAKE_HOST_SYSTEM_NAME} STREQUAL "Darwin")

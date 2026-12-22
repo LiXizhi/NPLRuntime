@@ -32,6 +32,7 @@
 #include "BlockEngine/BlockWorldClient.h"
 #include "GltfModel.h"
 #include "ParaEngineSettings.h"
+#include "math/Arm64VertexMath.h"
 
 /** def this, if one wants the animation to be very accurate. */
 //#define	ONLY_REMOVE_EQUAL_KEYS
@@ -1824,6 +1825,32 @@ void CParaXModel::DrawPass(ModelRenderPass& p)
 						{
 							m_frame_number_vertices[a] = m_nCurrentFrameNumber;
 
+#ifdef PARA_LINUX_ARM64_VERTEX_MATH
+							// Keep all three coordinates in registers across the bone blend.
+							auto transform = [&](int b, float32x4_t& point, float32x4_t& normal) {
+								const auto& bone = bones[ov->bones[b]];
+								point = Arm64VertexMath::Point(bone.mat.m, ov->pos.x, ov->pos.y, ov->pos.z);
+								normal = Arm64VertexMath::Direction(bone.mrot.m, ov->normal.x, ov->normal.y, ov->normal.z);
+							};
+							float32x4_t point, normal;
+							transform(0, point, normal);
+							if (ov->weights[0] != 255 || ov->weights[1] != 0)
+							{
+								const float scale = ov->weights[0] * (1 / 255.0f);
+								point = vmulq_n_f32(point, scale);
+								normal = vmulq_n_f32(normal, scale);
+								for (int b = 1; b < 4 && ov->weights[b] > 0; ++b)
+								{
+									float32x4_t p1, n1;
+									transform(b, p1, n1);
+									const float w = ov->weights[b] * (1 / 255.0f);
+									point = vfmaq_n_f32(point, p1, w);
+									normal = vfmaq_n_f32(normal, n1, w);
+								}
+							}
+							const Vector3 v(vgetq_lane_f32(point, 0), vgetq_lane_f32(point, 1), vgetq_lane_f32(point, 2));
+							const Vector3 n(vgetq_lane_f32(normal, 0), vgetq_lane_f32(normal, 1), vgetq_lane_f32(normal, 2));
+#else
 							float weight = ov->weights[0] * (1 / 255.0f);
 							Bone& bone = bones[ov->bones[0]];
 							Vector3 v = (ov->pos * bone.mat) * weight;
@@ -1834,6 +1861,7 @@ void CParaXModel::DrawPass(ModelRenderPass& p)
 								v += (ov->pos * bone.mat) * weight;
 								n += ov->normal.TransformNormal(bone.mrot) * weight;
 							}
+#endif
 							out_vertex.p = v;
 							out_vertex.n = n;
 
@@ -1897,6 +1925,11 @@ bool CParaXModel::CanUseGpuSkinning() const
 			return false;
 	}
 	const int maxGpuBones = pDevice->GetCaps().GetMaxGpuSkinningBones();
+#ifdef PARA_LINUX_ARM64_VERTEX_MATH
+	// EnsureGpuSkinBuffers checks large legacy skeletons once on upload.
+	if (maxGpuBones > 0 && pDevice->GetBackendType() == ERHIBackend::OpenGL && m_header.type != PARAX_MODEL_BMAX)
+		return true;
+#endif
 	return maxGpuBones > 0 && static_cast<int>(m_objNum.nBones) <= maxGpuBones;
 }
 
@@ -1912,7 +1945,20 @@ bool CParaXModel::EnsureGpuSkinBuffers()
 
 	const uint32 nVerts = m_objNum.nVertices;
 	const uint32 nIndices = m_objNum.nIndices;
-	const uint8 maxBoneIdx = (m_objNum.nBones - 1 < 255) ? static_cast<uint8>(m_objNum.nBones - 1) : static_cast<uint8>(255);
+	uint8 maxBoneIdx = (m_objNum.nBones - 1 < 255) ? static_cast<uint8>(m_objNum.nBones - 1) : static_cast<uint8>(255);
+#ifdef PARA_LINUX_ARM64_VERTEX_MATH
+	const auto limit = CGlobals::GetRenderDevice()->GetCaps().GetMaxGpuSkinningBones();
+	if (m_objNum.nBones > limit)
+	{
+		if (!Arm64VertexMath::FitsSkinPalette(m_origVertices, nVerts, limit))
+		{
+			// Cache the fallback until vertices or the render device change.
+			m_bGpuSkinBufferFailed = true;
+			return false;
+		}
+		maxBoneIdx = static_cast<uint8>(limit - 1);
+	}
+#endif
 
 	if (IsBmaxModel())
 	{
@@ -2098,6 +2144,10 @@ bool CParaXModel::EnsureGpuSkinBuffers()
 	m_pGpuSkinIB.Unlock();
 
 	m_bGpuSkinBufferBuilt = true;
+#ifdef PARA_LINUX_ARM64_VERTEX_MATH
+	if (m_objNum.nBones > limit && std::getenv("PE_LINUX_FRAME_TRACE"))
+		OUTPUT_LOG("LinuxSkinPalette vertices=%u skeleton=%u palette=%u\n", nVerts, unsigned(m_objNum.nBones), limit);
+#endif
 	return true;
 }
 

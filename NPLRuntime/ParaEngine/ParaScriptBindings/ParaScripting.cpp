@@ -12,6 +12,9 @@
 #include "NPLRuntime.h"
 
 #include "ParaScriptingScene.h"
+#if defined(__linux__) && !defined(ANDROID) && !defined(NPLRUNTIME_SERVER)
+#include "3dengine/PhysicsWorld.h"
+#endif
 #include "ParaScriptingCharacter.h"
 #include "ParaXModel/ParaXModelExporter.h"
 #include "ParaXModel/glTFModelExporter.h"
@@ -58,6 +61,16 @@ void register_(lua_State* L){
 int NPL_dummy(lua_State *L){
 	return 0;
 }
+
+#if defined(__linux__) && !defined(ANDROID) && !defined(NPLRUNTIME_SERVER)
+// Platform probes run up to five times per frame. Keep the original raycast
+// and hit data, passing the coordinates directly instead of parsing NPL text.
+static const char* RaycastPhysicsDown(float x, float y, float z, float distance)
+{
+	auto world = CGlobals::GetPhysicsWorld();
+	return world ? world->RaycastWorldStr(PARAVECTOR3(x, y, z), Vector3(0, -1, 0), distance, -1, false) : "";
+}
+#endif
 
 void CNPLScriptingState::LoadParaScene()
 {
@@ -457,6 +470,9 @@ void CNPLScriptingState::LoadParaScene()
 			def("SetShadowMethod", & ParaScene::SetShadowMethod),
 			def("GetShadowMethod", & ParaScene::GetShadowMethod),
 			def("Pick", &ParaScene::Pick),
+#if defined(__linux__) && !defined(ANDROID) && !defined(NPLRUNTIME_SERVER)
+			def("RaycastPhysicsDown", &RaycastPhysicsDown),
+#endif
 			def("MousePick", & ParaScene::MousePick),
 			def("GetObjectsBySphere", & ParaScene::GetObjectsBySphere),
 			def("GetObjectsByScreenRect", & ParaScene::GetObjectsByScreenRect),

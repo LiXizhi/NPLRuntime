@@ -125,6 +125,18 @@ namespace cAudio
 
 	bool cAudioSource::startPlayback()
 	{
+#if defined(__linux__) && !defined(ANDROID)
+		// Reuse the original OpenAL buffers only for complete one-shot clips.
+		const bool fromStart = NextFrame == 0 && !Loop;
+		if (!Queued && ClipBuffers && fromStart)
+		{
+			alSourceQueueBuffers(Source, ClipBuffers, Buffers);
+			if (checkError()) return false;
+			std::copy_n(Clip, ClipBuffers, Queue);
+			Queued = ClipBuffers;
+			NextFrame = Queue[Queued - 1].firstFrame + Queue[Queued - 1].frames;
+		}
+#endif
 		if (!Queued)
 		{
 			for (auto buffer : Buffers)
@@ -132,6 +144,14 @@ namespace cAudio
 					break;
 			if (!Queued)
 				return false;
+#if defined(__linux__) && !defined(ANDROID)
+			ClipBuffers = 0;
+			if (fromStart && Decoder->isSeekingSupported() && NextFrame * frameSize() == Decoder->getTotalSize())
+			{
+				std::copy_n(Queue, Queued, Clip);
+				ClipBuffers = Queued;
+			}
+#endif
 		}
 		alSourcePlay(Source);
 		return !checkError();
@@ -211,6 +231,9 @@ namespace cAudio
 	void cAudioSource::loop(const bool& loop)
 	{
 		cAudioMutexBasicLock lock(Mutex);
+#if defined(__linux__) && !defined(ANDROID)
+		if (loop) ClipBuffers = 0;
+#endif
         Loop = loop;
     }
 
@@ -226,6 +249,9 @@ namespace cAudio
 		if (!Decoder->seek(target, false))
 			return false;
 
+#if defined(__linux__) && !defined(ANDROID)
+		ClipBuffers = 0;
+#endif
 		alSourceStop(Source);
 		empty();
 		const float decodedTime = Decoder->getCurrentTime();
@@ -323,6 +349,9 @@ namespace cAudio
 				break;
 			--Queued;
 			std::move(Queue + 1, Queue + 1 + Queued, Queue);
+#if defined(__linux__) && !defined(ANDROID)
+			if (ClipBuffers) continue;
+#endif
 			queueBuffer(buffer);
 		}
 		if (!Queued)

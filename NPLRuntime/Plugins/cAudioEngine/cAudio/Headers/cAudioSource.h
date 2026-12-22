@@ -154,6 +154,10 @@ namespace cAudio
 		QueuedBuffer Queue[CAUDIO_SOURCE_NUM_BUFFERS];
 		int Queued = 0;
 		double NextFrame = 0;
+#if defined(__linux__) && !defined(ANDROID)
+		QueuedBuffer Clip[CAUDIO_SOURCE_NUM_BUFFERS];
+		int ClipBuffers = 0;
+#endif
 		//! Signals a event to all event handlers
 		void signalEvent(Events sevent);
 		//! Converts our audio format enum to OpenAL's

@@ -7,6 +7,7 @@
 // Revised: 2006.7.22
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include "Core/FrameStageTrace.h"
 #include "ParaEngineSettings.h"
 #include "BootStrapper.h"
 #include "SpriteObject.h"
@@ -2451,7 +2452,9 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	++sceneState.m_nRenderCount;
 	SetFrameNumber(sceneState.m_nRenderCount);
 
+	FrameStageTrace::Breakdown sceneTrace;
 	PrepareRender(pCamera, &sceneState);
+	sceneTrace.Lap("prepare");
 
 	//////////////////////////////////////////////////////////////////////////
 	// Set some initial states for the normal pipeline
@@ -2555,8 +2558,10 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		RenderSelection(RENDER_GLOBAL_TERRAIN);
 
 	m_pBlockWorldClient->PreRender();
+	sceneTrace.Lap("preBlock");
 	m_pBlockWorldClient->Render(BlockRenderPass_Opaque);
 	m_pBlockWorldClient->Render(BlockRenderPass_AlphaTest);
+	sceneTrace.Lap("blocks");
 	if (forwardBackground) distantRenderer->ResolveForwardHandoff();
 
 	// Whole-world CPU Software Hi-Z occlusion culling for solid meshes, small objects, and characters
@@ -2700,6 +2705,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 			for (int i = 0; i < skipped; ++i)
 				m_characterBudget.ReportExceeded();
 	}
+	sceneTrace.Lap("meshes");
 	if (!sceneState.listPRBiped.empty())
 	{
 		nCharacterRendered += RenderSelection(RENDER_CHARACTERS);
@@ -2707,6 +2713,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 
 	sceneState.collectBMaxGlass = false;
 	m_pBlockWorldClient->RenderDeferredLighting();
+	sceneTrace.Lap("characters");
 
 	//////////////////////////////////////////////////////////////////////////
 	/// Draw SkyBox : we shall render sky after terrain but before transparent meshes, to make z-buffer work better. 
@@ -2746,6 +2753,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 
 	// alpha blended objects should be rendered after deferred shading with normal rendering order. 
 	m_pBlockWorldClient->Render(BlockRenderPass_AlphaBlended);
+	sceneTrace.Lap("waterAlpha");
 
 	if (!sceneState.listPRTransparentBiped.empty())
 	{
@@ -2881,6 +2889,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 
 	// draw overlays
 	RenderHeadOnDisplay(1);
+	sceneTrace.Lap("effects");
 
 	if (m_pBlockWorldClient)
 		m_pBlockWorldClient->FinishAutoBoundSceneColorRT();

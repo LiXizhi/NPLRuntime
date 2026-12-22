@@ -31,6 +31,72 @@ For a foreground server without systemd or Chrome, run `./tests/ubuntu/launch_we
 ./tests/ubuntu/launch_paracraft_530.sh --nvidia
 ```
 
+### Kylin and other Linux desktops
+
+For the Kylin Desktop V10 SP1 and openKylin 2.0 SP1 ARM64 previews, see [building, installing and updating the 530 packages](../../installer/linux/README.md). Build the engine with the target distribution's libraries and use separate APT channels. The offline ZIP contains both debs, version-specific installation commands and a local frame time reporter. The system launcher runs as an ordinary user and keeps worlds and settings separate from the package files.
+
+Use the [Linux build requirements](../../docs/build-system.md) and a desktop OpenGL driver. On ARM64 use native development packages for Boost, curl, OpenSSL, JPEG and SDL2. On Debian-based systems the last four are typically `libcurl4-openssl-dev`, `libssl-dev`, `libjpeg-dev` and `libsdl2-dev`. Install `pkg-config` for distributions without SDL2 CMake targets. The ARM64 client builds the NPL runtime dependency from source. Keep separate build directories for different CPU architectures.
+
+ARM64 desktop builds use shared Boost by default. The openKylin 2.0 SP1 static Boost 1.74 archives lack the position-independent code needed to link the client. Only specify `-DBoost_USE_STATIC_LIBS=ON` with a PIC build. Use a fresh build directory if switching Boost linkage. Check `ldd build-client/bin/ParaCraftSDL2` for missing dependencies on the target machine. The tested openKylin build requires glibc 2.38 and OpenSSL 3. Rebuild on an older distribution with its own development libraries.
+
+The native launcher also checks `../paracraft_script`. The game directory must contain both the matching NPL scripts and game assets. Set `PARAWORLD_ROOT` explicitly if several checkouts are available.
+
+For BLE support install `libglib2.0-dev` before configuring the desktop target. Check the CMake output for `Linux BlueZ client enabled via GIO`. This build links GIO, GObject and GLib. Without those development files, the desktop build omits the BlueZ backend. At runtime the system bus must provide `org.bluez` and the user needs access to a powered adapter. The NPL discovery and GATT workers use their own bus connections. The client leaves existing connections and adapter power settings alone.
+
+For embedded pages on X11 install the distribution's `libwebkit2gtk-4.1-0` package with all runtime dependencies. The client loads `libwebkit2gtk-4.1.so.0` on demand. Check both this library and its `WebKitWebProcess` helper with `ldd` if pages fail to load. The game can start without WebKitGTK. The X11 implementation accepts HTTP, HTTPS and `about:blank`. Use `System.os.WebView.HasNativeView()` for basic page support. Native Wayland embedding is unavailable.
+
+For two-way NPL messages configure `NplBrowserPlugin.Start` with a per-view `bridge.origin` and a `bridge.receivers` table of named functions. The origin must be HTTPS or HTTP on 127.0.0.1. After the page loads check `IsSupportFullWebView(id)` for that window. The global `WebViewVersion` remains zero. The WebKit handler accepts messages from the injected main-frame closure and dispatches to a fixed NPL module. The payload limit is 64 KiB including the envelope. Verify the packaged `NPL.js` with the application before distribution.
+
+For Chinese fonts outside the usual system directories, install Fontconfig development files (`libfontconfig1-dev` on Debian) before configuring, and a font covering Simplified Chinese. Check `fc-match 'sans-serif:lang=zh-cn:charset=4e2d'` and verify Chinese menus and chat input. Fontconfig is optional when the bundled or known fallback fonts are available.
+
+```bash
+JOBS=2 ./build_linux.sh client --configure --no-robotics
+./build_linux.sh run opengl 530 linuxprofile=auto
+# Close the previous process before testing another profile.
+./build_linux.sh run opengl 530 linuxprofile=low
+./build_linux.sh run opengl 530 linuxprofile=normal
+```
+
+Check the `LinuxRenderProfile` log entry for the selected profile and adapter. The default `auto` checks hardware and the distribution ID. Use `low` for a 30 FPS foreground target with up to 64 blocks of view distance, or 48 on software adapters. Explicit channel FPS settings take priority. Only `auto` can shorten the current session's view to 48 and then 32 blocks in response to sustained low frame rates. Use `normal` to keep the original world preferences. Compare the same camera and resolution after loading finishes.
+
+On a machine with at most two logical processors and at most 3 GiB of RAM, `auto` starts at up to 48 blocks. Manual view changes take precedence. Compare performance under the default process scheduler and record CPU affinity if overridden.
+
+Add `linuxframestats=true` to log `LinuxFrameStats` for each group of 120 foreground frame intervals. The report includes average FPS, median and 95th percentile wall time in milliseconds, the number of intervals longer than 40 ms (`over40Ms`), and mean draw calls and triangles per frame. Frame times include presentation and pacing. Focus loss discards the current partial group. For uncapped comparisons only, add `profile_unlimited_fps=true` to both runs and return to normal pacing afterwards.
+
+Set `PE_LINUX_FRAME_TRACE=1` for per-stage mean and peak milliseconds over 120 presentations. The SDL trace separates event polling, WebKit work, NPL, 3D, GUI, pacing and swap time. Compare the same 720p camera motion and keyboard input after each cold start. Keep the host scheduler and guest CPU count fixed. Use `ALSOFT_DRIVERS=null ./AudioPlaybackTest` in the guest to exercise replay, seeking, streaming and looping without a physical audio device.
+
+Check `LinuxSkinPalette` in the trace for large skeletons whose weighted bone indices fit the OpenGL palette. `characters` is part of `scene3D` and `nplMain` is part of `npl`. Their peaks can occur on different frames. Repeat with the trace variable unset to measure ordinary play. Keep `linuxframestats=true` enabled in both cases. Save each log before restarting and run `python3 installer/linux/frame_report.py --last 6 run1.txt run2.txt run3.txt` to compare the final six complete windows per run.
+
+SDL selects the display driver. For session-specific tests set `SDL_VIDEODRIVER=x11` or `SDL_VIDEODRIVER=wayland` if supported. Verify window resizing, focus, minimize/restore, text input and the mouse wheel. On Mesa, `LIBGL_ALWAYS_SOFTWARE=1` can exercise software rendering. Check stderr for video initialization, GL context or framebuffer errors.
+
+#### ARM64 guest with accelerated OpenGL
+
+For a QEMU build with SDL, OpenGL and virglrenderer, attach a virtio GPU to the ARM64 guest using these additional options. The host needs a working OpenGL driver.
+
+```text
+-display sdl,gl=on -device virtio-gpu-gl-pci,xres=1280,yres=800,max_outputs=1
+```
+
+Use the guest kernel's `virtio_gpu` DRM driver and Mesa's [VirGL driver](https://docs.mesa3d.org/drivers/virgl.html). On openKylin 2.0 SP1 the tested Xorg session used the modesetting driver. Run the checks from that session with access to the render node.
+
+```bash
+ls -l /dev/dri
+unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER
+glxinfo -B
+SDL_VIDEODRIVER=x11 ./build_linux.sh run opengl 530 linuxprofile=auto linuxframestats=true
+```
+
+Confirm `Accelerated: yes`, a VirGL renderer backed by the intended host GPU, and the same adapter in the NPL client log. A host software renderer can also sit behind a virtual GPU. Retain the CPU model, vCPU count, view distance, window size, driver and frame statistics with the results. TCG translates guest CPU instructions and can affect frame times even when the host GPU renders the scene.
+
+On a hybrid CPU, compare the default scheduler with a separate run that restricts only the QEMU process to the host's performance cores. Keep the guest vCPU count and memory unchanged. Record the affinity with the results. CPU masks are host-specific. On the tested Windows host, the performance class was selected from `GetSystemCpuSetInformation` and the mask was applied to the new QEMU child process for that run only.
+
+With `NPLRUNTIME_BUILD_TESTS=ON` in the client configuration, build and run the desktop tests separately.
+
+```bash
+cmake --build build-client --target LinuxDesktopTest FramePacingTest --parallel 2
+ctest --test-dir build-client -R 'linux_desktop_unit|frame_pacing_unit' --output-on-failure
+```
+
 ## Build level 10
 
 The Linux SDL client uses OpenGL for the frame and Vulkan compute for sky occlusion and water and metal reflections. The `--nvidia` option selects Zink for OpenGL on remote X11. It is independent of the ray-query feature.
