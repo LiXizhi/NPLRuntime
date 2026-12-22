@@ -2418,6 +2418,14 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	}
 
 
+	// The UI's mini scene render targets above still need to advance while
+	// an opaque window covers the world. Keep the simulation clock running.
+	if (!m_bRenderMainScene)
+	{
+		sceneState.CleanupSceneState();
+		return S_OK;
+	}
+
 	if (!m_bGameEnabled || (GetCurrentPlayer() == NULL))
 	{
 		// this ensures that char in miniscenegraph and owner draw objects are drawn when scene is not enabled. 
@@ -5142,6 +5150,7 @@ int CSceneObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("PasueScene", FieldType_Bool, (void*)PauseScene_s, (void*)IsScenePaused_s, NULL, NULL, bOverride);
 	pClass->AddField("PauseScene", FieldType_Bool, (void*)PauseScene_s, (void*)IsScenePaused_s, NULL, NULL, bOverride);
 	pClass->AddField("EnableScene", FieldType_Bool, (void*)EnableScene_s, (void*)IsSceneEnabled_s, NULL, NULL, bOverride);
+	pClass->AddField("EnableMainSceneRendering", FieldType_Bool, (void*)EnableMainSceneRendering_s, (void*)IsMainSceneRenderingEnabled_s, NULL, NULL, bOverride);
 	pClass->AddField("ShowBoundingBox", FieldType_Bool, (void*)ShowBoundingBox_s, (void*)IsShowBoundingBox_s, NULL, NULL, bOverride);
 	pClass->AddField("ShowPortalSystem", FieldType_Bool, (void*)ShowPortalSystem_s, (void*)IsPortalSystemShown_s, NULL, NULL, bOverride);
 	pClass->AddField("ShowMainPlayer", FieldType_Bool, (void*)ShowMainPlayer_s, (void*)IsShowMainPlayer_s, NULL, NULL, bOverride);

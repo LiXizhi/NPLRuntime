@@ -216,6 +216,8 @@ namespace ParaEngine
 
 		ATTRIBUTE_METHOD1(CSceneObject, IsSceneEnabled_s, bool*) { *p1 = cls->IsSceneEnabled(); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, EnableScene_s, bool) { cls->EnableScene(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, IsMainSceneRenderingEnabled_s, bool*) { *p1 = cls->m_bRenderMainScene; return S_OK; }
+		ATTRIBUTE_METHOD1(CSceneObject, EnableMainSceneRendering_s, bool) { cls->m_bRenderMainScene = p1; return S_OK; }
 
 		ATTRIBUTE_METHOD1(CSceneObject, IsShowBoundingBox_s, bool*) { *p1 = cls->IsShowBoundingBox(); return S_OK; }
 		ATTRIBUTE_METHOD1(CSceneObject, ShowBoundingBox_s, bool) { cls->ShowBoundingBox(p1); return S_OK; }
@@ -1200,6 +1202,8 @@ namespace ParaEngine
 		bool					m_bGamePaused;
 		/// 3D scene is enabled or not. a disabled scene is not visible no matter what
 		bool					m_bGameEnabled;
+		/// Fullscreen UI can skip world drawing while simulation and mini scenes continue.
+		bool					m_bRenderMainScene = true;
 
 		/// shadow support
 		ShadowVolumePool_Type	m_ShadowVolumes;
