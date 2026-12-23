@@ -1432,6 +1432,10 @@ namespace ParaEngine
 			outState.m_suspensionLength = w.m_suspensionLength;
 			outState.m_rotation = w.m_rotation;
 			outState.m_deltaRotation = w.m_deltaRotation;
+			outState.m_inertia = w.m_inertia;
+			outState.m_angularVelocity = w.m_angularVelocity;
+			outState.m_driveTorque = w.m_driveTorque;
+			outState.m_slipRatio = w.m_slipRatio;
 			outState.m_steering = w.m_steering;
 			const JPH::Vec3 center = w.m_hardPointWS + w.m_wheelDirectionWS * w.m_suspensionLength;
 			outState.m_centerWorld = PARAVECTOR3(center.GetX(), center.GetY(), center.GetZ());
@@ -1585,16 +1589,29 @@ namespace ParaEngine
 					chassis->AddAngularImpulse(totalSuspAngImpulse);
 			}
 
-			// 3. Compute forward traction/braking & lateral cornering friction impulses for all wheels first,
-			// then apply them as a single summed linear+angular impulse so left/right wheels stay 100% symmetric!
-			const float kSideFrictionStiffness = 1.0f;
+			// 3. Each wheel carries angular momentum, even with no ground contact.
+			// Solve all contacts against the same chassis state for left/right symmetry.
 			JPH::Vec3 totalTireImpulse = JPH::Vec3::sZero();
 			JPH::Vec3 totalTireAngImpulse = JPH::Vec3::sZero();
-			std::vector<JPH::Vec3> wheelFwdDirs(m_wheels.size(), JPH::Vec3::sZero());
+			const float wheelCount = static_cast<float>(m_wheels.size());
+			// Estimate 12% of vehicle mass in wheels, between a disk and a thin hoop.
+			const float effectiveRimMass = 0.7f * 0.12f * chassisMass / wheelCount;
 
-			for (size_t wheelIdx = 0; wheelIdx < m_wheels.size(); ++wheelIdx)
+			for (auto& w : m_wheels)
 			{
-				JoltWheelRuntime& w = m_wheels[wheelIdx];
+				const float radius = std::max(w.m_desc.m_wheelRadius, 1.e-4f);
+				w.m_inertia = w.m_desc.m_wheelInertia > 0.f ? w.m_desc.m_wheelInertia : effectiveRimMass * radius * radius;
+				const float invI = 1.f / w.m_inertia;
+				// The API supplies equivalent drive force (N) and a brake impulse
+				// limit (N s at 60 Hz). Convert both to axle torque before stepping.
+				// The input is force at the road speed. Beyond that speed the
+				// motor supplies constant power to limit unloaded wheelspin.
+				const float rimSpeed = w.m_angularVelocity * radius;
+				const float baseSpeed = std::max(8.f, std::fabs(m_currentVehicleSpeedKmHour) / 3.6f);
+				w.m_driveTorque = w.m_engineForce * radius * (baseSpeed / std::max(baseSpeed, std::fabs(rimSpeed)));
+				float momentum = w.m_inertia * w.m_angularVelocity + w.m_driveTorque * dt;
+				const float brakeLimit = std::max(0.f, w.m_brake) * 60.f * radius * dt;
+				w.m_slipRatio = 0.f;
 				if (w.m_isInContact)
 				{
 					// Project axle onto contact plane and compute forward = surfNormal x axle (matching btRaycastVehicle::updateFriction:
@@ -1616,43 +1633,48 @@ namespace ParaEngine
 					const JPH::Vec3 relVel = chassis->GetPointVelocity(contactR) -
 						((groundBody && !groundBody->IsStatic()) ? groundBody->GetPointVelocity(contactR) : JPH::Vec3::sZero());
 
-					// Forward impulse (engine force when throttling, or rolling brake impulse opposing wheel forward speed)
-					float fwdImpulse = 0.0f;
 					const float vFwd = relVel.Dot(fwd);
-					if (w.m_engineForce != 0.0f)
-					{
-						fwdImpulse = w.m_engineForce * dt;
-					}
-					else if (w.m_brake > 0.0f)
-					{
-						const JPH::Vec3 r = JPH::Vec3(contactR - chassisCOM);
-						const JPH::Vec3 rCrossF = r.Cross(fwd);
-						const JPH::Vec3 angResp = chassis->GetMotionPropertiesUnchecked()->MultiplyWorldSpaceInverseInertiaByVector(chassis->GetRotation(), rCrossF);
-						const float denom = chassisInvMass + fwd.Dot(angResp.Cross(r));
-						const float jacDiagInv = (denom > 1e-6f) ? (1.0f / denom) : chassisMass;
-						fwdImpulse = JPH::Clamp(-vFwd * jacDiagInv, -w.m_brake, w.m_brake);
-					}
-
-					// Lateral tire impulse (bilateral effective mass along axleProj)
 					const float vLat = relVel.Dot(axleProj);
-					const JPH::Vec3 r = JPH::Vec3(contactR - chassisCOM);
-					const JPH::Vec3 rCrossAxle = r.Cross(axleProj);
-					const JPH::Vec3 angRespLat = chassis->GetMotionPropertiesUnchecked()->MultiplyWorldSpaceInverseInertiaByVector(chassis->GetRotation(), rCrossAxle);
-					const float latDenom = chassisInvMass + axleProj.Dot(angRespLat.Cross(r));
-					const float latEffMass = (latDenom > 1e-6f) ? (0.5f / latDenom) : (0.5f * chassisMass);
-					float sideImpulse = -vLat * latEffMass * kSideFrictionStiffness;
+					// Signed slip at the start of the contact solve. Regularize near rest.
+					const float reference = std::max(1.f, std::fabs(vFwd));
+					w.m_slipRatio = (rimSpeed - vFwd) / std::max(reference, std::fabs(rimSpeed));
 
-					// Friction circle clamp against normal load * frictionSlip (matching btRaycastVehicle skidInfo)
-					const float maxFriction = w.m_wheelsSuspensionForce * dt * w.m_desc.m_frictionSlip;
-					if (maxFriction > 0.0f && std::fabs(sideImpulse) > 1e-6f)
+					const JPH::Vec3 r = JPH::Vec3(contactR - chassisCOM);
+					auto inverseMassAtContact = [&](const JPH::Vec3& axis) {
+						const JPH::Vec3 arm = r.Cross(axis);
+						return chassisInvMass + arm.Dot(chassis->GetMotionPropertiesUnchecked()
+							->MultiplyWorldSpaceInverseInertiaByVector(chassis->GetRotation(), arm));
+					};
+
+					// Legacy FrictionSlip is a grip tuning value (often 4-5, default
+					// 1000). Saturate high values while preserving a frictionless tire.
+					const float grip = std::max(0.f, w.m_desc.m_frictionSlip);
+					const float mu = grip / (1.f + 0.5f * grip);
+					const float maxImpulse = mu * w.m_wheelsSuspensionForce * dt;
+					float fwdImpulse = 0.f;
+					float sideImpulse = 0.f;
+					if (maxImpulse > 0.f)
 					{
-						const float combinedSq = (fwdImpulse * 0.5f) * (fwdImpulse * 0.5f) + sideImpulse * sideImpulse;
-						if (combinedSq > maxFriction * maxFriction)
+						// Implicit linear slip law up to the friction circle. Solve for
+						// the impulse J with both chassis response and -J*r/I wheel
+						// feedback included. This avoids explicit tire spring substeps.
+						const float compliance = reference / (10.f * maxImpulse);
+						const float response = inverseMassAtContact(fwd) + (wheelCount - 1.f) * chassisInvMass + compliance;
+						const float lockedImpulse = -vFwd / response;
+						const float brake = JPH::Clamp(momentum - radius * lockedImpulse, -brakeLimit, brakeLimit);
+						fwdImpulse = ((momentum - brake) * invI * radius - vFwd) / (response + radius * radius * invI);
+						sideImpulse = -vLat / (2.f * inverseMassAtContact(axleProj) + compliance);
+
+						// Acceleration, braking and cornering share the same grip budget,
+						// including straight-line wheelspin and full brake lock.
+						const float combinedSq = fwdImpulse * fwdImpulse + sideImpulse * sideImpulse;
+						if (combinedSq > maxImpulse * maxImpulse)
 						{
-							const float factor = maxFriction / std::sqrt(combinedSq);
-							fwdImpulse *= factor;
-							sideImpulse *= factor;
+							const float scale = maxImpulse / std::sqrt(combinedSq);
+							fwdImpulse *= scale;
+							sideImpulse *= scale;
 						}
+						momentum -= radius * fwdImpulse;
 					}
 
 					// Roll influence: shift lateral force application point toward chassis CoM to prevent arcade rollover
@@ -1672,33 +1694,19 @@ namespace ParaEngine
 						totalTireImpulse += sImp;
 						totalTireAngImpulse += latRelPos.Cross(sImp);
 					}
-					wheelFwdDirs[wheelIdx] = fwd;
 				}
+
+				// Static brakes absorb only the remaining momentum, never reverse it.
+				momentum -= JPH::Clamp(momentum, -brakeLimit, brakeLimit);
+				w.m_angularVelocity = momentum * invI;
+				w.m_deltaRotation = w.m_angularVelocity * dt;
+				w.m_rotation += w.m_deltaRotation;
 			}
 
 			if (!totalTireImpulse.IsNearZero())
 				chassis->AddImpulse(totalTireImpulse);
 			if (!totalTireAngImpulse.IsNearZero())
 				chassis->AddAngularImpulse(totalTireAngImpulse);
-
-			for (size_t wheelIdx = 0; wheelIdx < m_wheels.size(); ++wheelIdx)
-			{
-				JoltWheelRuntime& w = m_wheels[wheelIdx];
-				if (w.m_isInContact)
-				{
-					const float vFwdPost = chassis->GetPointVelocity(JPH::RVec3(w.m_contactPointWS)).Dot(wheelFwdDirs[wheelIdx]);
-					if (w.m_desc.m_wheelRadius > 1e-4f)
-					{
-						w.m_deltaRotation = (vFwdPost * dt) / w.m_desc.m_wheelRadius;
-						w.m_rotation += w.m_deltaRotation;
-					}
-				}
-				else
-				{
-					w.m_rotation += w.m_deltaRotation;
-					w.m_deltaRotation *= 0.99f;
-				}
-			}
 		}
 
 		//////////////////////////////////////////////////////////////////////////

@@ -257,7 +257,10 @@ namespace ParaEngine
 			float m_clippedInvContactDotSuspension = 1.0f;
 			float m_suspensionRelativeVelocity = 0.0f;
 			float m_wheelsSuspensionForce = 0.0f;
-			float m_skidInfo = 1.0f;
+			float m_inertia = 0.0f;
+			float m_angularVelocity = 0.0f;
+			float m_driveTorque = 0.0f;
+			float m_slipRatio = 0.0f;
 			bool m_isInContact = false;
 			JPH::Vec3 m_contactPointWS = JPH::Vec3::sZero();
 			JPH::Vec3 m_contactNormalWS = JPH::Vec3::sAxisY();

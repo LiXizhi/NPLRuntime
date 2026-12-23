@@ -375,6 +375,7 @@ namespace ParaEngine
 		float m_maxSuspensionTravelCm;
 		float m_maxSuspensionForce;
 		bool m_isFrontWheel;
+		float m_wheelInertia = 0.0f; // kg m^2, zero selects the vehicle mass estimate (Jolt)
 	};
 
 	/** Runtime state of an individual raycast vehicle wheel */
@@ -388,6 +389,11 @@ namespace ParaEngine
 		PARAVECTOR3 m_centerWorld = PARAVECTOR3(0.0f, 0.0f, 0.0f);
 		PARAVECTOR3 m_hitPointWorld = PARAVECTOR3(0.0f, 0.0f, 0.0f);
 		PARAVECTOR3 m_hitNormalWorld = PARAVECTOR3(0.0f, 1.0f, 0.0f);
+		// Optional wheel dynamics. Zero inertia means unavailable.
+		float m_inertia = 0.0f;
+		float m_angularVelocity = 0.0f; // rad/s
+		float m_driveTorque = 0.0f; // N m at this wheel
+		float m_slipRatio = 0.0f; // signed longitudinal slip, zero off ground
 	};
 
 	/** Interface for ray cast vehicle */

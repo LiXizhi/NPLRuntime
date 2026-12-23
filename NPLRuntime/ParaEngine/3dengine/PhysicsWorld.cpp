@@ -957,6 +957,7 @@ const char* CPhysicsWorld::GetActorPhysicsProperty(IParaPhysicsActor* actor, con
 						msg["ForwardX"] = (double)fwd.x;
 						msg["ForwardY"] = (double)fwd.y;
 						msg["ForwardZ"] = (double)fwd.z;
+						const bool dynamics = inputMsg["WheelDynamics"].GetType() == NPL::NPLObjectBase::NPLObjectType_Bool && (bool)inputMsg["WheelDynamics"];
 						int groundedCount = 0;
 						for (int i = 0; i < wheelCount; ++i)
 						{
@@ -972,6 +973,17 @@ const char* CPhysicsWorld::GetActorPhysicsProperty(IParaPhysicsActor* actor, con
 								msg[(const char*)keyBuf] = (double)ws.m_suspensionLength;
 								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_Rotation", i);
 								msg[(const char*)keyBuf] = (double)ws.m_rotation;
+								if (dynamics && ws.m_inertia > 0.f)
+								{
+									snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_Inertia", i);
+									msg[(const char*)keyBuf] = (double)ws.m_inertia;
+									snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_AngularVelocity", i);
+									msg[(const char*)keyBuf] = (double)ws.m_angularVelocity;
+									snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_DriveTorque", i);
+									msg[(const char*)keyBuf] = (double)ws.m_driveTorque;
+									snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_SlipRatio", i);
+									msg[(const char*)keyBuf] = (double)ws.m_slipRatio;
+								}
 								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_Steering", i);
 								msg[(const char*)keyBuf] = (double)ws.m_steering;
 								snprintf(keyBuf, sizeof(keyBuf), "Wheel%d_CenterX", i);
@@ -3238,6 +3250,8 @@ int ParaEngine::CPhysicsWorld::AddWheelToVehicle(IParaPhysicsVehicle* pVehicle, 
 	// Other properties with defaults
 	if (msg["WheelRadius"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
 		desc.m_wheelRadius = (float)(double)msg["WheelRadius"];
+	if (msg["WheelInertia"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
+		desc.m_wheelInertia = (float)(double)msg["WheelInertia"];
 	if (msg["WheelWidth"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)
 		desc.m_wheelWidth = (float)(double)msg["WheelWidth"];
 	if (msg["SuspensionRestLength"].GetType() == NPL::NPLObjectBase::NPLObjectType_Number)

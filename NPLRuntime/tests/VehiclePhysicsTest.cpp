@@ -22,6 +22,8 @@
 #include "NPL/NPLTable.h"
 
 #include <cmath>
+#include <ctime>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -107,6 +109,71 @@ namespace
 		return NPL::NPLHelper::StringToNPLTable(s ? s : "", s ? (int)std::strlen(s) : 0);
 	}
 
+#ifdef TEST_USE_JOLT
+	void TestAxleTorqueAndAirborneMomentum()
+	{
+		ScopedEnginePhysics e;
+		auto* chassis = e.Track(MakeBox(e.bt(), 1.f, .3f, .75f, PARAVECTOR3(0, 20, 0), 600.f, 0));
+		e.pw.SetActorPhysicsProperty(chassis, "{method='CreateVehicle',RightAxis=0,UpAxis=1,ForwardAxis=0}");
+		e.pw.SetActorPhysicsProperty(chassis, "{method='AddWheel',WheelRadius=0.4,WheelInertia=2}");
+		e.pw.SetActorPhysicsProperty(chassis, "{method='AddWheel',WheelRadius=0.4,WheelInertia=4}");
+		auto state = [&]() {
+			return ParseTable(e.pw.GetActorPhysicsProperty(chassis, "{method='VehicleState',WheelDynamics=true}"));
+		};
+		e.pw.SetActorPhysicsProperty(chassis, "{method='SetVehicleControl',EngineForceAll=120}");
+		e.Step(1.f / 60.f, 30);
+		auto powered = state();
+		TEST_CHECK((int)(double)powered["GroundedWheels"] == 0);
+		TEST_CHECK(std::fabs((double)powered["Wheel0_DriveTorque"] - 48.) < .001);
+		TEST_CHECK(std::fabs((double)powered["Wheel1_Inertia"] - 4.) < .001);
+		TEST_CHECK(std::fabs((double)powered["Wheel0_AngularVelocity"] - 12.) < .001);
+		TEST_CHECK(std::fabs((double)powered["Wheel1_AngularVelocity"] - 6.) < .001);
+		TEST_CHECK(std::fabs(chassis->GetLinearVelocity().x) < .001);
+		e.pw.SetActorPhysicsProperty(chassis, "{method='SetVehicleControl',EngineForceAll=0}");
+		e.Step(1.f / 60.f, 15);
+		auto coast = state();
+		TEST_CHECK(std::fabs((double)coast["Wheel0_Rotation"] - (double)powered["Wheel0_Rotation"] - 3.) < .001);
+		e.pw.SetActorPhysicsProperty(chassis, "{method='SetVehicleControl',BrakeAll=10}");
+		e.Step(1.f / 60.f, 15);
+		auto stopped = state();
+		TEST_CHECK((double)stopped["Wheel0_AngularVelocity"] == 0.);
+		TEST_CHECK((double)stopped["Wheel1_AngularVelocity"] == 0.);
+	}
+
+	void TestGripLimit(float grip)
+	{
+		ScopedEnginePhysics e;
+		MakeBox(e.bt(), 80.f, .5f, 80.f, PARAVECTOR3(0.f, -.5f, 0.f), 0.f, 15);
+		auto* chassis = e.Track(MakeBox(e.bt(), 1.5f, .3f, .8f, PARAVECTOR3(0.f, .9f, 0.f), 600.f, 0));
+		e.pw.SetActorPhysicsProperty(chassis, "{method='CreateVehicle',RightAxis=0,UpAxis=1,ForwardAxis=0}");
+		auto* vehicle = e.pw.GetVehicleByActor(chassis);
+		for (int i = 0; i < 4; ++i)
+		{
+			ParaPhysicsWheelDesc w;
+			w.m_connectionPoint = PARAVECTOR3(i < 2 ? 1.1f : -1.1f, -.15f, i % 2 ? .75f : -.75f);
+			w.m_wheelAxle = PARAVECTOR3(0, 0, 1);
+			w.m_frictionSlip = grip;
+			vehicle->AddWheel(w);
+		}
+		e.Step(1.f / 60.f, 90);
+		e.pw.SetActorPhysicsProperty(chassis, "{method='SetVehicleControl',EngineForceAll=2200}");
+		e.Step(1.f / 60.f, 30);
+		ParaPhysicsWheelState wheel;
+		TEST_CHECK(vehicle->GetWheelState(0, wheel) && wheel.m_isInContact);
+		TEST_CHECK(wheel.m_slipRatio > .8f);
+		const float driveSpeed = chassis->GetLinearVelocity().x;
+		TEST_CHECK(driveSpeed <= grip * 9.81f * .51f + .001f);
+		if (grip > 0.f)
+		{
+			TEST_CHECK(driveSpeed > .5f);
+			e.pw.SetActorPhysicsProperty(chassis, "{method='SetVehicleControl',EngineForceAll=0,BrakeAll=500}");
+			e.Step(1.f / 60.f, 6);
+			TEST_CHECK(vehicle->GetWheelState(0, wheel) && wheel.m_angularVelocity == 0.f);
+			TEST_CHECK(wheel.m_slipRatio < -.3f && chassis->GetLinearVelocity().x > .3f);
+		}
+	}
+#endif
+
 	void TestParacraftForwardVehicleDriveSteerBrakeAndSensors()
 	{
 		ScopedEnginePhysics e;
@@ -153,6 +220,28 @@ namespace
 		TEST_CHECK(settledY > 0.45f && settledY < 0.95f);
 		TEST_CHECK(std::fabs((float)(double)st0["ForwardX"] - 1.0f) < 0.02f);
 
+#ifdef TEST_USE_JOLT
+		// Single-threaded microbenchmark. Hold pose and reset velocity so the
+		// exact same four rays hit the same ground throughout both runs.
+		if (std::getenv("PARA_BENCH_VEHICLE"))
+		{
+			auto* vehicle = static_cast<JoltPhysics::JoltPhysicsVehicle*>(e.pw.GetVehicleByActor(chassis));
+			chassis->SetLinearVelocity(PARAVECTOR3(8.f, 0.f, 0.f));
+			vehicle->ApplyEngineForce(800.f, 2);
+			vehicle->ApplyEngineForce(800.f, 3);
+			const int count = 100000;
+			const auto start = std::clock();
+			for (int i = 0; i < count; ++i)
+			{
+				chassis->SetLinearVelocity(PARAVECTOR3(8.f, 0.f, 0.f));
+				chassis->SetAngularVelocity(PARAVECTOR3(0.f, 0.f, 0.f));
+				vehicle->StepVehicle(1.f / 60.f);
+			}
+			std::printf("Vehicle CPU us/step: %.4f\n", 1.e6 * (std::clock() - start) / (CLOCKS_PER_SEC * double(count)));
+			return;
+		}
+#endif
+
 		// 2. Apply AWD engine force -> accelerates straight along +X and passes smoothly through sensorPad at x=4m
 		e.pw.SetActorPhysicsProperty(chassis, "{method='SetVehicleControl',EngineForceAll=2400,BrakeAll=0,SteeringFront=0}");
 		e.Step(1.f / 60.f, 90); // 1.5s
@@ -194,6 +283,14 @@ int main()
 	CParaWorldAsset assetManager;
 
 	TestParacraftForwardVehicleDriveSteerBrakeAndSensors();
+#ifdef TEST_USE_JOLT
+	if (!std::getenv("PARA_BENCH_VEHICLE"))
+	{
+		TestAxleTorqueAndAirborneMomentum();
+		TestGripLimit(0.f);
+		TestGripLimit(.25f);
+	}
+#endif
 
 	std::printf("VehiclePhysicsTest: %d passed, %d failed\n", g_passed, g_failed);
 	return (g_failed == 0) ? 0 : 1;
