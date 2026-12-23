@@ -12,6 +12,7 @@
 #include "ParaXEntity.h"
 #include "BMaxModel/RealWorldModels.h"
 #include "SceneState.h"
+#include "BipedObject.h"
 #include "MeshEntity.h"
 #include "MeshObject.h"
 #include "ParaXModelCanvas.h"
@@ -319,8 +320,21 @@ bool CanvasAttachment::animate(SceneState * sceneState, CharacterPose* pPose, bo
 				pModel->blendingFactor = 0;
 			}
 
-			// animate its children
-			pModel->animate(sceneState, pPose, pAnimInstance);
+			bool sampled = false;
+			if (!parent && !nIndex && children.empty() && model->HasCharacterProfiles() && sceneState &&
+				sceneState->IsLODEnabled() && (!pAnimInstance || !pAnimInstance->GetDynamicFieldCount()) &&
+				(!pPose || (!pPose->m_fUpperBodyFacingAngle && !pPose->m_fUpperBodyUpDownAngle)))
+			{
+				auto* owner = sceneState->GetCurrentSceneObject();
+				if (owner && owner->IsBiped() && owner->GetPrimaryAsset()==model.get() && !owner->GetModelLook())
+				{
+					auto* actor = static_cast<CBipedObject*>(owner);
+					int tier = sceneState->characterBatch.tier(actor->SelectCharacterLod(sceneState->GetCameraToCurObjectDistance(),true));
+					if (tier >= 2 && sceneState->GetGlobalTime() != 0)
+						sampled = RealWorld::ModelCache::sampleDistantPose(*model, *pModel, tier, sceneState->GetRenderFrameCount());
+				}
+			}
+			if (!sampled) pModel->animate(sceneState, pPose, pAnimInstance);
 		}
 	}
 
@@ -439,12 +453,36 @@ void CanvasAttachment::draw(SceneState * sceneState, ParaXModelCanvas *c, CParam
 		if (pModel)
 		{
 			CParaXModel* accents = nullptr;
+			bool batched = false;
 			// Use the existing distance LOD for small silhouettes as well as
 			// authored LODs. Keep nearby wheel and attachment sets together.
 			auto* owner = sceneState ? sceneState->GetCurrentSceneObject() : nullptr;
 			auto* look = owner ? owner->GetModelLook() : nullptr;
 			if (look && owner->GetPrimaryAsset() != model.get()) look = nullptr;
-			if ((RealWorld::ModelCache::active || look) && !nIndex && sceneState && pModel->IsBmaxModel() && !pModel->m_pVoxelModel &&
+			if (!look && !nIndex && model->HasCharacterProfiles() && owner && owner->IsBiped() &&
+				owner->GetPrimaryAsset()==model.get() && pModel->IsBmaxModel() && !pModel->m_pVoxelModel)
+			{
+				auto* actor=static_cast<CBipedObject*>(owner);
+				const bool useLod=sceneState->IsLODEnabled();
+				int requested=actor->SelectCharacterLod(fCameraToObjectDist,useLod);
+				int rendered;
+				pModel=RealWorld::ModelCache::character(*model,pModel,sceneState->GetRenderFrameCount(),sceneState->characterBatch.tier(requested),rendered);
+				if (!reflection && !sceneState->IsShadowPass())
+				{
+					const int triangles = pModel->GetObjectNum().nIndices/3;
+					actor->RecordCharacterLod(useLod ? requested : -1,rendered,triangles);
+					if (rendered >= 2 && sceneState->characterBatch.collecting &&
+						!parent && !m_pMeshObject && children.empty() && !materialParams && !GetParamBlock() &&
+						texReplaceables.empty() && actor->GetSelectGroupIndex() < 0 && !actor->IsTransparent() &&
+						actor->GetMaterialId() <= 0 && actor->GetOpacity() == 1.f &&
+						RealWorld::ModelCache::queueCharacter(*model,rendered,*sceneState,mat))
+					{
+						actor->RecordDrawTriangles(triangles);
+						batched = true;
+					}
+				}
+			}
+			else if ((RealWorld::ModelCache::active || look) && !nIndex && sceneState && pModel->IsBmaxModel() && !pModel->m_pVoxelModel &&
 				(!sceneState->IsLODEnabled() || fCameraToObjectDist < 14.f ||
 				 fCameraToObjectDist < 48.f * fLodScale * pModel->GetBoundingRadius()))
 				if (auto* cache = RealWorld::ModelCache::select(look))
@@ -459,7 +497,7 @@ void CanvasAttachment::draw(SceneState * sceneState, ParaXModelCanvas *c, CParam
 				pModel->AppendReflectionMesh(mat, *reflection);
 				if (accents) accents->AppendReflectionMesh(mat, *reflection);
 			}
-			else
+			else if (!batched)
 			{
 				CParameterBlock * param_block = materialParams;
 				if (materialParams && GetParamBlock())

@@ -2,6 +2,8 @@
 #include "BMaxModel/AnimalSurface.h"
 #include "BMaxModel/VoxelBoundary.h"
 #include "BMaxModel/RealWorldLoft.h"
+#include "BMaxModel/CharacterLod.h"
+#include "BMaxModel/CharacterWalk.h"
 #include <array>
 #include <map>
 #include <cstdio>
@@ -454,6 +456,77 @@ int main(int argc,char** argv)
     checkFalsePositives();
     checkAppearance();
     checkRaisedEyes();
+    using ParaEngine::RealWorld::characterLod;
+    CHECK(characterLod(0,1,-1,true)==0);
+    CHECK(characterLod(8,1,-1,true)==1);
+    CHECK(characterLod(20,1,-1,true)==2);
+    CHECK(characterLod(40,1,-1,true)==3);
+    CHECK(characterLod(60,1,3,false)==0);
+    CHECK(characterLod(60,1,0,true)==3);
+    CHECK(characterLod(5,1,3,true)==0);
+    CHECK(characterLod(25,2,-1,true)==1);
+    for (int tier=0;tier<3;++tier)
+    {
+        float edge=tier==0 ? 8.f : tier==1 ? 20.f : 40.f;
+        CHECK(characterLod(edge*1.14f,1,tier,true)==tier);
+        CHECK(characterLod(edge*1.16f,1,tier,true)==tier+1);
+        CHECK(characterLod(edge*.86f,1,tier+1,true)==tier+1);
+        CHECK(characterLod(edge*.84f,1,tier+1,true)==tier);
+    }
+    // The crowd adjustment never takes detail from the nearest ten.
+    ParaEngine::RealWorld::CrowdBudget budget;
+    const int costs[] = {12668,4100,414,200,96};
+    for (int i=0; i<200; ++i) budget.add(i<10 ? 0 : i<40 ? 1 : i<100 ? 2 : 3,costs);
+    CHECK(budget.choose(145200,0)==3 && budget.choose(185000,3)==1);
+    CHECK(budget.choose(340000,1)==0 && budget.choose(8000000,0)==0);
+    for (int bias=0; bias<4; ++bias) CHECK(ParaEngine::RealWorld::crowdTier(0,bias)==0);
+    CHECK(ParaEngine::RealWorld::crowdTier(1,1)==2 && ParaEngine::RealWorld::crowdTier(3,2)==4);
+    // A 25 Hz simulation on a 100 Hz display. The planted sole must
+    // travel continuously between ticks, including the loop boundary.
+    {
+        ParaEngine::RealWorld::CharacterWalk motion(1.25f);
+        motion.advance(1,20000.,0,1080,1111,.01);
+        for (int i=1; i<=200; ++i)
+        {
+            const double target=20000.+((i+3)/4)*.05;
+            motion.advance(i+1,target,0,(1080+10*i)%1111,1111,.01);
+            CHECK(std::abs(target+motion.offsetX-20000.-i*.0125)<1.e-6);
+            CHECK(motion.offsetX<=0 && motion.offsetZ==0);
+        }
+        motion.advance(202,20002.5,.05,868,1111,.01);
+        CHECK(motion.offsetX==0 && std::abs(motion.offsetZ+.0375f)<1.e-6f);
+        motion.advance(203,20002.5,.05,0,0,.04);
+        CHECK(motion.offsetZ==0); // stopped, no overshoot
+        motion.advance(204,20002.5,.05,0,1111,.01);
+        motion.advance(205,20032.5,.05,10,1111,.01);
+        CHECK(motion.offsetX==0); // teleport
+        motion.advance(207,20032.55,.05,20,1111,.01);
+        CHECK(motion.offsetX==0); // re-entering view
+        motion.advance(208,20032.6,.05,900,1111,.01);
+        CHECK(motion.offsetX==0); // manual seek
+    }
+    ParaEngine::RealWorld::CharacterPoseWindow window;
+    CHECK(!window.set(1,4,44,1111) && !window.set(2,210,44,1111));
+    CHECK(!window.set(2,4,0,0) && !window.set(3,4,1200,1111));
+    for (int tier : {2,3,4})
+        for (int clip : {0,4,5})
+            for (int length : {632,800,1111,1250,3200})
+            {
+                CHECK(window.set(tier,clip,0,length));
+                const int start=window.first;
+                CHECK(window.firstTime==0 && window.weight==0);
+                for (int i=0;i<=length;++i)
+                {
+                    CHECK(window.set(tier,clip,i,length));
+                    CHECK(window.first>=0 && window.second<window.KeyCount);
+                    CHECK(window.first%4!=window.second%4);
+                    CHECK(window.weight>=0 && window.weight<1);
+                    int right=window.secondTime ? window.secondTime : length;
+                    float time=window.firstTime+window.weight*(right-window.firstTime);
+                    CHECK(std::abs(time - i%length)<.51f);
+                }
+                CHECK(window.first==start && window.weight==0);
+            }
     if (argc==2) checkProfiles(argv[1]);
     {
         const std::string profile =
@@ -479,6 +552,23 @@ int main(int argc,char** argv)
         CHECK(!Loft().build(profile.substr(0,profile.size()-1)+"4",2));
         CHECK(!Loft().build("1 0 0 1 0 0 0 1 64 64 8 1 1 1 1",0));
         CHECK(!Loft().build(std::string(98305,'0'),0));
+        // A three-sided section has one closed face on each end. Its
+        // winding must point outwards on both ascending and descending limbs.
+        for (int sign : {1,-1})
+        {
+            std::string prism = "1 0 18 1 0 0 0 1 2 3 1 0 2 0 1 0 0 0 1 1 255 255 1 0 "
+                + std::to_string(sign) + " 0 1 1 255 255 2";
+            Loft shape;
+            CHECK(shape.build(prism,18));
+            CHECK(shape.vertices.size()==6 && shape.indices[0].size()==8*3);
+            for (int end=0; end<2; ++end)
+            {
+                auto at=[&](int k) { return shape.vertices[shape.indices[0][18+end*3+k]].p; };
+                CHECK((at(1)-at(0)).cross(at(2)-at(0)).y*sign*(end ? 1 : -1)>0.f);
+            }
+            prism.replace(4,2,"17");
+            CHECK(!Loft().build(prism,17));
+        }
         auto marks=profile;
         marks[0]='2';
         Loft painted;

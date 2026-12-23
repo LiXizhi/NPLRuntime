@@ -9,6 +9,7 @@
 #include "ParaXModel/RibbonEmitterRef.h"
 #include "BillBoardViewInfo.h"
 #include "BaseObject.h"
+#include "BMaxModel/CharacterBatch.h"
 
 using namespace std;
 
@@ -430,6 +431,7 @@ namespace ParaEngine
 		bool			m_bGlobalLOD : 1;
 		
 		/// translucent face sorting is enabled. 
+		RealWorld::CharacterBatch characterBatch;
 		bool collectBMaxGlass = false;
 		vector<BMaxGlassBatch> bmaxGlass;
 		bool			m_bEnableTranslucentFaceSorting;

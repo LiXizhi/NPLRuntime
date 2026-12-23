@@ -226,6 +226,7 @@ namespace ParaEngine
 
 		/** current time for dynamic fields. */
 		int m_curTime;
+		double m_walkRemainderMs = 0;
 
 		AnimIndex mUpperAnim;
 		AnimIndex mUpperBlendingAnim;

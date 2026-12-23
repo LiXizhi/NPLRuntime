@@ -245,7 +245,7 @@ namespace ParaEngine
 		void DetectRigidBodyPasses();
 		bool CanUseRigidBodyGpuBuffers() const;
 		bool EnsureRigidBodyGpuBuffers();
-		bool CanUseGpuSkinning() const;
+		bool CanUseGpuSkinning(SceneState* scene = nullptr) const;
 		bool EnsureGpuSkinBuffers();
 		void UploadBonePalette(CEffectFile* pEffect) const;
 		/** only called inside Render* function*/

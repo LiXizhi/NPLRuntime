@@ -65,6 +65,7 @@ HRESULT ParaXEntity::DeleteDeviceObjects()
 {
 	m_appearanceRevision = 0;
 	m_realWorldSurface.reset();
+	if (m_characterProfiles) for (auto& handle : m_characterProfiles->surfaces) handle.reset();
 	m_bIsInitialized = false;
 
 	std::vector<MeshLOD>::iterator iCur, iEnd = m_MeshLODs.end();
@@ -92,6 +93,8 @@ CAnimInstanceBase* ParaXEntity::CreateAnimInstance()
 void ParaXEntity::Refresh( const char* sFilename/*=NULL*/,bool bLazyLoad /*= false*/ )
 {
 	if (!m_realWorldSurface.expired()) RealWorld::ModelCache::invalidate(m_realWorldSurface);
+	if (m_characterProfiles)
+		for (auto& handle : m_characterProfiles->surfaces) RealWorld::ModelCache::invalidate(handle);
 	m_appearanceRevision = 0;
 	m_isDeclaredBMaxVariant = false;
 	// TODO: not implemented yet. ParaX does not support remote sync at the moment
@@ -271,6 +274,7 @@ void ParaXEntity::Cleanup()
 	m_appearanceRevision = 0;
 	m_realWorldSurface.reset();
 	m_realWorldProfile.reset();
+	m_characterProfiles.reset();
 	m_MeshLODs.clear();
 };
 
@@ -340,6 +344,13 @@ int ParaEngine::ParaXEntity::InstallFields(CAttributeClass* pClass, bool bOverri
 	AssetEntity::InstallFields(pClass, bOverride);
 
 	pClass->AddField("FileName", FieldType_String, NULL, (void*)GetFileName_s, NULL, NULL, bOverride);
+	pClass->AddField("CharacterMediumProfile", FieldType_String, (void*)SetCharacterMedium_s, NULL, NULL, NULL, bOverride);
+	pClass->AddField("CharacterLowProfile", FieldType_String, (void*)SetCharacterLow_s, NULL, NULL, NULL, bOverride);
+	pClass->AddField("CharacterFarProfile", FieldType_String, (void*)SetCharacterFar_s, NULL, NULL, NULL, bOverride);
+	pClass->AddField("CharacterCrowdProfile", FieldType_String, (void*)SetCharacterCrowd_s, NULL, NULL, NULL, bOverride);
+	pClass->AddField("CharacterProfileMask", FieldType_Int, NULL, (void*)GetCharacterMask_s, NULL, NULL, bOverride);
+	pClass->AddField("RegisterCharacterProfiles", FieldType_void, (void*)RegisterCharacterProfiles_s, NULL, NULL, NULL, bOverride);
+	pClass->AddField("CharacterProfileDemand", FieldType_Int, NULL, (void*)GetCharacterDemand_s, NULL, NULL, bOverride);
 	pClass->AddField("RealWorldProfile", FieldType_String, (void*)SetRealWorldProfile_s, NULL, NULL, NULL, bOverride);
 	pClass->AddField("RealWorldProfileBound", FieldType_Bool, NULL, (void*)GetRealWorldProfileBound_s, NULL, NULL, bOverride);
 	pClass->AddField("RealWorldTriangles", FieldType_Int, NULL, (void*)GetRealWorldTriangles_s, NULL, NULL, bOverride);

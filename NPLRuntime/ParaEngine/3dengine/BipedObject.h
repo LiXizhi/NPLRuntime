@@ -3,9 +3,11 @@
 #include "ShadowVolume.h"
 #include "BipedWayPoint.h"
 #include "PhysicsWorld.h"
+#include <memory>
 
 namespace ParaEngine
 {
+	namespace RealWorld { struct CharacterWalk; }
 	struct IParaPhysicsActor;
 	struct IParaPhysicsConstraint;
 	struct IParaPhysicsVehicle;
@@ -353,6 +355,14 @@ namespace ParaEngine
 		//-- virtual function from baseObject
 		virtual HRESULT Draw(SceneState* sceneState);
 		int EstimateDrawTriangles(const SceneState& sceneState, float distance);
+		int SelectCharacterLod(float distance, bool enabled);
+		void RecordCharacterLod(int requested, int rendered, int triangles);
+		ATTRIBUTE_METHOD1(CBipedObject, GetCharacterLod_s, int*) { *p1 = cls->m_renderedCharacterLod; return S_OK; }
+		ATTRIBUTE_METHOD1(CBipedObject, GetCharacterTriangles_s, int*) { *p1 = cls->m_characterTriangles; return S_OK; }
+		void SetCharacterWalkSpeed(float speed);
+		Vector3 GetCharacterWalkOffset() const;
+		ATTRIBUTE_METHOD1(CBipedObject, SetCharacterWalkSpeed_s, float) { cls->SetCharacterWalkSpeed(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(CBipedObject, GetCharacterWalkOffset_s, Vector3*) { *p1 = cls->GetCharacterWalkOffset(); return S_OK; }
 		void RecordDrawTriangles(int triangles) { if (triangles > 0) m_lastDrawTriangles = triangles; }
 		virtual void Animate(double dTimeDelta, int nRenderNumber = 0);
 
@@ -922,12 +932,17 @@ namespace ParaEngine
 		/** get parax asset entity if its type is ParaX model. */
 		ParaXEntity* GetParaXEntity();
 	private:
+		int GetCharacterTechnique(SceneState* sceneState);
+
 		// -- data structuring
 		asset_ptr<AssetEntity>			m_pMultiAnimationEntity;
 		/// animation instance
 		ref_ptr<CAnimInstanceBase>		m_pAI;
 		int m_lastDrawTriangles = 0;
 		int m_drawLod = -1;
+		std::unique_ptr<RealWorld::CharacterWalk> m_characterWalk;
+		int m_characterTriangles = 0;
+		int8_t m_characterLod = -1, m_renderedCharacterLod = -1;
 
 
 		/** how biped move according to the physics of its environment. */

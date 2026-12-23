@@ -7,6 +7,7 @@
 // Revised: 2006.7.22
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include "BMaxModel/RealWorldModels.h"
 #include "Core/FrameStageTrace.h"
 #include "ParaEngineSettings.h"
 #include "BootStrapper.h"
@@ -2532,7 +2533,17 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	{
 		sceneState.GetFaceGroups()->Clear();
 		sceneState.m_bEnableTranslucentFaceSorting = false;
+		// Shadows are charged before visible actors. On a budget cut, do
+		// not spend the old allowance on them for one more frame. The main
+		// pass still plans against the actual shadow cost after occlusion.
+		auto& batch = sceneState.characterBatch;
+		const int limit = m_characterBudget.GetEffective();
+		const int previous = batch.bias;
+		if (!previous && limit < batch.previousLimit)
+			batch.bias = RealWorld::ModelCache::crowdBias(sceneState, limit);
+		batch.previousLimit = limit;
 		RenderShadowMap();
+		batch.bias = previous;
 	}
 
 	m_sceneState->dTimeDelta = oldDelta;
@@ -2673,6 +2684,10 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	// characters still draw back to front, but no longer get budget in that order.
 	if (!sceneState.listPRBiped.empty() || !sceneState.listPRTransparentBiped.empty())
 	{
+		const int alreadyDrawn = RenderDevice::GetPerfCount(RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER);
+		sceneState.characterBatch.bias = RealWorld::ModelCache::crowdBias(sceneState,
+			m_characterBudget.GetEffective() - alreadyDrawn);
+		if (sceneState.characterBatch.bias) m_characterBudget.ReportReducedDetail();
 		CharacterDrawPlan plan(sceneState.listPRBiped.size() + sceneState.listPRTransparentBiped.size());
 		auto* player = GetCurrentPlayer();
 		std::vector<PostRenderObject*> selected;
@@ -2702,8 +2717,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		};
 		collect(sceneState.listPRBiped);
 		collect(sceneState.listPRTransparentBiped);
-		const int skipped = plan.Select(m_characterBudget.GetEffective(),
-			RenderDevice::GetPerfCount(RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER),
+		const int skipped = plan.Select(m_characterBudget.GetEffective(), alreadyDrawn,
 			[&](int importance) { return sceneState.CheckAddRenderCount(importance); },
 			!sceneState.m_MaxRenderCount.empty());
 		for (const auto* item : selected)
@@ -3607,6 +3621,11 @@ int CSceneObject::RenderCharacters(SceneState& sceneState, SceneState::List_Post
 
 		CGlobals::GetEffectManager()->BeginEffect(TECH_CHARACTER, &(sceneState.m_pCurrentEffect));
 
+		auto& batch = sceneState.characterBatch;
+		const bool collect = &listPRBiped == &sceneState.listPRBiped && !batch.collecting &&
+			listPRBiped.size() >= 24 && sceneState.IsDeferredShading() &&
+			sceneState.IsGlobalLODEnabled() && !sceneState.IsShadowPass();
+		if (collect) batch.collecting = true;
 		for (auto& item : listPRBiped)
 		{
 			if (!item.m_pRenderObject || !item.m_drawCharacter)
@@ -3618,6 +3637,11 @@ int CSceneObject::RenderCharacters(SceneState& sceneState, SceneState::List_Post
 				static_cast<CBipedObject*>(item.m_pRenderObject)->RecordDrawTriangles(
 					RenderDevice::GetPerfCount(RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER) - before);
 			++nObjCount;
+		}
+		if (collect)
+		{
+			batch.collecting = false;
+			batch.flush(sceneState);
 		}
 	}
 	return nObjCount;

@@ -375,8 +375,11 @@ namespace ParaEngine { namespace RealWorld { namespace Surface
                 int count, sides, steps, mat, axis, finish;
                 float power;
                 if (!(in>>count>>sides>>steps>>mat>>axis>>finish>>power) || count<2 || count>64 ||
-                    sides<4 || sides>64 || steps<1 || steps>8 || unsigned(mat)>2 || unsigned(axis)>3 ||
+                    sides<3 || sides>64 || steps<1 || steps>8 || unsigned(mat)>2 || unsigned(axis)>3 ||
                     unsigned(finish)>6 || !(power>=.12f && power<=2.f)) return false;
+                // Three-sided sections are only used for plain, single-step
+                // crowd silhouettes. Other profiles keep the usual minimum.
+                if (sides==3 && (bones!=18 || steps!=1 || finish || mat)) return false;
                 if (finish==4)
                 {
                     if (mat!=0 || !bones) return false;
@@ -506,6 +509,14 @@ namespace ParaEngine { namespace RealWorld { namespace Surface
                 for (int end : {0,1})
                 {
                     int j = end*sections, row = base+j*sides, cap = (int)vertices.size();
+                    if (sides==3)
+                    {
+                        // A triangular end is already a single face.
+                        ib.push_back(uint16_t(row));
+                        ib.push_back(uint16_t(row+(end ? 1 : 2)));
+                        ib.push_back(uint16_t(row+(end ? 2 : 1)));
+                        continue;
+                    }
                     Vertex center = vertices[row];
                     center.p = (centers[j]-origin)*unit;
                     center.n = (centers[j]-centers[end?j-1:1]).unit(center.n);

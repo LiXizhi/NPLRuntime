@@ -1,4 +1,6 @@
 #include "ParaEngine.h"
+#include "BMaxModel/CharacterBatch.h"
+#include "CharacterLod.h"
 #include "RealWorldModels.h"
 #include "VoxelSurfaceCage.h"
 #include "AnimalSurface.h"
@@ -6,6 +8,10 @@
 #include "BMaxParser.h"
 #include "3dengine/ParaXEntity.h"
 #include "3dengine/BaseObject.h"
+#include "3dengine/BipedObject.h"
+#include "3dengine/SceneState.h"
+#include "renderer/EffectManager.h"
+#include "renderer/effect_file.h"
 #include "BlockEngine/BlockWorldClient.h"
 #include "ParaXModel/ParaXModel.h"
 #include "ParaXModel/ParaXBone.h"
@@ -19,6 +25,7 @@
 namespace ParaEngine { namespace RealWorld
 {
     ModelCache* ModelCache::active = nullptr;
+    unsigned ModelCache::characterRequests = 0;
     static std::atomic<int> outstanding{0};
     static std::atomic<int> refinedEffects{0};
 
@@ -34,47 +41,92 @@ namespace ParaEngine { namespace RealWorld
 
     bool ModelLook::needsEffects() { return refinedEffects.load(std::memory_order_relaxed)>0; }
 
+    // Only the distant, generated 18-bone rig uses these. Each actor keeps
+    // its own clock. Share the bracketing poses, never the playback phase.
+    struct CrowdPoses
+    {
+        static constexpr int Bones = CharacterBatch::Bones;
+        static constexpr int Small = 4;
+        struct Sample
+        {
+            int key = -1;
+            Matrix4 transforms[Bones];
+        };
+        // One actor needs only its two neighbours. Use a direct lookup for
+        // the whole clip only if multiple phases share this rig in a frame.
+        std::vector<Sample> samples;
+        CrowdPoses() : samples(Small) {}
+        int frame = -1, previous = -1;
+        const Sample& at(CParaXModel& source, AnimIndex anim, int key, int time)
+        {
+            auto& pose = samples[key % samples.size()];
+            if (pose.key == key) return pose;
+            pose.key = key;
+            anim.nCurrentFrame = anim.nStartFrame + time;
+            const AnimIndex none;
+            source.calcBones(nullptr,anim,none,0,none,none,0);
+            for (int i=0; i<Bones; ++i) pose.transforms[i] = source.bones[i].mat;
+            return pose;
+        }
+    };
+
+    // Plain, opaque LODs are drawn one at a time on the render thread.
+    // They need no animation tracks of their own. posed() writes these
+    // transforms immediately before drawing, and batches copy their palette.
+    struct DistantPose
+    {
+        Bone bones[CrowdPoses::Bones];
+    };
+
     struct ModelSlot
     {
         ModelCache* cache;
         uint64_t revision = 0;
         std::string code;
         CParaXModelPtr mesh;
-        ParaVertexBuffer voxelVB;
-        ParaIndexBuffer voxelIB;
+        std::unique_ptr<CrowdPoses> poses;
+        int lastBatchFrame = -1, groupIndex = -1;
+        ParaVertexBuffer vertexBuffer;
+        ParaIndexBuffer indexBuffer;
         int lastUse = 0, cost = 0, depth = 0;
         int deferredBytes = 0, lastAttempt = 0;
         bool loading = true;
         bool animal = false;
+        int characterTier = -1;
         bool additive = false;
+        std::shared_ptr<DistantPose> pose;
 
         ~ModelSlot()
         {
-            voxelIB.ReleaseBuffer();
-            voxelVB.ReleaseBuffer();
+            // Only this slot exposes the derived model. Detach borrowed
+            // storage before CParaXModel releases its own arrays.
+            if (pose && mesh) mesh->bones=nullptr;
+            indexBuffer.ReleaseBuffer();
+            vertexBuffer.ReleaseBuffer();
         }
 
-        bool upload(const std::vector<bmax_vertex>& vertices, const std::vector<uint16>& indices)
+        template<typename Vertex>
+        bool upload(const std::vector<Vertex>& vertices, const std::vector<uint16>& indices)
         {
-            const uint32 vbBytes = uint32(vertices.size()*sizeof(bmax_vertex));
+            const uint32 vbBytes = uint32(vertices.size()*sizeof(Vertex));
             const uint32 ibBytes = uint32(indices.size()*sizeof(uint16));
             void* data = nullptr;
-            if (voxelVB.CreateBuffer(vbBytes,0,D3DUSAGE_WRITEONLY) &&
-                voxelIB.CreateIndexBuffer(ibBytes,D3DFMT_INDEX16,D3DUSAGE_WRITEONLY) &&
-                voxelVB.Lock(&data) && data)
+            if (vertexBuffer.CreateBuffer(vbBytes,0,D3DUSAGE_WRITEONLY) &&
+                indexBuffer.CreateIndexBuffer(ibBytes,D3DFMT_INDEX16,D3DUSAGE_WRITEONLY) &&
+                vertexBuffer.Lock(&data) && data)
             {
                 std::memcpy(data,vertices.data(),vbBytes);
-                voxelVB.Unlock();
+                vertexBuffer.Unlock();
                 data = nullptr;
-                if (voxelIB.Lock(&data) && data)
+                if (indexBuffer.Lock(&data) && data)
                 {
                     std::memcpy(data,indices.data(),ibBytes);
-                    voxelIB.Unlock();
+                    indexBuffer.Unlock();
                     return true;
                 }
             }
-            voxelIB.ReleaseBuffer();
-            voxelVB.ReleaseBuffer();
+            indexBuffer.ReleaseBuffer();
+            vertexBuffer.ReleaseBuffer();
             return false;
         }
     };
@@ -272,19 +324,31 @@ namespace ParaEngine { namespace RealWorld
             auto slot = destination.lock();
             if (!slot) return S_OK;
             int bytes = 0;
+            bool sharePose = false;
             if (mesh)
             {
                 const auto& obj = mesh->GetObjectNum();
                 // Account for original vertices, skinning scratch and device
                 // buffers, including the CPU and GPU index streams.
                 bytes = int(obj.nVertices*144 + obj.nIndices*4 + obj.nBones*2048);
+                if (slot->cache->distant && obj.nBones == CrowdPoses::Bones)
+                {
+                    sharePose = mesh->passes.size()==1 && mesh->passes[0].GetCategoryId()==0 &&
+                        !mesh->passes[0].nozwrite && mesh->passes[0].blendmode!=BM_ALPHA_BLEND;
+                    // Reserve the small pose cache. Different walk phases
+                    // can expand it later, subject to the same byte limit.
+                    bytes = int(obj.nVertices*144 + obj.nIndices*4 + (sharePose ? 0 : obj.nBones*sizeof(Bone))
+                        + sizeof(CrowdPoses) + CrowdPoses::Small*sizeof(CrowdPoses::Sample)
+                        + sizeof(CParaXModel) + sizeof(ModelSlot) + 1024);
+                }
             }
             else if (!vertices.empty() && !indices.empty())
                 bytes = int(vertices.size()*sizeof(bmax_vertex)+indices.size()*sizeof(uint16));
             auto& cache = *slot->cache;
             // Keep this slot pinned through eviction. A delayed job can be
             // older than the last visible frame and must not evict itself.
-            if (bytes && cache.trim(bytes))
+            const int extra = sharePose && !cache.distantPose ? int(sizeof(DistantPose)) : 0;
+            if (bytes && cache.trim(bytes+extra))
             {
                 if (mesh) mesh->InitDeviceObjects();
                 else if (!slot->upload(vertices,indices))
@@ -293,6 +357,17 @@ namespace ParaEngine { namespace RealWorld
                     return S_OK;
                 }
                 slot->mesh = mesh;
+                if (sharePose)
+                {
+                    if (!cache.distantPose)
+                    {
+                        cache.distantPose=std::make_shared<DistantPose>();
+                        cache.used+=extra;
+                    }
+                    slot->pose=cache.distantPose;
+                    delete[] mesh->bones;
+                    mesh->bones=slot->pose->bones;
+                }
                 slot->animal = animal;
                 slot->additive = additive;
                 slot->depth = depth;
@@ -304,7 +379,7 @@ namespace ParaEngine { namespace RealWorld
             {
                 // While every victim is currently visible, keep the original
                 // model and retry only once a future eviction can make room.
-                slot->deferredBytes = bytes;
+                slot->deferredBytes = bytes+extra;
                 slot->lastAttempt = cache.frame;
             }
             slot->loading = false;
@@ -325,10 +400,11 @@ namespace ParaEngine { namespace RealWorld
             for (auto& slot : slots)
             {
                 if (slot->mesh) slot->mesh->RendererRecreated();
-                slot->voxelVB.RendererRecreated();
-                slot->voxelIB.RendererRecreated();
+                slot->vertexBuffer.RendererRecreated();
+                slot->indexBuffer.RendererRecreated();
             }
         slots.clear();
+        distantPose.reset();
         used = 0;
     }
 
@@ -347,6 +423,14 @@ namespace ParaEngine { namespace RealWorld
         limit=24*1024*1024;
     }
 
+    void ModelCache::configureDistantCharacters()
+    {
+        // Independent of the graphics preset, including ordinary block mode.
+        distant=true;
+        style=Surface::Auto;
+        limit=16*1024*1024;
+    }
+
     void ModelCache::configure(int mode, bool enabled, int cacheMB)
     {
         if (mode && style != mode) clear();
@@ -363,20 +447,24 @@ namespace ParaEngine { namespace RealWorld
     void ModelCache::trimProfiles(int required)
     {
         int budget = (std::min)(3*1024*1024,limit/4);
-        while (!profiles.empty() && (profileBytes+required>budget || (required && profiles.size()>=128)))
+        while (!profiles.empty() && (profileBytes+required>budget || (required && profiles.size()>=(distant ? 512u : 128u))))
         {
             profileBytes -= int(profiles.front()->size());
             profiles.erase(profiles.begin());
         }
     }
 
-    void ModelCache::bind(ParaXEntity& asset, const char* text)
+    void ModelCache::bind(ParaXEntity& asset, const char* text, int tier)
     {
-        if (!text || style!=Surface::Auto) return;
+        if (!text || style!=Surface::Auto || tier<0 || tier>4) return;
         const size_t length = std::strlen(text);
-        if (length>98304) return;
+        if (length>98304 || (tier && !length && !asset.m_characterProfiles)) return;
+        if (tier && !asset.m_characterProfiles)
+            asset.m_characterProfiles.reset(new CharacterProfiles());
+        auto& profile=tier ? asset.m_characterProfiles->profiles[tier-1] : asset.m_realWorldProfile;
+        auto& surface=tier ? asset.m_characterProfiles->surfaces[tier-1] : asset.m_realWorldSurface;
         int size=int(length);
-        if (auto bound=asset.m_realWorldProfile.lock())
+        if (auto bound=profile.lock())
         {
             if (*bound==text) return;
             auto old=std::find(profiles.begin(),profiles.end(),bound);
@@ -385,32 +473,65 @@ namespace ParaEngine { namespace RealWorld
                 profileBytes -= int(bound->size());
                 profiles.erase(old);
             }
-            asset.m_realWorldProfile.reset();
+            profile.reset();
         }
-        invalidate(asset.m_realWorldSurface);
+        invalidate(surface);
         if (!size) return;
         trimProfiles(size);
-        if (!trim(size)) return;
+        if (!trim(size))
+        {
+            // If every eviction candidate is visible, drop the pending bit
+            // and let a future draw ask again. Do not repeatedly encode a
+            // large profile every frame or retry an off-screen asset.
+            if (asset.m_characterProfiles)
+            {
+                asset.m_characterProfiles->demand &= ~(1<<tier);
+                asset.m_characterProfiles->failedAt[tier]=frame;
+            }
+            return;
+        }
         profiles.push_back(std::make_shared<const std::string>(text,size));
         profileBytes+=size;
-        asset.m_realWorldProfile=profiles.back();
+        profile=profiles.back();
+        if (asset.m_characterProfiles)
+        {
+            asset.m_characterProfiles->demand &= ~(1<<tier);
+            asset.m_characterProfiles->failedAt[tier]=0;
+        }
     }
 
-    bool ModelCache::trim(int required, bool newSlot)
+    bool ModelCache::trim(int required, Reservation reserve)
     {
         if (required+profileBytes > limit) return false;
-        while (bytes()+required > limit || (newSlot && slots.size() >= 32))
+        // Leave the general pool at 32 props/animals. Allow extra slots for
+        // small character meshes without changing either cache's byte cap.
+        // A visible outfit can have both a distance mesh and a fallback.
+        const size_t slotLimit = distant ? 512u : 64u;
+        bool replaceOther = reserve==Reservation::Other && slots.size()>=32 &&
+            std::count_if(slots.begin(),slots.end(),[](const std::shared_ptr<ModelSlot>& slot) {
+                return slot->characterTier<0;
+            }) >= 32;
+        while (bytes()+required > limit || replaceOther ||
+               (reserve!=Reservation::Bytes && slots.size()>=slotLimit))
         {
             auto oldest = slots.end();
             for (auto it = slots.begin(); it != slots.end(); ++it)
             {
                 const auto& slot = **it;
-                if (slot.loading || ((refined || active) && (unsigned(frame)-unsigned(slot.lastUse)) < 3u)) continue;
-                if (oldest == slots.end() || slot.lastUse < (*oldest)->lastUse) oldest = it;
+                if (replaceOther && slot.characterTier>=0) continue;
+                if (slot.loading || ((distant || refined || active) && (unsigned(frame)-unsigned(slot.lastUse)) < 3u)) continue;
+                // A sudden budget cut can need every recent crowd mesh in
+                // the same frame. Prefer dropping superseded distance tiers.
+                auto priority=[this](const ModelSlot& s) {
+                    return s.characterTier==4 && unsigned(frame)-unsigned(s.lastUse)<600u;
+                };
+                if (oldest == slots.end() || (priority(slot)!=priority(**oldest)
+                    ? !priority(slot) : slot.lastUse < (*oldest)->lastUse)) oldest = it;
             }
             if (oldest == slots.end()) return false;
             used -= (*oldest)->cost;
             slots.erase(oldest);
+            replaceOther = false;
         }
         return true;
     }
@@ -445,7 +566,7 @@ namespace ParaEngine { namespace RealWorld
     }
 
     ModelSlot* ModelCache::request(std::weak_ptr<ModelSlot>& handle, const char* file, ParaVoxelModel* volume,
-        CParaXModel* rig, const std::string* profile, const ModelLook* look)
+        CParaXModel* rig, const std::string* profile, const ModelLook* look, int characterTier)
     {
         if (auto slot = handle.lock())
         {
@@ -461,9 +582,11 @@ namespace ParaEngine { namespace RealWorld
             }
             return slot.get();
         }
-        if (outstanding.load() >= 2 || !trim(0,true)) return nullptr;
+        // Smaller crowd meshes can share the same byte limit in more slots.
+        if (outstanding.load() >= 2 || !trim(0, characterTier>=0 ? Reservation::Character : Reservation::Other)) return nullptr;
         auto slot = std::make_shared<ModelSlot>();
         slot->cache = this;
+        slot->characterTier = characterTier;
         if (look)
         {
             slot->revision=look->revision;
@@ -474,6 +597,199 @@ namespace ParaEngine { namespace RealWorld
         handle = slot;
         CAsyncLoader::GetSingleton().AddWorkItem(new ModelLoader(file),new ModelJob(slot,style,volume,rig,profile,look),nullptr,nullptr);
         return slot.get();
+    }
+
+    static CParaXModel* posed(CParaXModel* source,CParaXModel* mesh)
+    {
+        if (!mesh || mesh->GetObjectNum().nBones != source->GetObjectNum().nBones ||
+            (source->GetObjectNum().nBones && (!source->bones || !mesh->bones))) return source;
+        for (size_t i = 0; source->showGeosets && i < source->geosets.size(); ++i)
+            if (!source->showGeosets[i]) return source;
+        // Attachment transforms, animation time, IK and physics have already
+        // been evaluated on the authoritative model for this instance.
+        for (unsigned i = 0; i < source->GetObjectNum().nBones; ++i)
+        {
+            mesh->bones[i].mat = source->bones[i].mat;
+            mesh->bones[i].mrot = source->bones[i].mrot;
+        }
+        if (source->GetObjectNum().nBones)
+            mesh->m_nCurrentFrameNumber = mesh->m_nCurrentFrameNumber == INT_MAX ? 1 : mesh->m_nCurrentFrameNumber+1;
+        return mesh;
+    }
+
+    // -1 denotes the unmodified, animated source. Distant tiers work in
+    // ordinary worlds too. A style override never enables the detailed tiers.
+    static int characterTier(int requested, bool automatic)
+    {
+        if (requested>=2) return requested;
+        return automatic ? requested : -1;
+    }
+
+    // Keep the previous cheaper surface visible during an upgrade. A close
+    // actor may only borrow the medium mesh while its full profile loads.
+    static std::shared_ptr<ModelSlot> fallbackCharacter(CharacterProfiles& profiles, int& tier)
+    {
+        const int last = tier==0 ? 1 : 4;
+        for (int i=tier+1; i<=last; ++i)
+        {
+            auto slot=profiles.surfaces[i-1].lock();
+            if (slot && slot->mesh)
+            {
+                tier=i;
+                return slot;
+            }
+        }
+        return {};
+    }
+
+    CParaXModel* ModelCache::readyCharacter(ParaXEntity& asset,int requested)
+    {
+        int tier=characterTier(requested,active && active->style==Surface::Auto);
+        if (tier<0 || tier>4 || !asset.m_characterProfiles) return nullptr;
+        auto slot=(tier ? asset.m_characterProfiles->surfaces[tier-1] : asset.m_realWorldSurface).lock();
+        if (!slot || !slot->mesh) slot=fallbackCharacter(*asset.m_characterProfiles,tier);
+        return slot ? slot->mesh.get() : nullptr;
+    }
+
+    bool ModelCache::sampleDistantPose(ParaXEntity& asset, CParaXModel& source, int tier, int frameNumber)
+    {
+        const auto& a = source.m_CurrentAnim;
+        const auto& num = source.GetObjectNum();
+        if (tier < 2 || tier > 4 || !asset.m_characterProfiles || num.nBones != CrowdPoses::Bones ||
+            !source.bones || !source.animBones || num.nGlobalSequences || num.nParticleEmitters ||
+            num.nRibbonEmitters || num.nLights || num.nTexAnims || num.nAttachments ||
+            !a.IsValid() || !a.IsLooping() || a.Provider || source.blendingFactor > 0 || source.mUpperAnim.IsValid() ||
+            source.mUpperBlendingFactor > 0) return false;
+        CharacterPoseWindow window;
+        if (!window.set(tier,a.nAnimID,a.nCurrentFrame-a.nStartFrame,a.nEndFrame-a.nStartFrame)) return false;
+        auto slot = asset.m_characterProfiles->surfaces[tier-1].lock();
+        if (!slot || !slot->mesh || slot->mesh->GetObjectNum().nBones != CrowdPoses::Bones) return false;
+        if (!slot->poses) slot->poses.reset(new CrowdPoses());
+        auto& poses = *slot->poses;
+        if (poses.samples.size()==CrowdPoses::Small && poses.frame==frameNumber && poses.previous!=window.first)
+        {
+            constexpr int extra = (CharacterPoseWindow::KeyCount-CrowdPoses::Small)*sizeof(CrowdPoses::Sample);
+            if (slot->cache->bytes()+extra <= slot->cache->limit)
+            {
+                poses.samples = std::vector<CrowdPoses::Sample>(CharacterPoseWindow::KeyCount);
+                slot->cost += extra;
+                slot->cache->used += extra;
+            }
+        }
+        poses.frame = frameNumber;
+        poses.previous = window.first;
+        const auto& first = poses.at(source,a,window.first,window.firstTime);
+        const auto& last = poses.at(source,a,window.second,window.secondTime);
+        const float t = window.weight;
+        for (int i=0; i<CrowdPoses::Bones; ++i)
+        {
+            auto& bone = source.bones[i];
+            const auto& p = first.transforms[i];
+            const auto& q = last.transforms[i];
+            for (int row=0; row<4; ++row)
+                for (int col=0; col<4; ++col)
+                    bone.mat.m[row][col] = p.m[row][col] + t*(q.m[row][col]-p.m[row][col]);
+            bone.mrot = bone.mat.RemoveTranslation();
+        }
+        return true;
+    }
+
+    int ModelCache::crowdBias(SceneState& scene, int remaining)
+    {
+        if (!active || active->style!=Surface::Auto || !scene.IsGlobalLODEnabled() ||
+            scene.listPRBiped.size()+scene.listPRTransparentBiped.size()<24 || scene.IsShadowPass()) return 0;
+        const int previous = scene.characterBatch.bias;
+        scene.characterBatch.bias = 0;
+        CrowdBudget budget;
+        int generated = 0;
+        auto collect = [&](SceneState::List_PostRenderObject_Type& list) {
+            for (auto& item : list)
+            {
+                auto* actor = static_cast<CBipedObject*>(item.m_pRenderObject);
+                if (!actor || item.IsOccluded() || actor->GetOpacity()==0.f) continue;
+                auto* asset = actor->GetPrimaryAsset();
+                auto* rig = asset && asset->GetType()==AssetEntity::parax ? static_cast<ParaXEntity*>(asset) : nullptr;
+                const float distance = item.m_fObjectToCameraDistance;
+                if (!rig || !rig->HasCharacterProfiles() || !actor->IsLODEnabled() || actor->GetModelLook())
+                {
+                    remaining -= actor->EstimateDrawTriangles(scene,distance);
+                    continue;
+                }
+                ++generated;
+                int preferred = actor->SelectCharacterLod(distance,true);
+                // Cold estimates only decide which tier to prepare. The
+                // regular draw plan still charges the mesh actually ready.
+                int costs[] = {12800,4100,414,200,96};
+                for (int tier=preferred; tier<=(preferred ? 4 : 0); ++tier)
+                {
+                    // Estimate the finished tier, never its temporary fallback.
+                    auto slot=(tier ? rig->m_characterProfiles->surfaces[tier-1] : rig->m_realWorldSurface).lock();
+                    if (slot && slot->mesh) costs[tier]=slot->mesh->GetPolyCount();
+                }
+                budget.add(preferred,costs);
+            }
+        };
+        collect(scene.listPRBiped);
+        collect(scene.listPRTransparentBiped);
+        return generated>=24 ? budget.choose(remaining,previous) : 0;
+    }
+
+    ModelSlot* ModelCache::requestCharacter(ParaXEntity& asset, CParaXModel* source, int frameNumber, int tier)
+    {
+        auto& lods=*asset.m_characterProfiles;
+        ModelCache* cache=active;
+        if (tier>=2)
+        {
+            auto* world=BlockWorldClient::GetInstance();
+            if (!world || !world->IsInBlockWorld()) return nullptr;
+            cache=world->GetDistantCharacters();
+        }
+        cache->frame=frameNumber;
+        auto& handle=tier ? lods.surfaces[tier-1] : asset.m_realWorldSurface;
+        ModelSlot* slot=nullptr;
+        if (!handle.expired())
+            slot=cache->request(handle,nullptr,nullptr,source,nullptr,nullptr,tier);
+        else if (auto profile=(tier ? lods.profiles[tier-1] : asset.m_realWorldProfile).lock())
+        {
+            slot=cache->request(handle,nullptr,nullptr,source,profile.get(),nullptr,tier);
+        }
+        else if (!(lods.demand & (1<<tier)) &&
+            (!lods.failedAt[tier] || unsigned(frameNumber)-unsigned(lods.failedAt[tier])>=60u))
+        {
+            // Only ask NPL for tiers that actually come into view.
+            lods.demand |= 1<<tier;
+            ++characterRequests;
+        }
+        return slot;
+    }
+
+    void ModelCache::prepareCharacter(ParaXEntity& asset, CParaXModel* source, int frame, int tier)
+    {
+        // Reserve one worker slot for visible close actors during a cold spawn.
+        if (tier>=2 && tier<=4 && asset.m_characterProfiles && source->IsBmaxModel() && !source->m_pVoxelModel &&
+            (outstanding.load()==0 || asset.m_characterProfiles->profiles[tier-1].expired()))
+            requestCharacter(asset,source,frame,tier);
+    }
+
+    CParaXModel* ModelCache::character(ParaXEntity& asset,CParaXModel* source,int frameNumber,int requested,int& rendered)
+    {
+        bool automatic=active && active->style==Surface::Auto;
+        int tier=characterTier(requested,automatic);
+        rendered=tier < 0 ? requested : -1; // original mesh while a requested surface loads
+        if (tier<0 || tier>4 || !asset.m_characterProfiles) return source;
+        auto* slot=requestCharacter(asset,source,frameNumber,tier);
+        auto* mesh=slot ? slot->mesh.get() : nullptr;
+        if (!mesh)
+        {
+            if (auto other=fallbackCharacter(*asset.m_characterProfiles,tier))
+            {
+                other->lastUse=frameNumber;
+                mesh=other->mesh.get();
+            }
+        }
+        auto* result=posed(source,mesh);
+        if (result!=source) rendered=tier;
+        return result;
     }
 
     CParaXModel* ModelCache::render(ParaXEntity& asset, CParaXModel* source, int currentFrame, CParaXModel*& accents, ModelLook* look)
@@ -502,18 +818,7 @@ namespace ParaEngine { namespace RealWorld
         }
         auto* slot = request(handle,rig ? nullptr : asset.GetFileName().c_str(),nullptr,rig,profile.get(),look);
         auto* mesh = slot ? slot->mesh.get() : nullptr;
-        if (!mesh || mesh->GetObjectNum().nBones != source->GetObjectNum().nBones) return source;
-        for (size_t i = 0; source->showGeosets && i < source->geosets.size(); ++i)
-            if (!source->showGeosets[i]) return source;
-        // Attachment transforms, animation time, IK and physics have already
-        // been evaluated on the authoritative model for this instance.
-        for (unsigned i = 0; i < source->GetObjectNum().nBones; ++i)
-        {
-            mesh->bones[i].mat = source->bones[i].mat;
-            mesh->bones[i].mrot = source->bones[i].mrot;
-        }
-        if (source->GetObjectNum().nBones)
-            mesh->m_nCurrentFrameNumber = mesh->m_nCurrentFrameNumber == INT_MAX ? 1 : mesh->m_nCurrentFrameNumber+1;
+        if (posed(source,mesh)==source) return source;
         if (slot->additive)
         {
             accents = mesh;
@@ -528,15 +833,15 @@ namespace ParaEngine { namespace RealWorld
         if (source.m_chunks.empty() || source.m_chunks.size() > 96) return false;
         if (look) resolve(*look,source.m_appearanceRevision);
         auto* slot = request(look ? look->surface : source.m_realWorldSurface,nullptr,&source,nullptr,nullptr,look);
-        if (!slot || !slot->voxelVB.IsValid() || !slot->voxelIB.IsValid() || depth < slot->depth) return false;
+        if (!slot || !slot->vertexBuffer.IsValid() || !slot->indexBuffer.IsValid() || depth < slot->depth) return false;
         // The existing voxel effect is already active. Reuse its declaration
         // and material, with one static indexed draw until the next paint.
         auto device = CGlobals::GetRenderDevice();
-        device->SetStreamSource(0,slot->voxelVB.GetDevicePointer(),0,sizeof(bmax_vertex));
-        device->SetIndices(slot->voxelIB.GetDevicePointer());
+        device->SetStreamSource(0,slot->vertexBuffer.GetDevicePointer(),0,sizeof(bmax_vertex));
+        device->SetIndices(slot->indexBuffer.GetDevicePointer());
         RenderDevice::DrawIndexedPrimitive(device,RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER,
-            EPrimitiveType::TRIANGLELIST,0,0,slot->voxelVB.GetBufferSize()/sizeof(bmax_vertex),0,
-            slot->voxelIB.GetBufferSize()/(3*sizeof(uint16)));
+            EPrimitiveType::TRIANGLELIST,0,0,slot->vertexBuffer.GetBufferSize()/sizeof(bmax_vertex),0,
+            slot->indexBuffer.GetBufferSize()/(3*sizeof(uint16)));
         device->SetIndices(0);
         return true;
     }
@@ -581,7 +886,43 @@ int ParaEngine::CBaseObject::GetAppearanceStat(bool triangles) const
     if (!slot->cost) return triangles ? 0 : 5;
     if (!triangles) return slot->animal ? 4 : 3;
     return slot->mesh ? int(slot->mesh->GetObjectNum().nIndices/3) :
-        int(slot->voxelIB.GetBufferSize()/(3*sizeof(uint16)));
+        int(slot->indexBuffer.GetBufferSize()/(3*sizeof(uint16)));
+}
+
+void ParaEngine::ParaXEntity::SetCharacterProfile(int tier,const char* text)
+{
+    const auto& key=GetKey();
+    if (GetBMaxRenderMode(key) != BMaxRenderMode::FileDefault || key.find("://")!=std::string::npos) return;
+    if (tier==1)
+    {
+        if (RealWorld::ModelCache::active) RealWorld::ModelCache::active->bind(*this,text,tier);
+    }
+    else if (tier>=2 && tier<=4)
+    {
+        auto* world=BlockWorldClient::GetInstance();
+        if (world && world->IsInBlockWorld()) world->GetDistantCharacters()->bind(*this,text,tier);
+    }
+}
+
+void ParaEngine::ParaXEntity::RegisterCharacterProfiles()
+{
+    const auto& key=GetKey();
+    if (!m_characterProfiles && GetBMaxRenderMode(key)==BMaxRenderMode::FileDefault && key.find("://")==std::string::npos)
+        m_characterProfiles.reset(new RealWorld::CharacterProfiles());
+}
+
+int ParaEngine::ParaXEntity::CharacterProfileDemand() const
+{
+    return m_characterProfiles ? m_characterProfiles->demand : 0;
+}
+
+int ParaEngine::ParaXEntity::CharacterProfileMask() const
+{
+    int mask=m_realWorldProfile.expired() ? 0 : 1;
+    if (m_characterProfiles)
+        for (int i=0;i<4;++i)
+            if (!m_characterProfiles->profiles[i].expired()) mask|=2<<i;
+    return mask;
 }
 
 void ParaEngine::ParaXEntity::SetRealWorldProfile(const char* text)
@@ -593,7 +934,7 @@ void ParaEngine::ParaXEntity::SetRealWorldProfile(const char* text)
 bool ParaEngine::ParaVoxelModel::HasRealWorldAnimal() const
 {
     auto slot=m_realWorldSurface.lock();
-    return slot && slot->animal && slot->voxelVB.IsValid();
+    return slot && slot->animal && slot->vertexBuffer.IsValid();
 }
 
 bool ParaEngine::ParaXEntity::HasRealWorldAnimal() const
@@ -608,3 +949,145 @@ int ParaEngine::ParaXEntity::GetRealWorldTriangles() const
         if (slot->mesh) return int(slot->mesh->GetObjectNum().nIndices/3);
     return 0;
 }
+
+namespace ParaEngine { namespace RealWorld
+{
+    // The vertex/index data are immutable. Each copy indexes a disjoint
+    // range of the existing skinning palette, so the shader and its vertex
+    // declaration work unchanged on all supported rendering backends.
+    static bool buildCrowdBuffers(ModelSlot& slot)
+    {
+        auto& mesh=*slot.mesh;
+        const auto& n=mesh.GetObjectNum();
+        std::vector<bmax_vertex_skinned> vertices(n.nVertices*CharacterBatch::Copies);
+        std::vector<uint16> indices(n.nIndices*CharacterBatch::Copies);
+        for (unsigned copy=0;copy<CharacterBatch::Copies;++copy)
+        {
+            for (unsigned i=0;i<n.nVertices;++i)
+            {
+                auto& v=mesh.m_origVertices[i];
+                auto& dst=vertices[copy*n.nVertices+i];
+                dst.p=v.pos;
+                dst.n=v.normal;
+                dst.color=v.color0;
+                for (int j=0;j<4;++j)
+                {
+                    if (v.bones[j]>=CrowdPoses::Bones) return false;
+                    dst.weights[j]=v.weights[j];
+                    dst.bones[j]=uint8(v.bones[j]+copy*CrowdPoses::Bones);
+                }
+            }
+            for (unsigned i=0;i<n.nIndices;++i)
+                indices[copy*n.nIndices+i]=uint16(mesh.m_indices[i]+copy*n.nVertices);
+        }
+        return slot.upload(vertices,indices);
+    }
+
+    bool ModelCache::queueCharacter(ParaXEntity& asset,int tier,SceneState& state,const Matrix4& world)
+    {
+        if (tier<2 || tier>4 || !asset.m_characterProfiles) return false;
+        auto* effects=CGlobals::GetEffectManager();
+        if (effects->GetCurrentTechHandle()!=TECH_BMAX_SKINNED || !effects->GetCurrentEffectFile() ||
+            CGlobals::GetRenderDevice()->GetCaps().GetMaxGpuSkinningBones()<CrowdPoses::Bones*CharacterBatch::Copies)
+            return false;
+        auto slot=asset.m_characterProfiles->surfaces[tier-1].lock();
+        if (!slot || !slot->mesh) return false;
+        auto& mesh=*slot->mesh;
+        const auto& num=mesh.GetObjectNum();
+        if (!slot->vertexBuffer.IsValid())
+        {
+            // Only allocate a combined buffer if the same asset actually
+            // appears more than once in this view.
+            if (slot->lastBatchFrame!=state.GetRenderFrameCount())
+            {
+                slot->lastBatchFrame=state.GetRenderFrameCount();
+                return false;
+            }
+            if (!mesh.m_origVertices || !mesh.m_indices || !mesh.bones || num.nBones!=CrowdPoses::Bones ||
+                !num.nVertices || num.nVertices>720 || mesh.passes.size()!=1) return false;
+            auto& pass=mesh.passes[0];
+            if (pass.GetCategoryId()!=0 || pass.indexCount!=num.nIndices || !pass.cull || pass.nozwrite ||
+                pass.blendmode==BM_ALPHA_BLEND || pass.geoset!=0 || !mesh.showGeosets[0]) return false;
+            const int bytes=int(CharacterBatch::Copies*(num.nVertices*sizeof(bmax_vertex_skinned)+num.nIndices*sizeof(uint16)));
+            if (slot->cache->bytes()+bytes>slot->cache->limit || !buildCrowdBuffers(*slot)) return false;
+            slot->cost+=bytes;
+            slot->cache->used+=bytes;
+        }
+        auto& groups = state.characterBatch.groups;
+        const auto light = state.HasLocalMaterial() ? state.GetCurrentLightStrength() : Vector3(1,0,0);
+        const auto color = state.HasLocalMaterial() ? state.GetCurrentMaterial().Diffuse : LinearColor::White;
+        if (size_t(slot->groupIndex)>=groups.size() || groups[slot->groupIndex].slot!=slot ||
+            groups[slot->groupIndex].count==CharacterBatch::Copies)
+        {
+            if (groups.size()>=CharacterBatch::MaxGroups) return false;
+            slot->groupIndex = int(groups.size());
+            groups.emplace_back();
+            auto& group = groups.back();
+            group.slot = slot;
+            group.light = light;
+            group.diffuse = color;
+        }
+        auto& group = groups[slot->groupIndex];
+        if (group.light!=light || group.diffuse!=color) return false;
+
+        // Fold each actor's transform into its palette. All the groups can
+        // then share the identity world matrix and the same opaque pass.
+        auto* palette = group.palette + group.count*CharacterBatch::Rows;
+        for (int i=0; i<CharacterBatch::Bones; ++i)
+        {
+            Matrix4 m = mesh.bones[i].mat*world;
+            palette[i*3]   = Vector4(m._11,m._21,m._31,m._41);
+            palette[i*3+1] = Vector4(m._12,m._22,m._32,m._42);
+            palette[i*3+2] = Vector4(m._13,m._23,m._33,m._43);
+        }
+        ++group.count;
+        return true;
+    }
+
+    void CharacterBatch::flush(SceneState& scene)
+    {
+        if (groups.empty()) return;
+        auto* effects = CGlobals::GetEffectManager();
+        if (effects->GetCurrentTechHandle()!=TECH_BMAX_SKINNED)
+            effects->BeginEffect(TECH_BMAX_SKINNED,&scene.m_pCurrentEffect);
+        auto* effect = effects->GetCurrentEffectFile();
+        const auto light = scene.GetCurrentLightStrength();
+        const auto color = scene.GetLocalMaterial().Diffuse;
+        const bool local = scene.HasLocalMaterial();
+        scene.EnableLocalMaterial(true);
+        CGlobals::GetWorldMatrixStack().push(Matrix4::IDENTITY);
+        if (effect && effect->begin())
+        {
+            if (effect->BeginPass(0))
+            {
+                auto* device = CGlobals::GetRenderDevice();
+                Vector4 category(0,0,0,0);
+                effect->setParameter(CEffectFile::k_ConstVector1,&category);
+                effect->setFloat(CEffectFile::k_opacity,1.f);
+                for (auto& group : groups)
+                {
+                    auto& slot = *group.slot;
+                    const auto& n = slot.mesh->GetObjectNum();
+                    scene.GetCurrentLightStrength() = group.light;
+                    scene.GetLocalMaterial().Diffuse = group.diffuse;
+                    effect->applySurfaceMaterial(&scene.GetCurrentMaterial());
+                    device->SetStreamSource(0,slot.vertexBuffer.GetDevicePointer(),0,sizeof(bmax_vertex_skinned));
+                    device->SetIndices(slot.indexBuffer.GetDevicePointer());
+                    effect->setVectorArray(CEffectFile::k_worldMatrixArray,group.palette,group.count*Rows);
+                    effect->CommitChanges();
+                    RenderDevice::DrawIndexedPrimitive(device,RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER,
+                        EPrimitiveType::TRIANGLELIST,0,0,n.nVertices*group.count,0,n.nIndices*group.count/3);
+                }
+                device->SetIndices(nullptr);
+                effect->EndPass();
+            }
+            effect->end();
+        }
+        CGlobals::GetWorldMatrixStack().pop();
+        scene.EnableLocalMaterial(local);
+        scene.GetLocalMaterial().Diffuse = color;
+        scene.GetCurrentLightStrength() = light;
+        for (auto& group : groups) group.slot->groupIndex = -1;
+        groups.clear();
+    }
+}}

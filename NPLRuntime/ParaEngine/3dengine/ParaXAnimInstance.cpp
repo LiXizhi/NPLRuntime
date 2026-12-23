@@ -72,6 +72,7 @@ bool CParaXAnimInstance::IsUseGlobalTime()
 
 void CParaXAnimInstance::SetAnimFrame(int nFrame)
 {
+	m_walkRemainderMs = 0;
 	if (m_CurrentAnim.IsValid() && !m_CurrentAnim.IsUndetermined())
 	{
 		int nLength = m_CurrentAnim.nEndFrame - m_CurrentAnim.nStartFrame;
@@ -271,6 +272,7 @@ void CParaXAnimInstance::ResetAnimation()
 	// external animation are stored in dynamic fields using bone names as key. 
 	RemoveAllDynamicFields();
 	m_curTime = 0;
+	m_walkRemainderMs = 0;
 
 	mUpperAnim.MakeInvalid();
 }
@@ -595,7 +597,19 @@ void CParaXAnimInstance::AdvanceTime(double dTimeDelta)
 				m_CurrentAnim.nCurrentFrame = m_CurrentAnim.nStartFrame;
 			if (m_CurrentAnim.nCurrentFrame > (int)m_CurrentAnim.nEndFrame)
 				m_CurrentAnim.nCurrentFrame = m_CurrentAnim.nEndFrame;
-			int nToDoFrame = m_CurrentAnim.nCurrentFrame + (int)(dTimeDelta * 1000);
+			// The exported stride is timed in milliseconds. Truncating every
+			// update loses several percent of a step at high frame rates.
+			double elapsedMs = dTimeDelta * 1000;
+			const bool timedWalk = !m_bUseGlobalTime && m_CurrentAnim.nAnimID == ANIM_WALK && m_CurrentAnim.IsLooping() && !m_CurrentAnim.Provider &&
+				m_CurrentAnim.nEndFrame > m_CurrentAnim.nStartFrame && pModelEnity->HasCharacterProfiles();
+			if (timedWalk)
+			{
+				elapsedMs += m_walkRemainderMs;
+				m_walkRemainderMs = elapsedMs - int(elapsedMs);
+			}
+			else
+				m_walkRemainderMs = 0;
+			int nToDoFrame = m_CurrentAnim.nCurrentFrame + int(elapsedMs);
 			if (m_bUseGlobalTime)
 			{
 				nToDoFrame = m_CurrentAnim.nStartFrame + ParaEngine::globalTime % (m_CurrentAnim.nEndFrame - m_CurrentAnim.nStartFrame);
@@ -626,9 +640,12 @@ void CParaXAnimInstance::AdvanceTime(double dTimeDelta)
 					m_fBlendingFactor = 0;
 			}
 			// check if we have reached the end frame of the current animation
-			if (nToDoFrame > (int)m_CurrentAnim.nEndFrame)
+			if (nToDoFrame > (int)m_CurrentAnim.nEndFrame || (timedWalk && nToDoFrame == m_CurrentAnim.nEndFrame))
 			{
-				nToDoFrame = (nToDoFrame - m_CurrentAnim.nStartFrame) % (m_CurrentAnim.nEndFrame - m_CurrentAnim.nStartFrame + 1) + m_CurrentAnim.nStartFrame; // wrap to the beginning
+				// The last walk key duplicates heel strike at time zero. Count
+				// it once so the cycle lasts exactly the declared stride time.
+				const int length = m_CurrentAnim.nEndFrame - m_CurrentAnim.nStartFrame + (timedWalk ? 0 : 1);
+				nToDoFrame = (nToDoFrame - m_CurrentAnim.nStartFrame) % length + m_CurrentAnim.nStartFrame;
 
 				if (m_NextAnim.IsValid())
 				{///  if there is a queued animation, we will play that one.

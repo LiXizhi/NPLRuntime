@@ -7,6 +7,8 @@
 namespace ParaEngine
 {
     class CParaXModel;
+    class Matrix4;
+    struct SceneState;
     class ParaVoxelModel;
     struct ParaXEntity;
 
@@ -14,6 +16,16 @@ namespace ParaEngine
     {
         struct ModelSlot;
         struct ModelJob;
+        struct DistantPose;
+        // Additional draw-only ParaX LODs. LOD 0 uses the usual RealWorld
+        // binding. Each instance can request a different tier of this rig.
+        struct CharacterProfiles
+        {
+            std::weak_ptr<const std::string> profiles[4];
+            std::weak_ptr<ModelSlot> surfaces[4];
+            int demand = 0;
+            int failedAt[5] = {};
+        };
         struct ModelLook
         {
             ModelLook(Appearance value, const char* text);
@@ -34,12 +46,20 @@ namespace ParaEngine
         {
         public:
             static ModelCache* active;
+            static unsigned characterRequests;
             static ModelCache* select(ModelLook* look);
             void configureRefined();
             ~ModelCache();
             void configure(int style, bool enabled, int cacheMB);
             void clear(bool deviceLost = false);
-            void bind(ParaXEntity& asset, const char* profile);
+            void configureDistantCharacters();
+            void bind(ParaXEntity& asset, const char* profile, int tier = 0);
+            static CParaXModel* character(ParaXEntity& asset, CParaXModel* source, int frame, int requested, int& rendered);
+            static CParaXModel* readyCharacter(ParaXEntity& asset, int requested);
+            static int crowdBias(SceneState& scene, int remaining);
+            static void prepareCharacter(ParaXEntity& asset, CParaXModel* source, int frame, int requested);
+            static bool queueCharacter(ParaXEntity& asset,int tier,SceneState& scene,const Matrix4& world);
+            static bool sampleDistantPose(ParaXEntity& asset, CParaXModel& source, int tier, int frameNumber);
             CParaXModel* render(ParaXEntity& asset, CParaXModel* source, int frame, CParaXModel*& accents, ModelLook* look = nullptr);
             static void invalidate(std::weak_ptr<ModelSlot>& handle);
             bool drawVoxels(ParaVoxelModel& source, int frame, int depth, ModelLook* look = nullptr);
@@ -49,16 +69,20 @@ namespace ParaEngine
             int builds() const { return completed; }
         private:
             friend struct ModelJob;
+            static ModelSlot* requestCharacter(ParaXEntity& asset, CParaXModel* source, int frame, int tier);
+            std::shared_ptr<DistantPose> distantPose;
             std::vector<std::shared_ptr<ModelSlot>> slots;
             std::vector<std::shared_ptr<const std::string>> profiles;
             int profileBytes = 0;
-            bool refined = false;
+            bool refined = false, distant = false;
             int style = 0, used = 0, limit = 0, frame = 0, completed = 0;
-            bool trim(int required, bool newSlot = false);
+            enum class Reservation { Bytes, Other, Character };
+            bool trim(int required, Reservation reserve = Reservation::Bytes);
             void trimProfiles(int required);
             void resolve(ModelLook& look, uint64_t& revision);
             ModelSlot* request(std::weak_ptr<ModelSlot>& handle, const char* file, ParaVoxelModel* volume,
-                CParaXModel* rig = nullptr, const std::string* profile = nullptr, const ModelLook* look = nullptr);
+                CParaXModel* rig = nullptr, const std::string* profile = nullptr, const ModelLook* look = nullptr,
+                int characterTier = -1);
         };
     }
 }

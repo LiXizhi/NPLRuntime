@@ -253,12 +253,17 @@ namespace ParaEngine
 		void SetRealWorldMode(int mode);
 		void SetRealWorldModels(int style);
 		RealWorld::ModelCache* GetRefinedModels();
+		RealWorld::ModelCache* GetDistantCharacters();
 		int GetRefinedModelStat(int stat) const;
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRefinedModelCount_s, int*) { *p1 = cls->GetRefinedModelStat(0); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRefinedModelPending_s, int*) { *p1 = cls->GetRefinedModelStat(1); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRefinedModelBytes_s, int*) { *p1 = cls->GetRefinedModelStat(2); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRefinedModelBuilds_s, int*) { *p1 = cls->GetRefinedModelStat(3); return S_OK; }
 		int GetRealWorldModelStat(int stat) const;
+		int GetDistantCharacterStat(int stat) const;
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetDistantCharacterBytes_s, int*) { *p1 = cls->GetDistantCharacterStat(0); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetDistantCharacterBuilds_s, int*) { *p1 = cls->GetDistantCharacterStat(1); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetCharacterRequests_s, int*) { *p1 = cls->GetDistantCharacterStat(2); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, SetRealWorldModels_s, int) { cls->SetRealWorldModels(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModels_s, int*) { *p1 = cls->m_realWorldModelStyle; return S_OK; }
 		// Capability for profiles, editable volumes and their render passes.
@@ -456,7 +461,7 @@ namespace ParaEngine
 		bool m_drawRealWorld = false, m_canopyLoaded = false;
 		std::shared_ptr<RealWorldMeshCache> m_realWorldCache;
 		std::shared_ptr<RealWorld::ModelCache> m_realWorldModels;
-		std::shared_ptr<RealWorld::ModelCache> m_refinedModels;
+		std::shared_ptr<RealWorld::ModelCache> m_refinedModels, m_distantCharacters;
 		int m_realWorldModelStyle = 1;
 		bool m_terrainZigZagEnabled = false;
 		bool m_blockBevelEnabled = false;

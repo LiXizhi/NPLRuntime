@@ -24,9 +24,14 @@
 #include "ParaXModel/ParaXModel.h"
 #include "ParaXModel/BoneAnimProvider.h"
 #include "CustomCharModelInstance.h"
+#include "ParaXModelCanvas.h"
 #include "ParaXAnimInstance.h"
 #include "BipedStateManager.h"
 #include "BipedObject.h"
+#include "BMaxModel/CharacterLod.h"
+#include "BMaxModel/CharacterWalk.h"
+#include "ParaXModel/AnimTable.h"
+#include "BMaxModel/RealWorldModels.h"
 #include "ShapeOBB.h"
 #include "ShapeAABB.h"
 #include "PhysicsWorld.h"
@@ -1364,6 +1369,16 @@ void CBipedObject::PopParam()
 	m_vPos = g_fLastBipedPos;
 }
 
+void CBipedObject::SetCharacterWalkSpeed(float speed)
+{
+	m_characterWalk.reset(speed>0 && speed<=10 ? new RealWorld::CharacterWalk(speed) : nullptr);
+}
+
+Vector3 CBipedObject::GetCharacterWalkOffset() const
+{
+	return m_characterWalk ? Vector3(m_characterWalk->offsetX,0,m_characterWalk->offsetZ) : Vector3::ZERO;
+}
+
 void CBipedObject::Animate(double dTimeDelta, int nRenderNumber)
 {
 	if (dTimeDelta < 0.000001)
@@ -1380,6 +1395,25 @@ void CBipedObject::Animate(double dTimeDelta, int nRenderNumber)
 		pAI->Animate(dTimeDelta, nRenderNumber);
 		if (bIsAnimationProcessed)
 			return;
+		if (m_characterWalk)
+		{
+			auto* rig = GetParaXEntity();
+			auto* anim = rig && rig->HasCharacterProfiles() ? GetParaXAnimInstance() : nullptr;
+			if (m_renderedCharacterLod >= 2 || !anim || !anim->IsAnimationEnabled() || GetIsAnimPaused() ||
+				GetModelLook() || GetLastWayPoint().GetPointType() == BipedWayPoint::COMMAND_MOUNT)
+				m_characterWalk->reset();
+			else
+			{
+				const auto& clip = anim->m_CurrentAnim;
+				if (clip.nAnimID == ANIM_WALK && clip.IsLooping() && !clip.Provider && !anim->IsUseGlobalTime())
+					m_characterWalk->advance(nRenderNumber,m_vPos.x,m_vPos.z,anim->GetAnimFrame(),
+						clip.nEndFrame-clip.nStartFrame,dTimeDelta);
+				else if (clip.nAnimID == ANIM_STAND && m_characterWalk->phase>=0)
+					m_characterWalk->advance(nRenderNumber,m_vPos.x,m_vPos.z,0,0,dTimeDelta);
+				else
+					m_characterWalk->reset();
+			}
+		}
 		// Bug fix 2008.5.26: to prevent recursively calling this function. 
 		static vector<CBipedObject*> g_recursionSeen;
 
@@ -1788,6 +1822,34 @@ public:
 /// (2) if vNorm is valid and object is moving, use smooth transform
 /// (3) if vNorm is valid and object is static or stopped, use the old norm. 
 //-----------------------------------------------------------------------------
+// Keep the skinning technique bound across generated crowd draws. Starting
+// the unskinned effect first would switch the shader twice per actor.
+int CBipedObject::GetCharacterTechnique(SceneState* sceneState)
+{
+	const int primary = GetPrimaryTechniqueHandle();
+	if (primary != TECH_BMAX_MODEL || !sceneState->IsGlobalLODEnabled() || !IsLODEnabled() ||
+		GetSelectGroupIndex() >= 0 || GetModelLook() || sceneState->IsShadowPass())
+		return primary;
+	auto* asset = GetParaXEntity();
+	if (!asset || !asset->HasCharacterProfiles()) return primary;
+	const float distance = sceneState->GetCameraToCurObjectDistance();
+	const int tier = sceneState->characterBatch.tier(SelectCharacterLod(distance, true));
+	if (!tier || asset->GetLodIndex(distance, GetScaling())) return primary;
+
+	// This shortcut only applies to a single, fully visible root. If its
+	// surface is still loading, the regular renderer owns the fallback.
+	auto* mesh = RealWorld::ModelCache::readyCharacter(*asset, tier);
+	auto* source = asset->TryGetModel(0);
+	auto* character = GetCharModelInstance();
+	auto* root = character && character->m_pModelCanvas ? character->m_pModelCanvas->m_root.get() : nullptr;
+	if (!mesh || !source || !root || root->model.get() != asset || !root->children.empty() ||
+		character->IsCapeSimulating() || !source->IsBmaxModel() || source->m_pVoxelModel ||
+		source->geosets.size() != 1 || !source->showGeosets || !source->showGeosets[0] ||
+		mesh->GetObjectNum().nBones != source->GetObjectNum().nBones)
+		return primary;
+	return mesh->CanUseGpuSkinning() && mesh->EnsureGpuSkinBuffers() ? TECH_BMAX_SKINNED : primary;
+}
+
 HRESULT CBipedObject::Draw(SceneState* sceneState)
 {
 	if (!ViewTouch() || GetOpacity() == 0.f)
@@ -1801,10 +1863,11 @@ HRESULT CBipedObject::Draw(SceneState* sceneState)
 		return E_FAIL;
 	}
 
-	int nLastEffectHandle = pEffectManager->GetCurrentTechHandle();
-	if (nLastEffectHandle != GetPrimaryTechniqueHandle())
+	const int technique = GetCharacterTechnique(sceneState);
+	if (pEffectManager->GetCurrentTechHandle() != technique)
 	{
-		pEffectManager->BeginEffect(GetPrimaryTechniqueHandle(), &(sceneState->m_pCurrentEffect));
+		if (!pEffectManager->BeginEffect(technique, &sceneState->m_pCurrentEffect) && technique != GetPrimaryTechniqueHandle())
+			pEffectManager->BeginEffect(GetPrimaryTechniqueHandle(), &sceneState->m_pCurrentEffect);
 	}
 
 	// for models with particle systems
@@ -1830,6 +1893,12 @@ HRESULT CBipedObject::Draw(SceneState* sceneState)
 		// draw the model
 		Matrix4 mxWorld;
 		Matrix4* mat = GetRenderMatrix(mxWorld, sceneState->GetRenderFrameCount());
+		// Only the rendered mesh and its shadow move between simulation ticks.
+		if (m_characterWalk && m_characterWalk->frame == sceneState->GetRenderFrameCount())
+		{
+			mat->_41 += m_characterWalk->offsetX;
+			mat->_43 += m_characterWalk->offsetZ;
+		}
 
 		if (GetPrimaryTechniqueHandle() == 1102 && !sceneState->IsShadowPass())
 		{
@@ -5709,11 +5778,37 @@ int ParaEngine::CBipedObject::GetStaticActorCount()
 	return (int)m_staticActors.size();
 }
 
+int CBipedObject::SelectCharacterLod(float distance, bool enabled)
+{
+	return RealWorld::characterLod(distance,GetScaling(),m_characterLod,enabled);
+}
+
+void CBipedObject::RecordCharacterLod(int requested, int rendered, int triangles)
+{
+	m_characterLod=requested;
+	m_renderedCharacterLod=rendered;
+	m_characterTriangles=triangles;
+}
+
 int CBipedObject::EstimateDrawTriangles(const SceneState& sceneState, float distance)
 {
 	auto* asset = GetParaXEntity();
 	const int lod = asset && sceneState.IsGlobalLODEnabled() && IsLODEnabled()
 		? asset->GetLodIndex(distance, GetScaling()) : 0;
+	if (asset && !lod && asset->HasCharacterProfiles() && !GetModelLook())
+	{
+		const int preferred = SelectCharacterLod(distance,sceneState.IsGlobalLODEnabled() && IsLODEnabled());
+		const int tier = sceneState.characterBatch.tier(preferred);
+		if (auto* mesh=RealWorld::ModelCache::readyCharacter(*asset,tier)) return mesh->GetPolyCount();
+		if (auto* model=asset->TryGetModel(0))
+		{
+			// A large original can be culled before Draw. Request its cheaper
+			// replacement here or that actor might never enter the queue.
+			if (sceneState.characterBatch.bias && tier>=2)
+				RealWorld::ModelCache::prepareCharacter(*asset,model,sceneState.m_nRenderCount,tier);
+			return model->GetPolyCount();
+		}
+	}
 	if (lod != m_drawLod)
 	{
 		m_drawLod = lod;
@@ -6185,6 +6280,8 @@ void CBipedObject::ResetBaseModel(AssetEntity* assetCharBaseModel)
 		// change from female to male model, etc without losing CCS like before. However, the new code is simpler and less error prone. 
 		DeleteAnimInstance();
 		m_pMultiAnimationEntity = assetCharBaseModel;
+		RecordCharacterLod(-1,-1,0);
+		m_characterWalk.reset();
 		m_lastDrawTriangles = 0;
 
 		// try create a new one
@@ -6213,6 +6310,7 @@ void ParaEngine::CBipedObject::SetAssetFileName(const std::string& sFilename)
 		else
 		{
 			m_pMultiAnimationEntity = pNewModel;
+			RecordCharacterLod(-1,-1,0);
 			m_lastDrawTriangles = 0;
 			SetPrimaryTechniqueHandle(pNewModel->GetPrimaryTechniqueHandle());
 			SetParamsFromAsset();
@@ -6495,6 +6593,10 @@ int CBipedObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("BootHeight", FieldType_Float, (void*)SetBootHeight_s, (void*)GetBootHeight_s, NULL, "", bOverride);
 
 	pClass->AddField("MovementStyle", FieldType_Int, (void*)SetMovementStyle_s, (void*)GetMovementStyle_s, NULL, "", bOverride);
+	pClass->AddField("CharacterWalkSpeed", FieldType_Float, (void*)SetCharacterWalkSpeed_s, NULL, NULL, "", bOverride);
+	pClass->AddField("CharacterWalkOffset", FieldType_Vector3, NULL, (void*)GetCharacterWalkOffset_s, NULL, "", bOverride);
+	pClass->AddField("CharacterLOD", FieldType_Int, NULL, (void*)GetCharacterLod_s, NULL, "", bOverride);
+	pClass->AddField("CharacterTriangles", FieldType_Int, NULL, (void*)GetCharacterTriangles_s, NULL, "", bOverride);
 	pClass->AddField("WalkSpeed", FieldType_Float, NULL, (void*)GetMaxSpeed_s, NULL, "", bOverride);
 	pClass->AddField("CurrentSpeed", FieldType_Float, (void*)SetSpeed_s, (void*)GetSpeed_s, NULL, "", bOverride);
 	pClass->AddField("VerticalSpeed", FieldType_Float, (void*)SetVerticalSpeed_s, (void*)GetVerticalSpeed_s, NULL, "", bOverride);

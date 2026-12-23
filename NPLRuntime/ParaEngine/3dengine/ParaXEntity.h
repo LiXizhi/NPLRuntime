@@ -6,7 +6,7 @@
 namespace ParaEngine
 {
 	class CParaXModel;
-	namespace RealWorld { class ModelCache; struct ModelSlot; }
+	namespace RealWorld { class ModelCache; struct ModelSlot; struct CharacterProfiles; }
 
 	struct ParaXEntity : public AssetEntity
 	{
@@ -29,6 +29,18 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(ParaXEntity, GetRealWorldTriangles_s, int*) { *p1 = cls->GetRealWorldTriangles(); return S_OK; }
 		ATTRIBUTE_METHOD1(ParaXEntity, GetRealWorldAnimal_s, bool*) { *p1 = cls->HasRealWorldAnimal(); return S_OK; }
 		bool HasRealWorldAnimal() const;
+		bool HasCharacterProfiles() const { return m_characterProfiles != nullptr; }
+		void RegisterCharacterProfiles();
+		int CharacterProfileDemand() const;
+		ATTRIBUTE_METHOD(ParaXEntity, RegisterCharacterProfiles_s) { cls->RegisterCharacterProfiles(); return S_OK; }
+		ATTRIBUTE_METHOD1(ParaXEntity, GetCharacterDemand_s, int*) { *p1 = cls->CharacterProfileDemand(); return S_OK; }
+		void SetCharacterProfile(int tier, const char* text);
+		int CharacterProfileMask() const;
+		ATTRIBUTE_METHOD1(ParaXEntity, SetCharacterMedium_s, const char*) { cls->SetCharacterProfile(1,p1); return S_OK; }
+		ATTRIBUTE_METHOD1(ParaXEntity, SetCharacterLow_s, const char*) { cls->SetCharacterProfile(2,p1); return S_OK; }
+		ATTRIBUTE_METHOD1(ParaXEntity, SetCharacterFar_s, const char*) { cls->SetCharacterProfile(3,p1); return S_OK; }
+		ATTRIBUTE_METHOD1(ParaXEntity, SetCharacterCrowd_s, const char*) { cls->SetCharacterProfile(4,p1); return S_OK; }
+		ATTRIBUTE_METHOD1(ParaXEntity, GetCharacterMask_s, int*) { *p1 = cls->CharacterProfileMask(); return S_OK; }
 		void SetRealWorldProfile(const char* text);
 		int GetRealWorldTriangles() const;
 
@@ -171,6 +183,7 @@ namespace ParaEngine
 		std::weak_ptr<RealWorld::ModelSlot> m_realWorldSurface;
 		uint64_t m_appearanceRevision = 0;
 		std::weak_ptr<const std::string> m_realWorldProfile;
+		std::unique_ptr<RealWorld::CharacterProfiles> m_characterProfiles;
 	};
 
 	typedef AssetManager<ParaXEntity>  ParaXEntityManager;

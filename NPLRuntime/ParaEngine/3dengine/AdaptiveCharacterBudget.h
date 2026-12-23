@@ -42,6 +42,9 @@ namespace ParaEngine
         int GetShadowAllowance() const { return m_effective / 3; }
         void SetEnabled(bool enabled) { m_enabled = enabled; Reset(m_configured, m_profile); }
         void ReportExceeded() { ++m_culled; }
+        // Reducing generated crowd detail is also pressure on the budget,
+        // but does not count as a hidden character.
+        void ReportReducedDetail() { m_windowExceeded = true; }
 
         // Called once per main scene frame, before any reflection/shadow passes.
         void Update(double fps, double seconds, bool active, double targetInterval = 0)

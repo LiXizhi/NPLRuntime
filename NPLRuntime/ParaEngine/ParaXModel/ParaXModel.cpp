@@ -10,6 +10,7 @@
 #include "ParaEngine.h"
 #include <algorithm>
 #include "ParaWorldAsset.h"
+#include "ParaXEntity.h"
 #include "SceneObject.h"
 #include "effect_file.h"
 #include "ShadowVolume.h"
@@ -1899,7 +1900,7 @@ void CParaXModel::DrawPass(ModelRenderPass& p)
 	} while (1);
 }
 
-bool CParaXModel::CanUseGpuSkinning() const
+bool CParaXModel::CanUseGpuSkinning(SceneState* scene) const
 {
 	if (m_bGpuSkinBufferFailed)
 		return false;
@@ -1918,10 +1919,17 @@ bool CParaXModel::CanUseGpuSkinning() const
 	if (animGeometry)
 	{
 		if (m_header.type == PARAX_MODEL_BMAX)
-			return false;
-		const bool supportsLegacyGeometry = pDevice->GetBackendType() == ERHIBackend::WebGPU ||
-			pDevice->GetBackendType() == ERHIBackend::OpenGL;
-		if (!supportsLegacyGeometry)
+		{
+			// MeshParaX's generated citizen source also declares geometry
+			// animation, but deforms only by bone weights. Avoid streaming
+			// it on the CPU while a requested detail level is being built.
+			auto* owner = scene ? scene->GetCurrentSceneObject() : nullptr;
+			auto* asset = owner && owner->IsBiped() && !owner->GetModelLook() ? owner->GetPrimaryAsset() : nullptr;
+			auto* rig = asset && asset->GetType() == AssetEntity::parax ? static_cast<ParaXEntity*>(asset) : nullptr;
+			if (!rig || !rig->HasCharacterProfiles() || rig->TryGetModel(0) != this)
+				return false;
+		}
+		else if (pDevice->GetBackendType() != ERHIBackend::WebGPU && pDevice->GetBackendType() != ERHIBackend::OpenGL)
 			return false;
 	}
 	const int maxGpuBones = pDevice->GetCaps().GetMaxGpuSkinningBones();
@@ -2659,7 +2667,7 @@ void CParaXModel::drawModel(SceneState* pSceneState, CParameterBlock* pMaterialP
 		}
 	}
 
-	if (!bUseRigidBodyGpu && pEffectMgr->GetCurrentEffectFile() != 0 && CanUseGpuSkinning())
+	if (!bUseRigidBodyGpu && pEffectMgr->GetCurrentEffectFile() != 0 && CanUseGpuSkinning(pSceneState))
 	{
 		if (nRenderMethod == SOFT_ANIM || nRenderMethod == SHADER_ANIM)
 		{

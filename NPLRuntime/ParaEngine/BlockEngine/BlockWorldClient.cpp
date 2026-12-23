@@ -295,6 +295,7 @@ namespace ParaEngine
 		m_realWorldCache.reset();
 		m_realWorldModels.reset();
 		m_refinedModels.reset();
+		m_distantCharacters.reset();
 		m_realWorldModelStyle = 1;
 		CBlockWorld::LeaveWorld();
 		m_pMultiFrameRenderer->m_impostors->Reset();
@@ -2208,6 +2209,7 @@ namespace ParaEngine
 	{
 		if (m_realWorldModels) m_realWorldModels->clear();
 		if (m_refinedModels) m_refinedModels->clear();
+		if (m_distantCharacters) m_distantCharacters->clear();
 		m_distantTerrain.ReleaseGraphics();
 		m_sharedIndexBuffer.ReleaseBuffer();
 		m_deferredLights.reset();
@@ -2226,6 +2228,7 @@ namespace ParaEngine
 	{
 		if (m_realWorldModels) m_realWorldModels->clear(true);
 		if (m_refinedModels) m_refinedModels->clear(true);
+		if (m_distantCharacters) m_distantCharacters->clear(true);
 		m_distantTerrain.ReleaseGraphics();
 		m_sharedIndexBuffer.RendererRecreated();
 		m_deferredLights.reset();
@@ -2521,6 +2524,23 @@ namespace ParaEngine
 			if (effect) effect->LoadAsset();
 		}
 		return effect && effect->IsValid() ? effect.get() : stock;
+	}
+
+	int BlockWorldClient::GetDistantCharacterStat(int stat) const
+	{
+		if (stat==2) return int(RealWorld::ModelCache::characterRequests & 0x7fffffff);
+		if (!m_distantCharacters) return 0;
+		return stat ? m_distantCharacters->builds() : m_distantCharacters->bytes();
+	}
+
+	RealWorld::ModelCache* BlockWorldClient::GetDistantCharacters()
+	{
+		if (!m_distantCharacters)
+		{
+			m_distantCharacters = std::make_shared<RealWorld::ModelCache>();
+			m_distantCharacters->configureDistantCharacters();
+		}
+		return m_distantCharacters.get();
 	}
 
 	RealWorld::ModelCache* BlockWorldClient::GetRefinedModels()
@@ -5443,6 +5463,9 @@ namespace ParaEngine
 		pClass->AddField("RealWorldModelCount", FieldType_Int, NULL, (void*)GetRealWorldModelCount_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldModelPending", FieldType_Int, NULL, (void*)GetRealWorldModelPending_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldModelBytes", FieldType_Int, NULL, (void*)GetRealWorldModelBytes_s, NULL, NULL, bOverride);
+		pClass->AddField("DistantCharacterBytes", FieldType_Int, NULL, (void*)GetDistantCharacterBytes_s, NULL, NULL, bOverride);
+		pClass->AddField("DistantCharacterBuilds", FieldType_Int, NULL, (void*)GetDistantCharacterBuilds_s, NULL, NULL, bOverride);
+		pClass->AddField("CharacterProfileRequests", FieldType_Int, NULL, (void*)GetCharacterRequests_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldModelBuilds", FieldType_Int, NULL, (void*)GetRealWorldModelBuilds_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldWear", FieldType_Int, (void*)SetRealWorldWear_s, (void*)GetRealWorldWear_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldPending", FieldType_Int, NULL, (void*)GetRealWorldPending_s, NULL, NULL, bOverride);
