@@ -113,6 +113,7 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(CBlockWorld, GetMaxCacheRegionCount_s, int*) { *p1 = cls->GetMaxCacheRegionCount(); return S_OK; }
 		ATTRIBUTE_METHOD1(CBlockWorld, SetMaxCacheRegionCount_s, int) { cls->SetMaxCacheRegionCount(p1); return S_OK; }
 
+		ATTRIBUTE_METHOD1(CBlockWorld, GetNumOfFailedBlockRegion_s, int*) { *p1 = cls->GetNumOfFailedBlockRegion(); return S_OK; }
 		ATTRIBUTE_METHOD1(CBlockWorld, GetNumOfLockedBlockRegion_s, int*) { *p1 = cls->GetNumOfLockedBlockRegion(); return S_OK; }
 		ATTRIBUTE_METHOD1(CBlockWorld, GetNumOfBlockRegion_s, int*) { *p1 = cls->GetNumOfBlockRegion(); return S_OK; }
 		ATTRIBUTE_METHOD1(CBlockWorld, GetTotalNumOfLoadedChunksInLockedBlockRegion_s, int*) { *p1 = cls->GetTotalNumOfLoadedChunksInLockedBlockRegion(); return S_OK; }
@@ -517,6 +518,9 @@ namespace ParaEngine
 
 		/** get the total number of locked bock regions. If this is not 0, it means that the world loading is still going on in background thread. */
 		int GetNumOfLockedBlockRegion();
+		std::bitset<64 * 64> FailedRegionFiles() const;
+		void RememberFailedRegions(const std::bitset<64 * 64>& failed) { m_unloadedFailedRegions |= failed; }
+		int GetNumOfFailedBlockRegion() const { return static_cast<int>(FailedRegionFiles().count()); }
 		int GetTotalNumOfLoadedChunksInLockedBlockRegion();
 		int GetNumOfBlockRegion();
 
@@ -737,6 +741,8 @@ namespace ParaEngine
 		typedef BlockRegion* BlockRegionPtr;
 		BlockRegionPtr* m_pRegions;
 		std::map<int, BlockRegion*> m_regionCache;
+		// A failed quick save must not replace its committed RAW after eviction.
+		std::bitset<64 * 64> m_unloadedFailedRegions;
 
 		//Block templates
 		std::map<uint16_t, BlockTemplate*> m_blockTemplates;

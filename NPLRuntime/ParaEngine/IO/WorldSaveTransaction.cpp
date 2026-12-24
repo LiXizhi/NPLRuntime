@@ -657,7 +657,25 @@ namespace
 			}
 			// The rename is the commit point. Failed cleanup must never turn a
 			// successful save back into a rollback on the next launch.
+#ifdef _WIN32
+			// A reader that briefly omits FILE_SHARE_DELETE can block the
+			// directory rename after all writes have already been flushed.
+			// Keep the journal locked and retry only this atomic operation.
+			for (unsigned attempt = 0; !Rename(pending, done); ++attempt)
+			{
+				const DWORD error = GetLastError();
+				if (attempt >= 4 || (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION &&
+					error != ERROR_ACCESS_DENIED))
+				{
+					OUTPUT_LOG("world save could not seal journal (error %lu)\n", error);
+					return false;
+				}
+				if (!attempt) OUTPUT_LOG("world save retrying journal rename (error %lu)\n", error);
+				Sleep(2u << attempt);
+			}
+#else
 			if (!Rename(pending, done)) return false;
+#endif
 			if (!FlushDirectory(folder))
 			{
 				// The rename became visible but its persistence is uncertain.

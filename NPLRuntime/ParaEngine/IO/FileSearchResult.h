@@ -2,6 +2,7 @@
 #include <vector>
 #include <string>
 #include <set>
+#include <map>
 
 namespace ParaEngine
 {
@@ -57,7 +58,17 @@ namespace ParaEngine
 		void InitSearch(const std::string& sRootPath, int nSubLevel = 0, int nMaxFilesNum = 50, int nFrom = 0);
 
 		void SetRootPath(const std::string& sRoot);
+
+		// A world archive can contain source text that ordinary relative
+		// asset lookups must never resolve from the writable overlay.
+		void SetWorldSource(int index, const std::string& path) { m_worldSources[index] = path; }
+		const std::string* GetWorldSource(int index) const
+		{
+			const auto it = m_worldSources.find(index);
+			return it == m_worldSources.end() ? nullptr : &it->second;
+		}
 	protected:
+		std::map<int, std::string> m_worldSources;
 		std::string m_rootPath;
 		std::vector<CFileFindData> m_results;
 		std::set<std::string> m_filenames;

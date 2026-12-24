@@ -22,6 +22,7 @@ CSearchResult::~CSearchResult()
 
 void CSearchResult::Release()
 {
+	m_worldSources.clear();
 	m_rootPath.clear();
 	m_results.clear();
 	m_filenames.clear();
@@ -30,6 +31,7 @@ void CSearchResult::Release()
 
 void CSearchResult::InitSearch(const string& sRootPath, int nSubLevel, int nMaxFilesNum, int nFrom)
 {
+	m_worldSources.clear();
 	m_rootPath = sRootPath;
 	m_results.clear();
 	m_filenames.clear();

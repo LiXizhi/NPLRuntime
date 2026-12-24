@@ -664,6 +664,15 @@ namespace AsyncWorldBackup
 			return name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
 		}
 
+		bool CodeBlockSource(const std::string& name)
+		{
+			constexpr char folder[] = ".codeblock/";
+			constexpr auto n = sizeof(folder) - 1;
+			return name.size() > n && name.compare(0, n, folder) == 0 && name[n] != '.' &&
+				name.find('/', n) == name.npos && (EndsWith(name, ".lua") || EndsWith(name, ".npl") ||
+					EndsWith(name, ".js") || EndsWith(name, ".py"));
+		}
+
 		fs::path DiskPath(const std::string& path)
 		{
 #if defined(_WIN32) && defined(DEFAULT_FILE_ENCODING)
@@ -784,7 +793,7 @@ namespace AsyncWorldBackup
 					for (auto& c : lower) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
 					// The distant terrain cache is regenerated independently and
 					// can be replaced while reading back a verified ZIP.
-					if (lower.empty() || lower.front() == '.' || EndsWith(lower, ".writing") ||
+					if (lower.empty() || (lower.front() == '.' && (isPrivate || !CodeBlockSource(lower))) || EndsWith(lower, ".writing") ||
 						EndsWith(lower, ".raw.lod") || (isPrivate && EndsWith(lower, ".region.imp"))) continue;
 					const bool staged = lower.find("blockworld.lastsave/") == 0;
 					std::string member = relative;
@@ -798,7 +807,8 @@ namespace AsyncWorldBackup
 					if (!staged && !entry.m_filename.empty()) continue;
 					const auto dest = name + "/" + member;
 					if (dest.size() >= UINT16_MAX || entries.size() >= UINT16_MAX) return false;
-					auto source = folder + relative;
+					const auto* physical = files.GetWorldSource(i);
+					auto source = physical ? *physical : folder + relative;
 					if (!CFileUtils::IsAbsolutePath(source)) source = CFileUtils::GetFullPathForFilename(source);
 					if (source.empty()) return false;
 					entry.Init(dest.c_str(), source.c_str());

@@ -69,6 +69,7 @@ namespace ParaEngine
 
 	void BlockChunk::Reset()
 	{
+		++m_meshRevision;
 		std::fill(m_blockIndices.begin(),m_blockIndices.end(),-1);
 		m_blocks.clear();
 		if (m_occupiedCells && m_ownerBlockRegion) m_ownerBlockRegion->SetSectionOccupied(m_chunkId_rs, false);
@@ -864,7 +865,7 @@ namespace ParaEngine
 		int nIndexSize = (int)m_blockIndices.size();
 		if (nIndexSize > 0)
 		{
-			for (int blockIndex = 1; blockIndex < nIndexSize; ++blockIndex)
+			for (int blockIndex = 0; blockIndex < nIndexSize; ++blockIndex)
 			{
 				if (m_blockIndices[blockIndex] >= 0)
 				{
@@ -888,6 +889,7 @@ namespace ParaEngine
 
 	void BlockChunk::SetDirty(bool val)
 	{
+		if (val) ++m_meshRevision;
 		m_nDirty = val ? (m_nDirty==0 ? 1 : (m_nDirty | 0x1)) : 0;
 	}
 
@@ -899,6 +901,7 @@ namespace ParaEngine
 
 	void BlockChunk::SetDirtyByNeighbor()
 	{
+		++m_meshRevision;
 		m_nDirty |= 0x2;
 	}
 

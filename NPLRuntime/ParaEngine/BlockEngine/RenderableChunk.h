@@ -295,6 +295,8 @@ namespace ParaEngine
 		int32_t m_packedChunkID;
 		std::atomic<bool> m_isDirty;
 		bool m_pendingClean = false;
+		bool m_pendingInterrupted = false;
+		bool m_retryMesh = false;
 		// Zero source denotes a synchronous build with no world-lock handoff.
 		uint64_t m_pendingSource = 0;
 		uint64_t m_pendingRevision = 0;

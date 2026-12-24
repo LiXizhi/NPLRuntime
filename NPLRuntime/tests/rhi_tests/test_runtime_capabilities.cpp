@@ -47,15 +47,15 @@ int main()
 	Check(!std::strcmp(Name(A::X64), "x64") && !std::strcmp(Name(A::X64, true), "amd64"), "NPL names");
 	Features cpu;
 	cpu.process = A::X64;
-	constexpr unsigned sse = 3u << 19, avx = 7u << 26;
+	constexpr unsigned sse = 3u << 19, avx = 7u << 26, sse2 = 1u << 26;
 	for (unsigned missing : { 1u << 26, 1u << 27, 1u << 28 })
 	{
-		DecodeX86(cpu, sse | (avx & ~missing), [] { Check(false, "XGETBV when unavailable"); return 0; });
+		DecodeX86(cpu, sse | (avx & ~missing), sse2, [] { Check(false, "XGETBV when unavailable"); return 0; });
 		Check(!cpu.avx && cpu.sse42, "AVX requires CPU and OS support");
 	}
 	for (unsigned state : { 0u, 2u, 4u, 6u, 7u })
 	{
-		DecodeX86(cpu, avx, [state] { return state; });
+		DecodeX86(cpu, avx, sse2, [state] { return state; });
 		Check(cpu.avx == ((state & 6u) == 6u), "both XMM and YMM must be enabled");
 	}
 	// Check every subset of the five CPUID bits, including guests that
@@ -67,15 +67,21 @@ int main()
 	for (unsigned count : { 0u, popcnt })
 	{
 		cpu.process = arch;
-		DecodeX86(cpu, bits | older | count, [] { return 0; });
+		DecodeX86(cpu, bits | older | count, sse2, [] { return 0; });
 		Check(cpu.sse42 == (bits == sse), "SSE4.1 and SSE4.2 reporting");
 		Check(cpu.popcnt == (count != 0), "POPCNT reporting");
-		CheckPhysics(cpu, bits == sse && (arch == A::X86 || (older == (sse3 | ssse3) && count)));
+		CheckPhysics(cpu, (arch == A::X86 && Win32JoltUsesSse2) || (bits == sse && older == (sse3 | ssse3) && count));
 	}
+	cpu.process = A::X86;
+	cpu.host = A::X64;
+	DecodeX86(cpu, 0, sse2, [] { return 0; });
+	CheckPhysics(cpu, Win32JoltUsesSse2);
+	DecodeX86(cpu, sse, 0, [] { return 0; });
+	CheckPhysics(cpu, false);
 	Check(!CanUseAvxLibrary(cpu, true) && CanUseAvxLibrary(cpu, false), "baseline or AVX dependency");
 	cpu.host = A::Arm64;
 	cpu.process = A::X64;
-	DecodeX86(cpu, sse | sse3 | ssse3 | avx, [] { return 6; });
+	DecodeX86(cpu, sse | sse3 | ssse3 | avx, sse2, [] { return 6; });
 	Check(cpu.avx && cpu.sse42, "AVX and SSE4.2 do not imply POPCNT");
 	CheckPhysics(cpu, false);
 	for (const char* name : { "mujoco", "MuJoCo_d.DLL", "ONNXRUNTIME", "onnxruntime.dll", "onnxruntime_d" })

@@ -45,6 +45,9 @@ namespace ParaEngine
 
 		static bool FileExistRaw(const char* filename);
 
+		/** True only for a missing physical file. A Windows access error is inconclusive. */
+		static bool IsDiskFileMissing(const char* filename);
+
 		/** this is low level, use with care. Once added, can not be removed. */
 		static bool AddDiskSearchPath(const std::string& sFile, bool nFront = false);
 

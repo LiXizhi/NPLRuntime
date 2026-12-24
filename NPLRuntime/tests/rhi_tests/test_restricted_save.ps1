@@ -46,6 +46,12 @@ New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
     $world = Join-Path $install 'worlds\Test'
     New-Item -ItemType Directory -Path (Join-Path $world 'blockWorld.lastsave') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $world '.codeblock') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $world 'www') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $world '.codeblock\test.lua'), 'original')
+    [IO.File]::WriteAllText((Join-Path $world 'www\camera.js'), 'original')
+    New-Item -ItemType Directory -Path (Join-Path $install 'worlds\Deleted') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $install 'worlds\Deleted\tag.xml'), 'factory')
     New-Item -ItemType Directory -Path (Join-Path $install 'config') | Out-Null
     [IO.File]::WriteAllText((Join-Path $world 'history.txt'), 'old')
     [IO.File]::WriteAllText((Join-Path $world 'edit.txt'), 'abc')

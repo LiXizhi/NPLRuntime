@@ -189,6 +189,9 @@ namespace ParaEngine
 		// blocks pool that grows automatically as new blocks are added, removed. 
 		std::vector<Block> m_blocks;
 		uint32 m_nDirty;
+		// Section-local geometry version, protected by the world/region locks.
+		// Zero is reserved for a missing section. Clearing dirty bits never rewinds it.
+		uint64_t m_meshRevision = 1;
 		bool m_lightingInitialized = false;
 		uint16 m_isBoundaryChunk;
 		uint16 m_emptyBlockSlotIndex;
@@ -230,6 +233,7 @@ namespace ParaEngine
 		bool HasBlocks() const { return m_occupiedCells != 0; }
 
 		inline bool IsDirty() const { return m_nDirty > 0; }
+		uint64_t MeshRevision() const { return m_meshRevision; }
 		/** set dirty by block changes in this chunk */
 		void SetDirty(bool val);
 		/** set dirty by neighbor block change. */
@@ -364,6 +368,6 @@ namespace ParaEngine
 		uint16_t GetRenderVisibilityGraph();
 		uint16_t GetVisibilityGraph();
 		uint16_t GetOpaqueLayerMask();
-		inline void MarkVisibilityGraphDirty() { m_layerMaskDirty = m_bVisGraphDirty = true; }
+		inline void MarkVisibilityGraphDirty() { ++m_meshRevision; m_layerMaskDirty = m_bVisGraphDirty = true; }
 	};
 }

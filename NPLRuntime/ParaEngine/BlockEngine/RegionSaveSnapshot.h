@@ -12,6 +12,8 @@ namespace ParaEngine
 		std::string bytes;
 		bool extended = false;
 		uint64_t generation = 0;
+		// Changes on clear/replacement, unlike ordinary edits to the same region.
+		uint64_t source = 0;
 
 		// Compression and exclusive creation only. Publication belongs to
 		// the main thread and its existing world save transaction.

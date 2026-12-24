@@ -9,38 +9,21 @@ namespace ParaEngine
 		template<typename VALUE_TYPE>
 		static bool TryDecodeUInt32(CParaFile& source, VALUE_TYPE& value, int& nByteRead)
 		{
-			int b = 0;
-			if (source.read(&b, 1) == 0)
-				return false;
-			++nByteRead;
-			if ((b & 0x80) == 0)
+			uint32_t decoded = 0;
+			for (unsigned shift = 0; shift < 32; shift += 7)
 			{
-				// single-unsigned char
-				value = (VALUE_TYPE)b;
-				return true;
-			}
-
-			int shift = 7;
-
-			value = (VALUE_TYPE)(b & 0x7F);
-			bool keepGoing;
-			int i = 0;
-			do
-			{
-				if (source.read(&b, 1) == 0)
-					return false;
+				uint8_t b;
+				if (source.read(&b, 1) != 1) return false;
 				++nByteRead;
-
-				i++;
-				keepGoing = (b & 0x80) != 0;
-				value |= ((VALUE_TYPE)(b & 0x7F)) << shift;
-				shift += 7;
-			} while (keepGoing && i < 4);
-			if (keepGoing && i == 4)
-			{
-				return false;
+				if (shift == 28 && b > 0x0f) return false;
+				decoded |= uint32_t(b & 0x7f) << shift;
+				if (!(b & 0x80))
+				{
+					value = static_cast<VALUE_TYPE>(decoded);
+					return static_cast<uint32_t>(value) == decoded;
+				}
 			}
-			return true;
+			return false;
 		}
 
 		template<typename VALUE_TYPE>
@@ -104,19 +87,22 @@ namespace ParaEngine
 		}
 
 		template<typename VALUE_TYPE>
-		static void DecodeSkipOne(CParaFile& stream, std::vector<VALUE_TYPE>& list, int nStreamSize = 0xfffffff)
+		static bool DecodeSkipOne(CParaFile& stream, std::vector<VALUE_TYPE>& list, int nStreamSize, size_t limit)
 		{
 			VALUE_TYPE skip, take;
 			int last = 0;
 			int nByteRead = 0;
-			while (nByteRead<nStreamSize && TryDecodeUInt32(stream, skip, nByteRead)
-				&& TryDecodeUInt32(stream, take, nByteRead))
+			while (nByteRead < nStreamSize)
 			{
-				last += (int)skip + 1;
-				for (VALUE_TYPE i = 0; i <= take; i++) {
+				if (!TryDecodeUInt32(stream, skip, nByteRead) || !TryDecodeUInt32(stream, take, nByteRead) ||
+					nByteRead > nStreamSize || list.size() >= limit || take >= limit - list.size()) return false;
+				// The encoder stores -1 in the unsigned gap when the first cell is 0.
+				if (!list.empty() || skip != static_cast<VALUE_TYPE>(-1)) last += int(skip) + 1;
+				if (size_t(last) >= limit || take >= limit - last) return false;
+				for (size_t i = 0; i <= take; i++)
 					list.push_back(last++);
-				}
 			}
+			return true;
 		}
 
 		template<typename VALUE_TYPE>
@@ -136,21 +122,19 @@ namespace ParaEngine
 		}
 
 		template<typename VALUE_TYPE>
-		static void DecodeIntDeltaArray(CParaFile& stream, std::vector<VALUE_TYPE>& list, int nStreamSize = 0xfffffff)
+		static bool DecodeIntDeltaArray(CParaFile& stream, std::vector<VALUE_TYPE>& list, int nStreamSize, size_t limit)
 		{
-			VALUE_TYPE lastValue, delta;
-			int last = 0;
+			uint32_t last = 0;
 			int nByteRead = 0;
-
-			if (nByteRead<nStreamSize && TryDecodeUInt32(stream, lastValue, nByteRead))
+			while (nByteRead < nStreamSize)
 			{
-				list.push_back(lastValue);
-				while (nByteRead<nStreamSize && TryDecodeUInt32(stream, delta, nByteRead))
-				{
-					lastValue += delta;
-					list.push_back(lastValue);
-				}
+				VALUE_TYPE delta;
+				if (!TryDecodeUInt32(stream, delta, nByteRead) || nByteRead > nStreamSize ||
+					list.size() >= limit || delta >= limit - last) return false;
+				last += delta;
+				list.push_back(static_cast<VALUE_TYPE>(last));
 			}
+			return true;
 		}
 
 		/** Author: LiXizhi
@@ -187,22 +171,21 @@ namespace ParaEngine
 		}
 
 		template<typename VALUE_TYPE>
-		static void DecodeSameInteger(CParaFile& stream, std::vector<VALUE_TYPE>& list, int nStreamSize = 0xfffffff)
+		static bool DecodeSameInteger(CParaFile& stream, std::vector<VALUE_TYPE>& list, int nStreamSize, size_t limit)
 		{
 			VALUE_TYPE last;
 			uint32_t size = 0;
 			int nByteRead = 0;
-			while (nByteRead<nStreamSize && TryDecodeUInt32(stream, last, nByteRead))
+			while (nByteRead < nStreamSize)
 			{
-				list.push_back(last);
+				if (!TryDecodeUInt32(stream, last, nByteRead) || nByteRead > nStreamSize || list.size() >= limit)
+					return false;
 				size = 0;
-				if (nByteRead<nStreamSize && TryDecodeUInt32(stream, size, nByteRead))
-				{
-					for (uint32_t i = 0; i < size; i++) {
-						list.push_back(last);
-					}
-				}
+				if (nByteRead < nStreamSize && !TryDecodeUInt32(stream, size, nByteRead)) return false;
+				if (nByteRead > nStreamSize || size >= limit - list.size()) return false;
+				list.insert(list.end(), size + 1, last);
 			}
+			return true;
 		}
 
 		template<typename VALUE_TYPE>
@@ -241,15 +224,16 @@ namespace ParaEngine
 		}
 
 		template<typename VALUE_TYPE>
-		static void DecodeIntArray(CParaFile& stream, std::vector<VALUE_TYPE>& list, int nStreamSize = 0xfffffff)
+		static bool DecodeIntArray(CParaFile& stream, std::vector<VALUE_TYPE>& list, int nStreamSize)
 		{
-			VALUE_TYPE value;
-			int last = 0;
 			int nByteRead = 0;
-			while (nByteRead<nStreamSize && TryDecodeUInt32(stream, value, nByteRead))
+			while (nByteRead < nStreamSize)
 			{
+				VALUE_TYPE value;
+				if (!TryDecodeUInt32(stream, value, nByteRead) || nByteRead > nStreamSize) return false;
 				list.push_back(value);
 			}
+			return true;
 		}
 	};
 

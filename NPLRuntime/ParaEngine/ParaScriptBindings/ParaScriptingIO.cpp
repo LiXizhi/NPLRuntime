@@ -9,6 +9,7 @@
 #include "ParaEngine.h"
 #include "FileManager.h"
 #include "FileUtils.h"
+#include "IO/WorldFileList.h"
 #include "NPL/DownloadFileWork.h"
 #include "ZipArchive.h"
 #include "ZipWriter.h"
@@ -104,6 +105,10 @@ namespace ParaScripting
 				return false;
 		}
 		// CopyFile may resolve an asset through the manifest. Keep the world lock.
+#ifdef WIN32
+		const auto source = ParaEngine::WorldSourcePath(src);
+		if (!source.empty()) src = source.c_str();
+#endif
 		return CParaFile::CopyFile(src, dest, bOverride);
 	}
 
@@ -329,6 +334,11 @@ namespace ParaScripting
 			if (mode[1] != 'w')
 			{
 				file.m_pFile.reset(new CParaFile());
+#ifdef WIN32
+				// Editors read code as data. Keep module and plugin lookup separate.
+				const auto source = ParaEngine::WorldSourcePath(filename);
+				if (!source.empty()) filename = source.c_str();
+#endif
 				// Resolve the manifest under the lock. Only this file's disk read may yield.
 				DownloadFileWork::OpenTarget target(file.m_pFile.get());
 				file.m_pFile->OpenAssetFile(filename);
@@ -499,6 +509,9 @@ namespace ParaScripting
 
 	bool ParaIO::DoesFileExist(const char* filename, bool bSearchZipFiles)
 	{
+#ifdef WIN32
+		if (!ParaEngine::WorldSourcePath(filename).empty()) return true;
+#endif
 		if (CParaFile::DoesFileExist(filename, bSearchZipFiles, true))
 			return true;
 #ifdef WIN32
@@ -640,6 +653,10 @@ namespace ParaScripting
 			if (pData)
 			{
 				output["filename"] = pData->m_sFileName;
+				if (const auto* source = m_pResult->GetWorldSource(nIndex))
+					output["worldsource"] = *source;
+				else
+					output["worldsource"] = luabind::nil;
 				output["filesize"] = (int)(pData->m_dwFileSize);
 				output["fileattr"] = (int)(pData->m_dwFileAttributes);
 
@@ -843,11 +860,19 @@ namespace ParaScripting
 		if (sFilePath == NULL)
 			return 0;
 
+#ifdef WIN32
+		const auto source = ParaEngine::WorldSourcePath(sFilePath);
+		if (!source.empty()) sFilePath = source.c_str();
+#endif
 		return CParaFile::GetFileSize(sFilePath);
 	}
 
 	bool ParaIO::GetFileInfo(const char* sFilePath, const object& inout)
 	{
+#ifdef WIN32
+		const auto source = ParaEngine::WorldSourcePath(sFilePath);
+		if (!source.empty()) sFilePath = source.c_str();
+#endif
 		CParaFileInfo fileInfo;
 		if (CParaFile::GetFileInfo(sFilePath, fileInfo))
 		{

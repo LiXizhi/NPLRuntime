@@ -1,4 +1,5 @@
 #include "WindowsGraphicsRecovery.h"
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -10,6 +11,27 @@ using ParaEngine::WindowsGraphicsRecovery;
 namespace
 {
 	int forwarded = 0;
+
+	bool CheckScreenReset()
+	{
+		using Reset = WindowsGraphicsRecovery::ScreenReset;
+		using Action = Reset::Action;
+		using namespace std::chrono_literals;
+		Reset reset;
+		const auto now = Reset::Clock::time_point{};
+		if (reset.Failed(false, now) != Action::Retry || reset.Failed(false, now) != Action::Retry ||
+			reset.Failed(false, now) != Action::RestoreWindow)
+			return false;
+		// A switch to windowed mode gets a fresh retry budget.
+		reset = {};
+		if (reset.Failed(true, now) != Action::Retry || reset.Failed(true, now) != Action::Retry ||
+			reset.Failed(true, now) != Action::Suspend || reset.RetryDue(now + 999ms) ||
+			!reset.RetryDue(now + 1s) || reset.Failed(true, now + 1s) != Action::Suspend ||
+			reset.RetryDue(now + 1999ms) || !reset.RetryDue(now + 2s))
+			return false;
+		reset = {};
+		return !reset.Suspended() && !reset.RetryDue(now + 10s) && reset.Failed(false, now) == Action::Retry;
+	}
 
 	LONG WINAPI HostFilter(EXCEPTION_POINTERS*)
 	{
@@ -335,7 +357,7 @@ int main()
 	const auto directory = std::filesystem::temp_directory_path() /
 		(L"ParaEngine-recovery-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
 	const bool created = std::filesystem::create_directory(directory);
-	const bool passed = redirected && created && CheckRecovery(directory) && CheckStartupFallback() && CheckChainedLoss() && CheckRestart();
+	const bool passed = redirected && created && CheckScreenReset() && CheckRecovery(directory) && CheckStartupFallback() && CheckChainedLoss() && CheckRestart();
 	if (created)
 		std::filesystem::remove_all(directory);
 	RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);

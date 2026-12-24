@@ -1358,7 +1358,23 @@ namespace ParaEngine
 		};
 		HRESULT hr = m_swapChain->SetFullscreenState(isWindowed ? FALSE : TRUE, nullptr);
 		if (FAILED(hr))
-			return fail(hr, "SetFullscreenState");
+		{
+			if (CheckDeviceLost(hr, "SetFullscreenState"))
+				return false;
+			// Refusing to leave exclusive mode cannot be handled by the
+			// borderless fallback. Retry unless DXGI is already windowed.
+			if (isWindowed)
+			{
+				BOOL exclusive = TRUE;
+				const HRESULT state = m_swapChain->GetFullscreenState(&exclusive, nullptr);
+				if (FAILED(state)) return fail(state, "GetFullscreenState");
+				if (exclusive) return fail(hr, "SetFullscreenState");
+			}
+			// The host has already applied the borderless window style. DXGI can
+			// refuse exclusive access on remote desktops or after focus loss.
+			OUTPUT_LOG("ParaRHI: D3D11 SetFullscreenState(%d) refused (hr=0x%08X), continuing in %s mode\n",
+				isWindowed ? 0 : 1, static_cast<unsigned int>(hr), isWindowed ? "windowed" : "borderless");
+		}
 		hr = m_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
 		if (FAILED(hr))
 			return fail(hr, "ResizeBuffers");

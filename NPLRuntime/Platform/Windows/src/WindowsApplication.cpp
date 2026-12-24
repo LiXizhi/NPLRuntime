@@ -819,7 +819,10 @@ namespace ParaEngine
 	void CWindowsApplication::EnablePassiveRendering(bool bEnable)
 	{
 		m_bPassiveRendering = bEnable;
-		setRenderEnabled(!bEnable);
+		if (m_renderBeforeReset)
+			m_renderBeforeReset = !bEnable;
+		else
+			setRenderEnabled(!bEnable);
 	}
 
 	bool CWindowsApplication::IsPassiveRenderingEnabled()
@@ -1210,7 +1213,7 @@ namespace ParaEngine
 	HRESULT CWindowsApplication::InitDeviceObjects()
 	{
 		m_deviceLossHandled = false;
-		m_deviceResetPending = false;
+		FinishScreenReset();
 		if (!m_graphicsRecovery->IsRunningTrial() && m_pRenderDevice)
 		{
 			const std::string active = RHIBackendRegistry::GetBackendName(m_pRenderDevice->GetBackendType());
@@ -1512,18 +1515,35 @@ namespace ParaEngine
 
 		// Check even when rendering is paused and Present cannot report a loss.
 		if (CheckGraphicsDeviceLost(true)) return;
-		if (!m_deviceLossHandled && bHasNativeWindow && Is3DRenderingEnabled() && !UpdateScreenDevice())
+		if (!m_deviceLossHandled && m_screenReset.RetryDue(frameStart))
+			m_bUpdateScreenDevice = true;
+		if (!m_deviceLossHandled && bHasNativeWindow && Is3DRenderingEnabled() && m_bUpdateScreenDevice && !UpdateScreenDevice())
 		{
 			if (CheckGraphicsDeviceLost(true)) return;
 			if (!m_deviceLossHandled)
 			{
-				// A transient resize failure leaves the back buffer invalid.
-				// Retry through the event loop without drawing to released views.
-				m_bUpdateScreenDevice = true;
-				NextLoop(50, &CWindowsApplication::handle_mainloop_timer, this);
-				return;
+				using Action = WindowsGraphicsRecovery::ScreenReset::Action;
+				if (!m_renderBeforeReset) m_renderBeforeReset = getRenderEnabled();
+				const bool suspended = m_screenReset.Suspended();
+				switch (m_screenReset.Failed(m_cfg.isWindowed, std::chrono::steady_clock::now()))
+				{
+				case Action::Retry:
+					m_bUpdateScreenDevice = true;
+					break;
+				case Action::RestoreWindow:
+					OUTPUT_LOG("ParaRHI: fullscreen reset failed repeatedly, restoring windowed mode\n");
+					SetWindowedMode(true);
+					break;
+				case Action::Suspend:
+					if (!suspended)
+						OUTPUT_LOG("ParaRHI: reset failed, suspending rendering and retrying once per second\n");
+					break;
+				}
 			}
 		}
+		// DoWork still runs NPL, input and simulation. Only a successful
+		// reset can restore rendering, never a tick between attempts.
+		if (m_renderBeforeReset) setRenderEnabled(false);
 
 		FrameStageTrace::Mark("screen");
 		const HRESULT frame = DoWork();
@@ -1538,6 +1558,12 @@ namespace ParaEngine
 		if (GetAppState() == PEAppState_Exiting || HasClosingRequest() || (bHasNativeWindow && pWindow->ShouldClose()))
 		{
 			MainLoopStop();
+			return;
+		}
+
+		if (m_renderBeforeReset)
+		{
+			NextLoop(50, &CWindowsApplication::handle_mainloop_timer, this);
 			return;
 		}
 
@@ -1776,6 +1802,7 @@ namespace ParaEngine
 			return true;
 
 		m_cfg.isWindowed = bWindowed;
+		m_screenReset = {};
 		m_bModeChanged = true;
 		return UpdateScreenMode();
 	}
@@ -1961,6 +1988,17 @@ namespace ParaEngine
 		return false;
 	}
 
+	void CWindowsApplication::FinishScreenReset()
+	{
+		m_deviceResetPending = false;
+		m_screenReset = {};
+		if (m_renderBeforeReset)
+		{
+			setRenderEnabled(*m_renderBeforeReset);
+			m_renderBeforeReset.reset();
+		}
+	}
+
 	bool CWindowsApplication::UpdateScreenDevice()
 	{
 		if (m_bUpdateScreenDevice && m_pRenderWindow)
@@ -1971,7 +2009,7 @@ namespace ParaEngine
 
 			auto pWinDelegate = static_cast<RenderWindowDelegate*>(m_pRenderWindow);
 			HWND hWnd = pWinDelegate->GetHandle();
-			bool bReset = m_deviceResetPending;
+			bool bReset = m_deviceResetPending || m_renderBeforeReset.has_value();
 
 			if (m_bModeChanged && hWnd)
 			{
@@ -2012,18 +2050,18 @@ namespace ParaEngine
 				if (!m_pRenderContext->ResetDevice(m_pRenderDevice, m_cfg))
 					return false;
 				auto hr = RestoreDeviceObjects();
-				if (FAILED(hr))
+				if (FAILED(hr) || !UpdateViewPort())
 				{
-					OUTPUT_LOG("reset render device failed because RestoreDeviceObjects failed: %d\n", hr);
+					OUTPUT_LOG("reset render device failed restoring objects or viewport (hr=%d)\n", hr);
 					InvalidateDeviceObjects();
 					return false;
 				}
-				m_deviceResetPending = false;
+				FinishScreenReset();
 				if (m_pGUIRoot.get())
 				{
 					m_pGUIRoot->SetUIScale(1.f, 1.f, true, true);
 				}
-				return UpdateViewPort();
+				return true;
 			}
 		}
 		return true;

@@ -27,6 +27,8 @@ namespace ParaEngine
 		/** recursive calls is possible and will be regarded as new readers at minimum cost. */
 		// Optional diagnostic job names must have static storage duration.
 		void BeginRead(const char* job = "read");
+		// Never queue a reader or bypass a pending writer.
+		bool TryBeginRead(const char* job = "try read");
 		void EndRead();
 
 		/* recursive calls with same id is supported. internally it uses a counter. 
@@ -144,6 +146,9 @@ namespace ParaEngine
 			mutex_.BeginRead(job_);
 			locked_ = true;
 		}
+
+		Scoped_ReadLock(Mutex& m, std::try_to_lock_t, const char* job = "try read")
+			: mutex_(m), job_(job), locked_(m.TryBeginRead(job)) {}
 
 		// Destructor releases the lock.
 		~Scoped_ReadLock()

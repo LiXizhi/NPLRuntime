@@ -337,6 +337,8 @@ namespace
 		while (!reading) std::this_thread::yield();
 		{
 			Scoped_WriteLock<BlockReadWriteLock> guard(world.GetReadWriteLock());
+			Scoped_ReadLock<BlockReadWriteLock> shared(lock, std::try_to_lock);
+			TEST_CHECK(shared.locked());
 			Scoped_WriteLock<BlockReadWriteLock> attempt(lock, std::try_to_lock);
 			TEST_CHECK(!attempt.locked() && !lock.HasWaitingWriters());
 		}
@@ -345,6 +347,8 @@ namespace
 		{
 			Scoped_WriteLock<BlockReadWriteLock> attempt(lock, std::try_to_lock);
 			TEST_CHECK(attempt.locked() && !lock.TryBeginWrite());
+			Scoped_ReadLock<BlockReadWriteLock> blocked(lock, std::try_to_lock);
+			TEST_CHECK(!blocked.locked());
 		}
 		region.SetLocked(true);
 		region.SetLocked(true);
@@ -366,7 +370,7 @@ namespace
 		region.DeleteAllBlocks();
 		TEST_CHECK(region.LastClearSucceeded() && region.GetTotalBytes() == emptyBytes);
 		region.SetLocked(true);
-		TEST_CHECK(BlockRegion::LoadFromFile_s(&region, "missing-p2-locked-region.raw") == S_OK);
+		TEST_CHECK(BlockRegion::LoadFromFile_s(&region, "") == S_OK);
 		TEST_CHECK(!region.TryLoadFromFile("missing-pending-region.raw"));
 		world.SuspendLightUpdate();
 		region.OnFrameMove();
@@ -530,9 +534,9 @@ namespace
 		auto& lock = world.GetReadWriteLock();
 		world.RegisterTemplate(1, BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel, 0);
 		RenderableChunk mesh;
-		mesh.ReuseChunk(&region, CalcPackedChunkID(1, 1, 1));
 		for (bool clear : {false, true})
 		{
+			mesh.ReuseChunk(&region, CalcPackedChunkID(1, 1, 1));
 			world.SetBlockId(1, 1, 1, 1);
 			mesh.SetChunkBuildState(RenderableChunk::ChunkBuild_Rebuilding);
 			int yields = 0;
@@ -803,33 +807,52 @@ namespace
 
 		// A second cube makes a premature upload distinguishable from the old floor.
 		world.SetBlockId(10, 8, 8, 1);
-		for (int model : {254, 0})
-		{
-			build();
-			// The distant pass must still see coverage during the pending upload.
-			TEST_CHECK(!mesh.IsReadyOrEmpty() && mesh.HasRenderableMesh());
-			world.SetBlockId(8, 9, 8, model);
-			const auto revision = world.region.DistantRevision(8, 8);
-			queue.UploadPendingChunksToDevice();
-			TEST_CHECK(visibleFaces() == 6);
-			TEST_CHECK(mesh.ShouldRebuildRenderBuffer(&world, false, true));
-			TEST_CHECK(world.region.DistantRevision(8, 8) == revision);
-		}
-		// An edit in a different section of the same patch invalidates the
-		// pending build without marking the floor itself for a retry.
+		build();
+		TEST_CHECK(!mesh.IsReadyOrEmpty() && mesh.HasRenderableMesh());
+		world.SetBlockId(8, 9, 8, 254);
+		const auto revision = world.region.DistantRevision(8, 8);
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(visibleFaces() == 6 && mesh.ShouldRebuildRenderBuffer(&world, false, true));
+		TEST_CHECK(world.region.DistantRevision(8, 8) == revision);
+		// Supersede the retry too. The complete two-cube snapshot must
+		// reach the screen while the third cube still needs a rebuild.
+		world.SetBlockId(8, 9, 8, 0);
+		build();
+		world.SetBlockId(12, 8, 8, 1);
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(visibleFaces() == 12 && mesh.ShouldRebuildRenderBuffer(&world, false, true));
+		// Another section of the same distant patch cannot starve this one.
 		build();
 		world.SetBlockId(40, 9, 8, 254);
 		TEST_CHECK(mesh.GetChunk() && !mesh.GetChunk()->IsDirty());
 		queue.UploadPendingChunksToDevice();
-		TEST_CHECK(visibleFaces() == 6 && mesh.ShouldRebuildRenderBuffer(&world, false, true));
-		build();
-		queue.UploadPendingChunksToDevice();
-		TEST_CHECK(visibleFaces() == 12);
+		TEST_CHECK(visibleFaces() == 18);
 		TEST_CHECK(!mesh.ShouldRebuildRenderBuffer(&world));
+		// Even a retry cannot publish geometry after the region is cleared.
+		build();
+		world.SetBlockId(12, 8, 8, 0);
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(visibleFaces() == 18 && mesh.ShouldRebuildRenderBuffer(&world));
 		build();
 		world.region.DeleteAllBlocks();
 		queue.UploadPendingChunksToDevice();
 		TEST_CHECK(!mesh.HasRenderableMesh() && visibleFaces() == 0);
+
+		// The only instance of this template is at section-local index zero.
+		// A refresh must invalidate its in-flight mesh before the first upload.
+		world.SetBlockId(16, 16, 16, 1);
+		mesh.ReuseChunk(&world.region, CalcPackedChunkID(16, 16, 16));
+		build();
+		auto* corner = mesh.GetChunk();
+		TEST_CHECK(corner && !corner->IsDirty());
+		const auto beforeRefresh = corner->MeshRevision();
+		world.region.SetChunksDirtyByBlockTemplate(1);
+		TEST_CHECK(corner->IsDirty() && corner->MeshRevision() != beforeRefresh);
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(!mesh.HasRenderableMesh() && mesh.ShouldRebuildRenderBuffer(&world));
+		build();
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(visibleFaces() == 6 && !mesh.ShouldRebuildRenderBuffer(&world));
 		CGlobals::SetRenderDevice(previous);
 	}
 

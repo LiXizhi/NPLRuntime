@@ -2220,8 +2220,22 @@ namespace ParaEngine
 			return false;
 		ReleaseBackBufferViews();
 
-		if (!CheckResult(m_swapChain->SetFullscreenState(isWindowed ? FALSE : TRUE, nullptr), "SetFullscreenState"))
-			return false;
+		const HRESULT mode = m_swapChain->SetFullscreenState(isWindowed ? FALSE : TRUE, nullptr);
+		if (!CheckResult(mode, "SetFullscreenState"))
+		{
+			if (IsDeviceLost())
+				return false;
+			// Before accepting a failed exit, verify the actual swap chain mode.
+			if (isWindowed)
+			{
+				BOOL exclusive = TRUE;
+				if (!CheckResult(m_swapChain->GetFullscreenState(&exclusive, nullptr), "GetFullscreenState") || exclusive)
+					return false;
+			}
+			// Exclusive access is optional when the host window is borderless.
+			OUTPUT_LOG("ParaRHI: D3D12 SetFullscreenState(%d) refused (hr=0x%08X), continuing in %s mode\n",
+				isWindowed ? 0 : 1, static_cast<unsigned int>(mode), isWindowed ? "windowed" : "borderless");
+		}
 		HRESULT hr = m_swapChain->ResizeBuffers(FRAME_COUNT, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, m_swapChainFlags);
 		if (!CheckResult(hr, "ResizeBuffers"))
 		{
