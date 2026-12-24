@@ -404,8 +404,21 @@ float2 ComputeSuperMultiViewPos(float2 texCoord)
     return texCoord;
 }
 
+#include "composite_fl93.h"
+
 float4 Composite1PS(VSOutput input) : COLOR
 {
+#ifdef PARA_FL_9_3
+    // One depth-based parallax estimate per view instead of a ray march.
+    float2 grid = max(float2(nColViews, nRowViews), 1);
+    float2 tile = input.texCoord * grid;
+    float2 uv = frac(tile);
+    float index = floor(tile.y) * grid.x + floor(tile.x);
+    float eye = ((index + 0.5) / (grid.x * grid.y) - 0.5) * maxViewSeperationDist;
+    float z = tex2D(depthSampler, uv).r;
+    uv.x += eye * (1 / max(z, 0.01) - 1 / max(eyeConvergenceDist, 0.01)) * step(0.01, z);
+    return LightScene93(saturate(uv), sunIntensity);
+#else
     float2 texCoord = ComputeSuperMultiViewPos(input.texCoord);
     if (texCoord.x == 0 && texCoord.y == 0)
     {
@@ -503,11 +516,15 @@ float4 Composite1PS(VSOutput input) : COLOR
 	// Put color into gamma space for correct display
 	// color.rgb = pow(color.rgb, (1.0f / 2.2f)); 
     return float4(color.rgb, 1.0);
+#endif
 }
 
 // without water reflection
 float4 CompositeLitePS(VSOutput input) : COLOR
 {
+#ifdef PARA_FL_9_3
+    return LightScene93(input.texCoord, sunIntensity);
+#else
     float2 texCoord = input.texCoord;
     float4 color = tex2D(colorSampler, texCoord);
 	
@@ -552,10 +569,14 @@ float4 CompositeLitePS(VSOutput input) : COLOR
             color.xyz = lerp(color.xyz, g_FogColor.xyz, 1.0 - clamp((FogEnd - eyeDist) / (FogEnd - FogStart), 0.0, 1.0));
     }
     return color;
+#endif
 }
 
 float4 CompositeFXAA(VSOutput input) : COLOR
 {
+#ifdef PARA_FL_9_3
+    return FilterEdges93(input.texCoord);
+#else
     return FxaaPixelShader(
 		input.texCoord, // FxaaFloat2 pos,
 		FxaaFloat4(0.0f, 0.0f, 0.0f, 0.0f), // FxaaFloat4 fxaaConsolePosPos,
@@ -574,6 +595,7 @@ float4 CompositeFXAA(VSOutput input) : COLOR
 		0.0f, // FxaaFloat fxaaConsoleEdgeThresholdMin,
 		FxaaFloat4(0.0f, 0.0f, 0.0f, 0.0f) // FxaaFloat fxaaConsole360ConstDir,
 		);
+#endif
 }
 
 technique Default_Normal

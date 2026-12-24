@@ -113,7 +113,7 @@ void CShadowMap::SetShadowMapTexelSize(int nWidth, int nHeight)
 		m_shadowTexHeight = nHeight;
 		if(m_pSMColorTexture != 0 || m_rhiSMRenderTarget != nullptr)
 		{
-			InvalidateDeviceObjects();
+			ReleaseActiveSurfaces();
 			RestoreDeviceObjects();
 		}
 	}
@@ -132,6 +132,34 @@ HRESULT CShadowMap::RestoreDeviceObjects()
 {
 	HRESULT hr=S_OK;
 	return S_OK;
+}
+
+int CShadowMap::ReservedShadowMapSize() const
+{
+	return m_reservedShadowMap ? static_cast<int>(m_reservedShadowMap->GetWidth()) : 0;
+}
+
+void CShadowMap::ReserveShadowMap(int size)
+{
+	if (size == 0)
+	{
+		if (m_reservedShadowMap)
+			m_reservedShadowMap->ReleaseRHIResource();
+		m_reservedShadowMap = nullptr;
+		return;
+	}
+
+	// Keep speculative allocations separate from the active scene and named
+	// textures. Never reserve the 4096 cinematic target (128 MiB).
+	if (size != 2048 || m_reservedShadowMap ||
+		(m_rhiSMRenderTarget && m_shadowTexWidth == size && m_shadowTexHeight == size))
+		return;
+	auto* device = CGlobals::GetRenderDevice();
+	if (!device || device->GetBackendType() != ERHIBackend::D3D12 || !device->GetCaps().supportsFloatRenderTargets)
+		return;
+	m_reservedShadowMap = device->CreateRenderTarget(size, size, PixelFormat::R32F, PixelFormat::D24S8, 1, 0);
+	if (m_reservedShadowMap && !m_reservedShadowMap->GetColorTexture(0))
+		ReserveShadowMap(0);
 }
 
 bool CShadowMap::PrepareAllSurfaces()
@@ -156,13 +184,20 @@ bool CShadowMap::PrepareAllSurfaces()
 	if (!m_rhiSMRenderTarget)
 	{
 		PixelFormat smFormat = pRenderDevice->GetCaps().supportsFloatRenderTargets ? PixelFormat::R32F : PixelFormat::A8R8G8B8;
-		m_rhiSMRenderTarget = pRenderDevice->CreateRenderTarget(
-			static_cast<uint32_t>(m_shadowTexWidth),
-			static_cast<uint32_t>(m_shadowTexHeight),
-			smFormat,
-			PixelFormat::D24S8,
-			1,
-			0);
+		if (m_reservedShadowMap && ReservedShadowMapSize() == m_shadowTexWidth &&
+			m_shadowTexWidth == m_shadowTexHeight && smFormat == PixelFormat::R32F)
+		{
+			m_rhiSMRenderTarget = m_reservedShadowMap;
+			m_reservedShadowMap = nullptr;
+		}
+		else
+		{
+			ReserveShadowMap(0);
+			m_rhiSMRenderTarget = pRenderDevice->CreateRenderTarget(
+				static_cast<uint32_t>(m_shadowTexWidth),
+				static_cast<uint32_t>(m_shadowTexHeight),
+				smFormat, PixelFormat::D24S8, 1, 0);
+		}
 		if (!m_rhiSMRenderTarget && smFormat != PixelFormat::A8R8G8B8)
 		{
 			m_rhiSMRenderTarget = pRenderDevice->CreateRenderTarget(
@@ -226,6 +261,13 @@ bool CShadowMap::PrepareAllSurfaces()
 
 HRESULT CShadowMap::InvalidateDeviceObjects()
 {
+	ReserveShadowMap(0);
+	ReleaseActiveSurfaces();
+	return S_OK;
+}
+
+void CShadowMap::ReleaseActiveSurfaces()
+{
 	if (m_pSMColorTexture)
 	{
 		m_pSMColorTexture->AttachRHITexture(nullptr, m_shadowTexWidth, m_shadowTexHeight);
@@ -258,7 +300,6 @@ HRESULT CShadowMap::InvalidateDeviceObjects()
 		m_rhiBlurVRenderTarget->ReleaseRHIResource();
 		m_rhiBlurVRenderTarget = nullptr;
 	}
-	return S_OK;
 }
 
 //-----------------------------------------------------------------------------

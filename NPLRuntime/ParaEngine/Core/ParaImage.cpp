@@ -656,7 +656,7 @@ namespace ParaEngine
 		{
 			const unsigned char * data;
 			size_t size;
-			int offset;
+			size_t offset;
 		}tImageSource;
 
 
@@ -664,7 +664,7 @@ namespace ParaEngine
 		{
 			tImageSource* isource = (tImageSource*)png_get_io_ptr(png_ptr);
 
-			if ((int)(isource->offset + length) <= isource->size)
+			if (isource->offset <= isource->size && length <= isource->size - isource->offset)
 			{
 				memcpy(data, isource->data + isource->offset, length);
 				isource->offset += length;
@@ -687,6 +687,9 @@ namespace ParaEngine
 		png_byte        header[PNGSIGSIZE] = { 0 };
 		png_structp     png_ptr = 0;
 		png_infop       info_ptr = 0;
+		// libpng may longjmp from either read_image or read_end. Preserve
+		// the allocation across that jump and release it on every exit.
+		png_bytep* volatile row_pointers = nullptr;
 
 		do
 		{
@@ -782,23 +785,20 @@ namespace ParaEngine
 			}
 
 			// read png data
-			png_size_t rowbytes;
-			png_bytep* row_pointers = (png_bytep*)malloc(sizeof(png_bytep) * _height);
-
-			rowbytes = png_get_rowbytes(png_ptr, info_ptr);
-
-			_dataLen = rowbytes * _height;
+			const size_t rows = png_get_image_height(png_ptr, info_ptr);
+			const size_t rowbytes = png_get_rowbytes(png_ptr, info_ptr);
+			if (!rows || !rowbytes || rows > (std::numeric_limits<size_t>::max)() / sizeof(png_bytep) ||
+				rowbytes > size_t((std::numeric_limits<int>::max)()) / rows)
+				break;
+			row_pointers = static_cast<png_bytep*>(malloc(sizeof(png_bytep) * rows));
+			if (!row_pointers)
+				break;
+			_dataLen = static_cast<int>(rowbytes * rows);
 			_data = static_cast<unsigned char*>(malloc(_dataLen * sizeof(unsigned char)));
 			if (!_data)
-			{
-				if (row_pointers != nullptr)
-				{
-					free(row_pointers);
-				}
 				break;
-			}
 
-			for (unsigned short i = 0; i < _height; ++i)
+			for (size_t i = 0; i < rows; ++i)
 			{
 				row_pointers[i] = _data + i * rowbytes;
 			}
@@ -812,14 +812,10 @@ namespace ParaEngine
 				premultipliedAlpha();
 			}
 
-			if (row_pointers != nullptr)
-			{
-				free(row_pointers);
-			}
-
 			ret = true;
 		} while (0);
 
+		free(row_pointers);
 		if (png_ptr)
 		{
 			png_destroy_read_struct(&png_ptr, (info_ptr) ? &info_ptr : 0, 0);

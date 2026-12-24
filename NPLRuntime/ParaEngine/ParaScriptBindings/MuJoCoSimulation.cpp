@@ -8,7 +8,7 @@
 
 #include "RobotCoordinateConverter.h"
 #include "OpticalScene.h"
-#include <mujoco/mujoco.h>
+#include "MujocoRuntime.h"
 #include "RobotResourcePath.h"
 #include <cmath>
 #include <sstream>
@@ -29,9 +29,9 @@ bool RefitWorldNode(mjModel* m, int relative) {
 	if (left < 0 && right < 0) {
 		const int geom=m->bvh_nodeid[node];
 		if (geom < 0 || !(m->geom_contype[geom] || m->geom_conaffinity[geom])) {
-			mju_zero(bounds,6); bounds[0]=100000; return false;
+			NPL_MJ(mju_zero)(bounds,6); bounds[0]=100000; return false;
 		}
-		mjtNum matrix[9]; mju_quat2Mat(matrix,m->geom_quat+4*geom);
+		mjtNum matrix[9]; NPL_MJ(mju_quat2Mat)(matrix,m->geom_quat+4*geom);
 		const mjtNum* aabb=m->geom_aabb+6*geom;
 		for(int i=0;i<3;++i) {
 			bounds[i]=m->geom_pos[3*geom+i]; bounds[3+i]=0;
@@ -42,8 +42,8 @@ bool RefitWorldNode(mjModel* m, int relative) {
 	const bool a=left>=0 && RefitWorldNode(m,left), b=right>=0 && RefitWorldNode(m,right);
 	const mjtNum* x=left>=0 ? m->bvh_aabb+6*(base+left) : NULL;
 	const mjtNum* y=right>=0 ? m->bvh_aabb+6*(base+right) : NULL;
-	if (!a && !b) { mju_zero(bounds,6); bounds[0]=100000; return false; }
-	if (!a || !b) { mju_copy(bounds,a?x:y,6); return true; }
+	if (!a && !b) { NPL_MJ(mju_zero)(bounds,6); bounds[0]=100000; return false; }
+	if (!a || !b) { NPL_MJ(mju_copy)(bounds,a?x:y,6); return true; }
 	for(int i=0;i<3;++i) {
 		const double low=std::min(x[i]-x[i+3],y[i]-y[i+3]), high=std::max(x[i]+x[i+3],y[i]+y[i+3]);
 		bounds[i]=(low+high)/2; bounds[i+3]=(high-low)/2;
@@ -57,9 +57,9 @@ struct ParaScripting::MuJoCoSimulation::Impl
 	Impl() : model(NULL), data(NULL), source(NULL) {}
 	~Impl()
 	{
-		mj_deleteData(data);
-		mj_deleteModel(model);
-		mj_deleteSpec(source);
+		if (data) NPL_MJ(mj_deleteData)(data);
+		if (model) NPL_MJ(mj_deleteModel)(model);
+		if (source) NPL_MJ(mj_deleteSpec)(source);
 	}
 
 	mjModel* model;
@@ -70,7 +70,7 @@ struct ParaScripting::MuJoCoSimulation::Impl
 	std::vector<BlockBox> poolBoxes;
 	double poolFriction=1.2, poolRolling=0.0003;
 	int originalPairs=0;
-	std::unique_ptr<mjData, decltype(&mj_deleteData)> scratch{NULL, mj_deleteData};
+	std::unique_ptr<mjData, decltype(&mj_deleteData)> scratch{nullptr, [](mjData* value) { NPL_MJ(mj_deleteData)(value); }};
 	std::string lastError;
 	std::unique_ptr<ParaEngine::Optics::Scene> visuals;
 	void ApplyPool(const std::vector<BlockBox>& boxes, double friction, double rolling);
@@ -86,33 +86,33 @@ bool ParaScripting::MuJoCoSimulation::Load(const std::string& filename)
 	try { resourcePath = MuJoCoResourcePath(filename); }
 	catch (const std::exception& exception) { m_impl->lastError = exception.what(); return false; }
 	std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> source(
-		mj_parseXML(resourcePath.c_str(), NULL, error, sizeof(error)), mj_deleteSpec);
-	mjModel* model = source ? mj_compile(source.get(), NULL) : NULL;
+		NPL_MJ(mj_parseXML)(resourcePath.c_str(), NULL, error, sizeof(error)), NPL_MJ(mj_deleteSpec));
+	mjModel* model = source ? NPL_MJ(mj_compile)(source.get(), NULL) : NULL;
 	if (!model)
 	{
-		m_impl->lastError = source ? mjs_getError(source.get()) : error;
+		m_impl->lastError = source ? NPL_MJ(mjs_getError)(source.get()) : error;
 		return false;
 	}
 
-	mjData* data = mj_makeData(model);
+	mjData* data = NPL_MJ(mj_makeData)(model);
 	if (!data)
 	{
-		mj_deleteModel(model);
+		NPL_MJ(mj_deleteModel)(model);
 		m_impl->lastError = "mj_makeData failed";
 		return false;
 	}
 
-	mj_deleteData(m_impl->data);
-	mj_deleteModel(m_impl->model);
+	NPL_MJ(mj_deleteData)(m_impl->data);
+	NPL_MJ(mj_deleteModel)(m_impl->model);
 	m_impl->model = model;
 	m_impl->visuals.reset();
 	m_impl->data = data;
-	mj_deleteSpec(m_impl->source);
+	NPL_MJ(mj_deleteSpec)(m_impl->source);
 	m_impl->source = source.release();
 	m_impl->poolGeoms.clear(); m_impl->poolPairs.clear(); m_impl->poolBoxes.clear(); m_impl->scratch.reset();
 	m_impl->originalPairs = model->npair;
 	m_impl->lastError.clear();
-	mj_forward(m_impl->model, m_impl->data);
+	NPL_MJ(mj_forward)(m_impl->model, m_impl->data);
 	return true;
 }
 
@@ -136,17 +136,17 @@ ParaScripting::MuJoCoSimulation::BuildBlockCollision(const std::string& boxes, d
 		!std::isfinite(rollingFriction) || rollingFriction < 0 || rollingFriction > 0.01 || boxes.size() > 1024 * 1024)
 		return fail("invalid block collision parameters");
 	// A fresh copy of the original description prevents accumulated geoms/pairs.
-	std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> candidate(mj_copySpec(m_impl->source), mj_deleteSpec);
+	std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> candidate(NPL_MJ(mj_copySpec)(m_impl->source), NPL_MJ(mj_deleteSpec));
 	if (!candidate) return fail("cannot copy model specification");
-	mjsBody* world = mjs_findBody(candidate.get(), "world");
+	mjsBody* world = NPL_MJ(mjs_findBody)(candidate.get(), "world");
 	if (!world) return fail("world body not found");
-	if (mjsElement* element = mjs_findElement(candidate.get(), mjOBJ_GEOM, "floor"))
+	if (mjsElement* element = NPL_MJ(mjs_findElement)(candidate.get(), mjOBJ_GEOM, "floor"))
 	{
-		mjsGeom* floor = mjs_asGeom(element);
+		mjsGeom* floor = NPL_MJ(mjs_asGeom)(element);
 		if (floor->type != mjGEOM_PLANE) return fail("named floor is not a plane");
 		floor->contype = floor->conaffinity = 0; // Keep its name, not its hidden support.
 	}
-	const bool hasBall = mjs_findElement(candidate.get(), mjOBJ_GEOM, "ball_geom") != NULL;
+	const bool hasBall = NPL_MJ(mjs_findElement)(candidate.get(), mjOBJ_GEOM, "ball_geom") != NULL;
 	std::istringstream input(boxes);
 	int count = 0;
 	while (input >> std::ws && !input.eof())
@@ -162,33 +162,33 @@ ParaScripting::MuJoCoSimulation::BuildBlockCollision(const std::string& boxes, d
 		for (int i = 0; i < 3; ++i) { aa += values[6+i]*values[6+i]; bb += values[9+i]*values[9+i]; ab += values[6+i]*values[9+i]; }
 		if (std::abs(aa-1) > 1e-6 || std::abs(bb-1) > 1e-6 || std::abs(ab) > 1e-6)
 			return fail("block axes must be orthonormal");
-		mjsGeom* geom = mjs_addGeom(world, NULL);
+		mjsGeom* geom = NPL_MJ(mjs_addGeom)(world, NULL);
 		const std::string name = "microduck_local_block_" + std::to_string(count);
-		mjs_setName(geom->element, name.c_str());
+		NPL_MJ(mjs_setName)(geom->element, name.c_str());
 		geom->type = mjGEOM_BOX;
 		mjtNum matrix[9], third[3];
-		mju_cross(third, values+6, values+9);
+		NPL_MJ(mju_cross)(third, values+6, values+9);
 		for (int i = 0; i < 3; ++i)
 		{
 			geom->pos[i] = values[i]; geom->size[i] = values[i+3];
 			matrix[3*i] = values[i+6]; matrix[3*i+1] = values[i+9]; matrix[3*i+2] = third[i];
 		}
-		mju_mat2Quat(geom->quat, matrix);
+		NPL_MJ(mju_mat2Quat)(geom->quat, matrix);
 		geom->contype = geom->conaffinity = 1;
 		geom->condim = 3;
 		geom->friction[0] = friction; geom->friction[1] = 0.005; geom->friction[2] = 0.0001;
 		if (hasBall && rollingFriction > 0)
 		{
-			mjsPair* pair = mjs_addPair(candidate.get(), NULL);
-			mjs_setString(pair->geomname1, "ball_geom"); mjs_setString(pair->geomname2, name.c_str());
+			mjsPair* pair = NPL_MJ(mjs_addPair)(candidate.get(), NULL);
+			NPL_MJ(mjs_setString)(pair->geomname1, "ball_geom"); NPL_MJ(mjs_setString)(pair->geomname2, name.c_str());
 			pair->condim = 6;
 			pair->friction[0] = pair->friction[1] = friction;
 			pair->friction[2] = 0.005;
 			pair->friction[3] = pair->friction[4] = rollingFriction;
 		}
 	}
-	std::unique_ptr<mjModel, decltype(&mj_deleteModel)> model(mj_compile(candidate.get(), NULL), mj_deleteModel);
-	if (!model) return fail(mjs_getError(candidate.get()));
+	std::unique_ptr<mjModel, decltype(&mj_deleteModel)> model(NPL_MJ(mj_compile)(candidate.get(), NULL), NPL_MJ(mj_deleteModel));
+	if (!model) return fail(NPL_MJ(mjs_getError)(candidate.get()));
 	const mjModel* previous = m_impl->model;
 	if (model->nq != previous->nq || model->nv != previous->nv || model->nu != previous->nu ||
 		model->na != previous->na || model->nbody != previous->nbody || model->njnt != previous->njnt ||
@@ -201,30 +201,30 @@ ParaScripting::MuJoCoSimulation::BuildBlockCollision(const std::string& boxes, d
 		const int n = type == mjOBJ_BODY ? model->nbody : type == mjOBJ_JOINT ? model->njnt : type == mjOBJ_ACTUATOR ? model->nu : model->nsensor;
 		for (int i = 0; i < n; ++i)
 		{
-			const char* a = mj_id2name(previous, type, i); const char* b = mj_id2name(model.get(), type, i);
+			const char* a = NPL_MJ(mj_id2name)(previous, type, i); const char* b = NPL_MJ(mj_id2name)(model.get(), type, i);
 			if (std::string(a ? a : "") != std::string(b ? b : "")) return fail("dynamic object indices changed");
 		}
 	}
 	const int sig = mjSTATE_INTEGRATION;
-	const int size = mj_stateSize(previous, sig);
-	if (size != mj_stateSize(model.get(), sig)) return fail("integration state size changed");
+	const int size = NPL_MJ(mj_stateSize)(previous, sig);
+	if (size != NPL_MJ(mj_stateSize)(model.get(), sig)) return fail("integration state size changed");
 	std::vector<mjtNum> state(size);
-	mj_getState(previous, m_impl->data, state.data(), sig);
-	std::unique_ptr<mjData, decltype(&mj_deleteData)> data(mj_makeData(model.get()), mj_deleteData);
+	NPL_MJ(mj_getState)(previous, m_impl->data, state.data(), sig);
+	std::unique_ptr<mjData, decltype(&mj_deleteData)> data(NPL_MJ(mj_makeData)(model.get()), NPL_MJ(mj_deleteData));
 	if (!data) return fail("cannot allocate candidate state");
-	mj_setState(model.get(), data.get(), state.data(), sig);
-	mj_forward(model.get(), data.get());
+	NPL_MJ(mj_setState)(model.get(), data.get(), state.data(), sig);
+	NPL_MJ(mj_forward)(model.get(), data.get());
 	for (int i = 0; i < data->ncon; ++i)
 	{
 		const mjContact& contact = data->contact[i];
-		const char* a = mj_id2name(model.get(), mjOBJ_GEOM, contact.geom[0]);
-		const char* b = mj_id2name(model.get(), mjOBJ_GEOM, contact.geom[1]);
+		const char* a = NPL_MJ(mj_id2name)(model.get(), mjOBJ_GEOM, contact.geom[0]);
+		const char* b = NPL_MJ(mj_id2name)(model.get(), mjOBJ_GEOM, contact.geom[1]);
 		if (contact.dist < -0.01 && ((a && std::string(a).find("microduck_local_block_") == 0) ||
 			(b && std::string(b).find("microduck_local_block_") == 0)))
 			return fail("block overlaps robot or ball; remove block or reset before resuming");
 	}
 	// Forward recomputes contacts/derived state but may alter warm start; restore integration state exactly.
-	mj_setState(model.get(), data.get(), state.data(), sig);
+	NPL_MJ(mj_setState)(model.get(), data.get(), state.data(), sig);
 	std::unique_ptr<Impl> built(new Impl());
 	built->model = model.release(); built->data = data.release();
 	built->originalPairs = m_impl->originalPairs;
@@ -232,7 +232,7 @@ ParaScripting::MuJoCoSimulation::BuildBlockCollision(const std::string& boxes, d
 }
 
 void ParaScripting::MuJoCoSimulation::Impl::ApplyPool(const std::vector<BlockBox>& boxes, double friction, double rolling) {
-	const int ball=mj_name2id(model,mjOBJ_GEOM,"ball_geom");
+	const int ball=NPL_MJ(mj_name2id)(model,mjOBJ_GEOM,"ball_geom");
 	for (size_t slot=0;slot<poolGeoms.size();++slot) {
 		const int geom=poolGeoms[slot]; const bool active=slot<boxes.size();
 		// Compiler marked parked identity rotations as BODYROT. After changing
@@ -241,13 +241,13 @@ void ParaScripting::MuJoCoSimulation::Impl::ApplyPool(const std::vector<BlockBox
 		model->geom_contype[geom]=model->geom_conaffinity[geom]=active?1:0;
 		mjtNum* pos=model->geom_pos+3*geom; mjtNum* size=model->geom_size+3*geom;
 		mjtNum* quat=model->geom_quat+4*geom; mjtNum* aabb=model->geom_aabb+6*geom;
-		mju_zero(aabb,6);
+		NPL_MJ(mju_zero)(aabb,6);
 		if(active) {
-			const auto& v=boxes[slot]; mjtNum third[3],matrix[9]; mju_cross(third,v.data()+6,v.data()+9);
+			const auto& v=boxes[slot]; mjtNum third[3],matrix[9]; NPL_MJ(mju_cross)(third,v.data()+6,v.data()+9);
 			for(int i=0;i<3;++i) { pos[i]=v[i]; size[i]=aabb[3+i]=v[3+i]; matrix[3*i]=v[6+i]; matrix[3*i+1]=v[9+i]; matrix[3*i+2]=third[i]; }
-			mju_mat2Quat(quat,matrix);
-		} else { pos[0]=100000;pos[1]=pos[2]=0; mju_unit4(quat); for(int i=0;i<3;++i) size[i]=aabb[3+i]=0.001; }
-		model->geom_rbound[geom]=mju_norm3(size);
+			NPL_MJ(mju_mat2Quat)(quat,matrix);
+		} else { pos[0]=100000;pos[1]=pos[2]=0; NPL_MJ(mju_unit4)(quat); for(int i=0;i<3;++i) size[i]=aabb[3+i]=0.001; }
+		model->geom_rbound[geom]=NPL_MJ(mju_norm3)(size);
 		model->geom_friction[3*geom]=friction;
 	}
 	// Keep npair and name-map offsets immutable. MuJoCo 3.10 SphereBox returns
@@ -271,7 +271,7 @@ void ParaScripting::MuJoCoSimulation::Impl::ApplyPool(const std::vector<BlockBox
 }
 
 bool ParaScripting::MuJoCoSimulation::InitializeBlockCollisionPool(int capacity) {
-	if(!IsValid() || capacity<1 || capacity>2048 || m_impl->originalPairs!=0 || mj_version()!=3010000 || (m_impl->model->opt.enableflags & mjENBL_OVERRIDE)) {
+	if(!IsValid() || capacity<1 || capacity>2048 || m_impl->originalPairs!=0 || NPL_MJ(mj_version)()!=3010000 || (m_impl->model->opt.enableflags & mjENBL_OVERRIDE)) {
 		m_impl->lastError="pool requires MuJoCo 3.10.0, 1..2048 slots and a source with no explicit pairs"; return false;
 	}
 	// Build directly from the source, keeping the live model/pool untouched.
@@ -281,11 +281,11 @@ bool ParaScripting::MuJoCoSimulation::InitializeBlockCollisionPool(int capacity)
 	auto candidate=BuildBlockCollision(boxes.str(),1.2,0.0003);
 	if(!candidate) return false;
 	for(int i=0;i<capacity;++i) {
-		const int geom=mj_name2id(candidate->model,mjOBJ_GEOM,("microduck_local_block_"+std::to_string(i+1)).c_str());
+		const int geom=NPL_MJ(mj_name2id)(candidate->model,mjOBJ_GEOM,("microduck_local_block_"+std::to_string(i+1)).c_str());
 		if(geom<0) { m_impl->lastError="pool geom not found"; return false; }
 		candidate->poolGeoms.push_back(geom);
 	}
-	const int ball=mj_name2id(candidate->model,mjOBJ_GEOM,"ball_geom");
+	const int ball=NPL_MJ(mj_name2id)(candidate->model,mjOBJ_GEOM,"ball_geom");
 	if(ball>=0) {
 		if(candidate->model->geom_type[ball]!=mjGEOM_SPHERE) { m_impl->lastError="pool ball must be a sphere"; return false; }
 		for(int geom:candidate->poolGeoms) {
@@ -296,16 +296,16 @@ bool ParaScripting::MuJoCoSimulation::InitializeBlockCollisionPool(int capacity)
 			candidate->poolPairs.push_back(found);
 		}
 	}
-	candidate->scratch.reset(mj_makeData(candidate->model));
+	candidate->scratch.reset(NPL_MJ(mj_makeData)(candidate->model));
 	if(!candidate->scratch) { m_impl->lastError="cannot allocate pool scratch data"; return false; }
-	std::vector<mjtNum> state(mj_stateSize(candidate->model,mjSTATE_INTEGRATION));
-	mj_getState(candidate->model,candidate->data,state.data(),mjSTATE_INTEGRATION);
+	std::vector<mjtNum> state(NPL_MJ(mj_stateSize)(candidate->model,mjSTATE_INTEGRATION));
+	NPL_MJ(mj_getState)(candidate->model,candidate->data,state.data(),mjSTATE_INTEGRATION);
 	candidate->ApplyPool({},1.2,0.0003);
-	mj_forward(candidate->model,candidate->data);
-	mj_setState(candidate->model,candidate->data,state.data(),mjSTATE_INTEGRATION);
+	NPL_MJ(mj_forward)(candidate->model,candidate->data);
+	NPL_MJ(mj_setState)(candidate->model,candidate->data,state.data(),mjSTATE_INTEGRATION);
 	// A source-only copy also drops the original spec's compiled asset buffers,
 	// matching the previous pool's steady-state ownership without copying model/data.
-	candidate->source=mj_copySpec(m_impl->source);
+	candidate->source=NPL_MJ(mj_copySpec)(m_impl->source);
 	if(!candidate->source) { m_impl->lastError="cannot copy pool source specification"; return false; }
 	m_impl=std::move(candidate);
 	return true;
@@ -326,22 +326,22 @@ bool ParaScripting::MuJoCoSimulation::UpdateBlockCollisionPool(const std::string
 		boxes.push_back(v); if(boxes.size()>m_impl->poolGeoms.size()) return fail("collision pool capacity exceeded");
 	}
 	mjModel* m=m_impl->model; mjData* candidate=m_impl->scratch.get();
-	mj_copyData(candidate,m,m_impl->data);
+	NPL_MJ(mj_copyData)(candidate,m,m_impl->data);
 	m_impl->ApplyPool(boxes,friction,rolling);
-	mj_forward(m,candidate);
+	NPL_MJ(mj_forward)(m,candidate);
 	for(int i=0;i<candidate->ncon;++i) {
 		const mjContact& contact=candidate->contact[i];
 		if(contact.dist < -0.01 && (m->geom_bodyid[contact.geom[0]]==0 || m->geom_bodyid[contact.geom[1]]==0)) {
 			std::ostringstream reason;
-			reason<<"block overlap: "<<(mj_id2name(m,mjOBJ_GEOM,contact.geom[0])?mj_id2name(m,mjOBJ_GEOM,contact.geom[0]):"unnamed")
-				<<" / "<<(mj_id2name(m,mjOBJ_GEOM,contact.geom[1])?mj_id2name(m,mjOBJ_GEOM,contact.geom[1]):"unnamed")<<" depth="<<-contact.dist;
+			reason<<"block overlap: "<<(NPL_MJ(mj_id2name)(m,mjOBJ_GEOM,contact.geom[0])?NPL_MJ(mj_id2name)(m,mjOBJ_GEOM,contact.geom[0]):"unnamed")
+				<<" / "<<(NPL_MJ(mj_id2name)(m,mjOBJ_GEOM,contact.geom[1])?NPL_MJ(mj_id2name)(m,mjOBJ_GEOM,contact.geom[1]):"unnamed")<<" depth="<<-contact.dist;
 			m_impl->ApplyPool(m_impl->poolBoxes,m_impl->poolFriction,m_impl->poolRolling);
 			return fail(reason.str());
 		}
 	}
-	std::vector<mjtNum> state(mj_stateSize(m,mjSTATE_INTEGRATION));
-	mj_getState(m,m_impl->data,state.data(),mjSTATE_INTEGRATION);
-	mj_setState(m,candidate,state.data(),mjSTATE_INTEGRATION);
+	std::vector<mjtNum> state(NPL_MJ(mj_stateSize)(m,mjSTATE_INTEGRATION));
+	NPL_MJ(mj_getState)(m,m_impl->data,state.data(),mjSTATE_INTEGRATION);
+	NPL_MJ(mj_setState)(m,candidate,state.data(),mjSTATE_INTEGRATION);
 	mjData* previous=m_impl->data; m_impl->data=m_impl->scratch.release();m_impl->scratch.reset(previous);
 	m_impl->poolBoxes=std::move(boxes); m_impl->poolFriction=friction;m_impl->poolRolling=rolling;m_impl->lastError.clear();
 	return true;
@@ -357,15 +357,15 @@ void ParaScripting::MuJoCoSimulation::Reset()
 {
 	if (IsValid())
 	{
-		mj_resetData(m_impl->model, m_impl->data);
-		mj_forward(m_impl->model, m_impl->data);
+		NPL_MJ(mj_resetData)(m_impl->model, m_impl->data);
+		NPL_MJ(mj_forward)(m_impl->model, m_impl->data);
 	}
 }
 
 void ParaScripting::MuJoCoSimulation::Forward()
 {
 	if (IsValid())
-		mj_forward(m_impl->model, m_impl->data);
+		NPL_MJ(mj_forward)(m_impl->model, m_impl->data);
 }
 
 void ParaScripting::MuJoCoSimulation::Step(int count)
@@ -373,7 +373,7 @@ void ParaScripting::MuJoCoSimulation::Step(int count)
 	if (!IsValid())
 		return;
 	for (int index = 0; index < count; ++index)
-		mj_step(m_impl->model, m_impl->data);
+		NPL_MJ(mj_step)(m_impl->model, m_impl->data);
 }
 
 bool ParaScripting::MuJoCoSimulation::IsValid() const { return m_impl->model && m_impl->data; }
@@ -452,7 +452,7 @@ double ParaScripting::MuJoCoSimulation::GetBodyWrench(int bodyId, int component)
 
 int ParaScripting::MuJoCoSimulation::NameToId(int objectType, const std::string& name) const
 {
-	return IsValid() ? mj_name2id(m_impl->model, objectType, name.c_str()) : -1;
+	return IsValid() ? NPL_MJ(mj_name2id)(m_impl->model, objectType, name.c_str()) : -1;
 }
 
 int ParaScripting::MuJoCoSimulation::FindBody(const std::string& name) const
@@ -588,7 +588,7 @@ double ParaScripting::MuJoCoSimulation::RaycastDown(double x, double y, double z
 	const mjtNum direction[] = { 0.0, 0.0, -1.0 };
 	const mjtByte geomGroup[] = { 1, 0, 0, 0, 0, 0 };
 	int geomId = -1;
-	return mj_ray(m_impl->model, m_impl->data, origin, direction, geomGroup, 1, -1, &geomId, NULL);
+	return NPL_MJ(mj_ray)(m_impl->model, m_impl->data, origin, direction, geomGroup, 1, -1, &geomId, NULL);
 }
 
 bool ParaScripting::MuJoCoSimulation::SetVisualScene(const std::string& description)
@@ -619,7 +619,7 @@ std::string ParaScripting::MuJoCoSimulation::RenderCamera(const std::string& cam
 	Lens lens;
 	std::string view = camera;
 	// A literal camera name still works when it starts with "sensor ".
-	if (view.compare(0, 7, "sensor ") == 0 && mj_name2id(m, mjOBJ_CAMERA, view.c_str()) < 0 &&
+	if (view.compare(0, 7, "sensor ") == 0 && NPL_MJ(mj_name2id)(m, mjOBJ_CAMERA, view.c_str()) < 0 &&
 		!lens.sensor.parse(view)) return {};
 	const bool photo = view.compare(0, 6, "photo ") == 0;
 	if (photo)
@@ -647,7 +647,7 @@ std::string ParaScripting::MuJoCoSimulation::RenderCamera(const std::string& cam
 	}
 	else
 	{
-		int i = mj_name2id(m, mjOBJ_CAMERA, view.c_str());
+		int i = NPL_MJ(mj_name2id)(m, mjOBJ_CAMERA, view.c_str());
 		if (i < 0 || m->cam_sensorsize[2*i] > 0 || m->cam_sensorsize[2*i+1] > 0) return {};
 		if (!lens.setup(m->cam_resolution[2*i], m->cam_resolution[2*i+1], float(m->cam_fovy[i]),
 			m->cam_projection[i] == mjPROJ_ORTHOGRAPHIC)) return {};
@@ -675,7 +675,7 @@ std::string ParaScripting::MuJoCoSimulation::CaptureRayImage(const std::string& 
 		return {};
 	const mjModel* m = m_impl->model;
 	const mjData* d = m_impl->data;
-	const int index = mj_name2id(m, mjOBJ_CAMERA, camera.c_str());
+	const int index = NPL_MJ(mj_name2id)(m, mjOBJ_CAMERA, camera.c_str());
 	if (index < 0)
 		return {};
 	const int width = m->cam_resolution[2 * index], height = m->cam_resolution[2 * index + 1];
@@ -711,7 +711,7 @@ std::string ParaScripting::MuJoCoSimulation::CaptureRayImage(const std::string& 
 			// The ray parameter is axial depth because the forward component
 			// of the direction is one. Black / zero denotes a missed ray.
 			int geom = -1;
-			const mjtNum z = mj_ray(m, d, origin, direction, nullptr, 1, -1, &geom, nullptr);
+			const mjtNum z = NPL_MJ(mj_ray)(m, d, origin, direction, nullptr, 1, -1, &geom, nullptr);
 			if (geom < 0 || z < 0 || !std::isfinite(z))
 				continue;
 			int pos = (y * width + x) * bytes;
@@ -828,7 +828,7 @@ double ParaScripting::MuJoCoSimulation::GetContactForce(int contactIndex, int co
 	if (!IsValid() || contactIndex < 0 || contactIndex >= m_impl->data->ncon || component < 0 || component >= 3)
 		return 0.0;
 	mjtNum force[6] = { 0 };
-	mj_contactForce(m_impl->model, m_impl->data, contactIndex, force);
+	NPL_MJ(mj_contactForce)(m_impl->model, m_impl->data, contactIndex, force);
 	// Contact frame is row-major; first row is the normal. Rotate contact-frame force into world.
 	const mjtNum* frame = m_impl->data->contact[contactIndex].frame;
 	const double worldForce[3] = {
@@ -971,7 +971,7 @@ std::string ParaScripting::MuJoCoSimulation::GetBodyName(int bodyId) const
 {
 	if (!IsValid() || bodyId < 0 || bodyId >= m_impl->model->nbody)
 		return std::string();
-	const char* name = mj_id2name(m_impl->model, mjOBJ_BODY, bodyId);
+	const char* name = NPL_MJ(mj_id2name)(m_impl->model, mjOBJ_BODY, bodyId);
 	return name ? std::string(name) : std::string();
 }
 
@@ -979,7 +979,7 @@ std::string ParaScripting::MuJoCoSimulation::GetJointName(int jointId) const
 {
 	if (!IsValid() || jointId < 0 || jointId >= m_impl->model->njnt)
 		return std::string();
-	const char* name = mj_id2name(m_impl->model, mjOBJ_JOINT, jointId);
+	const char* name = NPL_MJ(mj_id2name)(m_impl->model, mjOBJ_JOINT, jointId);
 	return name ? std::string(name) : std::string();
 }
 

@@ -20,6 +20,7 @@
 #include "util/ScopedLock.h"
 #include <boost/bind.hpp>
 #include "NPLRuntimeState.h"
+#include "NPL/DownloadFileWork.h"
 
 /**
 for luabind, The main drawback of this approach is that the compilation time will increase for the file
@@ -351,7 +352,9 @@ int NPL::CNPLRuntimeState::ProcessMsg(NPLMessage_ptr msg)
 		return 0;
 
 	++m_processed_msg_count;
-	if (msg->m_type == MSG_TYPE_FILE_ACTIVATION)
+	const bool download = msg->m_type == MSG_TYPE_DOWNLOAD_CALLBACK;
+	ParaEngine::DownloadFileWork::Message fileMessage(download);
+	if (msg->m_type == MSG_TYPE_FILE_ACTIVATION || msg->m_type == MSG_TYPE_FILE_WATCHER || download)
 	{
 		auto pFileState = GetNeuronFileState(msg->m_filename, false);
 		if (!pFileState) {

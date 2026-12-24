@@ -18,9 +18,11 @@ float4 wetGlassWeather;
 
 #define BLOCK_SIZE vWorldPos.w
 
+#ifndef PARA_FL_9_3
 #define WAVING_GRASS
 #define WAVING_WHEAT
 #define WAVING_LEAVES
+#endif
 //#define WAVING_FIRE
 /** whether to wave vertex position. */
 #define WAVING_WATER
@@ -135,6 +137,12 @@ struct BlockPSOut
 ///////////////////////////////////////////////////////////////////////////////
 
 #ifdef REALWORLD_DETAIL
+// The level 9_3 pixel profile must flatten material branches.
+#ifdef PARA_FL_9_3
+#define DETAIL_BRANCH
+#else
+#define DETAIL_BRANCH [branch]
+#endif
 struct WindowVSOut
 {
 	float4 pos : POSITION;
@@ -150,7 +158,7 @@ float2 SourceUV(float2 uv);
 float4 DetailPosition(float3 p, float2 uv, float variation);
 float3 MeadowMotion(float3 p, float key, float2 uv);
 float3 CanopyLight(float key, float3 normal, float3 eye, float sky);
-float4 DetailCutout(BasicBlockVSOut input, float4 texel);
+float4 DetailCutout(BasicBlockVSOut input, float4 texel, bool glassOnly);
 float DetailShadow(float2 uv, float key, float alpha);
 BlockPSOut DetailSurface(BasicBlockVSOut input);
 #endif
@@ -200,7 +208,7 @@ BasicBlockVSOut BasicBlockVS(	float4 position	: POSITION,
 BlockPSOut BasicBlockPS(BasicBlockVSOut input)
 {
 #ifdef REALWORLD_DETAIL
-	[branch] if (input.detail.w > .5) return DetailSurface(input);
+	DETAIL_BRANCH if (input.detail.w > .5) return DetailSurface(input);
 #endif
 	BlockPSOut o;
 	float4 albedoColor = tex2D(tex0Sampler,input.texcoord);
@@ -241,6 +249,18 @@ BasicBlockVSOut TransparentEntityVS(	float4 position	: POSITION,
 	float rainStrength = g_parameter0.y;
 
 	float3 world_pos = vWorldPos.xyz + position.xyz * BLOCK_SIZE;
+#ifdef PARA_FL_9_3
+	// One gust fits the vertex instruction budget even with packed detail UVs.
+#ifdef REALWORLD_DETAIL
+	if (output.detail.w > .5) position.xyz = MeadowMotion(position.xyz,output.detail.w,texcoord);
+	else
+#endif
+	if ((category_id == 31 && texcoord.y < 0.15) || category_id == 18)
+	{
+		float gust = sin(worldTime / 18.0 + dot(world_pos.xz, float2(.16, .21)));
+		position.xz += gust * (category_id == 31 ? .1 : .03) * (1.0 + rainStrength);
+	}
+#endif
 #ifdef WAVING_GRASS	
 	
 	//Grass//
@@ -324,7 +344,7 @@ BlockPSOut TransparentEntityPS(BasicBlockVSOut input)
 {
 	BlockPSOut o;
 #ifdef REALWORLD_DETAIL
-	float4 albedoColor = DetailCutout(input,tex2D(tex0Sampler,input.sourceUV));
+	float4 albedoColor = DetailCutout(input,tex2D(tex0Sampler,input.sourceUV),false);
 #else
 	float4 albedoColor = tex2D(tex0Sampler,input.texcoord);
 #endif
@@ -340,7 +360,13 @@ BlockPSOut WetGlassBlockPS(BasicBlockVSOut input)
 {
 	BlockPSOut o;
 #ifdef REALWORLD_DETAIL
-	float4 albedoColor = DetailCutout(input,tex2D(tex0Sampler, input.sourceUV));
+	// The wet pass only draws glass templates 73 and 95. Exclude foliage
+	// from its level 9_3 constant budget while retaining the frame mask.
+#ifdef PARA_FL_9_3
+	float4 albedoColor = DetailCutout(input,tex2D(tex0Sampler, input.sourceUV),true);
+#else
+	float4 albedoColor = DetailCutout(input,tex2D(tex0Sampler, input.sourceUV),false);
+#endif
 #else
 	float4 albedoColor = tex2D(tex0Sampler, input.texcoord);
 #endif
@@ -619,7 +645,7 @@ BlockPSOut BumpBlockPS(BumpBlockVSOut input)
 	// normal map 
 	float4 normalColor = tex2D(normalSampler, input.texcoord.xy);
 #ifdef REALWORLD_DETAIL
-	[branch] if (input.detail.w > .5) return DetailBump(input, o.Color, normalColor);
+	DETAIL_BRANCH if (input.detail.w > .5) return DetailBump(input, o.Color, normalColor);
 #endif
 	float3 bumpNormal = mul((normalColor.xyz * 2.0 - 1.0), tbnMatrix);
 	normal = normalize(bumpNormal);
@@ -782,7 +808,7 @@ BlockPSOut MaterialMainPS(BumpBlockVSOut input)
 		o.Normal = float4(input.normal.xyz, invSpec);
 	}
 
-#ifdef REALWORLD_DETAIL
+#if defined(REALWORLD_DETAIL) && !defined(PARA_FL_9_3)
 	if (input.detail.w > 103.5 && g_parameter0.y > 0)
 		return DetailCity(input,o);
 #endif

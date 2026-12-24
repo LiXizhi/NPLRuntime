@@ -35,6 +35,7 @@ NPL::CNPLNetServer::CNPLNetServer()
 	m_acceptor(m_io_service_dispatcher),
 	m_resolver(m_io_service_dispatcher),
 	m_idle_timer(m_io_service_dispatcher),
+	m_acceptRetry(m_io_service_dispatcher),
 	m_connection_manager(),
 	m_msg_dispatcher(this), // TODO: this gives a warning. find a better way to pass this pointer.
 	m_strServer(NPL_DEFAULT_SERVER),
@@ -120,9 +121,17 @@ int NPL::CNPLNetServer::GetIdleTimeoutPeriod()
 	return m_nIdleTimeoutMS;
 }
 
+void NPL::CNPLNetServer::ArmIdleTimer(int milliseconds)
+{
+	m_idle_timer.expires_after(boost::chrono::milliseconds(milliseconds));
+	m_idle_timer.async_wait([this, run = m_runId](const boost::system::error_code& error) {
+		if (run == m_runId) handle_idle_timeout(error);
+	});
+}
+
 void NPL::CNPLNetServer::handle_idle_timeout(const boost::system::error_code& err)
 {
-	if (!err)
+	if (!err && !m_stopping)
 	{
 		if (IsIdleTimeoutEnabled())
 		{
@@ -130,8 +139,7 @@ void NPL::CNPLNetServer::handle_idle_timeout(const boost::system::error_code& er
 		}
 
 		// continue with next activation. 
-		m_idle_timer.expires_after(boost::chrono::milliseconds(IDLE_TIMEOUT_TIMER_INTERVAL)); // GetIdleTimeoutPeriod()
-		m_idle_timer.async_wait(boost::bind(&NPL::CNPLNetServer::handle_idle_timeout, this, boost::asio::placeholders::error));
+		ArmIdleTimer(IDLE_TIMEOUT_TIMER_INTERVAL);
 	}
 }
 
@@ -165,50 +173,63 @@ int NPL::CNPLNetServer::Ping(const char* host, const char* port, unsigned int wa
 
 }
 
+void NPL::CNPLNetServer::BeginResolve()
+{
+	// Collapse repeated starts until the current bind has finished.
+	// start() serializes submitters. The dispatcher publishes completion.
+	if (m_resolving || IsServerStarted()) return;
+	m_resolving = true;
+	m_resolver.async_resolve(m_strServer, m_strPort,
+		[this, run = m_runId](const boost::system::error_code& error, boost::asio::ip::tcp::resolver::results_type results) {
+			if (run != m_runId) return;
+			handle_resolve_local(error, results);
+			m_resolving = false;
+		});
+}
+
 void NPL::CNPLNetServer::start(const char* server/*=NULL*/, const char* port/*=NULL*/)
 {
+	const bool onDispatcher = m_io_service_dispatcher.get_executor().running_in_this_thread();
+	std::unique_lock<std::mutex> lifetime(m_lifecycleMutex, std::defer_lock);
+	if (onDispatcher)
+	{
+		if (!lifetime.try_lock() || IsStopping()) return;
+	}
+	else
+	{
+		lifetime.lock();
+		if (m_dispatcherThread && IsStopping()) JoinStoppedThread();
+	}
 	if (m_dispatcherThread.get() != 0)
 	{
-		// One can only start the server once, unless we are listening to a new port
-		if (m_strPort == "0" && port != 0)
+		std::lock_guard<std::mutex> admission(m_admissionMutex);
+		if (IsStopping() || IsServerStarted() || !port || !strcmp(port, "0")) return;
+		if (m_strPort == "0")
 		{
-			if (strcmp(port, "0") != 0)
-			{
-				m_strPort = port;
-				OUTPUT_LOG("NPL server %s is listening on %s:%s\n", NPL_SERVER_VERSION, m_strServer.c_str(), m_strPort.c_str());
-				m_resolver.async_resolve(m_strServer, m_strPort,
-					boost::bind(&CNPLNetServer::handle_resolve_local, this,
-						boost::asio::placeholders::error,
-						boost::asio::placeholders::results));
-			}
+			// A client-only dispatcher can be promoted to a listener. In
+			// particular, do not retain a wildcard host for a loopback request.
+			if (server) m_strServer = server;
+			m_strPort = port;
 		}
+		// A failed bind or resolution leaves the client dispatcher running.
+		// Permit an explicit retry for that endpoint without stopping clients.
+		if (m_strPort == port && (!server || m_strServer == server))
+			BeginResolve();
 		return;
 	}
 
+	++m_runId;
+	m_stopping = false;
+	m_acceptBackoff.Reset();
 	if (server != 0)
 		m_strServer = server;
 	if (port != 0)
 		m_strPort = port;
 
-	// add localhost to trusted runtime addresses, so that the local runtime can connect to itself. 
-	// generally, this is used for testing loopback performance. 
-	// please note: "localhost", "local", "127.0.0.1" are three internal names for the loop back socket interface, however they also present three different socket connections to the loopback NPL server.
-	NPLRuntimeAddress_ptr address(new NPLRuntimeAddress(m_strServer, m_strPort, "localhost"));
-	m_msg_dispatcher.AddNPLRuntimeAddress(address);
-	address.reset(new NPLRuntimeAddress(m_strServer, m_strPort, "local"));
-	m_msg_dispatcher.AddNPLRuntimeAddress(address);
-	address.reset(new NPLRuntimeAddress(m_strServer, m_strPort, "127.0.0.1"));
-	m_msg_dispatcher.AddNPLRuntimeAddress(address);
-
 	// if the port is "0", we will not listen for incoming connections. 
 	if (m_strPort != "0")
 	{
-		OUTPUT_LOG("NPL server %s is listening on %s:%s\n", NPL_SERVER_VERSION, m_strServer.c_str(), m_strPort.c_str());
-
-		m_resolver.async_resolve(m_strServer, m_strPort,
-			boost::bind(&CNPLNetServer::handle_resolve_local, this,
-				boost::asio::placeholders::error,
-				boost::asio::placeholders::results));
+		BeginResolve();
 	}
 
 	OUTPUT_LOG("TCPKeepAlive: %s\n", IsTCPKeepAliveEnabled() ? "true" : "false");
@@ -221,59 +242,48 @@ void NPL::CNPLNetServer::start(const char* server/*=NULL*/, const char* port/*=N
 	OUTPUT_LOG("CompressionLevel: %d\n", GetDispatcher().GetCompressionLevel());
 	OUTPUT_LOG("CompressionThreshold: %d\n", GetDispatcher().GetCompressionThreshold());
 
-	m_idle_timer.expires_after(boost::chrono::milliseconds(GetIdleTimeoutPeriod()));
-	m_idle_timer.async_wait(boost::bind(&NPL::CNPLNetServer::handle_idle_timeout, this, boost::asio::placeholders::error));
+	ArmIdleTimer(GetIdleTimeoutPeriod());
 
 	m_work_lifetime.reset(new boost::asio::executor_work_guard<boost::asio::io_context::executor_type>(m_io_service_dispatcher.get_executor()));
 
 	m_dispatcherThread.reset(new boost::thread(boost::bind(&boost::asio::io_context::run, &m_io_service_dispatcher)));
 }
 
+void NPL::CNPLNetServer::RequestStop()
+{
+	std::lock_guard<std::mutex> admission(m_admissionMutex);
+	if (m_stopping.exchange(true)) return;
+	boost::asio::post(m_io_service_dispatcher, [this] { handle_stop(); });
+}
+
+void NPL::CNPLNetServer::JoinStoppedThread()
+{
+	m_dispatcherThread->join();
+	m_dispatcherThread.reset();
+	m_resolving = false;
+	Cleanup();
+	m_io_service_dispatcher.restart();
+	m_new_connection.reset();
+}
+
 void NPL::CNPLNetServer::stop()
 {
-	if (m_dispatcherThread.get() != 0)
+	if (m_io_service_dispatcher.get_executor().running_in_this_thread())
 	{
-		// cancel timer
-		m_idle_timer.cancel();
-
-		try
-		{
-			// cancel resolver
-			m_resolver.cancel();
-
-			// stop incomming connections
-			if (m_acceptor.is_open())
-				m_acceptor.cancel();
-		}
-		catch (const std::exception& e)
-		{
-			OUTPUT_LOG("CNPLNetServer error: %s\n", e.what());
-		}
-
-		// Post a call to the stop function so that server::stop() is safe to call from any thread.
-		boost::asio::post(m_io_service_dispatcher, boost::bind(&CNPLNetServer::handle_stop, this));
-
-		// stop the work on dispatcher. 
-		m_work_lifetime.reset();
-
-		while (m_acceptor.is_open())
-		{
-			SLEEP(10);
-		}
-		m_io_service_dispatcher.stop();
-		m_dispatcherThread->join();
-		m_dispatcherThread.reset();
-
-		Cleanup();
-		m_io_service_dispatcher.restart();
-		m_new_connection.reset();
-		m_bIsServerStarted = false;
+		// An owning thread reaps this thread on the next stop/start or destruction.
+		RequestStop();
+		return;
 	}
+	std::lock_guard<std::mutex> lifetime(m_lifecycleMutex);
+	if (!m_dispatcherThread) return;
+	RequestStop();
+	JoinStoppedThread();
 }
 
 
 void NPL::CNPLNetServer::handle_resolve_local(const boost::system::error_code& err, boost::asio::ip::tcp::resolver::results_type results)
 {
+	if (m_stopping || err == boost::asio::error::operation_aborted) return;
 	if (!err)
 	{
 		try
@@ -305,26 +315,35 @@ void NPL::CNPLNetServer::handle_resolve_local(const boost::system::error_code& e
 
 			// QUESTION: shall we set the maximum length of the queue of pending connections. 
 			m_acceptor.listen(m_nMaxPendingConnections);
+			// Register the actual endpoint only once it is listening. Client-only
+			// startup and failed binds must not reserve the aliases at port zero.
+			const auto bound = m_acceptor.local_endpoint();
+			const auto host = bound.address().is_unspecified() ?
+				(bound.address().is_v4() ? "127.0.0.1" : "::1") : bound.address().to_string();
+			const auto port = std::to_string(bound.port());
+			for (const auto* nid : {"localhost", "local", "127.0.0.1"})
+				m_msg_dispatcher.AddNPLRuntimeAddress(NPLRuntimeAddress_ptr(new NPLRuntimeAddress(host, port, nid)));
 			m_bIsServerStarted = true;
-
+			OUTPUT_LOG("NPL server %s is listening on %s:%s\n", NPL_SERVER_VERSION, m_strServer.c_str(), port.c_str());
 			OUTPUT_LOG("NPL max pending incoming connections allowed is %d\n", m_nMaxPendingConnections);
 			// m_acceptor.listen();
 			// OUTPUT_LOG("NPL max pending incoming connections allowed is %d\n", m_acceptor.max_connections);
 		}
 		catch (std::exception& e)
 		{
+			boost::system::error_code ignored;
+			m_acceptor.close(ignored);
 			OUTPUT_LOG1("warning: unable to accept NPL connection, because %s\n", e.what());
 			return;
 		}
 		catch (...)
 		{
+			boost::system::error_code ignored;
+			m_acceptor.close(ignored);
 			OUTPUT_LOG1("warning: unable to accept NPL connection, because unknown error\n");
 			return;
 		}
-		if (!m_new_connection) {
-			m_new_connection.reset(new CNPLConnection(m_io_service_dispatcher, m_connection_manager, m_msg_dispatcher));
-			m_acceptor.async_accept(m_new_connection->socket(), boost::bind(&CNPLNetServer::handle_accept, this, boost::asio::placeholders::error));
-		}
+		BeginAccept();
 	}
 	else
 	{
@@ -333,71 +352,71 @@ void NPL::CNPLNetServer::handle_resolve_local(const boost::system::error_code& e
 	}
 }
 
+void NPL::CNPLNetServer::BeginAccept()
+{
+	if (m_stopping || !m_acceptor.is_open() || m_new_connection)
+		return;
+	m_new_connection.reset(new CNPLConnection(m_io_service_dispatcher, m_connection_manager, m_msg_dispatcher));
+	m_acceptor.async_accept(m_new_connection->socket(),
+		[this, connection = m_new_connection](const boost::system::error_code& error) {
+			// Retain the peer socket through cancellation. An old completion
+			// must never consume a new run's pending socket.
+			if (connection == m_new_connection) handle_accept(error);
+		});
+}
+
 void NPL::CNPLNetServer::handle_accept(const boost::system::error_code& err)
 {
-	if (!err)
+	NPLConnection_ptr connection;
+	connection.swap(m_new_connection);
+	if (m_stopping || !m_acceptor.is_open())
+		return;
+	if (err)
 	{
-		if (m_new_connection)
-		{
-			m_new_connection->EnableIdleTimeout(IsIdleTimeoutEnabled());
-			m_new_connection->SetIdleTimeoutPeriod(GetIdleTimeoutPeriod());
-			m_new_connection->SetKeepAlive(IsKeepAliveEnabled());
-			m_new_connection->SetNoDelay(IsTcpNoDelay());
-
-			m_connection_manager.start(m_new_connection);
-			m_new_connection.reset(new CNPLConnection(m_io_service_dispatcher, m_connection_manager, m_msg_dispatcher));
-			m_acceptor.async_accept(m_new_connection->socket(),
-				boost::bind(&CNPLNetServer::handle_accept, this,
-					boost::asio::placeholders::error));
-		}
+		const unsigned delay = m_acceptBackoff.RetryMs(!m_stopping && m_acceptor.is_open(),
+			err == boost::asio::error::operation_aborted || err == boost::asio::error::bad_descriptor);
+		if (!delay)
+			return;
+		OUTPUT_LOG("warning: NPL accept failed (%s), retry in %u ms\n", err.message().c_str(), delay);
+		m_acceptRetry.expires_after(boost::chrono::milliseconds(delay));
+		m_acceptRetry.async_wait([this, run = m_runId](const boost::system::error_code& timerError) {
+			if (!timerError && run == m_runId) BeginAccept();
+		});
+		return;
 	}
-	else if (err == boost::asio::error::connection_aborted)
+	m_acceptBackoff.Reset();
+	if (connection)
 	{
-		string sError = err.message();
-		OUTPUT_LOG("warning: CNPLNetServer aborted incoming connection, because: %s\n", sError.c_str());
-		OUTPUT_LOG("current connections %d\n", m_connection_manager.get_connection_count());
-
-		// QUESTION: is m_new_connection.reset() really needed here?
-		/*m_new_connection.reset(new CNPLConnection(m_io_service_dispatcher,m_connection_manager,m_msg_dispatcher));
-		m_acceptor.async_accept(m_new_connection->socket(),
-		boost::bind(&CNPLNetServer::handle_accept, this,
-		boost::asio::placeholders::error)); */
+		connection->EnableIdleTimeout(IsIdleTimeoutEnabled());
+		connection->SetIdleTimeoutPeriod(GetIdleTimeoutPeriod());
+		connection->SetKeepAlive(IsKeepAliveEnabled());
+		connection->SetNoDelay(IsTcpNoDelay());
+		m_connection_manager.start(connection);
 	}
-	else
-	{
-		string sError = err.message();
-		OUTPUT_LOG("error: CNPLNetServer unable to accept incoming connection, because: %s\n", sError.c_str());
-		OUTPUT_LOG("current connections %d\n", m_connection_manager.get_connection_count());
-
-		// QUESTION: is m_new_connection.reset() really needed here?
-		/*m_new_connection.reset(new CNPLConnection(m_io_service_dispatcher,m_connection_manager,m_msg_dispatcher));
-		m_acceptor.async_accept(m_new_connection->socket(),
-		boost::bind(&CNPLNetServer::handle_accept, this,
-		boost::asio::placeholders::error)); */
-	}
+	BeginAccept();
 }
 
 void NPL::CNPLNetServer::handle_stop()
 {
-	// The server is stopped by canceling all outstanding asynchronous
-	// operations. Once all operations have finished the io_service::run() call
-	// will exit.
+	m_bIsServerStarted = false;
 	boost::system::error_code ec;
-	// m_acceptor.cancel(ec);
+	m_idle_timer.cancel();
+	m_acceptRetry.cancel();
+	m_resolver.cancel();
 	m_acceptor.close(ec);
 	if (ec)
 	{
 		// An error occurred.
 		OUTPUT_LOG1("warning: m_acceptor.close() failed, because %s\n", ec.message().c_str());
 	}
-	/*
-	// In some rare computer (win 7), async_accept can not be closed in any way, the following code does not help.
-	if (m_new_connection){
-		m_new_connection->stop(false);
-		m_new_connection.reset();
-	}
-	*/
 	m_connection_manager.stop_all();
+	// stop_all queues socket closes on this same thread. Run those before
+	// stopping, without waiting for every DNS or kernel cancellation to finish.
+	// Any delayed completions are checked against their original run/socket.
+	boost::asio::post(m_io_service_dispatcher, [this] {
+		m_work_lifetime.reset();
+		m_io_service_dispatcher.stop();
+	});
 }
 
 std::string NPL::CNPLNetServer::GetBroadcastAddressList()
@@ -525,6 +544,8 @@ void NPL::CNPLNetServer::Cleanup()
 
 NPL::NPLConnection_ptr NPL::CNPLNetServer::CreateConnection(NPLRuntimeAddress_ptr pAddress)
 {
+	std::lock_guard<std::mutex> admission(m_admissionMutex);
+	if (IsStopping()) return {};
 	NPLConnection_ptr pConnection(new CNPLConnection(m_io_service_dispatcher, m_connection_manager, m_msg_dispatcher));
 	pConnection->SetNPLRuntimeAddress(pAddress);
 	m_connection_manager.add(pConnection);

@@ -4,6 +4,9 @@
 #ifndef __EMSCRIPTEN__
 
 #include <boost/thread.hpp>
+#include <atomic>
+#include <mutex>
+#include "Core/ServiceTiming.h"
 #include <boost/asio.hpp>
 #include <boost/core/noncopyable.hpp>
 #include <boost/scoped_ptr.hpp>
@@ -30,6 +33,7 @@ namespace NPL
 
 		/// Stop the server.
 		void stop();
+		bool IsStopping() const { return m_stopping.load(); }
 
 		/** clean up all resources*/
 		void Cleanup();
@@ -126,16 +130,22 @@ namespace NPL
 		/** whether the NPL runtime's http server is started. */
 		virtual bool IsServerStarted();
 	private:
+		friend struct NetServerTest;
 		/// handle resolve the current server address. 
+		void BeginResolve();
 		void handle_resolve_local(const boost::system::error_code& err, boost::asio::ip::tcp::resolver::results_type results);
 
 		/// Handle completion of an asynchronous accept operation.
+		void BeginAccept();
 		void handle_accept(const boost::system::error_code& e);
 
 		/// Handle a request to stop the server.
+		void RequestStop();
+		void JoinStoppedThread();
 		void handle_stop();
 
 		/** Handle idle timer timeout.*/
+		void ArmIdleTimer(int milliseconds);
 		void handle_idle_timeout(const boost::system::error_code& err);
 
 		/// The io_service for dispatching (send/receive) messages from TCP stack to NPL runtime states' message queues.
@@ -174,7 +184,14 @@ namespace NPL
 		bool m_bEnableIdleTimeout;
 
 		/** whether we are listening to a port.*/
-		bool m_bIsServerStarted;
+		std::atomic<bool> m_bIsServerStarted;
+		std::atomic<bool> m_resolving{ false };
+		std::atomic<bool> m_stopping{ false };
+		// Lifetime transitions can wait for the dispatcher. Admission never waits
+		// for a join, so a callback can safely submit work or request its own stop.
+		std::mutex m_lifecycleMutex, m_admissionMutex;
+		unsigned m_runId = 0; // advanced only between dispatcher threads
+		ParaEngine::ServiceTiming::AcceptBackoff m_acceptBackoff;
 
 		/** how many milliseconds to assume time out, default to 2 mins. */
 		int m_nIdleTimeoutMS;
@@ -185,6 +202,7 @@ namespace NPL
 		/** a slowly ticked timer which checks if any connection should be timed out. */
 		typedef boost::asio::basic_waitable_timer<boost::chrono::steady_clock> timer_type;
 		timer_type m_idle_timer;
+		timer_type m_acceptRetry;
 
 
 		/** Work for the private m_io_service_dispatcher to perform. If we do not give the

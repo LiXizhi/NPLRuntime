@@ -9,6 +9,7 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include <algorithm>
+#include <cstring>
 #include "ParaWorldAsset.h"
 #include "ParaXEntity.h"
 #include "SceneObject.h"
@@ -16,6 +17,7 @@
 #include "ShadowVolume.h"
 #include "EdgeBuilder.h"
 #include "SortedFaceGroups.h"
+#include "SoftwareSkinning.h"
 #include "CustomCharCommon.h"
 #include "particle.h"
 #include "ParaXBone.h"
@@ -631,6 +633,26 @@ void CParaXModel::initIndices(int nIndices, uint16* pIndices)
 	}
 }
 
+void ParaEngine::SoftwareSkinning::AppendFaceVertex(CFaceGroup& group, const ModelVertex& vertex, unsigned boneCount)
+{
+	group.m_vertices.push_back(vertex.pos);
+	group.m_normals.push_back(vertex.normal);
+	group.m_UVs.push_back(vertex.texcoords);
+	if (group.m_bSkinningAni)
+	{
+		// The draw-time face instance only has a bone pointer. Validate
+		// the four packed indices here, while the palette size is known.
+		uint8 indices[4];
+		for (int i = 0; i < 4; ++i)
+			indices[i] = vertex.bones[i] < boneCount ? vertex.bones[i] : 0;
+		uint32 packed;
+		std::memcpy(&packed, indices, sizeof(packed));
+		group.m_boneIndices.push_back(packed);
+		std::memcpy(&packed, vertex.weights, sizeof(packed));
+		group.m_vertexWeights.push_back(packed);
+	}
+}
+
 void CParaXModel::initTranslucentFaceGroups()
 {
 	int nPasses = (int)passes.size();
@@ -643,6 +665,11 @@ void CParaXModel::initTranslucentFaceGroups()
 		// this is an transparent pass.
 		if (p.blendmode != BM_OPAQUE && p.nozwrite && !p.force_local_tranparency)
 		{
+			if (p.geoset < 0 || size_t(p.geoset) >= geosets.size() || p.indexCount < 3)
+				continue;
+			const int base = p.GetVertexStart(this);
+			if (base < 0 || uint32(base) >= m_objNum.nVertices)
+				continue;
 			CFaceGroup* pFaceGroup = new CFaceGroup();
 			m_faceGroups.push_back(pFaceGroup);
 
@@ -669,7 +696,7 @@ void CParaXModel::initTranslucentFaceGroups()
 			pFaceGroup->m_disableZWrite = p.nozwrite;
 			pFaceGroup->m_bAdditive = (p.blendmode == BM_ADDITIVE) || (p.blendmode == BM_ADDITIVE_ALPHA);
 			pFaceGroup->m_stripLength = p.m_fStripLength;
-			pFaceGroup->m_bSkinningAni = p.skinningAni;
+			pFaceGroup->m_bSkinningAni = p.skinningAni && bones && m_objNum.nBones;
 			// any material is ok. 
 			ParaMaterial mat = CGlobals::GetSceneState()->GetCurrentMaterial();
 			mat.Ambient = LinearColor(0.6f, 0.6f, 0.6f, 1.f);
@@ -682,26 +709,11 @@ void CParaXModel::initTranslucentFaceGroups()
 			else
 				pFaceGroup->m_order = 1;
 
-			pFaceGroup->m_nNumTriangles = p.indexCount / 3;;
-
-			for (int k = 0; k < pFaceGroup->m_nNumTriangles; ++k)
+			pFaceGroup->m_nNumTriangles = p.indexCount / 3;
+			for (int i = 0; i < pFaceGroup->m_nNumTriangles * 3; ++i)
 			{
-				for (int j = 0; j < 3; j++)
-				{
-					ModelVertex& v = m_origVertices[m_indices[p.m_nIndexStart + k * 3 + j]];
-					pFaceGroup->m_vertices.push_back((Vector3)(v.pos));
-					pFaceGroup->m_normals.push_back((Vector3)(v.normal));
-					pFaceGroup->m_UVs.push_back(v.texcoords);
-
-					if (pFaceGroup->m_bSkinningAni)
-					{
-						uint32 packedValue = *((int32*)v.bones);
-						pFaceGroup->m_boneIndices.push_back(packedValue);
-
-						packedValue = *((int32*)v.weights);
-						pFaceGroup->m_vertexWeights.push_back(packedValue);
-					}
-				}
+				const auto& vertex = m_origVertices[base + m_indices[p.m_nIndexStart + i]];
+				SoftwareSkinning::AppendFaceVertex(*pFaceGroup, vertex, m_objNum.nBones);
 			}
 			pFaceGroup->UpdateCenterPos();
 		}
@@ -1397,6 +1409,25 @@ void CParaXModel::RenderBMaxModel(SceneState* pSceneState, CParameterBlock* pMat
 	}
 }
 
+// A sorted pass without per-vertex skinning follows its first vertex.
+static Matrix4 FaceTransform(const CParaXModel& model, const ModelVertex& vertex, const CFaceGroup& group)
+{
+	const Matrix4& world = CGlobals::GetWorldMatrixStack().top();
+	if (group.m_bSkinningAni || !model.bones || !model.m_objNum.nBones)
+		return world;
+	Matrix4 local = Matrix4::ZERO;
+	bool weighted = false;
+	for (int i = 0; i < 4; ++i)
+	{
+		if (!vertex.weights[i])
+			continue;
+		const auto index = vertex.bones[i] < model.m_objNum.nBones ? vertex.bones[i] : 0;
+		local += model.bones[index].mat * (vertex.weights[i] * (1.f / 255.f));
+		weighted = true;
+	}
+	return weighted ? local * world : world;
+}
+
 void CParaXModel::RenderSoftAnim(SceneState* pSceneState, CParameterBlock* pMaterialParams)
 {
 	int nPasses = (int)passes.size();
@@ -1452,19 +1483,10 @@ void CParaXModel::RenderSoftAnim(SceneState* pSceneState, CParameterBlock* pMate
 										continue;
 								}
 
-								Matrix4 mat = CGlobals::GetWorldMatrixStack().top();
-
-								const ModelVertex& ov = m_origVertices[m_indices[p.m_nIndexStart]];
-								// use four bone matrix. 
-								if (ov.weights[0] > 0 && m_faceGroups[m_TranslucentPassIndice[nPass]]->m_bSkinningAni == false)
-								{
-									Matrix4 matLocal = bones[ov.bones[0]].mat * ((float)ov.weights[0] * (1 / 255.0f));
-									for (int b = 1; b < 4 && ov.weights[b]>0; b++) {
-										matLocal += bones[ov.bones[b]].mat * ((float)ov.weights[b] * (1 / 255.0f));
-									}
-									mat = matLocal * mat;
-								}
-								CFaceGroupInstance faceGroup(&mat, m_faceGroups[m_TranslucentPassIndice[nPass]]);
+								const auto& ov = m_origVertices[m_indices[p.m_nIndexStart] + p.GetVertexStart(this)];
+								auto* group = m_faceGroups[m_TranslucentPassIndice[nPass]];
+								const Matrix4 mat = FaceTransform(*this, ov, *group);
+								CFaceGroupInstance faceGroup(&mat, group);
 								if (p.texanim != -1) {
 									const TextureAnim& texAnim = texanims[p.texanim];
 									faceGroup.m_vUVOffset.x = texAnim.tval.x;
@@ -1688,6 +1710,75 @@ void CParaXModel::RenderQueuedGlass(SceneState& scene)
 	batches.clear();
 }
 
+// Match SkinVertex in both skinned shaders. A zero slot need not be the
+// last one, and vertices without influences stay in the bind pose.
+static inline Vector3 SkinVertex(const ModelVertex& src, const Bone* bones, uint32 count, Vector3* normal = nullptr)
+{
+	if (!bones || !count || !(src.weights[0] | src.weights[1] | src.weights[2] | src.weights[3]))
+	{
+		if (normal)
+			*normal = src.normal;
+		return src.pos;
+	}
+#ifdef PARA_LINUX_ARM64_VERTEX_MATH
+	float32x4_t p = vdupq_n_f32(0), n = vdupq_n_f32(0);
+#else
+	Vector3 p = Vector3::ZERO, n = Vector3::ZERO;
+#endif
+	for (int i = 0; i < 4; ++i)
+	{
+		if (!src.weights[i])
+			continue;
+		// GPU upload redirects indices outside the palette to bone zero.
+		const Bone& bone = bones[src.bones[i] < count ? src.bones[i] : 0];
+		const float weight = src.weights[i] * (1.f / 255.f);
+#ifdef PARA_LINUX_ARM64_VERTEX_MATH
+		p = vfmaq_n_f32(p, Arm64VertexMath::Point(bone.mat.m, src.pos.x, src.pos.y, src.pos.z), weight);
+		if (normal)
+			n = vfmaq_n_f32(n, Arm64VertexMath::Direction(bone.mrot.m, src.normal.x, src.normal.y, src.normal.z), weight);
+#else
+		p += (src.pos * bone.mat) * weight;
+		if (normal)
+			n += src.normal.TransformNormal(bone.mrot) * weight;
+#endif
+	}
+#ifdef PARA_LINUX_ARM64_VERTEX_MATH
+	if (normal)
+		*normal = Vector3(vgetq_lane_f32(n, 0), vgetq_lane_f32(n, 1), vgetq_lane_f32(n, 2));
+	return Vector3(vgetq_lane_f32(p, 0), vgetq_lane_f32(p, 1), vgetq_lane_f32(p, 2));
+#else
+	if (normal)
+		*normal = n;
+	return p;
+#endif
+}
+
+void ParaEngine::SoftwareSkinning::FillFaceVertices(const CFaceGroupInstance& instance, int first, int count, mesh_vertex_normal* output)
+{
+	const auto& group = *instance.m_facegroup;
+	for (int i = 0; i < count; ++i)
+	{
+		const int index = first + i;
+		auto& out = output[i];
+		out.uv = group.m_UVs[index];
+		if (group.m_bSkinningAni && instance.m_bones)
+		{
+			ModelVertex vertex;
+			vertex.pos = group.m_vertices[index];
+			vertex.normal = group.m_normals[index];
+			std::memcpy(vertex.weights, &group.m_vertexWeights[index], sizeof(vertex.weights));
+			std::memcpy(vertex.bones, &group.m_boneIndices[index], sizeof(vertex.bones));
+			// AppendFaceVertex already bounded the byte indices to this skeleton.
+			out.p = SkinVertex(vertex, instance.m_bones, 256, &out.n);
+		}
+		else
+		{
+			out.p = group.m_vertices[index];
+			out.n = group.m_normals[index];
+		}
+	}
+}
+
 void CParaXModel::FillBMaxVertices(ModelRenderPass& pass, int first, int count, bmax_vertex* output)
 {
 	const int base = pass.GetVertexStart(this);
@@ -1712,14 +1803,7 @@ void CParaXModel::FillBMaxVertices(ModelRenderPass& pass, int first, int count, 
 		}
 		else
 		{
-			out.p = out.n = Vector3::ZERO;
-			for (int j = 0; j < 4 && v.weights[j]; ++j)
-			{
-				const Bone& bone = bones[v.bones[j] < m_objNum.nBones ? v.bones[j] : 0];
-				const float w = v.weights[j] / 255.f;
-				out.p += (v.pos * bone.mat) * w;
-				out.n += v.normal.TransformNormal(bone.mrot) * w;
-			}
+			out.p = SkinVertex(v, bones, m_objNum.nBones, &out.n);
 			if (cache)
 			{
 				m_vertices[index] = out.p;
@@ -1826,49 +1910,11 @@ void CParaXModel::DrawPass(ModelRenderPass& p)
 						{
 							m_frame_number_vertices[a] = m_nCurrentFrameNumber;
 
-#ifdef PARA_LINUX_ARM64_VERTEX_MATH
-							// Keep all three coordinates in registers across the bone blend.
-							auto transform = [&](int b, float32x4_t& point, float32x4_t& normal) {
-								const auto& bone = bones[ov->bones[b]];
-								point = Arm64VertexMath::Point(bone.mat.m, ov->pos.x, ov->pos.y, ov->pos.z);
-								normal = Arm64VertexMath::Direction(bone.mrot.m, ov->normal.x, ov->normal.y, ov->normal.z);
-							};
-							float32x4_t point, normal;
-							transform(0, point, normal);
-							if (ov->weights[0] != 255 || ov->weights[1] != 0)
-							{
-								const float scale = ov->weights[0] * (1 / 255.0f);
-								point = vmulq_n_f32(point, scale);
-								normal = vmulq_n_f32(normal, scale);
-								for (int b = 1; b < 4 && ov->weights[b] > 0; ++b)
-								{
-									float32x4_t p1, n1;
-									transform(b, p1, n1);
-									const float w = ov->weights[b] * (1 / 255.0f);
-									point = vfmaq_n_f32(point, p1, w);
-									normal = vfmaq_n_f32(normal, n1, w);
-								}
-							}
-							const Vector3 v(vgetq_lane_f32(point, 0), vgetq_lane_f32(point, 1), vgetq_lane_f32(point, 2));
-							const Vector3 n(vgetq_lane_f32(normal, 0), vgetq_lane_f32(normal, 1), vgetq_lane_f32(normal, 2));
-#else
-							float weight = ov->weights[0] * (1 / 255.0f);
-							Bone& bone = bones[ov->bones[0]];
-							Vector3 v = (ov->pos * bone.mat) * weight;
-							Vector3 n = ov->normal.TransformNormal(bone.mrot) * weight;
-							for (int b = 1; b < 4 && ov->weights[b]>0; b++) {
-								weight = ov->weights[b] * (1 / 255.0f);
-								Bone& bone = bones[ov->bones[b]];
-								v += (ov->pos * bone.mat) * weight;
-								n += ov->normal.TransformNormal(bone.mrot) * weight;
-							}
-#endif
-							out_vertex.p = v;
-							out_vertex.n = n;
+							out_vertex.p = SkinVertex(*ov, bones, m_objNum.nBones, &out_vertex.n);
 
 							// save the animated vertex in case it is reused in the same frame. 
-							m_vertices[a] = v;
-							m_normals[a] = n;
+							m_vertices[a] = out_vertex.p;
+							m_normals[a] = out_vertex.n;
 						}
 						else
 						{
@@ -2219,17 +2265,10 @@ void CParaXModel::RenderShaderAnim(SceneState* pSceneState, CParameterBlock* pMa
 									continue;
 							}
 
-							Matrix4 mat = CGlobals::GetWorldMatrixStack().top();
-							const ModelVertex& ov = m_origVertices[m_indices[p.m_nIndexStart] + p.GetVertexStart(this)];
-							if (ov.weights[0] > 0 && m_faceGroups[m_TranslucentPassIndice[nPass]]->m_bSkinningAni == false)
-							{
-								Matrix4 matLocal = bones[ov.bones[0]].mat * ((float)ov.weights[0] * (1 / 255.0f));
-								for (int b = 1; b < 4 && ov.weights[b] > 0; b++) {
-									matLocal += bones[ov.bones[b]].mat * ((float)ov.weights[b] * (1 / 255.0f));
-								}
-								mat = matLocal * mat;
-							}
-							CFaceGroupInstance faceGroup(&mat, m_faceGroups[m_TranslucentPassIndice[nPass]]);
+							const auto& ov = m_origVertices[m_indices[p.m_nIndexStart] + p.GetVertexStart(this)];
+							auto* group = m_faceGroups[m_TranslucentPassIndice[nPass]];
+							const Matrix4 mat = FaceTransform(*this, ov, *group);
+							CFaceGroupInstance faceGroup(&mat, group);
 							if (p.texanim != -1) {
 								const TextureAnim& texAnim = texanims[p.texanim];
 								faceGroup.m_vUVOffset.x = texAnim.tval.x;
@@ -3069,16 +3108,7 @@ void CParaXModel::AppendReflectionMesh(const Matrix4& world, PlayerReflectionMes
 		if (index != UINT32_MAX)
 			return index;
 		const auto& src = m_origVertices[i];
-		Vector3 pos = src.pos;
-		if (skin && src.weights[0])
-		{
-			pos = Vector3(0,0,0);
-			for (int b = 0; b < 4 && src.weights[b]; ++b)
-			{
-				const uint32_t bone = src.bones[b] < m_objNum.nBones ? src.bones[b] : 0;
-				pos += (src.pos * bones[bone].mat) * (src.weights[b] / 255.f);
-			}
-		}
+		Vector3 pos = skin ? SkinVertex(src, bones, m_objNum.nBones) : src.pos;
 		pos = pos * world;
 		index = static_cast<uint32_t>(mesh.vertices.size());
 		mesh.vertices.push_back({pos.x, pos.y, pos.z, colored ? uint32_t(src.color0) : 0xffffffffu, src.texcoords.x, src.texcoords.y});
@@ -3437,12 +3467,6 @@ HRESULT CParaXModel::ClonePhysicsMesh(DWORD* pNumVertices, Vector3** ppVerts, DW
 			verts[i] = pVertices->pos;
 			pVertices++;
 		}
-		if (m_RenderMethod == SOFT_ANIM)
-		{
-			if (m_frame_number_vertices == 0)
-				m_frame_number_vertices = new int[dwNumVx];
-			memset(m_frame_number_vertices, 0, sizeof(int) * dwNumVx);
-		}
 	}
 	if (m_objNum.nBones > 0 && !bones[0].calc)
 		calcBones();
@@ -3454,6 +3478,9 @@ HRESULT CParaXModel::ClonePhysicsMesh(DWORD* pNumVertices, Vector3** ppVerts, DW
 	if (ppIndices)
 	{
 		indices = new DWORD[dwNumFaces * 3];
+		// Physics extraction does not fill the render cache. In particular,
+		// marking frame 1 here would skip skinning on the first draw.
+		std::vector<uint8> visited(verts && m_RenderMethod == SOFT_ANIM ? dwNumVx : 0);
 		int nD = 0; // destination indices index
 
 		for (ModelRenderPass& pass : passes)
@@ -3461,26 +3488,15 @@ HRESULT CParaXModel::ClonePhysicsMesh(DWORD* pNumVertices, Vector3** ppVerts, DW
 			if (pass.geoset >= 0 && pass.hasPhysics() && (pnMeshPhysicsGroup == 0 || ((*pnMeshPhysicsGroup) == pass.GetPhysicsGroup())))
 			{
 				int nVertexOffset = pass.GetVertexStart(this);
-				if (m_RenderMethod == SOFT_ANIM)
+				if (!visited.empty())
 				{
-					int nIndexOffset = pass.m_nIndexStart;
 					for (int i = 0; i < pass.indexCount; ++i)
 					{
-						int a = m_indices[nIndexOffset + i] + nVertexOffset;
-						if (m_frame_number_vertices[a] != 1)
+						int a = m_indices[pass.m_nIndexStart + i] + nVertexOffset;
+						if (!visited[a])
 						{
-							m_frame_number_vertices[a] = 1;
-							auto ov = m_origVertices + a;
-							float weight = ov->weights[0] * (1 / 255.0f);
-							Bone& bone = bones[ov->bones[0]];
-							Vector3 v = (ov->pos * bone.mat) * weight;
-							for (int b = 1; b < 4 && ov->weights[b]>0; b++)
-							{
-								weight = ov->weights[b] * (1 / 255.0f);
-								Bone& bone = bones[ov->bones[b]];
-								v += (ov->pos * bone.mat) * weight;
-							}
-							verts[a] = v;
+							visited[a] = 1;
+							verts[a] = SkinVertex(m_origVertices[a], bones, m_objNum.nBones);
 						}
 					}
 				}

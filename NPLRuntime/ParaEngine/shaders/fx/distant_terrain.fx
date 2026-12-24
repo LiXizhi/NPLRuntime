@@ -106,6 +106,7 @@ float4 overlapPS(TerrainVertex i):COLOR0 {
     if (bayer4(pixel)<saturate((handoff.x-z)/handoff.y)) discard;
     return terrainPS(i);
 }
+#ifndef PARA_FL_9_3
 float3 reflectedWater(float2 uv, float z, float4 surface) {
     float3 viewRay=float3((uv-waterProjection.zw)/waterProjection.xy,1);
     float3 reflected=reflect(viewRay,waterViewUp.xyz);
@@ -135,6 +136,7 @@ float3 reflectedWater(float2 uv, float z, float4 surface) {
     confidence*=saturate(min(border.x,border.y)/12.0);
     return lerp(surface.rgb,sampleColor.rgb,confidence*(1-surface.a));
 }
+#endif
 void resolvePS(Screen i,out float4 color:COLOR0,out float depth:DEPTH) {
     float z=tex2D(farDepthSampler,i.uv).r;
     float n=sampleParams.w>0.5 ? tex2D(nearDepthSampler,i.uv).r : 0;
@@ -147,8 +149,12 @@ void resolvePS(Screen i,out float4 color:COLOR0,out float depth:DEPTH) {
     // window depths outside the blend band would both pass LessEqual.
     if (!distantWins(z,n,i.uv*sampleParams.xy,handoff)) discard;
     color=tex2D(farColorSampler,i.uv);
+    // Level 9_3 lacks explicit pixel-shader LOD. Keep the sky reflection
+    // already shaded by terrainSurface, including its fog and water tint.
+#ifndef PARA_FL_9_3
     if (waterViewUp.w>0.5 && color.a<0.999)
         color.rgb=reflectedWater(i.uv,z,color);
+#endif
     color.a=1;
     depth=saturate((z*projectionZ.x+projectionZ.y)/(z*projectionZ.z+projectionZ.w));
     // Near-only and far-only silhouettes retain all their covered pixels.

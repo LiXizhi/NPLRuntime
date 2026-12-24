@@ -8,6 +8,7 @@
 #include "WebSocket/WebSocketReader.h"
 #include "WebSocket/WebSocketWriter.h"
 #ifndef __EMSCRIPTEN__
+#include <atomic>
 #include <boost/asio.hpp>
 #endif
 #include <boost/array.hpp>
@@ -323,7 +324,7 @@ namespace NPL
 		RingBuffer_Type m_queueOutput;
 
 		/** the NPL connection state*/
-		NPLConnectionState m_state;
+		std::atomic<NPLConnectionState> m_state;
 
 		/** this mutex is only used for determine the state. */
 		ParaEngine::mutex m_mutex;
@@ -380,7 +381,7 @@ namespace NPL
 		uint32 m_nStartTime;
 
 		/** why is this connection stopped */
-		int32 m_nStopReason;
+		std::atomic<int32> m_nStopReason;
 
 		WebSocket::WebSocketReader m_websocket_reader;
 		WebSocket::WebSocketWriter m_websocket_writer;

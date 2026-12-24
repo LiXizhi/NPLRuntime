@@ -29,6 +29,7 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(ChunkVertexBuilderManager, SetMaxBytesToUploadPerTick_s, int)	{ cls->SetMaxBytesToUploadPerTick(p1); return S_OK; }
 
 		ATTRIBUTE_METHOD1(ChunkVertexBuilderManager, GetPendingChunksCount_s, int*)		{ *p1 = cls->GetPendingChunksCount(); return S_OK; }
+		ATTRIBUTE_METHOD1(ChunkVertexBuilderManager, GetPendingUploadChunksCount_s, int*) { *p1 = cls->GetPendingUploadChunksCount(); return S_OK; }
 
 	public:
 		static ChunkVertexBuilderManager& GetInstance();
@@ -50,6 +51,7 @@ namespace ParaEngine
 		void Cleanup();
 
 		int GetPendingChunksCount();
+		int GetPendingUploadChunksCount();
 
 		void StartChunkBuildThread(CBlockWorld* pBlockWorld);
 

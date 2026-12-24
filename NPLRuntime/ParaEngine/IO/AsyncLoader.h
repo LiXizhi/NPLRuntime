@@ -159,6 +159,8 @@ namespace ParaEngine
 		* @param bRetryLoads: if true, we will retry if failed and retry is requested by the loader. 
 		*/
 		void ProcessDeviceWorkItems( int CurrentNumResourcesToService=100, bool bRetryLoads = false );
+		// Only ordinary frame pumps use a time budget. Explicit drains keep their count limit.
+		void ProcessFrameDeviceWork();
 		/* this function is usually called by the render thread, but it may also be called in IO or worker thread is IsDeviceObject() is false. */
 		void ProcessDeviceWorkItemImp(ResourceRequest_ptr& pResourceRequest, bool bRetryLoads = false);
 
@@ -282,6 +284,8 @@ namespace ParaEngine
 		* @param pThreadData: some thread local data, such as which process message queue this thread should read from. 
 		*/
 		int ProcessingThreadProc(ProcessorWorkerThread* pThreadData);
+		void DrainDeviceQueue(int count, bool retryLoads, int budgetMs, bool guardPrepared = false);
+		void DispatchProcessedRequest(ResourceRequest_ptr& request);
 #ifdef EMSCRIPTEN_SINGLE_THREAD
 		CO_ASYNC ProcessingCorountineThreadProc(CoroutineThread* co_thread);
 #endif
@@ -292,7 +296,7 @@ namespace ParaEngine
 		bool m_bIOThreadDone;
 
 		/** this is a global interrupt signal. Once set, all thread should try to exit ASAP*/
-		volatile bool m_bInterruptSignal;
+		std::atomic<bool> m_bInterruptSignal;
 
 		int m_NumResourcesToService;
 		/** total number unfinished items. */

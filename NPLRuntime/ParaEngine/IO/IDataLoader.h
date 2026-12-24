@@ -1,6 +1,7 @@
 #pragma once
 #include "NPLMessageQueue.h"
 #include <boost/core/noncopyable.hpp>
+#include <cstdint>
 
 namespace ParaEngine
 {
@@ -153,6 +154,8 @@ namespace ParaEngine
 		bool m_bLock;
 		bool m_bCopy;
 		bool m_bError;
+		// Written before each lock/unlock enqueue, read by the device thread.
+		std::int64_t m_deviceQueuedUs = 0;
 	};
 	typedef ParaIntrusivePtr<ResourceRequest> ResourceRequest_ptr;
 
@@ -165,5 +168,7 @@ namespace ParaEngine
 		~CResourceRequestQueue();
 
 		BufferStatus try_push(ResourceRequest_ptr& item);
+		void SetCapacity(int capacity);
+		int GetCapacity() const;
 	};
 }

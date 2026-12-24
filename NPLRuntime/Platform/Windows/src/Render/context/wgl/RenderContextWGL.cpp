@@ -163,8 +163,10 @@ namespace ParaEngine
 		pixelFormatDesc.cStencilBits = 8;
 		pixelFormatDesc.iLayerType = PFD_MAIN_PLANE;
 
-		int chosenFormat = 0;
-		if (GLAD_WGL_ARB_pixel_format && wglChoosePixelFormatARB != nullptr)
+		// A pixel format belongs to the HWND and can only be installed once.
+		const int installedFormat = GetPixelFormat(deviceContext);
+		int chosenFormat = installedFormat;
+		if (!chosenFormat && GLAD_WGL_ARB_pixel_format && wglChoosePixelFormatARB != nullptr)
 		{
 			const int attrib[] = {
 				WGL_SUPPORT_OPENGL_ARB, TRUE,
@@ -191,7 +193,7 @@ namespace ParaEngine
 			chosenFormat = ChoosePixelFormat(deviceContext, &pixelFormatDesc);
 		}
 
-		if (chosenFormat == 0 || !SetPixelFormat(deviceContext, chosenFormat, &pixelFormatDesc))
+		if (chosenFormat == 0 || (!installedFormat && !SetPixelFormat(deviceContext, chosenFormat, &pixelFormatDesc)))
 		{
 			ReleaseDC(hWnd, deviceContext);
 			return nullptr;
@@ -247,21 +249,37 @@ namespace ParaEngine
 			return nullptr;
 		}
 
-		if (!gladLoadGL())
-		{
-			wglMakeCurrent(NULL, NULL);
-			wglDeleteContext(renderingContext);
-			ReleaseDC(hWnd, deviceContext);
-			return nullptr;
-		}
-
+		// The context owns both handles from here, including every failure exit.
 		m_hWnd = hWnd;
 		m_hDC = deviceContext;
 		mWGLRenderingContext = renderingContext;
 
-		auto* pDevice = new RenderDeviceOpenWGL(deviceContext);
+		if (!gladLoadGL() || !glGenFramebuffers || !glBindFramebuffer || !glDeleteFramebuffers ||
+			!glCheckFramebufferStatus || !glFramebufferTexture2D || !glDrawBuffers ||
+			!glGenRenderbuffers || !glBindRenderbuffer || !glRenderbufferStorage ||
+			!glFramebufferRenderbuffer || !glDeleteRenderbuffers || !glGetFramebufferAttachmentParameteriv)
+		{
+			OUTPUT_LOG("ParaRHI: WGL missing required framebuffer entry points\n");
+			return nullptr;
+		}
+
+		std::unique_ptr<RenderDeviceOpenWGL> pDevice(new RenderDeviceOpenWGL(deviceContext));
 		pDevice->InitCaps();
-		return pDevice;
+		const auto& caps = pDevice->GetCaps();
+		if (cfg.adapterPolicy == ERHIAdapterPolicy::HardwareOnly && caps.isSoftwareAdapter)
+		{
+			OUTPUT_LOG("ParaRHI: WGL software renderer rejected in hardware pass\n");
+			return nullptr;
+		}
+		// Exercise the same color and packed depth/stencil attachments used by real draws.
+		auto* probe = pDevice->CreateRenderTarget(2, 2, PixelFormat::A8R8G8B8, PixelFormat::D24S8, 1, 0);
+		if (!probe)
+		{
+			OUTPUT_LOG("ParaRHI: WGL framebuffer probe failed\n");
+			return nullptr;
+		}
+		probe->ReleaseRHIResource();
+		return pDevice.release();
 	}
 
 	bool RenderContextWGL::ResetDevice(IRenderDevice* /*device*/, const RenderConfiguration& /*cfg*/)

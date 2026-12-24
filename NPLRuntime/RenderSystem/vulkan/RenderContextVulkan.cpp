@@ -227,15 +227,22 @@ namespace ParaEngine
 #endif
 
 		uint32_t gpuCount = 0;
-		vk.vkEnumeratePhysicalDevices(instance, &gpuCount, nullptr);
-		if (gpuCount == 0)
+		res = vk.vkEnumeratePhysicalDevices(instance, &gpuCount, nullptr);
+		if (res != VK_SUCCESS || !gpuCount)
 		{
-			OUTPUT_LOG("ERROR: vkEnumeratePhysicalDevices returned 0 GPUs\n");
+			OUTPUT_LOG("ERROR: Vulkan GPU count unavailable (VkResult=%d)\n", static_cast<int>(res));
 			cleanupInstance();
 			return nullptr;
 		}
 		std::vector<VkPhysicalDevice> gpus(gpuCount);
-		vk.vkEnumeratePhysicalDevices(instance, &gpuCount, gpus.data());
+		res = vk.vkEnumeratePhysicalDevices(instance, &gpuCount, gpus.data());
+		if (res != VK_SUCCESS || !gpuCount)
+		{
+			OUTPUT_LOG("ERROR: Vulkan GPU list unavailable (VkResult=%d)\n", static_cast<int>(res));
+			cleanupInstance();
+			return nullptr;
+		}
+		gpus.resize(gpuCount);
 
 		VkPhysicalDevice bestGpu = VK_NULL_HANDLE;
 		uint32_t bestQueueFamily = UINT32_MAX;
@@ -247,10 +254,12 @@ namespace ParaEngine
 		for (VkPhysicalDevice gpu : gpus)
 		{
 			uint32_t devExtCount = 0;
-			vk.vkEnumerateDeviceExtensionProperties(gpu, nullptr, &devExtCount, nullptr);
+			if (!gpu || vk.vkEnumerateDeviceExtensionProperties(gpu, nullptr, &devExtCount, nullptr) != VK_SUCCESS || !devExtCount)
+				continue;
 			std::vector<VkExtensionProperties> devExts(devExtCount);
-			if (devExtCount > 0)
-				vk.vkEnumerateDeviceExtensionProperties(gpu, nullptr, &devExtCount, devExts.data());
+			if (vk.vkEnumerateDeviceExtensionProperties(gpu, nullptr, &devExtCount, devExts.data()) != VK_SUCCESS)
+				continue;
+			devExts.resize(devExtCount);
 			if (!HasExtensionName(devExts, "VK_KHR_swapchain"))
 				continue;
 
@@ -395,11 +404,11 @@ namespace ParaEngine
 
 	bool RenderContextVulkan::ResetDevice(IRenderDevice* device, const RenderConfiguration& cfg)
 	{
-		if (!device)
+		if (!device || device->GetBackendType() != ERHIBackend::Vulkan)
 			return false;
 		auto* vkDev = static_cast<RenderDeviceVulkan*>(device);
 		uint32_t width = cfg.screenWidth > 0 ? cfg.screenWidth : (cfg.renderWindow ? cfg.renderWindow->GetWidth() : vkDev->GetBackBufferWidth());
 		uint32_t height = cfg.screenHeight > 0 ? cfg.screenHeight : (cfg.renderWindow ? cfg.renderWindow->GetHeight() : vkDev->GetBackBufferHeight());
-		return vkDev->ResizeSwapChain(width, height, cfg.isWindowed);
+		return vkDev->ResizeSwapChain(width, height, cfg.isWindowed, true);
 	}
 }

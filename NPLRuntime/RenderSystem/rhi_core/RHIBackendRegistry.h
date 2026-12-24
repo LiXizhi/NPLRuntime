@@ -37,6 +37,8 @@ namespace ParaEngine
 
 		static ERHIBackend ParseBackendName(const char* name);
 		static const char* GetBackendName(ERHIBackend backend);
+		/** Called only by the Windows host, after applying channel and recovery defaults. */
+		static void ConfigureWindowsSelection(RenderConfiguration& cfg, const char* commandLine, bool recovery);
 
 		IRenderContext* CreateBackendContext(ERHIBackend backend = ERHIBackend::Auto);
 

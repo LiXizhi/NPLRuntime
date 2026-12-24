@@ -2,6 +2,10 @@
 #include "Core/ParaEngineAppBase.h"
 #include "BlockEngine/BlockLightGridClient.h"
 #include "Framework/Interface/Render/RHITypes.h"
+#if !defined(__EMSCRIPTEN__) && __has_include("RenderDeviceWebGPU.h")
+#include "RenderDeviceWebGPU.h"
+#define PE_TEST_WEBGPU_CAPS
+#endif
 #include "Framework/Interface/Render/IBlockSkyRayTracer.h"
 #include "3dengine/SoftwareOcclusionBuffer.h"
 #include "3dengine/IGameObject.h"
@@ -15,10 +19,12 @@
 #include "BlockEngine/BlockDirection.h"
 #include "BlockEngine/BlockCommon.h"
 #include "BlockEngine/RenderableChunk.h"
+#include "BlockEngine/ChunkVertexBuilderManager.h"
 #include "BlockEngine/ProceduralNoise.h"
 #include "BlockEngine/ChunkGeneratorFast.h"
 #include "renderer/ParaVertexBuffer.h"
 #include "renderer/RenderDevice.h"
+#include "RenderDeviceNull.h"
 #include "renderer/ParaVertexBufferPool.h"
 #include "renderer/VertexFVF.h"
 #include "ShapeAABB.h"
@@ -33,11 +39,19 @@
 #include "Framework/Common/PlatformBridge/PlatformBridge.h"
 #include "Framework/FileSystem/ParaFileUtils.h"
 #include "NPL/NPLScriptingState.h"
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+#include "Core/ParaUtils.hpp"
+#include "util/ParaTime.h"
+#include "NPL/DownloadFileWork.h"
+#include "IO/ParaFile.h"
+#endif
 #include "ParaScriptBindings/ParaScriptingGlobal.h"
 #include "IParaWebView.h"
 #include "ParaXModel/ParaXModel.h"
 #include "ParaXModel/ParaXBone.h"
+#include "ParaXModel/SoftwareSkinning.h"
 #include "ParaXModel/particle.h"
+#include "3dengine/SortedFaceGroups.h"
 #include "Core/AttributeClass.h"
 #include "Core/DynamicAttributeField.h"
 #include "RHIStateTracker.h"
@@ -309,8 +323,86 @@ namespace
 		TEST_CHECK(region.GetHighestBlock(15, 15)->GetMaxHeight() == 14);
 		TEST_CHECK(region.GetHighestBlock(31, 31)->GetMaxHeight() == BlockConfig::MinBlockY - 1);
 		TEST_CHECK(region.GetTotalBytes() == emptyBytes + 256 * sizeof(ChunkMaxHeight));
+		// A mesh reader may need the world lock again. Never wait for it
+		// while the main thread holds that lock, or free its section data.
+		BlockReadWriteLock lock;
+		std::atomic<bool> reading{false}, release{false};
+		std::thread reader([&] {
+			lock.BeginRead();
+			reading = true;
+			const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			while (!release && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+			lock.EndRead();
+		});
+		while (!reading) std::this_thread::yield();
+		{
+			Scoped_WriteLock<BlockReadWriteLock> guard(world.GetReadWriteLock());
+			Scoped_WriteLock<BlockReadWriteLock> attempt(lock, std::try_to_lock);
+			TEST_CHECK(!attempt.locked() && !lock.HasWaitingWriters());
+		}
+		release = true;
+		reader.join();
+		{
+			Scoped_WriteLock<BlockReadWriteLock> attempt(lock, std::try_to_lock);
+			TEST_CHECK(attempt.locked() && !lock.TryBeginWrite());
+		}
+		region.SetLocked(true);
+		region.SetLocked(true);
+		TEST_CHECK(region.IsRegionWriteOwner());
+		std::thread foreign([&] {
+			region.SetLocked(true);
+			TEST_CHECK(!region.IsRegionWriteOwner());
+			region.LoadBlockAsync(3, 5, 7, 1, 0);
+			TEST_CHECK(!region.TryLoadFromFile("missing-foreign-region.raw"));
+			region.SetLocked(false);
+		});
+		foreign.join();
+		TEST_CHECK(region.IsRegionWriteOwner() && region.GetTotalBytes() == emptyBytes + 256 * sizeof(ChunkMaxHeight));
 		region.DeleteAllBlocks();
-		TEST_CHECK(region.GetTotalBytes() == emptyBytes);
+		TEST_CHECK(!region.LastClearSucceeded() && region.GetHighestBlock(15, 15)->GetMaxHeight() == 14);
+		region.SetLocked(false);
+		region.SetLocked(false);
+		TEST_CHECK(!region.IsLocked());
+		region.DeleteAllBlocks();
+		TEST_CHECK(region.LastClearSucceeded() && region.GetTotalBytes() == emptyBytes);
+		region.SetLocked(true);
+		TEST_CHECK(BlockRegion::LoadFromFile_s(&region, "missing-p2-locked-region.raw") == S_OK);
+		TEST_CHECK(!region.TryLoadFromFile("missing-pending-region.raw"));
+		world.SuspendLightUpdate();
+		region.OnFrameMove();
+		TEST_CHECK(world.IsLightUpdateSuspended());
+		world.ResumeLightUpdate();
+		TEST_CHECK(region.IsLocked() && !region.CanClear());
+		region.SetLocked(false);
+		TEST_CHECK(region.CanClear());
+		std::thread other([&] {
+			region.SetLocked(true);
+			TEST_CHECK(region.IsLocked());
+			region.SetLocked(false);
+		});
+		other.join();
+		TEST_CHECK(region.CanClear());
+
+		world.SetIsServerWorld(false);
+		world.SetUseAsyncLoadWorld(true);
+		for (int attempt = 0; attempt < 2; ++attempt)
+		{
+			region.Load();
+			TEST_CHECK(region.IsLocked());
+			region.SetLocked(true);
+			TEST_CHECK(!region.IsRegionWriteOwner() && !region.TryLoadFromFile("missing-async-region.raw"));
+			region.SetLocked(false); // Script must not release a loader's busy flag.
+			region.DeleteAllBlocks();
+			TEST_CHECK(!region.LastClearSucceeded() && region.IsLocked());
+			for (int i = 0; i < 3000 && region.IsLocked(); ++i)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				region.OnFrameMove();
+			}
+			TEST_CHECK(region.CanClear());
+			region.DeleteAllBlocks();
+			TEST_CHECK(region.LastClearSucceeded());
+		}
 	}
 
 	void TestBlockHeightRange()
@@ -412,12 +504,16 @@ namespace
 			GetLightGrid().OnEnterWorld();
 		}
 		~LightingTestWorld() { m_isInWorld = false; m_pRegions[0] = nullptr; }
+		void SetBlockRenderMethod(BlockRenderMethod method) override { m_dwBlockRenderMethod = method; }
 		void CheckUnloadedRoof()
 		{
 			auto* roof = new BlockRegion(1, 0, this);
 			m_pRegions[roof->GetPackedRegionIndex()] = roof;
 			roof->SetBlockTemplateByIndex(24, 9000, 24, GetBlockTemplate(1));
 			SetIsRemote(true);
+			roof->SetLocked(true);
+			TEST_CHECK(!UnloadRegion(536, 0, 24, false) && roof->IsRegionWriteOwner());
+			roof->SetLocked(false);
 			UnloadRegion(roof, true);
 			auto* summary = GetHighestBlock(536, 24);
 			TEST_CHECK(summary && summary->GetMaxSolidHeight() == 9000);
@@ -426,6 +522,351 @@ namespace
 		}
 		BlockRegion region;
 	};
+
+	void TestRegionWriterDuringMeshBuild()
+	{
+		LightingTestWorld world;
+		auto& region = world.region;
+		auto& lock = world.GetReadWriteLock();
+		world.RegisterTemplate(1, BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel, 0);
+		RenderableChunk mesh;
+		mesh.ReuseChunk(&region, CalcPackedChunkID(1, 1, 1));
+		for (bool clear : {false, true})
+		{
+			world.SetBlockId(1, 1, 1, 1);
+			mesh.SetChunkBuildState(RenderableChunk::ChunkBuild_Rebuilding);
+			int yields = 0;
+			std::atomic<bool> reading{false};
+			std::thread worker([&] {
+				Scoped_ReadLock<BlockReadWriteLock> read(lock);
+				reading = true;
+				while (!lock.HasWaitingWriters()) std::this_thread::yield();
+				mesh.RebuildRenderBufferToMemory(&read, &yields);
+			});
+			while (!reading) std::this_thread::yield();
+			{
+				Scoped_WriteLock<BlockReadWriteLock> writer(lock);
+				if (clear)
+				{
+					region.DeleteAllBlocks();
+					TEST_CHECK(region.LastClearSucceeded());
+				}
+				else
+				{
+					region.SetLocked(true);
+					TEST_CHECK(region.IsRegionWriteOwner());
+					region.LoadBlockAsync(2, 1, 1, 1, 0);
+					region.SetLocked(false);
+				}
+			}
+			worker.join();
+			TEST_CHECK(yields == 1 && mesh.IsDirty());
+			mesh.SetChunkBuildState(RenderableChunk::ChunkBuild_Ready);
+		}
+		// An empty build still carries a source generation until upload.
+		mesh.SetChunkBuildState(RenderableChunk::ChunkBuild_Rebuilding);
+		mesh.RebuildRenderBufferToMemory(nullptr, nullptr);
+		TEST_CHECK(!mesh.IsDirty());
+		region.DeleteAllBlocks();
+		mesh.UploadFromMemoryToDeviceBuffer();
+		TEST_CHECK(mesh.IsDirty());
+		mesh.SetChunkBuildState(RenderableChunk::ChunkBuild_Ready);
+	}
+
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+	void TestWindowsClockAffinity()
+	{
+		DWORD_PTR processMask = 0, systemMask = 0;
+		TEST_CHECK(GetProcessAffinityMask(GetCurrentProcess(), &processMask, &systemMask));
+		// Exclude the first allowed CPU. A single-CPU process can still check time.
+		const DWORD_PTR subset = processMask & (processMask - 1);
+		auto checkClock = [subset](auto readUS, auto readMS) {
+			const HANDLE thread = GetCurrentThread();
+			const DWORD_PTR original = subset ? SetThreadAffinityMask(thread, subset) : 0;
+			if (subset && !original)
+				return false;
+
+			const auto start = readUS();
+			auto previous = start;
+			bool monotonic = true;
+			for (int i = 0; i < 1024; ++i)
+			{
+				const auto ms = readMS();
+				const auto now = readUS();
+				monotonic &= now >= previous && previous / 1000 <= ms && ms <= now / 1000;
+				previous = now;
+			}
+			// Restoring the original mask returns the mask left by the clock.
+			const bool preserved = !subset || SetThreadAffinityMask(thread, original) == subset;
+			return preserved && monotonic && previous > start;
+		};
+		TEST_CHECK(checkClock(ParaEngine::GetTimeUS, ParaEngine::GetTimeMS));
+		TEST_CHECK(checkClock(CParaUtils::GetTimeUS, CParaUtils::GetTimeMS));
+	}
+
+	void TestDownloadFileWork()
+	{
+		namespace Work = DownloadFileWork;
+		const char* setting = std::getenv("PE_DOWNLOAD_IO_UNLOCK");
+		const bool enabled = !setting || setting[0] != '0';
+		TEST_CHECK(Work::Enabled() == enabled);
+		BlockReadWriteLock lock;
+		Work::Guard guard(lock);
+		auto checkHeld = [&](bool disk = true) {
+			Work::DiskCall call(disk);
+			TEST_CHECK(guard.locked() && lock.IsCurrentThreadHasWriterLock());
+		};
+		{
+			Work::Message outside(true);
+			checkHeld();
+		}
+		{
+			Work::Frame frame(guard);
+			checkHeld();
+			{
+				Work::Message download(true);
+				CParaFile file, other;
+				TEST_CHECK(!Work::OpenTarget::Matches(&file));
+				Work::OpenTarget target(&file);
+				TEST_CHECK(Work::OpenTarget::Matches(&file) && !Work::OpenTarget::Matches(&other));
+				{
+					Work::OpenTarget nested(&other);
+					TEST_CHECK(!Work::OpenTarget::Matches(&file) && Work::OpenTarget::Matches(&other));
+				}
+				TEST_CHECK(Work::OpenTarget::Matches(&file));
+				checkHeld(false);
+				{
+					Work::Message nested(false);
+					TEST_CHECK(!Work::OpenTarget::Matches(&file));
+					checkHeld();
+				}
+				{
+					Scoped_ReadLock<BlockReadWriteLock> read(lock);
+					TEST_CHECK(!lock.CanYieldFrameWrite());
+					checkHeld();
+				}
+				{
+					Work::Guard recursive(lock);
+					TEST_CHECK(!lock.CanYieldFrameWrite());
+					checkHeld();
+					TEST_CHECK(lock.GetWritelockRecursiveDepth() == 2);
+				}
+				bool isolated = false;
+				std::thread foreign([&] {
+					Work::Message message(true);
+					Work::DiskCall call;
+					isolated = !Work::Current() && !lock.CanYieldFrameWrite() && lock.HasWriterLock();
+				});
+				foreign.join();
+				TEST_CHECK(isolated && lock.CanYieldFrameWrite());
+
+				// A failed native operation must reacquire the frame lock before
+				// the next script instruction, even when another writer used it.
+				struct DiskError {};
+				bool acquired = false;
+				try
+				{
+					Work::DiskCall call;
+					TEST_CHECK(guard.locked() == !enabled);
+					std::thread writer([&] {
+						Work::Guard attempt(lock, std::try_to_lock);
+						acquired = attempt.locked();
+					});
+					writer.join();
+					throw DiskError{};
+				}
+				catch (const DiskError&)
+				{
+					TEST_CHECK(acquired == enabled);
+					TEST_CHECK(guard.locked() && lock.CanYieldFrameWrite());
+				}
+			}
+			checkHeld();
+			if (DeviceWork::TraceEnabled())
+			{
+				TEST_CHECK(frame.calls == 1 && frame.yields == (enabled ? 1u : 0u));
+				TEST_CHECK(frame.unlockedUs == (enabled ? frame.fileUs : 0));
+			}
+		}
+		TEST_CHECK(!Work::Current() && lock.CanYieldFrameWrite());
+	}
+#endif
+
+	void TestChunkUploadQueue()
+	{
+		// Publish empty meshes in a fixed order without a worker or GPU.
+		struct Queue : ChunkVertexBuilderManager
+		{
+			void Publish(RenderableChunk& chunk)
+			{
+				chunk.SetChunkBuildState(RenderableChunk::ChunkBuild_RequestBufferUpload);
+				m_pendingUploadChunks.push_back(&chunk);
+			}
+			void HoldBuild(RenderableChunk& chunk)
+			{
+				chunk.SetChunkBuildState(RenderableChunk::ChunkBuild_Rebuilding);
+				m_pendingChunks.push_back(&chunk);
+			}
+			void FinishBuild()
+			{
+				Publish(*m_pendingChunks.back());
+				m_pendingChunks.pop_back();
+			}
+		};
+		LightingTestWorld world;
+		RenderableChunk chunks[4];
+		Queue queue;
+		queue.SetMaxChunksToUploadPerTick(1);
+		for (int i = 0; i < 4; ++i)
+		{
+			auto& chunk = chunks[i];
+			chunk.ReuseChunk(&world.region, PackChunkIndex(i == 3 ? 6 : i, 0, 0));
+			chunk.SetChunkDirty(false);
+			chunk.SetChunkViewDistance(1);
+			chunk.IsDirtyByBlockChange(i == 1 || i == 3);
+			queue.Publish(chunk);
+		}
+
+		// One retirement per tick, edits first, FIFO within both groups.
+		int remaining = 4;
+		for (int i : {1, 3, 0, 2})
+		{
+			TEST_CHECK(chunks[i].GetChunkBuildState() == RenderableChunk::ChunkBuild_RequestBufferUpload);
+			queue.UploadPendingChunksToDevice();
+			TEST_CHECK(queue.LastUploadCount() == 1 && queue.LastUploadBytes() == 0);
+			--remaining;
+			TEST_CHECK(queue.GetPendingUploadChunksCount() == remaining);
+			TEST_CHECK(chunks[i].GetChunkBuildState() == RenderableChunk::ChunkBuild_Ready);
+		}
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(queue.LastUploadCount() == 0);
+
+		// Edit 1 waits on build 2. Its neighbor 0 must wait too, even
+		// though it was published first. An unrelated mesh can still retire.
+		chunks[3].IsDirtyByBlockChange(false);
+		queue.HoldBuild(chunks[2]);
+		queue.Publish(chunks[0]);
+		queue.Publish(chunks[1]);
+		queue.Publish(chunks[3]);
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(chunks[3].GetChunkBuildState() == RenderableChunk::ChunkBuild_Ready);
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(queue.LastUploadCount() == 0 && queue.GetPendingUploadChunksCount() == 2);
+		queue.FinishBuild();
+		queue.SetMaxChunksToUploadPerTick(3);
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(queue.LastUploadCount() == 3);
+		TEST_CHECK(queue.GetPendingChunksCount() == 0 && queue.GetPendingUploadChunksCount() == 0);
+		for (auto& chunk : chunks)
+			TEST_CHECK(chunk.GetChunkBuildState() == RenderableChunk::ChunkBuild_Ready);
+	}
+
+	void TestBlockModelEditsDuringMeshUpload()
+	{
+		RenderDeviceNull device;
+		auto* previous = CGlobals::GetRenderDevice();
+		CGlobals::SetRenderDevice(&device);
+		struct World : LightingTestWorld
+		{
+			int faces = 0;
+			void AddRenderTask(BlockRenderTask* task) override
+			{
+				if (task->GetVertexBuffer()) faces += task->GetPrimitiveCount() / 2;
+			}
+		} world;
+		world.SetGroupByChunkBeforeTexture(true);
+		world.RegisterTemplate(1, BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel, 0);
+		world.RegisterTemplate(254, BlockTemplate::batt_obstruction | BlockTemplate::batt_onload, 0);
+		world.SetBlockId(8, 8, 8, 1);
+		RenderableChunk mesh;
+		mesh.ReuseChunk(&world.region, CalcPackedChunkID(8, 8, 8));
+		// Step the worker manually so each edit lands between build and upload.
+		struct Queue : ChunkVertexBuilderManager
+		{
+			Queue() { m_bChunkThreadStarted = true; }
+		} queue;
+		auto build = [&] {
+			Scoped_ReadLock<BlockReadWriteLock> read(world.GetReadWriteLock());
+			TEST_CHECK(queue.AddChunk(&mesh));
+			TEST_CHECK(queue.ProcessOneChunk(read) == 1);
+		};
+		auto visibleFaces = [&] {
+			world.faces = 0;
+			Vector3 offset(0, 0, 0);
+			mesh.FillRenderQueue(&world, offset, 0);
+			return world.faces;
+		};
+		build();
+		TEST_CHECK(!mesh.HasRenderableMesh());
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(visibleFaces() == 6);
+
+		// A second cube makes a premature upload distinguishable from the old floor.
+		world.SetBlockId(10, 8, 8, 1);
+		for (int model : {254, 0})
+		{
+			build();
+			// The distant pass must still see coverage during the pending upload.
+			TEST_CHECK(!mesh.IsReadyOrEmpty() && mesh.HasRenderableMesh());
+			world.SetBlockId(8, 9, 8, model);
+			const auto revision = world.region.DistantRevision(8, 8);
+			queue.UploadPendingChunksToDevice();
+			TEST_CHECK(visibleFaces() == 6);
+			TEST_CHECK(mesh.ShouldRebuildRenderBuffer(&world, false, true));
+			TEST_CHECK(world.region.DistantRevision(8, 8) == revision);
+		}
+		// An edit in a different section of the same patch invalidates the
+		// pending build without marking the floor itself for a retry.
+		build();
+		world.SetBlockId(40, 9, 8, 254);
+		TEST_CHECK(mesh.GetChunk() && !mesh.GetChunk()->IsDirty());
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(visibleFaces() == 6 && mesh.ShouldRebuildRenderBuffer(&world, false, true));
+		build();
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(visibleFaces() == 12);
+		TEST_CHECK(!mesh.ShouldRebuildRenderBuffer(&world));
+		build();
+		world.region.DeleteAllBlocks();
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(!mesh.HasRenderableMesh() && visibleFaces() == 0);
+		CGlobals::SetRenderDevice(previous);
+	}
+
+	void TestForwardBlockLighting()
+	{
+		LightingTestWorld world;
+		world.RegisterTemplate(1, BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel, 0);
+		world.SetBlockId(8, 8, 8, 1);
+		static_cast<CBlockLightGridClient&>(world.GetLightGrid()).ProcessPendingLightCells(100000);
+		RenderableChunk mesh;
+		mesh.ReuseChunk(&world.region, CalcPackedChunkID(8, 8, 8));
+		BlockGeneralTessellator tessellator(&world);
+		for (auto level : {BLOCK_RENDER_FIXED_FUNCTION, BLOCK_RENDER_FAST_SHADER})
+		{
+			world.SetBlockRenderMethod(level);
+			TEST_CHECK(world.GetBlockRenderMethod() == level);
+			TEST_CHECK(mesh.GetShaderID() == BLOCK_RENDER_FAST_SHADER);
+			BlockVertexCompressed* vertices = nullptr;
+			const int faces = tessellator.TessellateBlock(world.GetChunk(8, 8, 8), CalcPackedBlockID(8, 8, 8),
+				static_cast<BlockRenderMethod>(mesh.GetShaderID()), &vertices);
+			int top = 0;
+			for (int i = 0; i < faces * 4; ++i)
+			{
+				if (vertices[i].normal[1] < 0.5f) continue;
+				// Full sky light (15 << 4) must never create a second, artificial torch.
+				TEST_CHECK(((vertices[i].color >> 16) & 255) == 240);
+				TEST_CHECK(((vertices[i].color >> 8) & 255) == 0);
+				++top;
+			}
+			TEST_CHECK(top == 4);
+		}
+		world.SetBlockRenderMethod(BLOCK_RENDER_FANCY_SHADER);
+		mesh.SetShaderID(BLOCK_RENDER_FIXED_FUNCTION);
+		TEST_CHECK(mesh.GetShaderID() == BLOCK_RENDER_FAST_SHADER);
+		mesh.SetShaderID(-1);
+		TEST_CHECK(mesh.GetShaderID() == BLOCK_RENDER_FANCY_SHADER);
+	}
 
 	void TestWaterFacesAgainstFoliage()
 	{
@@ -622,6 +1063,18 @@ namespace
 
 	void TestLowEndAndSkinningCaps()
 	{
+#ifdef PE_TEST_WEBGPU_CAPS
+		// A CPU adapter can have an ordinary name. Check the production
+		// device caps without initializing a live surface or a WebGPU driver.
+		for (bool software : { false, true })
+		{
+			WebGPUDispatch dispatch{};
+			RenderDeviceWebGPU device(dispatch, nullptr, nullptr, nullptr, nullptr, nullptr,
+				WGPUTextureFormat_BGRA8Unorm, false, false, "Test Adapter", software);
+			TEST_CHECK(device.GetCaps().isSoftwareAdapter == software);
+			TEST_CHECK(device.GetCaps().IsLowEndDevice() == software);
+		}
+#endif
 		// 1. DirectX 9-class feature levels (9_1, 9_2, 9_3)
 		for (uint32_t fl : { 0x9100u, 0x9200u, 0x9300u })
 		{
@@ -651,8 +1104,12 @@ namespace
 			warpCaps.isSoftwareAdapter = true;
 			warpCaps.maxVertexUniformVectors = 4096;
 
-			TEST_CHECK(warpCaps.GetShaderModelMajor() == 5);
+			// WARP is still low-end even after passing the D3D12 SM6 gate.
+			TEST_CHECK(warpCaps.GetShaderModelMajor() == 6);
 			TEST_CHECK(!warpCaps.IsDX9ClassDevice());
+			TEST_CHECK(warpCaps.IsLowEndDevice());
+			warpCaps.backend = ERHIBackend::D3D11;
+			TEST_CHECK(warpCaps.GetShaderModelMajor() == 5);
 			TEST_CHECK(warpCaps.IsLowEndDevice());
 		}
 
@@ -703,7 +1160,9 @@ namespace
 		{
 			BlockChunk chunk(0, nullptr);
 			chunk.UpdateVisibilityGraph();
+			const auto earlyLayers = chunk.GetOpaqueLayerMask();
 			const uint16_t vis = chunk.GetVisibilityGraph();
+			TEST_CHECK(chunk.GetOpaqueLayerMask() == earlyLayers);
 			TEST_CHECK(vis == BlockChunk::kVisGraphAllConnected);
 			TEST_CHECK(chunk.GetOpaqueLayerMask() == 0);
 
@@ -733,7 +1192,9 @@ namespace
 				}
 			}
 			chunk.UpdateVisibilityGraph();
+			const auto earlyLayers = chunk.GetOpaqueLayerMask();
 			const uint16_t vis = chunk.GetVisibilityGraph();
+			TEST_CHECK(chunk.GetOpaqueLayerMask() == earlyLayers);
 			TEST_CHECK(vis == BlockChunk::kVisGraphFullyOpaque);
 			TEST_CHECK(chunk.GetOpaqueLayerMask() == 0xFFFFu);
 
@@ -764,7 +1225,9 @@ namespace
 				}
 			}
 			chunk.UpdateVisibilityGraph();
+			const auto earlyLayers = chunk.GetOpaqueLayerMask();
 			const uint16_t vis = chunk.GetVisibilityGraph();
+			TEST_CHECK(chunk.GetOpaqueLayerMask() == earlyLayers);
 			const uint16_t layers = chunk.GetOpaqueLayerMask();
 			TEST_CHECK(layers == ((1u << 6) | (1u << 7) | (1u << 8)));
 
@@ -797,7 +1260,9 @@ namespace
 			}
 
 			chunk.UpdateVisibilityGraph();
+			const auto earlyLayers = chunk.GetOpaqueLayerMask();
 			const uint16_t vis = chunk.GetVisibilityGraph();
+			TEST_CHECK(chunk.GetOpaqueLayerMask() == earlyLayers);
 
 			TEST_CHECK(BlockChunk::CanTraverseVisGraph(vis, BlockDirection::right, BlockDirection::top));
 			TEST_CHECK(!BlockChunk::CanTraverseVisGraph(vis, BlockDirection::right, BlockDirection::left));
@@ -814,7 +1279,9 @@ namespace
 					chunk.SetBlockTemplate(CalcPackedBlockID(x, 8, z), &clearGlass);
 
 			chunk.UpdateVisibilityGraph();
+			const auto earlyLayers = chunk.GetOpaqueLayerMask();
 			const uint16_t vis = chunk.GetVisibilityGraph();
+			TEST_CHECK(chunk.GetOpaqueLayerMask() == earlyLayers);
 			TEST_CHECK(chunk.GetOpaqueLayerMask() == 0);
 			TEST_CHECK(BlockChunk::CanTraverseVisGraph(vis, BlockDirection::top, BlockDirection::bottom));
 		}
@@ -880,6 +1347,88 @@ namespace
 		occluder.Reset();
 		TEST_CHECK(!occluder.IsFrameValid());
 		TEST_CHECK(!occluder.IsWorldAABBOccluded(straddlingSeamBehind));
+	}
+
+	void TestCpuSkinning()
+	{
+		ParaXHeaderDef header{};
+		header.IsAnimated = 4; // bone animation
+		CParaXModel model(header);
+		model.m_objNum.nBones = 2;
+		model.bones = new Bone[2];
+		for (int i = 0; i < 2; ++i)
+		{
+			Bone& bone = model.bones[i];
+			bone.calc = true;
+			bone.mat = Matrix4::IDENTITY;
+			bone.mat._11 = bone.mat._33 = i ? -1.f : 1.f;
+			bone.mrot = bone.mat;
+			bone.mat._41 = i ? -3.f : 6.f;
+		}
+		ModelVertex vertices[6]{};
+		for (auto& v : vertices)
+		{
+			v.pos = Vector3(0, 2, 0);
+			v.normal = Vector3(1, 0, 0);
+		}
+		vertices[0].bones[0] = 255; // unweighted: no palette read
+		vertices[1].weights[0] = 255;
+		vertices[2].weights[3] = 255;
+		vertices[2].bones[3] = 1;
+		vertices[3].weights[0] = 85;
+		vertices[3].weights[2] = 170;
+		vertices[3].bones[2] = 1;
+		vertices[4].weights[0] = 255;
+		vertices[4].bones[0] = 2; // out of range: same fallback as GPU upload
+		vertices[5].weights[0] = 85;
+		vertices[5].weights[1] = 170;
+		vertices[5].bones[1] = 1;
+		uint16 indices[] = {0, 1, 2, 3, 4, 5};
+		model.initVertices(6, vertices);
+		model.initIndices(6, indices);
+		model.geosets.emplace_back();
+		model.geosets[0].SetVertexStart(0);
+		ModelRenderPass pass{};
+		pass.geoset = 0;
+		pass.SetStartIndex(0);
+		pass.indexCount = 6;
+		pass.force_physics = true;
+		model.passes.push_back(pass);
+
+		Vector3* positions = nullptr;
+		DWORD* triangles = nullptr;
+		TEST_CHECK(model.ClonePhysicsMesh(nullptr, &positions, nullptr, &triangles) == S_OK);
+		model.m_nCurrentFrameNumber = 1;
+		TEST_CHECK(model.m_frame_number_vertices[0] != model.m_nCurrentFrameNumber);
+		bmax_vertex output[6]{};
+		model.FillBMaxVertices(pass, 0, 6, output);
+		// The transparent sorter packs four indices and weights per vertex.
+		// Simulate a dynamic vertex buffer that only holds one triangle.
+		CFaceGroup group;
+		group.m_bSkinningAni = true;
+		for (int i = 0; i < 6; ++i)
+		{
+			vertices[i].texcoords = Vector2(float(i), 1);
+			SoftwareSkinning::AppendFaceVertex(group, vertices[i], model.m_objNum.nBones);
+		}
+		CFaceGroupInstance face(&Matrix4::IDENTITY, &group);
+		face.m_bones = model.bones;
+		mesh_vertex_normal sorted[6]{};
+		SoftwareSkinning::FillFaceVertices(face, 0, 3, sorted);
+		SoftwareSkinning::FillFaceVertices(face, 3, 3, sorted + 3);
+		const float x[] = {0, 6, -3, 0, 6, 0};
+		const float nx[] = {1, 1, -1, -1.f / 3, 1, -1.f / 3};
+		for (int i = 0; i < 6; ++i)
+		{
+			TEST_CHECK(positions && (positions[i] - Vector3(x[i], 2, 0)).length() < 1e-5f);
+			TEST_CHECK((output[i].p - Vector3(x[i], 2, 0)).length() < 1e-5f);
+			TEST_CHECK((output[i].n - Vector3(nx[i], 0, 0)).length() < 1e-5f);
+			TEST_CHECK((sorted[i].p - output[i].p).length() < 1e-5f);
+			TEST_CHECK((sorted[i].n - output[i].n).length() < 1e-5f);
+			TEST_CHECK(sorted[i].uv.x == float(i));
+		}
+		delete[] positions;
+		delete[] triangles;
 	}
 
 	void TestReflectionMeshRemap()
@@ -1411,7 +1960,15 @@ int main()
 	TestBlendedPoseAndAttachments();
 	TestPoseWithSharedAncestors();
 	TestLongRenderDistance();
+	TestRegionWriterDuringMeshBuild();
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+	TestWindowsClockAffinity();
+	TestDownloadFileWork();
+#endif
+	TestChunkUploadQueue();
+	TestBlockModelEditsDuringMeshUpload();
 	TestBlockHeightRange();
+	TestForwardBlockLighting();
 	TestWaterFacesAgainstFoliage();
 	TestSparseSkyLight();
 	TestSavedSectionValidity();
@@ -1420,6 +1977,7 @@ int main()
 	TestBlockChunkVisibilityGraph();
 	TestSoftwareOcclusionBufferMode(true);   // D3D11 / D3D12 / Vulkan / Metal / WebGPU [0, 1] clip Z
 	TestSoftwareOcclusionBufferMode(false);  // OpenGL [-1, 1] clip Z
+	TestCpuSkinning();
 	TestReflectionMeshRemap();
 	TestRigidBodyFastPathAndPsoStateHashCache();
 	TestChunkCompactMemoryAndBucketPool();

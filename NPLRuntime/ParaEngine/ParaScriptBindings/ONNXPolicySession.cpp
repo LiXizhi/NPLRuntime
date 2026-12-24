@@ -7,6 +7,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "RobotRuntimeLibrary.h"
+#ifndef NPL_ONNX_REQUIRES_AVX
+#define NPL_ONNX_REQUIRES_AVX 0
+#endif
 #define ORT_API_MANUAL_INIT
 #endif
 #include <onnxruntime_cxx_api.h>
@@ -25,35 +29,15 @@ namespace ParaScripting
 	static void InitializePolicyRuntime()
 	{
 		static const bool initialized = [] {
-			static const wchar_t moduleAnchor = 0;
-			HMODULE host = nullptr;
-			if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-				&moduleAnchor, &host))
-				throw std::runtime_error("Cannot locate the ONNX policy host module");
-			std::wstring path(32768, L'\0');
-			DWORD length = GetModuleFileNameW(host, &path[0], static_cast<DWORD>(path.size()));
-			if (!length || length >= path.size())
-				throw std::runtime_error("Cannot locate the ONNX policy runtime directory");
-			path.resize(length);
-			path.resize(path.find_last_of(L"\\/") + 1);
-			HMODULE library = nullptr;
-#ifdef _DEBUG
-			library = LoadLibraryExW((path + L"onnxruntime_d.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-#endif
-			if (!library)
-				library = LoadLibraryExW((path + L"onnxruntime.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-			if (!library)
-				throw std::runtime_error("Cannot load the ONNX policy runtime (Windows error " + std::to_string(GetLastError()) + ")");
-			auto getBase = reinterpret_cast<decltype(&OrtGetApiBase)>(GetProcAddress(library, "OrtGetApiBase"));
-			const OrtApiBase* base = getBase ? getBase() : nullptr;
+			RobotRuntimeLibrary library("onnxruntime", NPL_ONNX_REQUIRES_AVX != 0);
+			auto getBase = reinterpret_cast<decltype(&OrtGetApiBase)>(library.Require("OrtGetApiBase"));
+			const OrtApiBase* base = getBase();
 			const OrtApi* api = base ? base->GetApi(ORT_API_VERSION) : nullptr;
 			if (!api)
-			{
-				FreeLibrary(library);
 				throw std::runtime_error("Incompatible ONNX policy runtime API");
-			}
-			// Ort objects retain these function pointers for their lifetime.
 			Ort::InitApi(api);
+			// Ort objects retain these function pointers for their lifetime.
+			library.KeepLoaded();
 			return true;
 		}();
 		(void)initialized;
@@ -63,7 +47,7 @@ namespace ParaScripting
 	{
 		Impl() : env(nullptr), inputCount(0), outputCount(0), recurrent(false) {}
 
-		Ort::Env env;
+		std::unique_ptr<Ort::Env> env;
 		std::unique_ptr<Ort::Session> session;
 		std::vector<std::string> inputNames;
 		std::vector<std::string> outputNames;
@@ -88,7 +72,7 @@ namespace ParaScripting
 			InitializePolicyRuntime();
 #endif
 			if (!m_impl->env)
-				m_impl->env = Ort::Env(ORT_LOGGING_LEVEL_WARNING, "ParaEnginePolicy");
+				m_impl->env.reset(new Ort::Env(ORT_LOGGING_LEVEL_WARNING, "ParaEnginePolicy"));
 			Ort::SessionOptions options;
 			options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
 			options.SetIntraOpNumThreads(1);
@@ -98,9 +82,9 @@ namespace ParaScripting
 			{
 #ifdef _WIN32
 				const std::wstring wideFilename = RobotWidePath(filename);
-				m_impl->session.reset(new Ort::Session(m_impl->env, wideFilename.c_str(), options));
+				m_impl->session.reset(new Ort::Session(*m_impl->env, wideFilename.c_str(), options));
 #else
-				m_impl->session.reset(new Ort::Session(m_impl->env, filename.c_str(), options));
+				m_impl->session.reset(new Ort::Session(*m_impl->env, filename.c_str(), options));
 #endif
 			}
 			else
@@ -110,7 +94,7 @@ namespace ParaScripting
 				{
 					throw std::runtime_error("cannot open ONNX policy file: " + filename);
 				}
-				m_impl->session.reset(new Ort::Session(m_impl->env, modelBytes.data(), modelBytes.size(), options));
+				m_impl->session.reset(new Ort::Session(*m_impl->env, modelBytes.data(), modelBytes.size(), options));
 			}
 
 			const size_t modelInputCount = m_impl->session->GetInputCount();

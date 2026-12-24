@@ -1,6 +1,7 @@
 #include "ParaEngine.h"
 #include "renderer/RenderDevice.h"
 #include "RenderDeviceWebGPU.h"
+#include "WebGPURequest.h"
 #include "RHISoftwareS3TC.h"
 #include "VertexDeclarationOpenGL.h"
 
@@ -23,6 +24,30 @@ namespace ParaEngine
 		{
 			return (val + alignment - 1u) & ~(alignment - 1u);
 		}
+
+#if defined(__EMSCRIPTEN__) && defined(EM_JS_DEPS)
+		// Browser bindings map getCurrentTexture exceptions to a surface status, but
+		// configure and submit are void JS calls that can throw across Wasm.
+		EM_JS_DEPS(paraWgpuCommands, "wgpuSurfaceConfigure,wgpuQueueSubmit");
+		EM_JS(int, TryConfigureCanvas, (WGPUSurface surface, const WGPUSurfaceConfiguration* config), {
+			try {
+				_wgpuSurfaceConfigure(surface, config);
+				return 1;
+			} catch (error) {
+				console.warn("[ParaRHI-WebGPU] Canvas configuration failed", error);
+				return 0;
+			}
+		});
+		EM_JS(int, TrySubmitCanvas, (WGPUQueue queue, const WGPUCommandBuffer* commands), {
+			try {
+				_wgpuQueueSubmit(queue, 1, commands);
+				return 1;
+			} catch (error) {
+				console.warn("[ParaRHI-WebGPU] Queue submission failed", error);
+				return 0;
+			}
+		});
+#endif
 
 #if defined(__EMSCRIPTEN__)
 		// Track Browser WebGPU GPUCanvasContext.getCurrentTexture() lifetime:
@@ -252,7 +277,7 @@ namespace ParaEngine
 			case 2:  return WGPUVertexFormat_Float32x3;      // D3DDECLTYPE_FLOAT3
 			case 3:  return WGPUVertexFormat_Float32x4;      // D3DDECLTYPE_FLOAT4
 			case 4:                                          // D3DDECLTYPE_D3DCOLOR
-#if defined(__EMSCRIPTEN__) && !defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER) && !defined(WGPUVertexFormat_Unorm8x4BGRA)
+#if !defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER) && !defined(WGPUVertexFormat_Unorm8x4BGRA)
 				return WGPUVertexFormat_Unorm8x4;
 #else
 				return WGPUVertexFormat_Unorm8x4BGRA;
@@ -282,7 +307,7 @@ namespace ParaEngine
 			case WGPUVertexFormat_Snorm16x2:
 			case WGPUVertexFormat_Unorm16x2:
 			case WGPUVertexFormat_Float16x2:
-#if !defined(__EMSCRIPTEN__) || defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER) || defined(WGPUVertexFormat_Unorm8x4BGRA)
+#if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER) || defined(WGPUVertexFormat_Unorm8x4BGRA)
 			case WGPUVertexFormat_Unorm8x4BGRA:
 #endif
 				return 4u;
@@ -839,6 +864,9 @@ namespace ParaEngine
 		WGPUTextureViewDimension texViewDim[16] = {};
 		WGPUShaderStageFlags smpVisibility[16] = {};
 		uint32_t vsInputLocMask = 0;
+#if !defined(__EMSCRIPTEN__)
+		bool hasPackedColorMask = false;
+#endif
 		uint32_t psOutputLocMask = 0;
 	};
 
@@ -1028,7 +1056,8 @@ namespace ParaEngine
 		WGPUTextureFormat surfaceFormat,
 		bool supportsBC,
 		bool supportsFloat32Filterable,
-		const std::string& adapterName)
+		const std::string& adapterName,
+		bool isSoftwareAdapter)
 		: m_wgpu(wgpu)
 		, m_instance(instance)
 		, m_surface(surface)
@@ -1040,7 +1069,7 @@ namespace ParaEngine
 		, m_supportsFloat32Filterable(supportsFloat32Filterable)
 		, m_adapterNameStr(adapterName)
 	{
-		InitCaps();
+		InitCaps(isSoftwareAdapter);
 	}
 
 	RenderDeviceWebGPU::~RenderDeviceWebGPU()
@@ -1165,12 +1194,13 @@ namespace ParaEngine
 		m_wgpu.Unload();
 	}
 
-	void RenderDeviceWebGPU::InitCaps()
+	void RenderDeviceWebGPU::InitCaps(bool isSoftwareAdapter)
 	{
 		m_caps = RHIDeviceCaps{};
 		m_caps.backend = ERHIBackend::WebGPU;
 		m_caps.backendName = "WebGPU";
 		m_caps.adapterName = m_adapterNameStr.c_str();
+		m_caps.isSoftwareAdapter = isSoftwareAdapter;
 		m_caps.featureLevel = 0xb000;
 		m_caps.maxSimultaneousRTs = 4;
 		m_caps.maxTextureStages = 16;
@@ -1254,6 +1284,33 @@ namespace ParaEngine
 				PARA_WGPU_CALL(m_wgpu, wgpuSurfaceCapabilitiesFreeMembers, surfCaps);
 			}
 		}
+#elif !defined(__EMSCRIPTEN__)
+		WGPUSurfaceCapabilities caps = {};
+		m_wgpu.wgpuSurfaceGetCapabilities(m_surface, m_adapter, &caps);
+		desiredUsage &= caps.usages;
+		WGPUTextureFormat format = WGPUTextureFormat_Undefined;
+		for (size_t i = 0; i < caps.formatCount; ++i)
+		{
+			if (caps.formats[i] == WGPUTextureFormat_BGRA8Unorm || caps.formats[i] == WGPUTextureFormat_RGBA8Unorm)
+			{
+				format = caps.formats[i];
+				break;
+			}
+		}
+		bool fifo = false, immediate = false;
+		for (size_t i = 0; i < caps.presentModeCount; ++i)
+		{
+			fifo |= caps.presentModes[i] == WGPUPresentMode_Fifo;
+			immediate |= caps.presentModes[i] == WGPUPresentMode_Immediate;
+		}
+		m_wgpu.wgpuSurfaceCapabilitiesFreeMembers(caps);
+		if (format == WGPUTextureFormat_Undefined || !(desiredUsage & WGPUTextureUsage_RenderAttachment) || !fifo)
+		{
+			OUTPUT_LOG("[ParaRHI-WebGPU] No compatible swap chain format, usage or present mode.\n");
+			return false;
+		}
+		m_surfaceFormat = format;
+		vsync = vsync || !immediate;
 #else
 		desiredUsage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
 #endif
@@ -1274,7 +1331,15 @@ namespace ParaEngine
 		if (m_profilePresentMode != WGPUPresentMode_Fifo)
 			surfCfg.presentMode = m_profilePresentMode;
 #endif
+#if defined(__EMSCRIPTEN__) && defined(EM_JS_DEPS)
+		if (!TryConfigureCanvas(m_surface, &surfCfg))
+			return false;
+#else
 		PARA_WGPU_CALL(m_wgpu, wgpuSurfaceConfigure, m_surface, &surfCfg);
+#endif
+#if !defined(__EMSCRIPTEN__)
+		if (m_wgpu.deviceError->load()) return false;
+#endif
 		return true;
 	}
 
@@ -1453,6 +1518,21 @@ namespace ParaEngine
 
 		RECT sc{ 0, 0, static_cast<LONG>(m_backBufferWidth), static_cast<LONG>(m_backBufferHeight) };
 		m_state.SetScissorRect(&sc);
+		// Exercise the actual window before the backend registry commits to
+		// this device. A void surfaceConfigure alone cannot establish success.
+#if defined(__EMSCRIPTEN__)
+		if (!Present())
+#else
+		if (m_wgpu.deviceError->load() || !Present())
+#endif
+		{
+			OUTPUT_LOG("[ParaRHI-WebGPU] Startup frame failed.\n");
+			return false;
+		}
+#if !defined(__EMSCRIPTEN__)
+		OUTPUT_LOG("[ParaRHI-WebGPU] Startup frame presented (%ux%u, format=%u usage=0x%x)\n",
+			m_backBufferWidth, m_backBufferHeight, unsigned(m_surfaceFormat), unsigned(m_surfaceUsage));
+#endif
 		return true;
 	}
 
@@ -1760,16 +1840,13 @@ namespace ParaEngine
 
 #if defined(__EMSCRIPTEN__)
 		int canvasW = 0, canvasH = 0;
-		if (emscripten_get_canvas_element_size("#canvas", &canvasW, &canvasH) == EMSCRIPTEN_RESULT_SUCCESS &&
-			canvasW > 0 && canvasH > 0)
-		{
-			const uint32_t cw = static_cast<uint32_t>(canvasW);
-			const uint32_t ch = static_cast<uint32_t>(canvasH);
-			if (cw != m_backBufferWidth || ch != m_backBufferHeight)
-			{
-				ResizeSwapChain(cw, ch, m_vsync);
-			}
-		}
+		if (emscripten_get_canvas_element_size("#canvas", &canvasW, &canvasH) != EMSCRIPTEN_RESULT_SUCCESS ||
+			canvasW <= 0 || canvasH <= 0)
+			return false;
+		const uint32_t cw = static_cast<uint32_t>(canvasW);
+		const uint32_t ch = static_cast<uint32_t>(canvasH);
+		if ((cw != m_backBufferWidth || ch != m_backBufferHeight) && !ResizeSwapChain(cw, ch, m_vsync))
+			return false;
 #endif
 
 		WGPUSurfaceTexture surfTex = {};
@@ -1779,7 +1856,8 @@ namespace ParaEngine
 		{
 			if (surfTex.texture)
 				PARA_WGPU_CALL(m_wgpu, wgpuTextureRelease, surfTex.texture);
-			ConfigureSurface(m_backBufferWidth, m_backBufferHeight, m_vsync);
+			if (!ConfigureSurface(m_backBufferWidth, m_backBufferHeight, m_vsync))
+				return false;
 			surfTex = {};
 			PARA_WGPU_CALL(m_wgpu, wgpuSurfaceGetCurrentTexture, m_surface, &surfTex);
 		}
@@ -1791,6 +1869,7 @@ namespace ParaEngine
 #endif
 		if (!surfTex.texture || !surfOk)
 		{
+			OUTPUT_LOG("[ParaRHI-WebGPU] Surface acquisition failed, status=%u\n", unsigned(surfTex.status));
 			if (surfTex.texture)
 				PARA_WGPU_CALL(m_wgpu, wgpuTextureRelease, surfTex.texture);
 			return false;
@@ -2071,53 +2150,47 @@ namespace ParaEngine
 		if (!staging || mapSize == 0)
 			return false;
 #if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
+		using MapStatus = WGPUMapAsyncStatus;
+		constexpr auto success = WGPUMapAsyncStatus_Success;
+#else
+		using MapStatus = WGPUBufferMapAsyncStatus;
+		constexpr auto success = WGPUBufferMapAsyncStatus_Success;
+#endif
 		struct MapWaitState
 		{
 			bool done = false;
-			WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error;
-		} waitSt;
+			MapStatus status = {};
+		};
+		WebGPURequest<MapWaitState> waitSt;
+#if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
 		WGPUBufferMapCallbackInfo cbInfo = {};
 		cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-		cbInfo.callback = [](WGPUMapAsyncStatus status, WGPUStringView /*message*/, void* ud1, void* /*ud2*/) {
-			auto* s = static_cast<MapWaitState*>(ud1);
+		cbInfo.callback = [](MapStatus status, WGPUStringView /*message*/, void* ud, void* /*ud2*/) {
+#else
+		auto cb = [](MapStatus status, void* ud) {
+#endif
+			auto* s = WebGPURequest<MapWaitState>::Resolve(ud);
 			if (s)
 			{
 				s->status = status;
 				s->done = true;
 			}
 		};
-		cbInfo.userdata1 = &waitSt;
+#if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
+		cbInfo.userdata1 = waitSt.UserData();
 		PARA_WGPU_CALL(m_wgpu, wgpuBufferMapAsync, staging, WGPUMapMode_Read, 0, mapSize, cbInfo);
-		for (int spin = 0; !waitSt.done && spin < 5000; ++spin)
-		{
-			m_wgpu.WaitAsync(m_instance, m_device);
-		}
+		waitSt.Wait(m_wgpu, m_instance, m_device, 5000);
+#else
+		PARA_WGPU_CALL(m_wgpu, wgpuBufferMapAsync, staging, WGPUMapMode_Read, 0, mapSize, cb, waitSt.UserData());
+		waitSt.Wait(m_wgpu, m_instance, m_device, 2000);
+#endif
 #if defined(__EMSCRIPTEN__)
+		if (!waitSt.done)
+			::wgpuBufferUnmap(staging);
 		// WaitAsync yields via emscripten_sleep(1), expiring any previously acquired canvas texture.
 		ReleaseCurrentSurfaceTexture();
 #endif
-		return waitSt.done && waitSt.status == WGPUMapAsyncStatus_Success;
-#else
-		struct MapWaitState
-		{
-			bool done = false;
-			WGPUBufferMapAsyncStatus status = WGPUBufferMapAsyncStatus_Unknown;
-		} waitSt;
-		auto cb = [](WGPUBufferMapAsyncStatus status, void* ud) {
-			auto* s = static_cast<MapWaitState*>(ud);
-			s->status = status;
-			s->done = true;
-		};
-		PARA_WGPU_CALL(m_wgpu, wgpuBufferMapAsync, staging, WGPUMapMode_Read, 0, mapSize, cb, &waitSt);
-		for (int spin = 0; !waitSt.done && spin < 2000; ++spin)
-		{
-			m_wgpu.WaitAsync(m_instance, m_device);
-		}
-#if defined(__EMSCRIPTEN__)
-		ReleaseCurrentSurfaceTexture();
-#endif
-		return waitSt.done && waitSt.status == WGPUBufferMapAsyncStatus_Success;
-#endif
+		return waitSt.done && waitSt.status == success;
 	}
 
 	bool RenderDeviceWebGPU::ReadBufferSync(WGPUBuffer srcBuffer, uint64_t byteSize, void* dstData)
@@ -2239,6 +2312,9 @@ namespace ParaEngine
 
 	bool RenderDeviceWebGPU::CheckDeviceError(const char* /*filename*/, const char* /*func*/, int /*nLine*/)
 	{
+#if !defined(__EMSCRIPTEN__)
+		if (m_wgpu.deviceError && m_wgpu.deviceError->load()) return false;
+#endif
 		return true;
 	}
 
@@ -2427,15 +2503,45 @@ namespace ParaEngine
 			return std::string(p, len);
 		};
 
-		const std::string vsSrc = extractUtf8(desc.vsBytecode, desc.vsBytecodeSize);
+		std::string vsSrc = extractUtf8(desc.vsBytecode, desc.vsBytecodeSize);
 		std::string psSrc = extractUtf8(desc.psBytecode, desc.psBytecodeSize);
 		if (vsSrc.empty())
 			return nullptr;
+#if defined(__EMSCRIPTEN__)
 		if (!psSrc.empty() && psSrc.find("derivative_uniformity") == std::string::npos)
 			psSrc = "diagnostic(off, derivative_uniformity);\n" + psSrc;
+#else
+		// Naga in wgpu-native 22 rejects the directive emitted for browsers
+		// by AstTextCodeGenCommon, including in previously cached WGSL.
+		constexpr char diagnostic[] = "diagnostic(off, derivative_uniformity);";
+		if (psSrc.compare(0, sizeof(diagnostic) - 1, diagnostic) == 0)
+			psSrc.erase(0, sizeof(diagnostic) - 1);
+#endif
 
 		WebGPUShaderReflection refl{};
 		ReflectWgslStage(vsSrc, /*isVertex=*/true, refl);
+#if !defined(__EMSCRIPTEN__)
+		// wgpu-native 22 lacks Unorm8x4BGRA. Specialize the generated vertex
+		// entry point per layout so only D3DCOLOR bytes have R and B swapped.
+		const auto entry = vsSrc.find("@vertex");
+		const auto param = vsSrc.find("_in : ParaStageIn", entry);
+		const auto body = vsSrc.find('{', param);
+		if (refl.vsInputLocMask && body != std::string::npos)
+		{
+			std::string unpack = "\n    var _in = _paraRawIn;\n";
+			for (uint32_t loc = 0; loc < 16; ++loc)
+			{
+				if (!(refl.vsInputLocMask & (1u << loc))) continue;
+				const std::string attr = "_in.attr_" + std::to_string(loc);
+				unpack += "    if ((paraBgraMask & " + std::to_string(1u << loc) + "u) != 0u) { " +
+					attr + " = " + attr + ".bgra; }\n";
+			}
+			vsSrc.insert(body + 1, unpack);
+			vsSrc.replace(param, 3, "_paraRawIn");
+			vsSrc.insert(entry, "override paraBgraMask : u32 = 0u;\n");
+			refl.hasPackedColorMask = true;
+		}
+#endif
 		if (!psSrc.empty())
 			ReflectWgslStage(psSrc, /*isVertex=*/false, refl);
 
@@ -3056,7 +3162,9 @@ namespace ParaEngine
 		}
 		else
 		{
-			if (!EnsureSwapChainTexture())
+			if (!(m_surfaceUsage & WGPUTextureUsage_CopySrc) || !EnsureSwapChainTexture())
+				return false;
+			if (m_pendingSurfaceClearColor && !EnsureActiveRenderPass(false, false, false))
 				return false;
 			srcTex = m_currentSurfaceTex;
 			srcFmt = m_surfaceFormat;
@@ -3427,6 +3535,9 @@ namespace ParaEngine
 		// Build vertex buffer layouts (slots 0..7) ONLY for locations actually consumed by VS ParaStageIn
 		std::vector<WGPUVertexAttribute> slotAttrs[FALLBACK_VB_SLOT + 1];
 		uint32_t providedMask = 0;
+#if !defined(__EMSCRIPTEN__)
+		uint32_t packedColorMask = 0;
+#endif
 
 		if (m_vertexDecl)
 		{
@@ -3454,6 +3565,10 @@ namespace ParaEngine
 					continue;
 				slotAttrs[el.Stream].push_back(va);
 				providedMask |= (1u << loc);
+#if !defined(__EMSCRIPTEN__)
+				if (el.Type == 4) // D3DDECLTYPE_D3DCOLOR
+					packedColorMask |= (1u << loc);
+#endif
 			}
 		}
 
@@ -3643,6 +3758,16 @@ namespace ParaEngine
 		rpd.vertex.entryPoint = ParaWgpuLabel(m_boundProgram->GetVSEntry());
 		rpd.vertex.bufferCount = anyVbSlot ? (maxUsedVbSlot + 1u) : 0u;
 		rpd.vertex.buffers = anyVbSlot ? vbLayouts : nullptr;
+#if !defined(__EMSCRIPTEN__)
+		WGPUConstantEntry packedColors = {};
+		if (refl.hasPackedColorMask && packedColorMask)
+		{
+			packedColors.key = "paraBgraMask";
+			packedColors.value = packedColorMask;
+			rpd.vertex.constantCount = 1;
+			rpd.vertex.constants = &packedColors;
+		}
+#endif
 
 		rpd.primitive.topology = wgpuTopo;
 		rpd.primitive.stripIndexFormat = effStripIdxFmt;
@@ -4427,15 +4552,19 @@ namespace ParaEngine
 
 	bool RenderDeviceWebGPU::Present()
 	{
+		bool ok = true;
 		if (m_pendingSurfaceClearColor || (!m_surfaceClearedThisFrame && !m_currentSurfaceView))
 		{
-			EnsureActiveRenderPass(false, false, false);
+			ok = EnsureActiveRenderPass(false, false, false);
 		}
 		EndActiveRenderPass();
 		m_pendingSurfaceClearColor = false;
 		m_pendingSurfaceClearDepth = false;
 		m_pendingSurfaceClearStencil = false;
 
+#if defined(__EMSCRIPTEN__)
+		ok = ok && m_cmdEncoder && m_encoderTouchesSurface && m_currentSurfaceTex && m_currentSurfaceView;
+#endif
 		if (m_cmdEncoder)
 		{
 			bool canSubmit = true;
@@ -4454,30 +4583,48 @@ namespace ParaEngine
 			if (cmd)
 			{
 				if (canSubmit)
+				{
+#if defined(__EMSCRIPTEN__) && defined(EM_JS_DEPS)
+					ok = TrySubmitCanvas(m_queue, &cmd) && ok;
+#else
 					PARA_WGPU_CALL(m_wgpu, wgpuQueueSubmit, m_queue, 1, &cmd);
+#endif
+				}
+				else
+					ok = false;
 				PARA_WGPU_CALL(m_wgpu, wgpuCommandBufferRelease, cmd);
 			}
+			else
+				ok = false;
 		}
 
-		if (m_surface && m_currentSurfaceTex)
-		{
 #if !defined(__EMSCRIPTEN__)
+		ok = ok && m_surface && m_currentSurfaceTex && m_currentSurfaceView && m_surfaceClearedThisFrame
+			&& !m_wgpu.deviceError->load();
+		if (ok)
 			PARA_WGPU_CALL(m_wgpu, wgpuSurfacePresent, m_surface);
 #endif
-		}
 
 		ReleaseCurrentSurfaceTexture();
 		m_wgpu.ProcessEvents(m_instance, m_device);
 		FlushFrameTransientBuffers();
-		return true;
+#if !defined(__EMSCRIPTEN__)
+		return !m_wgpu.deviceError->exchange(false) && ok;
+#else
+		return ok;
+#endif
 	}
 
 	void RenderDeviceWebGPU::Flush()
 	{
+		// Desktop swap-chain images remain acquired across ForceRender/Flush
+		// until Present. Dropping them repeatedly can exhaust the native ring.
 		ExecuteAndSyncGPU();
+#if defined(__EMSCRIPTEN__)
 		if (m_sceneDepth == 0)
 		{
 			ReleaseCurrentSurfaceTexture();
 		}
+#endif
 	}
 }

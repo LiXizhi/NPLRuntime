@@ -47,6 +47,8 @@
 #include "2dengine/GUIHighlight.h"
 #include "3dengine/AudioEngine2.h"
 #include "WindowsApplication.h"
+#include "WindowsSingleInstance.h"
+#include <cstdlib>
 #include "Core/FrameStageTrace.h"
 #include "RenderWindowDelegate.h"
 #include "DynamicAttributeField.h"
@@ -260,29 +262,30 @@ namespace ParaEngine
 			return (static_cast<unsigned long long>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
 		}
 
-		bool PreviousGameExited(const char* previous)
+		bool PreviousGameExited(const char* previous, bool& restarted)
 		{
-			unsigned long pid;
+			restarted = false;
+			DWORD pid;
 			unsigned long long created;
-			if (!previous || sscanf_s(previous, "%lu:%llu", &pid, &created) != 2 || !created)
+			if (!previous || !WindowsGraphicsRecovery::Restart::ParseParent(previous, pid, created))
 				return true;
+			restarted = true;
+			if (pid == ::GetCurrentProcessId()) return true; // PID was reused
 			HANDLE process = ::OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
 			if (!process)
 				return ::GetLastError() == ERROR_INVALID_PARAMETER; // PID no longer exists
-			const bool exited = ProcessCreationTime(process) != created || ::WaitForSingleObject(process, 15000) == WAIT_OBJECT_0;
+			const auto actual = ProcessCreationTime(process);
+			const bool exited = (actual && actual != created) || ::WaitForSingleObject(process, 15000) == WAIT_OBJECT_0;
 			::CloseHandle(process);
 			return exited;
 		}
 
-		// @param recovery arguments for the new process. "--renderer" options go first; name=value pairs are
-		// appended because the last occurrence of a parameter wins.
-		bool RestartGame(const std::wstring& directory, const std::wstring& renderer, const std::wstring& recovery)
+		bool RestartGame(const std::wstring& directory, const WindowsGraphicsRecovery::Restart& restart)
 		{
 			const std::wstring exe = GameExecutableForRestart();
 			if (exe.empty() || directory.empty())
 				return false;
-			// Keep the original UTF-16 argument tail intact, including quoted paths and login options.
-			// An explicit --renderer at the front takes precedence over all original renderer options.
+			// Skip the original executable, retaining the UTF-16 arguments.
 			const wchar_t* args = ::GetCommandLineW();
 			while (*args == L' ' || *args == L'\t') ++args;
 			bool quoted = false;
@@ -292,12 +295,14 @@ namespace ParaEngine
 			}
 			// A single-instance host forwards its whole command line to the first ParaWorld window.
 			// If another game is open, do not send this player's launch arguments to it.
-			const bool single = wcsstr(args, L"-single") || wcsstr(args, L"single=\"true\"") ||
-				wcsstr(args, L"single=true") || wcsstr(args, L"single=%22true%22");
-			if (single && ::FindWindowW(RenderWindowWin32::ClassName, nullptr))
+			const std::string utf8 = StringHelper::WideCharToMultiByte(args, CP_UTF8);
+			const auto target = WindowsSingleInstance::ProtocolTarget(utf8);
+			const bool single = wcsstr(args, L"-single") || WindowsSingleInstance::HasSingleInstanceFlag(utf8) ||
+				(!WindowsSingleInstance::IsParacraft(target) && wcsstr(args, L"single=\"true\""));
+			if (single && WindowsSingleInstance::FindWindowForClient(target, RenderWindowWin32::ClassName))
 				return false;
-			std::wstring command = L"\"" + exe + L"\" " + renderer + args + L" " + recovery + L" graphicsrecoveryparent=" +
-				std::to_wstring(::GetCurrentProcessId()) + L":" + std::to_wstring(ProcessCreationTime(::GetCurrentProcess()));
+			auto command = restart.Command(exe, args, ::GetCurrentProcessId(), ProcessCreationTime(::GetCurrentProcess()));
+			if (command.empty()) return false;
 			STARTUPINFOW startup = {};
 			startup.cb = sizeof(startup);
 			PROCESS_INFORMATION child = {};
@@ -331,7 +336,6 @@ namespace ParaEngine
 		, m_bPassiveRendering(false)
 		, m_bAutoLowerFrameRateWhenNotFocused(false)
 		, m_bToggleSoundWhenNotFocused(false)
-		, m_fSavedRefreshInterval(0.0f)
 		, m_savedWindowStyle(0)
 		, m_bInBorderlessFullscreen(false)
 	{
@@ -529,10 +533,10 @@ namespace ParaEngine
 					SetRefreshTimer(fLowTimer, m_nFrameRateControl);
 				}
 			}
-			else if (m_fSavedRefreshInterval != 0.0f)
+			else if (m_fSavedRefreshInterval)
 			{
-				SetRefreshTimer(m_fSavedRefreshInterval, m_nFrameRateControl);
-				m_fSavedRefreshInterval = 0.0f;
+				SetRefreshTimer(*m_fSavedRefreshInterval, m_nFrameRateControl);
+				m_fSavedRefreshInterval.reset();
 			}
 		}
 	}
@@ -552,6 +556,7 @@ namespace ParaEngine
 				const RHIDeviceCaps& caps = m_pRenderDevice->GetCaps();
 				oss << "Backend: " << (caps.backendName ? caps.backendName : "Unknown") << "\n";
 				oss << "Adapter: " << (caps.adapterName ? caps.adapterName : "Unknown") << "\n";
+				oss << "SoftwareAdapter: " << (caps.isSoftwareAdapter ? 1 : 0) << "\n";
 				oss << "FeatureLevel: 0x" << std::hex << caps.featureLevel << std::dec
 					<< " (SM " << caps.GetShaderModelMajor() << ")\n";
 				oss << "MaxSimultaneousRTs: " << caps.maxSimultaneousRTs
@@ -728,6 +733,11 @@ namespace ParaEngine
 
 	void CWindowsApplication::SetAutoLowerFrameRateWhenNotFocused(bool bEnabled)
 	{
+		if (!bEnabled && m_fSavedRefreshInterval)
+		{
+			SetRefreshTimer(*m_fSavedRefreshInterval, m_nFrameRateControl);
+			m_fSavedRefreshInterval.reset();
+		}
 		m_bAutoLowerFrameRateWhenNotFocused = bEnabled;
 	}
 
@@ -930,8 +940,13 @@ namespace ParaEngine
 			m_launchDirectory.resize(written < dirSize ? written : 0);
 		}
 		CCommandLineParams launch(sCommandLine);
-		bool recovery = strcmp(launch.GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") == 0;
-		if (!PreviousGameExited(launch.GetAppCommandLineByParam("graphicsrecoveryparent", nullptr)))
+		const char* count = launch.GetAppCommandLineByParam("graphicsrestart", "0");
+		const char* mode = launch.GetAppCommandLineByParam("graphicsrecovery", "");
+		const char* parent = launch.GetAppCommandLineByParam("graphicsrecoveryparent", "");
+		m_restart.Read(count, mode);
+		bool recovery = m_restart.mode == WindowsGraphicsRecovery::Restart::Mode::Compatibility;
+		bool recoveryRestart = false;
+		if (!PreviousGameExited(parent, recoveryRestart))
 		{
 			GraphicsMessage(nullptr, L"上一次游戏仍在退出。请稍后重新启动客户端。",
 				L"The previous game is still closing. Please restart the client in a moment.");
@@ -947,6 +962,14 @@ namespace ParaEngine
 		FindParaEngineDirectory();
 		std::string verifiedCmd;
 		VerifyCommandLine(sCommandLine, verifiedCmd);
+		// config.txt can append its own values. Keep the renderer and NPL on
+		// the same validated recovery state as the child process.
+		if (recoveryRestart && m_restart.mode != WindowsGraphicsRecovery::Restart::Mode::Invalid &&
+			verifiedCmd.find("graphicsre", strlen(sCommandLine)) != std::string::npos)
+		{
+			verifiedCmd += std::string(" graphicsrestart=") + count + " graphicsrecovery=\"" + mode +
+				"\" graphicsrecoveryparent=" + parent;
+		}
 		SetAppCommandLine(verifiedCmd.c_str());
 
 		BootStrapAndLoadConfig();
@@ -965,6 +988,10 @@ namespace ParaEngine
 		{
 			preferred = RHIBackendRegistry::GetInstance().ResolvePreferredBackend(verifiedCmd.c_str());
 		}
+		if (preferred == ERHIBackend::Null)
+			recovery = false;
+		else if (recovery)
+			preferred = ERHIBackend::D3D11;
 		// Match System.options.isEducatePlatform after config.txt has supplied the launch channel.
 		const char* channel = GetAppCommandLineByParam("channelId", "");
 		const bool educationAuto = preferred == ERHIBackend::Auto &&
@@ -974,7 +1001,8 @@ namespace ParaEngine
 		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D12, "D3D12", CreateRenderContextD3D12, 100, !educationAuto);
 #endif
 #ifdef PARA_WIN_HAS_VULKAN_CTX
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::Vulkan, "Vulkan", CreateRenderContextVulkan, 95, !educationAuto);
+		// Vulkan remains available for explicitly requested compatibility tests.
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::Vulkan, "Vulkan", CreateRenderContextVulkan, 95, false);
 #endif
 #ifdef PARA_RHI_HAS_D3D11
 		// Legacy Windows 7 drivers can initialize Vulkan and then crash while drawing the world.
@@ -1021,27 +1049,27 @@ namespace ParaEngine
 			m_graphicsRecovery->Open(GameExecutableForRestart());
 			std::wstring unfinished;
 			const std::wstring startupFallback = automaticBackend ? m_graphicsRecovery->TakeStartupFallback(unfinished) : std::wstring();
-			const auto action = preferred == ERHIBackend::Auto ? m_graphicsRecovery->TakeAutomaticStartup() :
+			const std::string fallbackName(startupFallback.begin(), startupFallback.end());
+			const ERHIBackend fallback = RHIBackendRegistry::ParseBackendName(fallbackName.c_str());
+			const bool available = fallback != ERHIBackend::Auto && RHIBackendRegistry::GetInstance().HasBackend(fallback, true);
+			const auto action = preferred == ERHIBackend::Auto ?
+				m_graphicsRecovery->TakeAutomaticStartup(available ? startupFallback : std::wstring()) :
 				WindowsGraphicsRecovery::Startup::Default;
 			if (automaticBackend && action == WindowsGraphicsRecovery::Startup::Default)
 			{
-				const std::string fallbackName(startupFallback.begin(), startupFallback.end());
 				if (!unfinished.empty())
 					OUTPUT_LOG("ParaRHI: the previous %s launch did not reach the world\n", std::string(unfinished.begin(), unfinished.end()).c_str());
-				const ERHIBackend fallback = RHIBackendRegistry::ParseBackendName(fallbackName.c_str());
-				if (fallback != ERHIBackend::Auto && RHIBackendRegistry::GetInstance().HasBackend(fallback, true))
+				if (available)
 				{
 					preferred = fallback;
 					OUTPUT_LOG("ParaRHI: using %s on this driver after failed launches\n", fallbackName.c_str());
 				}
-				m_startupPending = true;
-				const std::string requested = RHIBackendRegistry::GetBackendName(preferred);
-				m_graphicsRecovery->BeginStartup(std::wstring(requested.begin(), requested.end()).c_str());
 			}
-			StartWatchdog();
 			if (action != WindowsGraphicsRecovery::Startup::Default)
 			{
 				recovery = true;
+				if (m_restart.mode == WindowsGraphicsRecovery::Restart::Mode::Normal)
+					m_restart.mode = WindowsGraphicsRecovery::Restart::Mode::Compatibility;
 				preferred = ERHIBackend::D3D11;
 				verifiedCmd = "--renderer=d3d11 " + verifiedCmd + " graphicsrecovery=d3d11";
 				if (action == WindowsGraphicsRecovery::Startup::Trial)
@@ -1051,6 +1079,15 @@ namespace ParaEngine
 				else
 					OUTPUT_LOG("ParaRHI: confirmed D3D12 device loss on this driver; using D3D11 compatibility mode\n");
 			}
+			// Also track launches pinned to D3D11 by a past device loss.
+			// A first trial owns its own single-use recovery record.
+			if ((automaticBackend || recoveryRestart) && action != WindowsGraphicsRecovery::Startup::Trial)
+			{
+				m_startupPending = true;
+				const std::string requested = RHIBackendRegistry::GetBackendName(preferred);
+				m_graphicsRecovery->BeginStartup(std::wstring(requested.begin(), requested.end()).c_str());
+			}
+			StartWatchdog();
 		}
 #endif
 		RHIBackendRegistry::GetInstance().SetPreferredBackend(preferred);
@@ -1108,20 +1145,36 @@ namespace ParaEngine
 		static const CFxCompiler::WindowsEffectCacheIO effectCache{ ReadEffectCache, WriteEffectCache };
 		CFxCompiler::SetWindowsEffectCache(&effectCache);
 		const bool initialized = CParaEngineAppBase::InitApp(pWindow, verifiedCmd.c_str());
-		if (educationAuto && (!m_pRenderDevice || m_pRenderDevice->GetBackendType() == ERHIBackend::Null))
+		const bool interactive = preferred != ERHIBackend::Null && pWindow && !m_bIsExternalWindow &&
+			(m_dwCoreUsage & 0xf) == PE_USAGE_STANDALONE &&
+			strcmp(GetAppCommandLineByParam("servermode", ""), "true") != 0 &&
+			strcmp(GetAppCommandLineByParam("i", ""), "true") != 0;
+		// A user reading a startup dialog must not appear hung to the watchdog.
+		if (interactive && m_watch)
+			m_watch->window = GetMainWindow();
+		if (interactive && !recovery && (!m_pRenderDevice || m_pRenderDevice->GetBackendType() == ERHIBackend::Null))
 		{
-			GraphicsMessage(GetMainWindow(), L"无法启动兼容图形模式。请更新显卡驱动后重试。",
-				L"Compatible graphics could not start. Update the graphics driver and try again.");
+			OUTPUT_LOG("ParaRHI: no compatible graphics device available, stopping startup\n");
+			FinishStartup(false);
+			GraphicsMessage(GetMainWindow(), L"无法启动图形显示。请安装或更新显卡驱动后重试。",
+				L"No compatible graphics device could start. Install or update your graphics driver and try again.");
 			Exit(EXIT_FAILURE);
 			m_recoveryStartupFailed = true;
 			return false;
 		}
-		if (m_startupPending && initialized && m_pRenderDevice)
+		if (interactive && initialized && m_pRenderDevice && m_pRenderDevice->GetCaps().isSoftwareAdapter &&
+			verifiedCmd.find("-d3d11-warp") == std::string::npos && verifiedCmd.find("-d3d12-warp") == std::string::npos)
+		{
+			GraphicsMessage(GetMainWindow(), L"当前使用处理器绘制画面，运行可能较慢。建议安装或更新显卡驱动后重新启动。",
+				L"Software rendering is active and may run slowly. Install or update your graphics driver and restart.");
+		}
+		if (m_startupPending && initialized && m_pRenderDevice && !recovery)
 		{
 			const std::string active = RHIBackendRegistry::GetBackendName(m_pRenderDevice->GetBackendType());
 			m_graphicsRecovery->BeginStartup(std::wstring(active.begin(), active.end()).c_str());
 		}
-		if (recovery && (!initialized || !m_pRenderDevice || m_pRenderDevice->GetBackendType() != ERHIBackend::D3D11))
+		if (recovery && (!initialized || !m_pRenderDevice || m_pRenderDevice->GetBackendType() != ERHIBackend::D3D11 ||
+			m_pRenderDevice->GetCaps().isSoftwareAdapter))
 		{
 			if (m_graphicsRecovery->IsRunningTrial())
 			{
@@ -1156,6 +1209,8 @@ namespace ParaEngine
 
 	HRESULT CWindowsApplication::InitDeviceObjects()
 	{
+		m_deviceLossHandled = false;
+		m_deviceResetPending = false;
 		if (!m_graphicsRecovery->IsRunningTrial() && m_pRenderDevice)
 		{
 			const std::string active = RHIBackendRegistry::GetBackendName(m_pRenderDevice->GetBackendType());
@@ -1165,48 +1220,65 @@ namespace ParaEngine
 		return CParaEngineAppBase::InitDeviceObjects();
 	}
 
+	bool CWindowsApplication::CheckGraphicsDeviceLost(bool probe)
+	{
+		if (!m_pRenderDevice) return false;
+		if (m_deviceLossHandled)
+		{
+			// A host may re-enable rendering before replacing the dead device.
+			setRenderEnabled(false);
+			return false;
+		}
+		const auto backend = m_pRenderDevice->GetBackendType();
+#ifdef PARA_WIN_HAS_VULKAN_CTX
+		if (backend == ERHIBackend::Vulkan)
+			return !m_pRenderDevice->CheckDeviceError() && HandleGraphicsDeviceLost();
+#endif
+		if (backend != ERHIBackend::D3D11 && backend != ERHIBackend::D3D12)
+			return false;
+		if (probe) m_pRenderDevice->CheckDeviceError();
+#ifdef PARA_WIN_HAS_D3D12_CTX
+		if (RenderContextD3D12::IsDeviceLost(m_pRenderDevice)) return HandleGraphicsDeviceLost();
+#endif
+#ifdef PARA_RHI_HAS_D3D11
+		if (RenderContextD3D11::IsDeviceLost(m_pRenderDevice)) return HandleGraphicsDeviceLost();
+#endif
+		return false;
+	}
+
 	bool CWindowsApplication::HandleGraphicsDeviceLost()
 	{
+		m_deviceLossHandled = true;
+		setRenderEnabled(false);
 		const bool standalone = (m_dwCoreUsage & 0xf) == PE_USAGE_STANDALONE && !m_bIsExternalWindow &&
 			!GameExecutableForRestart().empty();
 		if (!standalone)
 		{
 			// An external host owns its window and process lifetime.
-			setRenderEnabled(false);
 			return false;
 		}
 #ifdef PARA_RHI_HAS_D3D11
-		if (m_pRenderDevice && m_pRenderDevice->GetBackendType() == ERHIBackend::D3D11)
+		const bool lostD3D11 = m_pRenderDevice->GetBackendType() == ERHIBackend::D3D11;
+		bool useOpenGL = false;
+		if (lostD3D11)
 		{
-			// A single loss is often a driver timeout, so restart on D3D11. The second loss on these drivers
-			// makes the next automatic launch use OpenGL.
-			m_graphicsRecovery->RecordGraphicsFault(L"D3D11", "Confirmed D3D11 device loss");
-			const int restarts = atoi(GetAppCommandLineByParam("graphicsrestart", "0"));
-			if (!m_launchDirectory.empty() && restarts < 2)
-			{
-				m_restartGame = true;
-				m_restartArguments = L"graphicsrestart=" + std::to_wstring(restarts + 1);
-				OUTPUT_LOG("ParaRHI: D3D11 device lost; restarting the client\n");
-			}
-			else
-				GraphicsMessage(GetMainWindow(), L"游戏已失去与显卡的连接，即将退出。请重新启动客户端。",
-					L"The game lost its graphics device and will close. Please restart the client.");
-			Exit(EXIT_FAILURE);
-			return true;
+			const bool repeated = m_graphicsRecovery->RecordGraphicsFault(L"D3D11", "Confirmed D3D11 device loss");
+			useOpenGL = repeated && RHIBackendRegistry::GetInstance().HasBackend(ERHIBackend::OpenGL, true);
 		}
-		m_graphicsRecovery->RememberDeviceLoss();
-		if (!m_launchDirectory.empty() && strcmp(GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") != 0)
-		{
-			m_restartGame = true;
-			m_restartRenderer = L"--renderer=d3d11";
-			m_restartArguments = L"graphicsrecovery=d3d11";
-			OUTPUT_LOG("ParaRHI: device lost; restarting in D3D11 compatibility mode\n");
-		}
+		else if (m_pRenderDevice->GetBackendType() == ERHIBackend::Vulkan)
+			m_graphicsRecovery->ArchiveLog("Vulkan device or submission failure");
+		else
+			m_graphicsRecovery->RememberDeviceLoss();
+		m_restartGame = !m_launchDirectory.empty() && m_restart.Schedule(lostD3D11, useOpenGL);
+		if (m_restartGame)
+			OUTPUT_LOG("ParaRHI: device lost; restarting with %s (D3D11 retries=%u)\n",
+				useOpenGL ? "OpenGL" : "D3D11", m_restart.retries);
 		else
 #endif
 		{
-			GraphicsMessage(GetMainWindow(), L"游戏已失去与显卡的连接，即将退出。请重新启动客户端。",
-				L"The game lost its graphics device and will close. Please restart the client.");
+			OUTPUT_LOG("ParaRHI: device lost; no further automatic restart\n");
+			GraphicsMessage(GetMainWindow(), L"显卡连接中断，客户端即将关闭。请重新打开并检查存档，未保存的修改可能已丢失。",
+				L"The graphics device was lost. Reopen the client and check your save. Unsaved changes may have been lost.");
 		}
 		Exit(EXIT_FAILURE);
 		return true;
@@ -1294,10 +1366,7 @@ namespace ParaEngine
 			pWinDelegate->ForceQuit();
 		}
 		MainLoopStop();
-#ifdef _WIN64
-		if (m_frameStop)
-			::SetEvent(m_frameStop.get());
-#endif
+		m_frameTimer.Stop();
 	}
 
 	int CWindowsApplication::Run(HINSTANCE hInstance)
@@ -1305,11 +1374,17 @@ namespace ParaEngine
 		(void)hInstance;
 		if (m_recoveryStartupFailed)
 			return EXIT_FAILURE;
-#ifdef _WIN64
-		if (m_frameStop)
-			m_frameTimer.reset(::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-				TIMER_MODIFY_STATE | SYNCHRONIZE));
-#endif
+		// Normal timers are an explicit experiment. Unsupported high-resolution timers
+		// retain the original asynchronous feedback loop without changing clock precision.
+		using WindowsFramePacing::Mode;
+		char option[16] = {};
+		const DWORD length = ::GetEnvironmentVariableA("PE_WINDOWS_FRAME_TIMER", option, sizeof(option));
+		const Mode mode = length < sizeof(option) && strcmp(option, "feedback") == 0 ? Mode::Feedback :
+			length < sizeof(option) && strcmp(option, "normal") == 0 ? Mode::Normal : Mode::HighResolution;
+		const bool available = m_frameTimer.Open(mode);
+		OUTPUT_LOG("Windows frame timer: %s, arch=%u\n",
+			available ? (mode == Mode::Normal ? "normal" : "high-resolution") :
+			(mode == Mode::Feedback ? "feedback" : "feedback (timer unavailable)"), unsigned(sizeof(void*) * 8));
 		NextLoop(1, &CWindowsApplication::handle_mainloop_timer, this);
 		MainLoopRun();
 #ifdef _WIN64
@@ -1333,10 +1408,10 @@ namespace ParaEngine
 		}
 		// Exit() destroyed our window before cleanup. The retail host checks for that window
 		// before loading the DLL. The new DLL then waits for the last process teardown.
-		if (m_restartGame && !RestartGame(m_launchDirectory, m_restartRenderer, m_restartArguments))
+		if (m_restartGame && !RestartGame(m_launchDirectory, m_restart))
 		{
-			GraphicsMessage(nullptr, L"无法重新启动客户端。请从原来的游戏快捷方式重新打开游戏。",
-				L"The client could not restart. Open it again using the original game shortcut.");
+			GraphicsMessage(nullptr, L"无法自动重启。请重新打开客户端并检查存档，未保存的修改可能已丢失。",
+				L"Automatic restart failed. Reopen the client and check your save. Unsaved changes may have been lost.");
 		}
 
 		return GetReturnCode();
@@ -1365,49 +1440,44 @@ namespace ParaEngine
 			m_frameThreadPriorityRaised = false;
 		}
 	}
+#endif
 
 	bool CWindowsApplication::ScheduleFrameAt(std::chrono::steady_clock::time_point deadline)
 	{
-		if (!m_frameTimer)
-			return false;
-
-		using TimerTick = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
-		// Ordinary frames still yield for at least a millisecond when rendering uses the full budget.
-		const auto remaining = (std::max)(TimerTick(std::chrono::milliseconds(1)),
-			std::chrono::duration_cast<TimerTick>(deadline - std::chrono::steady_clock::now()));
-		LARGE_INTEGER due;
-		due.QuadPart = -remaining.count();
-		FrameStageTrace::Mark("afterPresent");
-		if (!::SetWaitableTimer(m_frameTimer.get(), &due, 0, nullptr, nullptr, FALSE))
-		{
-			m_frameTimer.reset();
-			return false;
-		}
 		// This context drives the frame loop. Wait on its owner thread so a due frame
 		// does not need a thread-pool callback to post a second wakeup through IOCP.
-		HANDLE events[] = {m_frameStop.get(), m_frameTimer.get()};
-		const DWORD wake = ::WaitForMultipleObjects(2, events, FALSE, INFINITE);
-		FrameStageTrace::Mark("timer", remaining.count() / 10000.0);
-		if (wake == WAIT_OBJECT_0)
+		using WindowsFramePacing::Wake;
+		FrameStageTrace::Mark("afterPresent");
+		const bool interactive = IsAppActive() && !m_bIsExternalWindow && m_pGUIRoot.get() &&
+			m_pGUIRoot->IsActive() && m_nFrameRateControl == 0 && getRenderEnabled() && Is3DRenderingEnabled();
+		const bool pending = interactive && (m_pGUIRoot->m_scripts.GetScript(EM_MOUSE_UP) ||
+			m_pGUIRoot->m_scripts.GetScript(EM_MOUSE_CLICK));
+		const auto target = interactive ? m_clickPacing.Adjust(deadline, WindowsFramePacing::Clock::now(), pending) : deadline;
+		const auto result = m_frameTimer.WaitUntil(target);
+		if (interactive && result.wake == Wake::Timer)
+			m_clickPacing.Record(deadline, WindowsFramePacing::Clock::now());
+		else
+			m_clickPacing = {};
+		if (result.wake == Wake::Stop)
 			return true;
-		if (wake != WAIT_OBJECT_0 + 1)
+		if (result.wake != Wake::Timer)
 		{
-			m_frameTimer.reset();
+			if (result.wake != Wake::Disabled)
+				OUTPUT_LOG("Windows frame timer %s failed (error=%lu), reverting to feedback\n",
+					result.wake == Wake::ArmFailed ? "arm" : "wait", result.error);
 			return false;
 		}
+		FrameStageTrace::Mark("timer", result.requestedMs);
 		boost::asio::post(GetMainLoopContext(), [this]() { handle_mainloop_timer({}); });
 		return true;
 	}
-#endif
 
 	void CWindowsApplication::handle_mainloop_timer(const boost::system::error_code& err)
 	{
 		if (err)
 			return;
-#ifdef _WIN64
 		const auto frameStart = std::chrono::steady_clock::now();
 		FrameStageTrace::Mark("dispatch");
-#endif
 
 		auto pWindow = static_cast<RenderWindowDelegate*>(m_pRenderWindow);
 		const bool bHasNativeWindow = (pWindow != nullptr && pWindow->GetHandle() != nullptr);
@@ -1440,27 +1510,30 @@ namespace ParaEngine
 			return;
 		}
 
-#ifdef PARA_WIN_HAS_D3D12_CTX
-		if (getRenderEnabled() && RenderContextD3D12::IsDeviceLost(m_pRenderDevice) && HandleGraphicsDeviceLost())
-			return;
-#endif
-#ifdef PARA_RHI_HAS_D3D11
-		if (getRenderEnabled() && RenderContextD3D11::IsDeviceLost(m_pRenderDevice) && HandleGraphicsDeviceLost())
-			return;
-#endif
-
-		if (bHasNativeWindow && Is3DRenderingEnabled())
+		// Check even when rendering is paused and Present cannot report a loss.
+		if (CheckGraphicsDeviceLost(true)) return;
+		if (!m_deviceLossHandled && bHasNativeWindow && Is3DRenderingEnabled() && !UpdateScreenDevice())
 		{
-			UpdateScreenDevice();
+			if (CheckGraphicsDeviceLost(true)) return;
+			if (!m_deviceLossHandled)
+			{
+				// A transient resize failure leaves the back buffer invalid.
+				// Retry through the event loop without drawing to released views.
+				m_bUpdateScreenDevice = true;
+				NextLoop(50, &CWindowsApplication::handle_mainloop_timer, this);
+				return;
+			}
 		}
 
 		FrameStageTrace::Mark("screen");
-		this->DoWork();
-		// The main scene advances its frame number only when it renders with a current player.
-		if (m_graphicsRecovery->IsRunningTrial() && !m_trialRenderedWorld && m_pRootScene && m_pRootScene->GetFrameNumber() > 0)
-			m_trialRenderedWorld = true;
-		if (m_startupPending && m_pRootScene && m_pRootScene->GetFrameNumber() > 0)
-			FinishStartup(true);
+		const HRESULT frame = DoWork();
+		if (CheckGraphicsDeviceLost(false)) return;
+		// A scene can advance its frame number before Present reports removal.
+		if (frame == S_OK && getRenderEnabled() && m_pRootScene && m_pRootScene->GetFrameNumber() > 0)
+		{
+			if (m_graphicsRecovery->IsRunningTrial()) m_trialRenderedWorld = true;
+			if (m_startupPending) FinishStartup(true);
+		}
 
 		if (GetAppState() == PEAppState_Exiting || HasClosingRequest() || (bHasNativeWindow && pWindow->ShouldClose()))
 		{
@@ -1468,34 +1541,56 @@ namespace ParaEngine
 			return;
 		}
 
-		int nextWaitMs = 10;
-		if (!IsAppActive() && m_bAutoLowerFrameRateWhenNotFocused)
+		// Notifications arriving while rendering would otherwise sit in the
+		// main FIFO through the whole frame wait. Do not repeat a simulation
+		// tick, advance other messages or block on a world edit here.
+		static const bool lateWatchers = [] {
+			const char* flag = std::getenv("PE_WATCHER_LATE_DISPATCH");
+			return !(flag && flag[0] == '0' && flag[1] == 0);
+		}();
+		if (lateWatchers && frame == S_OK && !m_bIsExternalWindow && getRenderEnabled() &&
+			!m_deviceLossHandled && m_nFrameRateControl == 0 && CGlobals::GetNPLRuntime()->TakeFileWatcherHint())
 		{
-			nextWaitMs = 50;
+			Scoped_WriteLock<BlockReadWriteLock> world(BlockWorldClient::GetInstance()->GetReadWriteLock(),
+				std::try_to_lock, __func__);
+			if (world.locked())
+			{
+				auto* simulation = CGlobals::GetFrameRateController(FRC_SIM);
+				const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(250);
+				for (int i = 0; i < 16; ++i)
+				{
+					if (GetAppState() == PEAppState_Stopped || simulation->IsPaused() ||
+						simulation->GetElapsedTime() <= 0 || !CGlobals::GetNPLRuntime()->TryProcessFileWatcherEvent())
+						break;
+					if (GetAppState() == PEAppState_Exiting || HasClosingRequest() ||
+						(bHasNativeWindow && pWindow->ShouldClose()))
+					{
+						MainLoopStop();
+						return;
+					}
+					if (std::chrono::steady_clock::now() >= until)
+						break;
+				}
+			}
 		}
-		else if (m_profileUnlimitedFPS)
+
+		using WindowsFramePacing::Path;
+		const float interval = GetRefreshTimer();
+		const auto plan = WindowsFramePacing::Choose(interval, IsAppActive(),
+			m_bAutoLowerFrameRateWhenNotFocused, m_profileUnlimitedFPS);
+		int nextWaitMs = plan.delayMs;
+		if (plan.path == Path::Deadline || plan.path == Path::Feedback)
 		{
-			nextWaitMs = 0;
-		}
-		else if (GetRefreshTimer() <= 0.0f)
-		{
-			nextWaitMs = 1;
-		}
-		else
-		{
-#ifdef _WIN64
 			// Pace frame starts. Rendering and Present consume part of the configured interval.
-			// Keep the existing event-pump polling policy for intervals longer than its 100 ms limit.
-			const float interval = GetRefreshTimer();
-			const auto period = std::chrono::duration<double>(interval);
-			if (interval <= 0.1f &&
-				ScheduleFrameAt(frameStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(period)))
+			if (plan.path == Path::Deadline && ScheduleFrameAt(WindowsFramePacing::Deadline(frameStart, interval)))
 				return;
-#endif
 			double fNextInterval = 0.01;
 			CalculateRenderTime(&fNextInterval);
 			nextWaitMs = std::clamp(static_cast<int>(fNextInterval * 1000.0), 1, 100);
 		}
+		m_clickPacing = {};
+		FrameStageTrace::AwaitDispatch(nextWaitMs, plan.path == Path::Background ? "background" :
+			plan.path == Path::Unlimited ? "unlimited" : plan.path == Path::Yield ? "yield" : "feedback");
 		NextLoop(nextWaitMs, &CWindowsApplication::handle_mainloop_timer, this);
 	}
 
@@ -1508,17 +1603,18 @@ namespace ParaEngine
 			sFileName = FileName;
 
 		{
-			DWORD dwAttrs = ::GetFileAttributesA(sFileName.c_str());
+			const auto output = CFileUtils::GetWritableFullPathForFilename(sFileName);
+			const std::wstring path = StringHelper::MultiByteToWideChar(output.c_str(), CP_UTF8);
+			DWORD dwAttrs = ::GetFileAttributesW(path.c_str());
 			if (dwAttrs != INVALID_FILE_ATTRIBUTES && (dwAttrs & FILE_ATTRIBUTE_READONLY))
-			{
-				::SetFileAttributesA(sFileName.c_str(), dwAttrs & (~FILE_ATTRIBUTE_READONLY));
-			}
+				::SetFileAttributesW(path.c_str(), dwAttrs & (~FILE_ATTRIBUTE_READONLY));
 		}
 
 		CParaFile file;
 		if (!file.CreateNewFile(sFileName.c_str()))
 		{
 			OUTPUT_LOG("failed creating file %s\r\n", sFileName.c_str());
+			return;
 		}
 		file.WriteFormated("-- ParaEngine startup settings.\n");
 		file.WriteFormated("-- Auto generated by ParaEngine %s\n", ParaEngineInfo::CParaEngineInfo::GetVersion().c_str());
@@ -1860,6 +1956,7 @@ namespace ParaEngine
 				rc.Height = m_cfg.screenHeight;
 				return m_pRenderDevice->SetViewport(rc);
 			}
+			return true;
 		}
 		return false;
 	}
@@ -1868,12 +1965,13 @@ namespace ParaEngine
 	{
 		if (m_bUpdateScreenDevice && m_pRenderWindow)
 		{
-			OUTPUT_LOG("update screen device to (%u, %u) windowed: %s\n", m_cfg.screenWidth, m_cfg.screenHeight, m_cfg.isWindowed ? "true" : "false");
+			if (!m_deviceResetPending)
+				OUTPUT_LOG("update screen device to (%u, %u) windowed: %s\n", m_cfg.screenWidth, m_cfg.screenHeight, m_cfg.isWindowed ? "true" : "false");
 			m_bUpdateScreenDevice = false;
 
 			auto pWinDelegate = static_cast<RenderWindowDelegate*>(m_pRenderWindow);
 			HWND hWnd = pWinDelegate->GetHandle();
-			bool bReset = false;
+			bool bReset = m_deviceResetPending;
 
 			if (m_bModeChanged && hWnd)
 			{
@@ -1906,8 +2004,13 @@ namespace ParaEngine
 				if (!m_pRenderContext || !m_pRenderDevice)
 					return false;
 
-				InvalidateDeviceObjects();
-				m_pRenderContext->ResetDevice(m_pRenderDevice, m_cfg);
+				if (!m_deviceResetPending)
+				{
+					InvalidateDeviceObjects();
+					m_deviceResetPending = true;
+				}
+				if (!m_pRenderContext->ResetDevice(m_pRenderDevice, m_cfg))
+					return false;
 				auto hr = RestoreDeviceObjects();
 				if (FAILED(hr))
 				{
@@ -1915,6 +2018,7 @@ namespace ParaEngine
 					InvalidateDeviceObjects();
 					return false;
 				}
+				m_deviceResetPending = false;
 				if (m_pGUIRoot.get())
 				{
 					m_pGUIRoot->SetUIScale(1.f, 1.f, true, true);

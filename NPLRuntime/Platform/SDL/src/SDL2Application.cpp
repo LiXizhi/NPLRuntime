@@ -64,10 +64,7 @@
 #include "emscripten.h"
 #elif defined(__linux__) && !defined(ANDROID)
 #include "WebView/WebView.h"
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <unistd.h>
-#include <fcntl.h>
 #endif
 
 ParaEngine::IParaEngineApp *CreateParaEngineApp()
@@ -139,76 +136,24 @@ namespace ParaEngine
 #endif
 	}
 
-	bool CSDL2Application::TryForwardToExistingInstance(const std::string& cmdLine)
-	{
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
-		if (cmdLine.empty())
-			return false;
-		std::string sockPath = GetLinuxSingleInstanceSocketPath();
-		int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-		if (fd < 0)
-			return false;
-		struct sockaddr_un addr;
-		memset(&addr, 0, sizeof(addr));
-		addr.sun_family = AF_UNIX;
-		strncpy(addr.sun_path, sockPath.c_str(), sizeof(addr.sun_path) - 1);
-		bool sent = false;
-		if (::connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0)
-		{
-			ssize_t written = ::write(fd, cmdLine.data(), cmdLine.size());
-			sent = (written == (ssize_t)cmdLine.size());
-		}
-		::close(fd);
-		return sent;
-#else
-		return false;
-#endif
+	LinuxInstanceSocket CSDL2Application::m_instanceSocket;
+
+	LinuxInstanceSocket::Result CSDL2Application::StartSingleInstance(const std::string& cmdLine)
+	{
+		return m_instanceSocket.Start(GetLinuxSingleInstanceSocketPath(), cmdLine);
 	}
+#endif
 
 	void CSDL2Application::InitSingleInstanceListener()
 	{
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
-		if (m_ipcListenFd >= 0)
-			return;
 		const char* sMulti = GetAppCommandLineByParam("multipleinstance", nullptr);
-		if (sMulti && strcmp(sMulti, "true") == 0)
-			return;
-
-		std::string sockPath = GetLinuxSingleInstanceSocketPath();
-		// Probe first so we don't unlink a live primary instance's socket
-		int probeFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-		if (probeFd >= 0)
+		if (!sMulti || strcmp(sMulti, "true") != 0)
 		{
-			struct sockaddr_un probeAddr;
-			memset(&probeAddr, 0, sizeof(probeAddr));
-			probeAddr.sun_family = AF_UNIX;
-			strncpy(probeAddr.sun_path, sockPath.c_str(), sizeof(probeAddr.sun_path) - 1);
-			bool alive = (::connect(probeFd, (struct sockaddr*)&probeAddr, sizeof(probeAddr)) == 0);
-			::close(probeFd);
-			if (alive)
-				return;
-		}
-		::unlink(sockPath.c_str());
-
-		int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-		if (fd < 0)
-			return;
-		int flags = ::fcntl(fd, F_GETFL, 0);
-		if (flags >= 0)
-			::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-		struct sockaddr_un addr;
-		memset(&addr, 0, sizeof(addr));
-		addr.sun_family = AF_UNIX;
-		strncpy(addr.sun_path, sockPath.c_str(), sizeof(addr.sun_path) - 1);
-		if (::bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0 && ::listen(fd, 4) == 0)
-		{
-			m_ipcListenFd = fd;
-			m_ipcSockPath = sockPath;
-		}
-		else
-		{
-			::close(fd);
+			// Raw developer launches may also accept later protocol requests.
+			if (m_instanceSocket.Listen(GetLinuxSingleInstanceSocketPath()))
+				m_waitForCommandLine = strcmp(GetAppCommandLineByParam("waitforcommandline", "false"), "true") == 0;
 		}
 #endif
 	}
@@ -216,45 +161,28 @@ namespace ParaEngine
 	void CSDL2Application::PollSingleInstanceSocket()
 	{
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
-		if (m_ipcListenFd < 0)
-			return;
-		while (true)
+		// Leave forwarded commands in the kernel backlog during cold start.
+		// The packaged NPL client signals after registering its listener.
+		if (m_waitForCommandLine)
 		{
-			int clientFd = ::accept(m_ipcListenFd, nullptr, nullptr);
-			if (clientFd < 0)
-				break;
-			std::string cmd;
-			char buf[2048];
-			ssize_t n = 0;
-			while ((n = ::read(clientFd, buf, sizeof(buf))) > 0)
-			{
-				cmd.append(buf, (size_t)n);
-			}
-			::close(clientFd);
-			if (!cmd.empty())
-			{
-				SDL_Window* sdlWin = (SDL_Window*)m_renderWindow.GetNativeHandle();
-				if (sdlWin)
-					SDL_RaiseWindow(sdlWin);
-				this->onCmdLine(cmd);
-			}
+			auto* ready = ParaEngineSettings::GetSingleton().GetDynamicField("CommandLineReady");
+			if (!ready || !static_cast<bool>(*ready)) return;
+			m_waitForCommandLine = false;
 		}
+		const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		m_instanceSocket.Poll(nowMs, [this](const std::string& cmd) {
+			SDL_Window* sdlWin = (SDL_Window*)m_renderWindow.GetNativeHandle();
+			if (sdlWin) SDL_RaiseWindow(sdlWin);
+			this->onCmdLine(cmd);
+		});
 #endif
 	}
 
 	void CSDL2Application::CloseSingleInstanceListener()
 	{
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
-		if (m_ipcListenFd >= 0)
-		{
-			::close(m_ipcListenFd);
-			m_ipcListenFd = -1;
-		}
-		if (!m_ipcSockPath.empty())
-		{
-			::unlink(m_ipcSockPath.c_str());
-			m_ipcSockPath.clear();
-		}
+		m_instanceSocket.Close();
 #endif
 	}
 
@@ -449,7 +377,6 @@ namespace ParaEngine
 		m_is_wps_office_app = false;
 		m_bAutoLowerFrameRateWhenNotFocused = false;
 		m_bToggleSoundWhenNotFocused = false;
-		m_ipcListenFd = -1;
 	}
 
 	CSDL2Application::~CSDL2Application()
@@ -483,13 +410,19 @@ namespace ParaEngine
 
 		if (!CParaEngineAppBase::InitApp(pWinDelegate, sCommandLine))
 			return false;
-#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) || (defined(__linux__) && !defined(ANDROID))
 		if (Is3DRenderingEnabled() && m_cfg.preferredBackend != ERHIBackend::Null &&
 			(!m_pRenderDevice || m_pRenderDevice->GetBackendType() == ERHIBackend::Null))
 		{
+#if defined(__EMSCRIPTEN__)
+			SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "No usable WebGPU or WebGL context.");
+#else
 			SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "No usable graphics backend. Check the OpenGL driver.");
+#endif
 			return false;
 		}
+#endif
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
 		if (strcmp(GetAppCommandLineByParam("linuxframestats", "false"), "true") == 0)
 			m_frameStats = std::make_unique<LinuxFrameStats>();
 #endif

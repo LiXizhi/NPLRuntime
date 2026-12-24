@@ -1,6 +1,7 @@
 #include "RHIBackendRegistry.h"
 #include "Framework/Interface/Render/IRenderDevice.h"
 #include <algorithm>
+#include <sstream>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,52 +89,106 @@ namespace ParaEngine
 					target = reg.ResolvePreferredBackend(nullptr);
 
 				const auto& entries = reg.GetEntries();
-
-				auto tryEntry = [&](const RHIBackendEntry& entry) -> IRenderDevice*
+				const bool twoPass = cfg.adapterPolicy == ERHIAdapterPolicy::HardwareFirst;
+				std::vector<const RHIBackendEntry*> unidentified;
+				auto tryEntry = [&](const RHIBackendEntry& entry, ERHIAdapterPolicy pass, bool retry = false) -> IRenderDevice*
 				{
-					if (!entry.factory)
-						return nullptr;
-					IRenderContext* ctx = entry.factory();
+					auto report = [&](const char* result) {
+						if (cfg.reportBackendAttempt)
+							cfg.reportBackendAttempt(entry.backend, pass, result);
+					};
+					report("begin");
+					std::unique_ptr<IRenderContext> ctx(entry.factory ? entry.factory() : nullptr);
 					if (!ctx)
+					{
+						report("context-failed");
 						return nullptr;
-					IRenderDevice* dev = ctx->CreateDevice(cfg);
+					}
+					RenderConfiguration attempt = cfg;
+					attempt.adapterPolicy = pass;
+					if (pass != ERHIAdapterPolicy::Default)
+						attempt.allowSoftwareFallback = pass == ERHIAdapterPolicy::SoftwareOnly;
+					std::unique_ptr<IRenderDevice> dev(ctx->CreateDevice(attempt));
 					if (!dev)
 					{
-						delete ctx;
+						report("device-failed");
+						return nullptr;
+					}
+					// Drivers can still return a software adapter for a hardware request.
+					// Release the device before destroying its context on rejection.
+					if (pass != ERHIAdapterPolicy::Default &&
+						dev->GetCaps().isSoftwareAdapter != (pass == ERHIAdapterPolicy::SoftwareOnly))
+					{
+						report("adapter-mismatch");
+						return nullptr;
+					}
+					if (pass == ERHIAdapterPolicy::HardwareOnly && !retry)
+					{
+						// No identity is not proof of hardware acceleration. Drop the swap chain
+						// before another backend touches this window. A recovery launch cannot
+						// retry an unidentified device.
+						const char* name = dev->GetCaps().adapterName;
+						if (!name || !*name || !strcmp(name, "Unknown") ||
+							(entry.backend == ERHIBackend::OpenGL && !strcmp(name, "OpenGL Adapter")))
+						{
+							report("unidentified");
+							if (twoPass && cfg.allowSoftwareFallback)
+								unidentified.push_back(&entry);
+							return nullptr;
+						}
+					}
+					if (cfg.verifyStartup && !cfg.verifyStartup(dev.get(), entry.backend))
+					{
+						report("probe-failed");
 						return nullptr;
 					}
 					delete m_activeContext;
-					m_activeContext = ctx;
+					m_activeContext = ctx.release();
 					m_activeBackend = entry.backend;
-					return dev;
+					report("selected");
+					return dev.release();
 				};
 
-				// 1. Try explicit target backend first if specified
-				if (target != ERHIBackend::Auto)
-				{
-					for (const auto& e : entries)
-					{
-						if (e.backend == target)
-						{
-							if (IRenderDevice* dev = tryEntry(e))
-								return dev;
-							break;
-						}
-					}
-					if (!cfg.allowSoftwareFallback)
-						return nullptr;
-				}
-
-				// 2. Try all registered backends in descending priority order
+				const bool legacy = cfg.adapterPolicy == ERHIAdapterPolicy::Default;
+				const bool allowFallback = cfg.allowBackendFallback &&
+					(!legacy || target == ERHIBackend::Auto || cfg.allowSoftwareFallback);
+				std::vector<const RHIBackendEntry*> candidates;
+				const RHIBackendEntry* nullEntry = nullptr;
 				for (const auto& e : entries)
 				{
-					if (e.backend == target || !e.allowAutomaticSelection)
-						continue;
-					if (IRenderDevice* dev = tryEntry(e))
-						return dev;
+					if (e.backend == ERHIBackend::Null)
+						nullEntry = &e;
+					else if (e.backend == target)
+						candidates.insert(candidates.begin(), &e);
+					else if (allowFallback && e.allowAutomaticSelection)
+						candidates.push_back(&e);
 				}
+				if (target == ERHIBackend::Null)
+					return nullEntry ? tryEntry(*nullEntry, ERHIAdapterPolicy::Default) : nullptr;
 
-				return nullptr;
+				const auto first = twoPass ? ERHIAdapterPolicy::HardwareOnly : cfg.adapterPolicy;
+				for (const auto* e : candidates)
+					if (IRenderDevice* dev = tryEntry(*e, first))
+						return dev;
+
+				for (const auto* e : unidentified)
+					if (IRenderDevice* dev = tryEntry(*e, ERHIAdapterPolicy::HardwareOnly, true))
+						return dev;
+
+				// Only the two D3D contexts can explicitly request a known WARP device.
+				// Never retry a rejected hardware adapter with relaxed requirements.
+				if (twoPass && cfg.allowSoftwareFallback)
+				{
+					for (const auto* e : candidates)
+					{
+						if (e->backend != ERHIBackend::D3D11 && e->backend != ERHIBackend::D3D12)
+							continue;
+						if (IRenderDevice* dev = tryEntry(*e, ERHIAdapterPolicy::SoftwareOnly))
+							return dev;
+					}
+				}
+				return allowFallback && nullEntry && nullEntry->allowAutomaticSelection ?
+					tryEntry(*nullEntry, ERHIAdapterPolicy::Default) : nullptr;
 			}
 
 			bool ResetDevice(IRenderDevice* device, const RenderConfiguration& cfg) override
@@ -216,7 +271,8 @@ namespace ParaEngine
 			return ERHIBackend::Vulkan;
 		if (EqualsIgnoreCase(s, "metal") || EqualsIgnoreCase(s, "mtl"))
 			return ERHIBackend::Metal;
-		if (EqualsIgnoreCase(s, "opengl") || EqualsIgnoreCase(s, "gl") || EqualsIgnoreCase(s, "gles") || EqualsIgnoreCase(s, "webgl"))
+		if (EqualsIgnoreCase(s, "opengl") || EqualsIgnoreCase(s, "gl") || EqualsIgnoreCase(s, "gles") ||
+			EqualsIgnoreCase(s, "webgl") || EqualsIgnoreCase(s, "webgl2"))
 			return ERHIBackend::OpenGL;
 		if (EqualsIgnoreCase(s, "webgpu") || EqualsIgnoreCase(s, "wgpu"))
 			return ERHIBackend::WebGPU;
@@ -265,7 +321,55 @@ namespace ParaEngine
 				return parsed;
 		}
 
+#ifdef _WIN32
+		// The Windows host checks for an automatic launch before consulting
+		// saved driver recovery. A standalone WARP flag is an explicit choice
+		// even without --renderer. Actual recovery restarts still lock D3D11.
+		if (commandLine && *commandLine)
+		{
+			RenderConfiguration requested;
+			ConfigureWindowsSelection(requested, commandLine, false);
+			if (requested.adapterPolicy == ERHIAdapterPolicy::SoftwareOnly)
+				return requested.preferredBackend;
+		}
+#endif
 		return ERHIBackend::Auto;
+	}
+
+	void RHIBackendRegistry::ConfigureWindowsSelection(RenderConfiguration& cfg, const char* commandLine, bool recovery)
+	{
+		if (cfg.preferredBackend == ERHIBackend::Null)
+		{
+			cfg.allowBackendFallback = false;
+			return;
+		}
+		if (recovery)
+		{
+			cfg.preferredBackend = ERHIBackend::D3D11;
+			cfg.allowBackendFallback = false;
+			cfg.allowSoftwareFallback = false;
+			cfg.adapterPolicy = ERHIAdapterPolicy::HardwareOnly;
+			return;
+		}
+		cfg.adapterPolicy = ERHIAdapterPolicy::HardwareFirst;
+		std::istringstream args(commandLine ? commandLine : "");
+		for (std::string flag; args >> flag;)
+		{
+			ERHIBackend warp;
+			if (flag == "--d3d11-warp" || flag == "-d3d11-warp")
+				warp = ERHIBackend::D3D11;
+			else if (flag == "--d3d12-warp" || flag == "-d3d12-warp")
+				warp = ERHIBackend::D3D12;
+			else
+				continue;
+			if (cfg.preferredBackend == ERHIBackend::Auto || cfg.preferredBackend == warp)
+			{
+				cfg.preferredBackend = warp;
+				cfg.allowBackendFallback = false;
+				cfg.adapterPolicy = ERHIAdapterPolicy::SoftwareOnly;
+				break;
+			}
+		}
 	}
 
 	IRenderContext* RHIBackendRegistry::CreateBackendContext(ERHIBackend backend)

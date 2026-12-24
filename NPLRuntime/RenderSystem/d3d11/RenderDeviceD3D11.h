@@ -49,7 +49,13 @@ namespace ParaEngine
 		bool IsDeviceLost() const { return m_deviceLost.load(); }
 
 		ID3D11Device* GetD3DDevice() const { return m_device.Get(); }
-		ID3D11DeviceContext* GetD3DContext() const { return m_context.Get(); }
+		// A caller may retain and mutate the exposed immediate context.
+		ID3D11DeviceContext* GetD3DContext() const { m_nativeExposed = true; return m_context.Get(); }
+		struct InputBindingStats
+		{
+			uint64_t requested = 0, skipped = 0;
+		};
+		InputBindingStats GetInputBindingStats() const { return m_inputStats; }
 		IDXGISwapChain* GetSwapChain() const { return m_swapChain.Get(); }
 		D3D_FEATURE_LEVEL GetFeatureLevel() const { return m_featureLevel; }
 
@@ -125,9 +131,13 @@ namespace ParaEngine
 		virtual void Flush() override;
 
 	private:
+		friend struct D3D11DeviceLossTest;
 		bool CheckDeviceLost(HRESULT hr, const char* operation);
 		void InitCaps();
 		void ApplyPipelineStatesBeforeDraw();
+		void SetTopology(D3D11_PRIMITIVE_TOPOLOGY topology);
+		bool SkipInputBinding(bool unchanged);
+		void InvalidateInputBindings();
 		ID3D11InputLayout* GetOrCreateInputLayout(CVertexDeclaration* decl, D3D11ShaderProgram* program);
 		ID3D11Buffer* EnsureDynamicScratchBuffer(Microsoft::WRL::ComPtr<ID3D11Buffer>& buf, uint32_t& currentCap, uint32_t requiredBytes, UINT bindFlags);
 		void UnbindConflictingSRVs(ID3D11RenderTargetView* const* rtvs, uint32_t rtvCount, ID3D11DepthStencilView* dsv = nullptr);
@@ -145,6 +155,14 @@ namespace ParaEngine
 		Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context;
 		Microsoft::WRL::ComPtr<IDXGISwapChain> m_swapChain;
 		D3D_FEATURE_LEVEL m_featureLevel;
+		bool m_deduplicateInput = false;
+		bool m_traceInput = false;
+		mutable std::atomic<bool> m_nativeExposed{false};
+		InputBindingStats m_inputStats;
+		unsigned m_traceFrames = 0;
+		ID3D11InputLayout* m_boundLayout = nullptr;
+		D3D11_PRIMITIVE_TOPOLOGY m_boundTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+		bool m_defaultAttributeBound = false;
 		bool m_isWarp;
 		bool m_isShuttingDown = false;
 		std::atomic<bool> m_deviceLost{ false };

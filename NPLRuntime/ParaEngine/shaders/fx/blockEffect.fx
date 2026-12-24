@@ -25,7 +25,7 @@ float4 vCameraPos : worldcamerapos;
 // for selection effect: light_params.x: sun_lightIntensity, light_params.y: damageDegree
 // for block effect: light_params.xyz: light color, light_params.w light intensity
 float4 light_params: ConstVector0; 
-// x for world time, y for rainStrength,
+// x for world time, y for rainStrength, w for static level 0 blocks
 float4 g_parameter0		: ConstVector1;
 // world position
 float4 vWorldPos		: worldpos;
@@ -124,7 +124,7 @@ SimpleVSOut SimpleMainVS(	float4 pos		: POSITION,
 	//output.color.xyz = min(float3(1,1,1), final_light)*color.w;
 	output.color.xyz = final_light*color.w;
 	output.color.xyz *= color2.rgb;
-	if ((int)(color.z * 255.0 + 0.4) == 50)
+	if (g_parameter0.w < 0.5 && (int)(color.z * 255.0 + 0.4) == 50)
 	{
 		float3 worldPos = vWorldPos.xyz + pos.xyz * BLOCK_SIZE;
 		float3 viewDir = normalize(vCameraPos.xyz - worldPos);
@@ -157,8 +157,8 @@ SimpleVSOut TransparentSimpleMainVS(	float4 pos		: POSITION,
 	float torch_light_strength = color.y;
 	float3 torch_light = light_params.xyz * torch_light_strength;
 
-	// category id for block types 
-	int category_id = (int)(color.z * 255.0 + 0.4);
+	// Static foliage still uses the same texture, alpha test and lighting.
+	int category_id = g_parameter0.w < 0.5 ? (int)(color.z * 255.0 + 0.4) : 0;
 	
 #ifdef WAVING_GRASS	
 	// convert to 60FPS ticks

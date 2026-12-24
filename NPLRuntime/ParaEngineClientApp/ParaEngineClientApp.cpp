@@ -13,6 +13,7 @@
 #include "InterprocessAppClient.h"
 #include "util/EnumProcess.hpp"
 #include "CommandLineParser.hpp"
+#include "WindowsSingleInstance.h"
 
 using namespace ParaEngine;
 
@@ -115,6 +116,9 @@ int CMyApp::Run( HINSTANCE hInst,const char* lpCmdLine )
 		return E_FAIL;
 
 	m_pParaEngineApp->InitApp(m_pParaEngineRenderWindow, lpCmdLine);
+	WindowsSingleInstance::MarkWindow(reinterpret_cast<HWND>(m_pParaEngineRenderWindow->GetNativeHandle()),
+		m_pParaEngineApp->GetAppCommandLineByParam("mc", nullptr),
+		m_pParaEngineApp->GetAppCommandLineByParam("channelId", nullptr));
 
 	m_pParaEngineApp->Run(hInst);
 
@@ -325,10 +329,14 @@ int CreateHostApp(HINSTANCE hInst, const std::string& sAppCmdLine)
 /** create a standalone app */
 int CreateStandAloneApp(HINSTANCE hInst, const std::string& sAppCmdLine)
 {
-	if(sAppCmdLine.find("single=\"true\"") != std::string::npos)
+	const auto target = WindowsSingleInstance::ProtocolTarget(sAppCmdLine);
+	const bool single = WindowsSingleInstance::IsParacraft(target)
+		? WindowsSingleInstance::HasSingleInstanceFlag(sAppCmdLine)
+		: sAppCmdLine.find("single=\"true\"") != std::string::npos;
+	if (single)
 	{
 		// only prevent multiple instance if single is true.
-		HWND hWnd = ::FindWindow(_T("ParaWorld"),NULL);
+		HWND hWnd = WindowsSingleInstance::FindWindowForClient(target, L"ParaWorld");
 		if(hWnd !=NULL)
 		{
 			// There is already an instance running, bring it to top and quit.

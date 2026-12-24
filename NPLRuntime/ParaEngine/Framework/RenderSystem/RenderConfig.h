@@ -4,6 +4,17 @@
 #include <stdint.h>
 namespace ParaEngine
 {
+	// HardwareFirst is a dispatch request. Each Windows context receives a
+	// concrete pass. Other hosts and direct context users retain Default.
+	enum class ERHIAdapterPolicy : uint8_t
+	{
+		Default,
+		HardwareFirst,
+		HardwareOnly,
+		SoftwareOnly
+	};
+
+	class IRenderDevice;
 	struct RenderConfiguration
 	{
 		bool isWindowed;
@@ -17,6 +28,10 @@ namespace ParaEngine
 		ERHIBackend preferredBackend;
 		bool debugValidation;
 		bool allowSoftwareFallback;
+		bool allowBackendFallback = true;
+		ERHIAdapterPolicy adapterPolicy = ERHIAdapterPolicy::Default;
+		void (*reportBackendAttempt)(ERHIBackend, ERHIAdapterPolicy, const char*) = nullptr;
+		bool (*verifyStartup)(IRenderDevice*, ERHIBackend) = nullptr;
 
 		RenderConfiguration()
 			: isWindowed(true)

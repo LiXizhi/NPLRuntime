@@ -25,6 +25,8 @@
 #include "AISimulator.h"
 #include "Core/FrameStageTrace.h"
 #include "AsyncLoader.h"
+#include "IO/DeviceWorkBudget.h"
+#include "NPL/DownloadFileWork.h"
 #include "ParaWorldAsset.h"
 #include "2dengine/GUIRoot.h"
 #include "SceneObject.h"
@@ -127,12 +129,14 @@ void CAISimulator::FrameMove(float fElapsedTime)
 	
 	NPLRuntimeState_ptr main_rts_state = CGlobals::GetNPLRuntime()->GetMainRuntimeState();
 
-	// lock for entire main thread frame move 
+	const bool trace = DeviceWork::TraceEnabled();
+	const auto lockRequested = trace ? DeviceWork::NowUs() : 0;
 	Scoped_WriteLock<BlockReadWriteLock> lock_(BlockWorldClient::GetInstance()->GetReadWriteLock(), __func__);
+	const auto lockAcquired = trace ? DeviceWork::NowUs() : 0;
 	FrameStageTrace::Mark("worldLock");
 
-	// Async loaders. this must be readwrite lock protected, since the url callback will invoke NPL script. 
-	CAsyncLoader::GetSingleton().ProcessDeviceWorkItems(100, false);
+	// Device work and the subsequent NPL frame share the world write lock.
+	CAsyncLoader::GetSingleton().ProcessFrameDeviceWork();
 	FrameStageTrace::Mark("loader");
 
 #ifdef LOG_PERF
@@ -205,17 +209,32 @@ void CAISimulator::FrameMove(float fElapsedTime)
 
 	///-- execute NPL network logic for one pass
 	FrameStageTrace::Mark("scriptQueue");
+	DownloadFileWork::Frame files(lock_);
 	m_pRuntimeEnv->Run();
 #ifdef LOG_PERF
 	simulatorInterval.Print("AI Simulater");
 #endif
+	if (trace)
+	{
+		lock_.unlock();
+		const auto end = DeviceWork::NowUs();
+		const auto elapsed = end - lockAcquired;
+		OUTPUT_LOG("AsyncWorld waitUs=%lld heldUs=%lld endUs=%lld elapsedUs=%lld fileCalls=%u yields=%u "
+			"fileUs=%lld unlockedUs=%lld relockUs=%lld\n",
+			static_cast<long long>(lockAcquired - lockRequested),
+			static_cast<long long>(elapsed - files.unlockedUs - files.relockUs),
+			static_cast<long long>(end), static_cast<long long>(elapsed), files.calls, files.yields,
+			static_cast<long long>(files.fileUs), static_cast<long long>(files.unlockedUs),
+			static_cast<long long>(files.relockUs));
+	}
 }
 
 void ParaEngine::CAISimulator::AddNPLCommand( const string& sCommand )
 {
 	// empty file name
 	static const string filename; 
-	CGlobals::GetNPLRuntime()->GetMainRuntimeState()->Activate_async(filename, sCommand.c_str(), (int)sCommand.size());
+	if (auto state = CGlobals::GetNPLRuntime()->GetMainRuntimeState())
+		state->Activate_async(filename, sCommand.c_str(), (int)sCommand.size());
 }
 
 bool ParaEngine::CAISimulator::IsCleanedUp()

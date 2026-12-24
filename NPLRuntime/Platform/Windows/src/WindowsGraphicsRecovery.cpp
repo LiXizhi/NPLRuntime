@@ -7,6 +7,7 @@
 #include <dbghelp.h>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -191,6 +192,97 @@ namespace ParaEngine
 		}
 	}
 
+	void WindowsGraphicsRecovery::Restart::Read(std::string_view count, std::string_view recovery)
+	{
+		mode = recovery.empty() ? Mode::Normal :
+			recovery == "d3d11" ? Mode::Compatibility :
+			recovery == "opengl" ? Mode::OpenGL : Mode::Invalid;
+		// Only 0, 1 and 2 can be emitted by this client. Never turn a corrupt
+		// counter into a fresh retry budget via atoi or integer overflow.
+		if (count.size() != 1 || count.front() < '0' || count.front() > '2')
+			mode = Mode::Invalid;
+		retries = mode == Mode::Invalid ? 0 : unsigned(count.front() - '0');
+	}
+
+	bool WindowsGraphicsRecovery::Restart::ParseParent(std::string_view value, DWORD& pid, unsigned long long& created)
+	{
+		if (value.empty() || value.front() == '0') return false;
+		const auto end = value.data() + value.size();
+		const auto id = std::from_chars(value.data(), end, pid);
+		if (id.ec != std::errc{} || id.ptr == end || *id.ptr != ':' || id.ptr + 1 == end || id.ptr[1] == '0')
+			return false;
+		const auto time = std::from_chars(id.ptr + 1, end, created);
+		return time.ec == std::errc{} && time.ptr == end;
+	}
+
+	bool WindowsGraphicsRecovery::Restart::Schedule(bool lostD3D11, bool useOpenGL)
+	{
+		if (mode == Mode::Invalid || mode == Mode::OpenGL)
+			return false;
+		if (lostD3D11)
+		{
+			if (retries >= 2)
+				return false;
+			++retries;
+			if (useOpenGL)
+				mode = Mode::OpenGL;
+		}
+		else
+		{
+			if (mode != Mode::Normal || retries >= 2)
+				return false;
+			mode = Mode::Compatibility;
+		}
+		return true;
+	}
+
+	std::wstring WindowsGraphicsRecovery::Restart::Command(const std::wstring& exe, std::wstring_view args,
+		DWORD parent, unsigned long long creationTime) const
+	{
+		if (exe.empty() || !parent || !creationTime || mode == Mode::Invalid)
+			return {};
+		std::wstring cmd = L"\"" + exe + L"\" --renderer=";
+		cmd += mode == Mode::OpenGL ? L"opengl" : L"d3d11";
+		// RHI uses the first --renderer, NPL uses the last name=value. Replace
+		// previous top-level options without re-quoting paths or protocol URLs.
+		constexpr std::wstring_view separators = L" \t,;";
+		bool first = true;
+		for (size_t i = 0; i < args.size(); )
+		{
+			const size_t delimiter = i;
+			i = args.find_first_not_of(separators, i);
+			if (i == args.npos) break;
+			const size_t start = i;
+			bool quoted = false;
+			for (; i < args.size(); ++i)
+			{
+				if (args[i] == L'"') quoted = !quoted;
+				if (!quoted && separators.find(args[i]) != separators.npos) break;
+			}
+			auto token = args.substr(start, i - start);
+			if (token.size() >= 2 && token.front() == L'"' && token.back() == L'"')
+				token = token.substr(1, token.size() - 2);
+			const auto eq = token.find(L'=');
+			const auto key = token.substr(0, eq);
+			if (eq != token.npos && (key == L"--renderer" || key == L"-renderer" || key == L"renderer"
+				|| key == L"graphicsrestart" || key == L"graphicsrecovery" || key == L"graphicsrecoveryparent"))
+				continue;
+			if (token == L"--d3d12-warp" || token == L"-d3d12-warp" ||
+				(mode != Mode::Normal && (token == L"--d3d11-warp" || token == L"-d3d11-warp")))
+				continue;
+			if (first)
+				cmd += L' ';
+			else
+				cmd += args.substr(delimiter, start - delimiter);
+			cmd += args.substr(start, i - start);
+			first = false;
+		}
+		if (retries) cmd += L" graphicsrestart=" + std::to_wstring(retries);
+		if (mode == Mode::Compatibility) cmd += L" graphicsrecovery=d3d11";
+		if (mode == Mode::OpenGL) cmd += L" graphicsrecovery=opengl";
+		return cmd + L" graphicsrecoveryparent=" + std::to_wstring(parent) + L":" + std::to_wstring(creationTime);
+	}
+
 	LONG WINAPI WindowsGraphicsRecovery::CrashFilter(EXCEPTION_POINTERS* info)
 	{
 		// Keep the original dump / WER handling. Do not take the engine logger's lock or allocate here.
@@ -328,6 +420,7 @@ namespace ParaEngine
 
 	std::wstring WindowsGraphicsRecovery::TakeStartupFallback(std::wstring& unfinished)
 	{
+		unfinished.clear();
 		if (!m_key)
 			return {};
 		// Each launch owns one record, so a second open client does not count the first one's loading time.
@@ -353,31 +446,40 @@ namespace ParaEngine
 		{
 			std::wstring backend = ReadBackendForDriver(value);
 			RegDeleteValueW(m_key, value.c_str());
-			if (!backend.empty() && backend.back() == L'!')
+			const bool strong = !backend.empty() && backend.back() == L'!';
+			if (strong)
 			{
-				evidence = true;
 				backend.pop_back();
 			}
-			if (!backend.empty())
+			// Several terminated clients can leave records. A normal exit
+			// during startup must not inherit another backend's crash evidence.
+			if (!backend.empty() && (strong || !evidence))
+			{
 				unfinished = backend;
+				evidence = strong;
+			}
 		}
 
 		const Record fallback = ParseRecord(ReadBackendForDriver(m_fallbackValue));
 		std::wstring reason = L"two unfinished launches";
 		if (evidence)
 			reason = L"graphics driver crash or confirmed hang";
-		if (unfinished.empty())
+		// A failed D3D12 launch can leave a pending record before a child
+		// process loses D3D11 twice. Do not choose the failed D3D11 again.
+		const Record faults = ParseRecord(ReadBackendForDriver(m_faultValue));
+		if (faults.a >= 2 && !faults.backend.empty() &&
+			(unfinished.empty() || (!evidence && unfinished == faults.backend) ||
+				(faults.backend == L"D3D11" && unfinished == L"D3D12")))
 		{
-			const Record faults = ParseRecord(ReadBackendForDriver(m_faultValue));
-			if (faults.backend.empty() || faults.a < 2)
-				return fallback.backend;
 			unfinished = faults.backend;
 			evidence = true;
 			reason = L"repeated device loss or driver crashes in the world";
 		}
+		if (unfinished.empty())
+			return fallback.backend;
 
 		const Record retry = ParseRecord(ReadBackendForDriver(m_retryValue));
-		if (!retry.backend.empty())
+		if (!retry.backend.empty() && retry.backend != unfinished)
 		{
 			RegDeleteValueW(m_key, m_retryValue.c_str());
 			RegDeleteValueW(m_key, m_strikesValue.c_str());
@@ -401,6 +503,7 @@ namespace ParaEngine
 		}
 		RegDeleteValueW(m_key, m_strikesValue.c_str());
 		RegDeleteValueW(m_key, m_faultValue.c_str());
+		RegDeleteValueW(m_key, m_retryValue.c_str());
 
 		const std::wstring next = StepDown(unfinished);
 		// OpenGL is the last step. Failing there returns to the default order.
@@ -462,18 +565,23 @@ namespace ParaEngine
 		ReleaseSRWLockExclusive(&filterLock);
 	}
 
-	void WindowsGraphicsRecovery::RecordGraphicsFault(const wchar_t* backend, const char* diagnostic)
+	bool WindowsGraphicsRecovery::RecordGraphicsFault(const wchar_t* backend, const char* diagnostic)
 	{
 		if (!m_key || !backend)
-			return;
+			return false;
 		const Record faults = ParseRecord(ReadBackendForDriver(m_faultValue));
 		const unsigned count = faults.backend == backend ? faults.a + 1 : 1;
 		SaveBackendForDriver(m_faultValue, std::wstring(backend) + L":" + std::to_wstring(count));
 		ArchiveEvent(std::wstring(backend) + L"-devicelost", diagnostic);
+		return count >= 2;
 	}
 
-	WindowsGraphicsRecovery::Startup WindowsGraphicsRecovery::TakeAutomaticStartup()
+	WindowsGraphicsRecovery::Startup WindowsGraphicsRecovery::TakeAutomaticStartup(const std::wstring& availableFallback)
 	{
+		// Check this before opening a trial claim. Once the OpenGL fallback
+		// expires, the D3D11 preference or one-time trial is still available.
+		if (availableFallback == L"OpenGL")
+			return Startup::Default;
 		if (MatchesDriver(m_deviceLossValue))
 			return Startup::ConfirmedDeviceLoss;
 		// The old unqualified record may have come from an access violation. Treat it as a trial.

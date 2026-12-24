@@ -7,6 +7,9 @@
 #include "ParaScriptingCommon.h"
 #include "FileSystemWatcher.h"
 #include "ZipWriter.h"
+#if !defined(PARAENGINE_MOBILE) && !defined(__EMSCRIPTEN__)
+#include <boost/weak_ptr.hpp>
+#endif
 
 namespace ParaScripting
 {
@@ -24,7 +27,7 @@ namespace ParaScripting
 #if defined(PARAENGINE_MOBILE) || defined(__EMSCRIPTEN__)
         ParaFileSystemWatcher(ParaFileSystemWatcher* watcher);
 #else
-        ParaFileSystemWatcher(CFileSystemWatcher* watcher);
+        ParaFileSystemWatcher(const CFileSystemWatcherPtr& watcher);
 #endif
 
 		/** add a directory to monitor */
@@ -49,7 +52,8 @@ namespace ParaScripting
 #if defined(PARAENGINE_MOBILE) || defined(__EMSCRIPTEN__)
         ParaFileSystemWatcher* m_watcher;
 #else
-        CFileSystemWatcher* m_watcher;
+        // Deleting a watcher invalidates existing NPL handles, even if its name is reused.
+        boost::weak_ptr<CFileSystemWatcher> m_watcher;
 #endif
 
 	};
@@ -73,7 +77,7 @@ namespace ParaScripting
 		/** whether file is valid*/
 		bool IsValid();
 		/** Close the current file.*/
-		void close();
+		bool close();
 
 		/** by setting the segment, we can inform NPL that we only transmit the file content in the segment to a remote place.
 		* it also affects the returned result of the GetBase64String.
@@ -109,7 +113,7 @@ namespace ParaScripting
 		*	1: FILE_CURRENT The starting point is the current value of the file pointer.
 		*	2: FILE_END The starting point is the current end-of-file position.
 		*/
-		void SetFilePointer(int lDistanceToMove,int dwMoveMethod);
+		bool SetFilePointer(int lDistanceToMove,int dwMoveMethod);
 
 		/**
 		* The SetEndOfFile function moves the end-of-file (EOF) position for the specified file to
@@ -142,12 +146,12 @@ namespace ParaScripting
 		object ReadString(int nCount, lua_State* L);
 
 		/** write a string to the current file. */
-		void WriteString(const char* str);
+		int WriteString(const char* str);
 		/** write a buffer to the current file. */
-		void WriteString2(const char* buffer, int nSize);
+		int WriteString2(const char* buffer, int nSize);
 
 		/** write a buffer to the current file. */
-		void write(const char* buffer, int nSize);		
+		int write(const char* buffer, int nSize);
 		/**
 		* write bytes to file; e.g. local nBytes = file:WriteBytes(3, {[1]=255, [2]=0, [3]=128});
 		* @param nSize: number of bytes to write
@@ -301,6 +305,7 @@ namespace ParaScripting
 		* Note: you can't add any more after calling this.
 		*/
 		DWORD close();
+		bool CloseVerified();
 	};
 
 	/**

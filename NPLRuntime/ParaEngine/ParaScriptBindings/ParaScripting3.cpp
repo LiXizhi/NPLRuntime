@@ -11,6 +11,16 @@
 #include "ParaScriptingNPL.h"
 #include "ParaScriptingCommon.h"
 #include "ParaScriptingTerrain.h"
+#include "IO/WorldSaveTransaction.h"
+#include "BlockEngine/AsyncWorldSave.h"
+#include <chrono>
+#include "IO/AsyncWorldBackup.h"
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+#include "BlockEngine/BlockWorldClient.h"
+#ifdef _WIN32
+#include "3dengine/WorldSavePreview.h"
+#endif
+#endif
 #include "BlockEngine/DistantImpostorRenderer.h"
 #include "ParaScriptingScene.h"
 #include "ParaWorldAsset.h"
@@ -42,6 +52,88 @@ extern "C"
 
 namespace ParaScripting
 {
+
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+static double WorldSaveClock()
+{
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+#if defined(_WIN32)
+// An older NPL runtime still supports voluntary checkpoints. Resolve the
+// optional entry point from the same runtime instead of requiring a new DLL.
+using ResumeSlice = int (*)(lua_State*, int, int (*)(void*), void*, int*);
+static ResumeSlice WorldSaveResumer()
+{
+	static const auto fn = reinterpret_cast<ResumeSlice>(
+		::GetProcAddress(::GetModuleHandleW(L"lua.dll"), "lua_npl_resumeslice"));
+	return fn;
+}
+
+using CheckSliceCall = int (*)(lua_State*);
+static CheckSliceCall SaveCallGuard()
+{
+	static const auto fn = reinterpret_cast<CheckSliceCall>(
+		::GetProcAddress(::GetModuleHandleW(L"lua.dll"), "lua_npl_canslicecall"));
+	return fn;
+}
+
+static bool StartWorldPreview(const std::string& filename, int width, int height)
+{
+	// Only the owner of a published save can access the render device.
+	return AsyncWorldSave::PublishedSize() >= 0 && WorldSavePreview::Start(filename, width, height);
+}
+
+static int CanSliceSaveCall(lua_State* L)
+{
+	lua_pushboolean(L, SaveCallGuard()(L));
+	return 1;
+}
+
+static int WorldSaveExpired(void* deadline)
+{
+	return WorldSaveClock() >= *static_cast<double*>(deadline);
+}
+
+// Resume exactly one mod coroutine. Return (ok, first result, interrupted).
+static int ResumeWorldSaveCallback(lua_State* L)
+{
+	auto* thread = lua_tothread(L, 1);
+	double deadline = luaL_checknumber(L, 2);
+	const int nargs = lua_gettop(L) - 2;
+	lua_Debug frame;
+	if (!thread || thread == L ||
+		(lua_status(thread) == LUA_YIELD ? nargs != 0 :
+			(lua_status(thread) != 0 || lua_getstack(thread, 0, &frame) ||
+			 lua_gettop(thread) != 1 || !lua_isfunction(thread, 1))) ||
+		!lua_checkstack(thread, nargs))
+		return luaL_error(L, "invalid save callback coroutine");
+	if (nargs) lua_xmove(L, thread, nargs);
+	int interrupted = 0;
+	const int status = WorldSaveResumer()(thread, nargs, WorldSaveExpired, &deadline, &interrupted);
+	const bool ok = status == 0 || status == LUA_YIELD;
+	lua_pushboolean(L, ok);
+	// A suspended count hook owns its continuation frame. Never pop
+	// values or inspect that frame as ordinary coroutine results.
+	if (interrupted || !lua_gettop(thread))
+		lua_pushnil(L);
+	else
+	{
+		if (ok) lua_settop(thread, 1);
+		lua_xmove(thread, L, 1);
+	}
+	lua_pushboolean(L, interrupted);
+	return 3;
+}
+#endif
+static bool StartWorldSavePreparation()
+{
+	return AsyncWorldSave::Start(BlockWorldClient::GetInstance());
+}
+static bool ArmWorldSavePreparation()
+{
+	return AsyncWorldSave::Arm(BlockWorldClient::GetInstance());
+}
+#endif
 
 // Update an explicitly created dynamic texture on the render thread. The
 // string is binary RGB8, not a path or an encoded image. No file I/O.
@@ -138,6 +230,45 @@ void CNPLScriptingState::LoadHAPI_SceneManager()
 				def("LeaveBlockWorld",&ParaTerrain::LeaveBlockWorld),
 				def("IsInBlockWorld",&ParaTerrain::IsInBlockWorld),
 				def("SaveBlockWorld",&ParaTerrain::SaveBlockWorld),
+#ifdef PE_HAS_WORLD_SAVE_TRANSACTION
+				def("BeginWorldSave", &WorldSaveTransaction::Begin),
+				def("FinishWorldSave", &WorldSaveTransaction::Finish),
+				def("RecoverWorldSave", &WorldSaveTransaction::Recover),
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+				def("BeginWorldSaveAsync", &WorldSaveTransaction::StartBegin),
+				def("PollWorldSaveBegin", &WorldSaveTransaction::PollBegin),
+				def("StartWorldSavePreparation", &StartWorldSavePreparation),
+				def("IsCapturingWorldSave", &AsyncWorldSave::IsCapturing),
+				def("PauseWorldSave", &WorldSaveTransaction::Pause),
+				def("StartWorldBackup", &AsyncWorldBackup::Start),
+				def("PollWorldBackup", &AsyncWorldBackup::Poll),
+				def("ReleaseWorldBackup", &AsyncWorldBackup::Release),
+				def("PrepareWorldSaveUndo", &AsyncWorldSave::PrepareUndo),
+				def("StepWorldSaveRegions", &AsyncWorldSave::StepRegions),
+				def("QueueWorldSaveText", &AsyncWorldSave::QueueText),
+				def("QueuePrivateWorldXml", &AsyncWorldSave::QueuePrivateXml),
+				def("BeginWorldSaveParts", &AsyncWorldSave::BeginParts),
+				def("AppendWorldSavePart", &AsyncWorldSave::AppendPart),
+				def("WorldSaveClock", &WorldSaveClock),
+#ifdef _WIN32
+				def("StartSaveCodec", &CNPL::StartSaveCodec),
+				def("PollSaveCodec", &CNPL::PollSaveCodec),
+				def("StartWorldPreview", &StartWorldPreview),
+				def("PollWorldPreview", &WorldSavePreview::Poll),
+#endif
+				def("EscapeWorldXmlPart", &AsyncWorldSave::EscapeXmlPart),
+				def("RollbackWorldSaveAsync", &WorldSaveTransaction::StartRollback),
+				def("PublishWorldSave", &AsyncWorldSave::Publish),
+				def("GetPublishedWorldSize", &AsyncWorldSave::PublishedSize),
+				def("SealWorldSave", &AsyncWorldSave::Seal),
+				def("PollWorldSaveWork", &WorldSaveTransaction::PollWork),
+				def("PollWorldSavePreparation", &AsyncWorldSave::Poll),
+				def("ArmWorldSavePreparation", &ArmWorldSavePreparation),
+				def("ReleaseWorldSavePreparation", &AsyncWorldSave::Release),
+				def("GetWorldSavePreparedCount", &AsyncWorldSave::PreparedCount),
+				def("GetWorldSaveConsumedCount", &AsyncWorldSave::ConsumedCount),
+#endif
+#endif
 				def("DeleteAllBlocks",&ParaTerrain::DeleteAllBlocks),
 
 				def("SetBlockTemplate",&ParaTerrain::SetBlockTemplateId),
@@ -202,6 +333,21 @@ void CNPLScriptingState::LoadHAPI_SceneManager()
 				def("RidgedNoise2D", &ParaTerrain::RidgedNoise2D)
 			]
 		];
+
+#if defined(PE_HAS_ASYNC_WORLD_SAVE) && defined(_WIN32)
+	if (WorldSaveResumer())
+	{
+		lua_getglobal(L, "ParaTerrain");
+		lua_pushcfunction(L, ResumeWorldSaveCallback);
+		lua_setfield(L, -2, "ResumeWorldSaveCallback");
+		if (SaveCallGuard())
+		{
+			lua_pushcfunction(L, CanSliceSaveCall);
+			lua_setfield(L, -2, "CanSliceSaveCall");
+		}
+		lua_pop(L, 1);
+	}
+#endif
 
 	module(L)
 		[

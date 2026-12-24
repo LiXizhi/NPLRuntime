@@ -38,14 +38,16 @@ namespace
 		original.StopWatching();
 		earlyExit.Open(client);
 		retry.Open(client);
-		if (!crashed || earlyExit.TakeAutomaticStartup() != Startup::Trial ||
+		if (!crashed || earlyExit.TakeAutomaticStartup(L"OpenGL") != Startup::Default ||
+			earlyExit.IsRunningTrial() || earlyExit.TakeAutomaticStartup() != Startup::Trial ||
 			retry.TakeAutomaticStartup() != Startup::Default || retry.FinishCleanTrial(true) ||
 			!earlyExit.FinishCleanTrial(false) || retry.TakeAutomaticStartup() != Startup::Trial ||
 			!retry.FinishCleanTrial(true))
 			return false;
 
 		nextLaunch.Open(client);
-		if (nextLaunch.TakeAutomaticStartup() != Startup::SuccessfulTrial ||
+		if (nextLaunch.TakeAutomaticStartup(L"OpenGL") != Startup::Default ||
+			nextLaunch.TakeAutomaticStartup() != Startup::SuccessfulTrial ||
 			original.TakeAutomaticStartup() != Startup::SuccessfulTrial || nextLaunch.IsRunningTrial())
 			return false;
 
@@ -145,6 +147,117 @@ namespace
 		return passed && !drivers.empty() && take().empty();
 	}
 
+	bool CheckChainedLoss()
+	{
+		using Startup = WindowsGraphicsRecovery::Startup;
+		const std::wstring client = L"chained-loss";
+		const auto drivers = Drivers(client);
+		WindowsGraphicsRecovery launch;
+		launch.Open(client);
+		launch.RememberDeviceLoss();
+		std::wstring unfinished;
+		auto take = [&]() { return launch.TakeStartupFallback(unfinished); };
+		if (launch.TakeAutomaticStartup(take()) != Startup::ConfirmedDeviceLoss ||
+			launch.RecordGraphicsFault(L"D3D11", "first D3D11 loss") ||
+			launch.TakeAutomaticStartup(take()) != Startup::ConfirmedDeviceLoss)
+			return false;
+
+		// The original D3D12 process may have died before it reached the world.
+		// A second failed D3D11 process must still advance to OpenGL.
+		LeaveUnfinished(client, drivers, L"D3D12");
+		if (!launch.RecordGraphicsFault(L"D3D11", "second D3D11 loss") ||
+			take() != L"OpenGL" || unfinished != L"D3D11")
+			return false;
+		for (int i = 0; i < 5; ++i)
+		{
+			const auto fallback = take();
+			if (fallback != L"OpenGL" || !unfinished.empty() ||
+				launch.TakeAutomaticStartup(fallback) != Startup::Default || launch.IsRunningTrial())
+				return false;
+			launch.BeginStartup(L"OpenGL");
+			launch.FinishStartup(true, L"OpenGL");
+		}
+		// Driver identity is unchanged, so retry D3D11 rather than D3D12.
+		if (!take().empty() || launch.TakeAutomaticStartup() != Startup::ConfirmedDeviceLoss)
+			return false;
+		LeaveUnfinished(client, drivers, L"D3D11");
+		if (take() != L"OpenGL" || launch.TakeAutomaticStartup(take()) != Startup::Default)
+			return false;
+
+		// Repeated failed starts of the strict D3D11 mode also take precedence
+		// over the persistent D3D12 removal record.
+		const std::wstring failedClient = L"failed-compat-startup";
+		WindowsGraphicsRecovery failed;
+		failed.Open(failedClient);
+		failed.RememberDeviceLoss();
+		LeaveUnfinished(failedClient, drivers, L"D3D11");
+		if (failed.TakeAutomaticStartup(failed.TakeStartupFallback(unfinished)) != Startup::ConfirmedDeviceLoss)
+			return false;
+		LeaveUnfinished(failedClient, drivers, L"D3D11");
+		const auto fallback = failed.TakeStartupFallback(unfinished);
+		return fallback == L"OpenGL" && failed.TakeAutomaticStartup(fallback) == Startup::Default;
+	}
+
+	bool CheckRestart()
+	{
+		using Restart = WindowsGraphicsRecovery::Restart;
+		DWORD pid;
+		unsigned long long created;
+		if (!Restart::ParseParent("321:134115060123456789", pid, created) ||
+			pid != 321 || created != 134115060123456789ULL)
+			return false;
+		for (const char* invalid : {"", "1", "1:", "0:1", "1:0", "01:1", "1:01", "-1:2", "1:+2",
+			"1:2x", "1:2:3", "4294967296:1", "1:18446744073709551616"})
+		{
+			if (Restart::ParseParent(invalid, pid, created))
+				return false;
+		}
+		const std::wstring exe = L"C:\\My Game\\ParaEngineClient.exe";
+		const std::wstring prefix = L"\"" + exe + L"\" --renderer=";
+		const std::wstring world = L"mc=\"true\" world=\"\u4e16\u754c 1; graphicsrestart=0, --renderer=vulkan\""
+			L" login=\"a,b c\" paracraft://cmd/loadworld/530";
+		const std::wstring parent = L" graphicsrecoveryparent=321:134115060123456789";
+		Restart restart;
+		auto command = [&](const std::wstring& args) {
+			return restart.Command(exe, args, 321, 134115060123456789ULL);
+		};
+		restart.Read("0", "");
+		if (!restart.Schedule(false, false) ||
+			command(L"--renderer=d3d12 --d3d12-warp\t" + world + L" renderer=auto;-renderer=vulkan"
+				L" graphicsrestart=0,graphicsrecoveryparent=1:2 --d3d11-warp") !=
+				prefix + L"d3d11 " + world + L" graphicsrecovery=d3d11" + parent ||
+			!restart.Command(exe, world, 0, 1).empty() || !restart.Command(exe, world, 1, 0).empty())
+			return false;
+		restart.Read("0", "d3d11");
+		if (restart.Schedule(false, false) || !restart.Schedule(true, false) ||
+			command(L"\"--renderer=d3d11\" graphicsrecovery=d3d11 " + world) !=
+				prefix + L"d3d11 " + world + L" graphicsrestart=1 graphicsrecovery=d3d11" + parent)
+			return false;
+		restart.Read("1", "d3d11");
+		if (!restart.Schedule(true, true) ||
+			command(world + L" graphicsrestart=1 graphicsrecovery=d3d11 graphicsrecoveryparent=123:456") !=
+				prefix + L"opengl " + world + L" graphicsrestart=2 graphicsrecovery=opengl" + parent)
+			return false;
+		restart.Read("1", "");
+		if (!restart.Schedule(true, false) || command(L"--d3d11-warp") !=
+			prefix + L"d3d11 --d3d11-warp graphicsrestart=2" + parent)
+			return false;
+		restart.Read("2", "");
+		if (restart.Schedule(true, true) || restart.Schedule(false, false))
+			return false;
+		restart.Read("1", "opengl");
+		if (restart.Schedule(true, false) || restart.Schedule(false, false))
+			return false;
+		for (const char* invalid : {"", "01", "-1", "2more", "3", "4294967296"})
+		{
+			restart.Read(invalid, "");
+			if (restart.Schedule(true, false) || restart.Schedule(false, false) || !command(world).empty())
+				return false;
+		}
+		restart.Read("0", "unknown");
+		return !restart.Schedule(true, false) && !restart.Schedule(false, false);
+	}
+
 	bool CheckRecovery(const std::filesystem::path& directory)
 	{
 		using Startup = WindowsGraphicsRecovery::Startup;
@@ -222,7 +335,7 @@ int main()
 	const auto directory = std::filesystem::temp_directory_path() /
 		(L"ParaEngine-recovery-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
 	const bool created = std::filesystem::create_directory(directory);
-	const bool passed = redirected && created && CheckRecovery(directory) && CheckStartupFallback();
+	const bool passed = redirected && created && CheckRecovery(directory) && CheckStartupFallback() && CheckChainedLoss() && CheckRestart();
 	if (created)
 		std::filesystem::remove_all(directory);
 	RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);

@@ -6,6 +6,7 @@
 namespace ParaEngine
 {
 	class CSearchResult;
+	enum class DiskFileMode { Read, Write, Update, Append, Truncate };
 
 	/** file information. */
 	struct CParaFileInfo
@@ -167,6 +168,7 @@ namespace ParaEngine
 
 		/** open file and return the file handle. default input is create a file for shared writing. */
 		static FileHandle OpenFile(const char* sFilePath, bool bRead = false, bool bWrite=true);
+		static FileHandle OpenFile(const char* sFilePath, DiskFileMode mode);
 		
 		/**
 		* The SetFilePointer function moves the file pointer of an open file.
@@ -201,8 +203,9 @@ namespace ParaEngine
 		*/
 		static int ReadBytes(FileHandle& fileHandle, void* dest, int bytes);
 
-		/** close the given file*/
-		static void CloseFile(FileHandle& fileHandle);
+		static bool FlushFile(FileHandle& fileHandle);
+		/** Report both earlier stream errors and failures flushing buffered data on close. */
+		static bool CloseFile(FileHandle& fileHandle);
 
 		/** get current directory */
 		static const std::string& GetInitialDirectory();

@@ -38,7 +38,7 @@ namespace ParaEngine
 		void MainLoopRun();
 		void MainLoopStop();
 
-#if defined(_WIN64)
+#if defined(_WIN32)
 	protected:
 		boost::asio::io_context& GetMainLoopContext() { return m_main_io_service; }
 #endif

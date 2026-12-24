@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <stack>
 #include <string>
 #include <unordered_map>
@@ -28,6 +29,7 @@ namespace ParaEngine
 {
 	class D3D12Texture;
 	class D3D12Buffer;
+	struct D3D12VertexPage;
 	class D3D12RenderTarget;
 	class D3D12ShaderProgram;
 
@@ -208,13 +210,17 @@ namespace ParaEngine
 		bool CreateBackBufferViews(uint32_t width, uint32_t height);
 		void ReleaseBackBufferViews();
 		friend class D3D12PreparedTexture;
+		friend struct D3D12TextureUploadTest;
+		friend struct D3D12DeviceLossTest;
+		bool ReadTextureMipPixels(IRHITexture* texture, UINT level, void* pDataOut);
 		D3D12Texture* WrapColorTexture(ID3D12Resource* resource, const D3D12_RESOURCE_DESC& desc,
 			PixelFormat format, bool expanded, D3D12_RESOURCE_STATES state, bool requireView = false);
 		bool CheckResult(HRESULT hr, const char* operation);
 		bool SubmitRecordedCommands();
 		bool SignalFrameFence();
 		bool WaitForFenceValue(uint64_t fenceValue);
-		void ReclaimCompletedFrameResources(uint32_t frameSlot);
+		bool ReadCompletedFence(uint64_t& completed);
+		bool ReclaimCompletedFrameResources(uint32_t frameSlot);
 		void BindActiveRenderTargetsToCmdList();
 		bool BindDrawConstants(ID3D12GraphicsCommandList* cmd, UINT slot, const void* data, uint32_t size,
 			std::vector<uint8_t>& shadow, D3D12_GPU_VIRTUAL_ADDRESS& address);
@@ -265,6 +271,10 @@ namespace ParaEngine
 		uint64_t m_nextFenceValue = 1;
 		struct FrameTrace;
 		std::unique_ptr<FrameTrace> m_frameTrace;
+		struct VertexWarmup;
+		std::unique_ptr<VertexWarmup> m_vertexWarmup;
+		struct HdrWorkers;
+		std::unique_ptr<HdrWorkers> m_hdrWorkers;
 		struct PresentTimes;
 		std::unique_ptr<PresentTimes> m_presentTimes;
 		uint64_t m_frameFenceValues[FRAME_COUNT] = {};
@@ -276,6 +286,11 @@ namespace ParaEngine
 		bool CreateUploadPage(uint64_t capacity, UploadPage& page);
 		static constexpr uint32_t ImmutablePageBytes = 65536;
 		UploadPage m_immutablePage;
+		// Weak slots cap live vertex pages at 8 MiB without pinning an empty page.
+		std::weak_ptr<D3D12VertexPage> m_vertexPages[8];
+		const DWORD m_vertexPageThread = ::GetCurrentThreadId();
+		bool m_vertexPagesEnabled = true;
+		IRHIBuffer* TryCreateVertexSlice(uint32_t bytes);
 		std::vector<DeferredReleaseEntry> m_deferredReleases;
 
 		// Root signature & descriptor heaps

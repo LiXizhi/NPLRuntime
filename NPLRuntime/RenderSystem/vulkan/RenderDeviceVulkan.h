@@ -51,7 +51,7 @@ namespace ParaEngine
 		virtual ~RenderDeviceVulkan() override;
 
 		bool Initialize(uint32_t initialWidth, uint32_t initialHeight);
-		bool ResizeSwapChain(uint32_t width, uint32_t height, bool isWindowed);
+		bool ResizeSwapChain(uint32_t width, uint32_t height, bool isWindowed, bool forceRebuild = false);
 
 		const VulkanDispatch& GetVK() const { return m_vk; }
 		VkDevice GetVkDevice() const { return m_device; }
@@ -65,17 +65,19 @@ namespace ParaEngine
 			VkFlags usage,
 			VkFlags memProps,
 			VkBuffer& outBuffer,
-			VkDeviceMemory& outMemory) const;
+			VkDeviceMemory& outMemory);
 		bool CreateVkImageWithMemory(
 			const VkImageCreateInfo& imgInfo,
 			VkFlags memProps,
 			VkImage& outImage,
-			VkDeviceMemory& outMemory) const;
+			VkDeviceMemory& outMemory);
 
 		VkCommandBuffer EnsureRecording();
 		void EndActiveRenderPass();
 		bool EnsureActiveRenderPass();
-		void ExecuteAndSyncGPU();
+		bool ExecuteAndSyncGPU();
+		uint64_t GetRecordingSerial() const { return m_nextSubmitSerial; }
+		bool CheckResourceResult(VkResult result, const char* operation);
 		void DeferDelete(const VulkanDeferredDelete& entry);
 		void NotifyViewDestroyed(uint64_t viewUniqueId);
 		void NotifyTextureDestroyed(VulkanTexture* tex);
@@ -181,7 +183,11 @@ namespace ParaEngine
 		bool CreateSwapchainAndDefaultDepth(uint32_t width, uint32_t height);
 		void DestroySwapchainAndDefaultDepth();
 		bool EnsureSwapchainImageAcquired();
-		void BeginFrameSlotIfNeeded(uint32_t frameSlot);
+		bool BeginFrameSlotIfNeeded(uint32_t frameSlot);
+		bool CheckQueueResult(VkResult result, const char* operation);
+		bool SubmitRecording(VkSemaphore signal);
+		bool FinishReadback(VkBuffer buffer, VkDeviceMemory memory);
+		bool RebuildSwapchain(uint32_t width, uint32_t height);
 		void ReclaimCompletedResources(uint64_t completedSerial);
 		VkDescriptorPool CreateNewDescriptorPoolChunk();
 		VkDescriptorSet AllocateFrameDescriptorSet();
@@ -209,7 +215,7 @@ namespace ParaEngine
 			VulkanBuffer* buffer = nullptr;
 			uint32_t offsetInBytes = 0;
 			uint32_t stride = 0;
-			uint32_t frequencyDivider = 0;
+			bool perInstance = false;
 		};
 
 		struct UploadPage
@@ -262,6 +268,7 @@ namespace ParaEngine
 		uint32_t m_frameIndex = 0;
 		uint64_t m_nextSubmitSerial = 1;
 		uint64_t m_completedSubmitSerial = 0;
+		VkResult m_queueError = VK_SUCCESS;
 		bool m_isRecording = false;
 		bool m_inRenderPass = false;
 		VkRenderPass m_activeVkRenderPass = VK_NULL_HANDLE;
@@ -280,6 +287,8 @@ namespace ParaEngine
 		uint32_t m_acquiredImageIndex = 0;
 		bool m_hasAcquiredSwapImage = false;
 		bool m_waitAcquireSemPending = false;
+		bool m_suboptimalSwapchain = false;
+		bool m_swapchainDeferred = false;
 
 		VkImage m_defaultDepthImage = VK_NULL_HANDLE;
 		VkDeviceMemory m_defaultDepthMemory = VK_NULL_HANDLE;
@@ -340,7 +349,9 @@ namespace ParaEngine
 		bool m_descriptorsDirty = true;
 		VkDescriptorSet m_lastDescriptorSet = VK_NULL_HANDLE;
 
+		bool ValidateInstanceStreams(uint32_t instanceCount) const;
 		StreamBinding m_streams[4] = {};
+		uint32_t m_legacyInstanceCount = 1;
 		VulkanBuffer* m_currentIndexBuffer = nullptr;
 		CVertexDeclaration* m_currentVertexDecl = nullptr;
 		std::unordered_map<uint32_t, CVertexDeclaration*> m_fvfDecls;

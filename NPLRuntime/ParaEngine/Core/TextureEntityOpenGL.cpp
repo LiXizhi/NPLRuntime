@@ -11,7 +11,12 @@
 
 #ifndef USE_NULL_RENDERER
 #include "ImageEntity.h"
+#include "PreparedTextureImage.h"
 #include "TextureEntity.h"
+#if defined(_WIN64) && !defined(NPLRUNTIME_SERVER)
+#include "ContentLoaderTexture.h"
+#include "AsyncLoader.h"
+#endif
 #include "ViewportManager.h"
 #include "OpenGLWrapper/GLImage.h"
 #include "StringHelper.h"
@@ -40,22 +45,23 @@ namespace
 #endif
 	}
 
-	PixelFormat ResolveTextureFormat(TextureEntity& texture, PixelFormat requested)
+}
+
+PixelFormat ParaEngine::TexturePreparation::ResolveTextureFormat(TextureEntity& texture, PixelFormat requested)
+{
+	if ((requested != PixelFormat::Unknown && requested != PixelFormat::COUNT) || !TextureEntity::g_bEnable32bitsTexture)
+		return requested;
+	const auto is32Bits = [](std::string name)
 	{
-		if ((requested != PixelFormat::Unknown && requested != PixelFormat::COUNT) || !TextureEntity::g_bEnable32bitsTexture)
-			return requested;
-		const auto is32Bits = [](std::string name)
-		{
-			for (char& c : name)
-				if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-			const size_t end = name.find_first_of("?#");
-			if (end != std::string::npos) name.resize(end);
-			const size_t dot = name.find_last_of('.');
-			const size_t stemEnd = dot == std::string::npos ? name.size() : dot;
-			return stemEnd >= 7 && name.compare(stemEnd - 7, 7, "_32bits") == 0;
-		};
-		return is32Bits(texture.GetKey()) || is32Bits(texture.GetLocalFileName()) ? PixelFormat::A8R8G8B8 : requested;
-	}
+		for (char& c : name)
+			if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+		const size_t end = name.find_first_of("?#");
+		if (end != std::string::npos) name.resize(end);
+		const size_t dot = name.find_last_of('.');
+		const size_t stemEnd = dot == std::string::npos ? name.size() : dot;
+		return stemEnd >= 7 && name.compare(stemEnd - 7, 7, "_32bits") == 0;
+	};
+	return is32Bits(texture.GetKey()) || is32Bits(texture.GetLocalFileName()) ? PixelFormat::A8R8G8B8 : requested;
 }
 
 TextureEntityOpenGL::TextureEntityOpenGL(const AssetKey& key)
@@ -81,6 +87,7 @@ TextureEntityOpenGL::~TextureEntityOpenGL()
 
 HRESULT ParaEngine::TextureEntityOpenGL::RendererRecreated()
 {
+    CancelPendingTextureLoads();
     m_bIsInitialized = false;
 
     if (SurfaceType == TextureSequence) {
@@ -124,6 +131,82 @@ GLTexture2D* ParaEngine::TextureEntityOpenGL::CreateTextureFromFile_Serial(const
 	return texture;
 }
 
+#if defined(_WIN64) && !defined(NPLRUNTIME_SERVER)
+namespace
+{
+	// Model importers own and may replace the source. Keep a bounded copy
+	// until the normal texture workers have finished reading it. The 64 MiB
+	// preparation budget accounts for decoded pixels and BC blocks separately.
+	std::atomic<int> pendingEmbeddedBytes{0};
+	constexpr int maxEmbeddedBytes = 16 * 1024 * 1024;
+
+	class EmbeddedPngLoader final : public CTextureLoader
+	{
+	public:
+		explicit EmbeddedPngLoader(asset_ptr<TextureEntity>& texture) : CTextureLoader(texture) {}
+		~EmbeddedPngLoader() override
+		{
+			if (source)
+				pendingEmbeddedBytes.fetch_sub(m_cBytes);
+		}
+		bool Snapshot(const char* data, int size)
+		{
+			if (pendingEmbeddedBytes.fetch_add(size) > maxEmbeddedBytes - size)
+			{
+				pendingEmbeddedBytes.fetch_sub(size);
+				return false;
+			}
+			source.reset(new (std::nothrow) char[size]);
+			if (!source)
+			{
+				pendingEmbeddedBytes.fetch_sub(size);
+				return false;
+			}
+			memcpy(source.get(), data, size);
+			m_cBytes = size;
+			return true;
+		}
+		int GetEstimatedSizeInBytes() override { return m_cBytes; }
+		HRESULT Load() override { return S_OK; }
+		HRESULT Decompress(void** out, int* size) override
+		{
+			*out = source.get();
+			*size = m_cBytes;
+			return S_OK;
+		}
+	private:
+		std::unique_ptr<char[]> source;
+	};
+
+	// XFile uses model/*index keys. FBX marks its own textures and relies on
+	// synchronous reference counts when the model releases the embedded data.
+	bool IsXFileTexture(TextureEntity& texture)
+	{
+		return !texture.IsEmbeddedTexture() && texture.GetKey().find("/*") != std::string::npos;
+	}
+
+	bool QueueEmbeddedPng(TextureEntityOpenGL& texture)
+	{
+		const int size = texture.GetRawDataSize();
+		const char* data = texture.GetRawData();
+		if (!TexturePreparation::Enabled() || !texture.IsAsyncLoad() || size > maxEmbeddedBytes ||
+			!IsXFileTexture(texture) ||
+			!TexturePreparation::PngReservation(reinterpret_cast<const unsigned char*>(data), size))
+			return false;
+
+		auto& queue = CAsyncLoader::GetSingleton();
+		if (queue.interruption_requested() || !queue.GetWorkerThreadsCount(ResourceRequestID_Local))
+			return false;
+		asset_ptr<TextureEntity> asset(&texture);
+		std::unique_ptr<EmbeddedPngLoader> loader(new (std::nothrow) EmbeddedPngLoader(asset));
+		if (!loader || !loader->Snapshot(data, size))
+			return false;
+		loader.release()->Enqueue(queue, nullptr, false);
+		return true;
+	}
+}
+#endif
+
 HRESULT ParaEngine::TextureEntityOpenGL::InitDeviceObjects()
 {
 	if (m_bIsInitialized)
@@ -147,6 +230,10 @@ HRESULT ParaEngine::TextureEntityOpenGL::InitDeviceObjects()
 		SAFE_RELEASE(m_texture);
 		if (GetRawData() && GetRawDataSize() > 0)
 		{
+#if defined(_WIN64) && !defined(NPLRUNTIME_SERVER)
+			if (QueueEmbeddedPng(*this))
+				return S_OK;
+#endif
 			GLTexture2D* memTex = nullptr;
 			if (LoadFromMemory(GetRawData(), GetRawDataSize(), 0, PixelFormat::Unknown, (void**)(&memTex)) == S_OK && memTex)
 			{
@@ -245,8 +332,21 @@ void ParaEngine::TextureEntityOpenGL::SetInnerTexture(GLTexture2D* texture)
 		if (texture)
 		{
 			m_texture = texture;
-			if(m_texture)
-				m_texture->addref();
+			m_texture->addref();
+#if defined(_WIN64) && !defined(NPLRUNTIME_SERVER)
+			// A failed async upload marks the asset invalid. Restore it only
+			// after a replacement has actually reached the device.
+			if (GetRawData() && IsXFileTexture(*this))
+			{
+				m_bIsValid = true;
+				SetState(AssetEntity::ASSET_STATE_NORMAL);
+				if (m_pTextureInfo)
+				{
+					m_pTextureInfo->m_width = texture->getPixelsWide();
+					m_pTextureInfo->m_height = texture->getPixelsHigh();
+				}
+			}
+#endif
 		}
 	}
 }
@@ -440,6 +540,12 @@ HRESULT ParaEngine::TextureEntityOpenGL::RestoreDeviceObjects()
 
 		SAFE_RELEASE(m_texture);
 		m_texture = new (std::nothrow) GLTexture2D();
+		const bool needsD3D12Target = SurfaceType == RenderTarget && pDev && pDev->GetBackendType() == ERHIBackend::D3D12;
+		if (!m_texture && needsD3D12Target)
+		{
+			m_bIsInitialized = m_bIsValid = false;
+			return E_FAIL;
+		}
 		if (m_texture)
 		{
 			if (SurfaceType == RenderTarget && pDev)
@@ -448,9 +554,18 @@ HRESULT ParaEngine::TextureEntityOpenGL::RestoreDeviceObjects()
 				const bool useSharedDefaultDepth = (backend == ERHIBackend::D3D11 || backend == ERHIBackend::D3D12 || backend == ERHIBackend::Vulkan);
 				const PixelFormat rtDepthFormat = useSharedDefaultDepth ? PixelFormat::Unknown : PixelFormat::D24S8;
 				m_rhiRenderTarget = pDev->CreateRenderTarget(width, height, format, rtDepthFormat);
+				// A plain texture cannot be bound by SetRenderTarget. Leave a
+				// failed D3D12 reservation retryable for the first real draw.
+				if (needsD3D12Target && !m_rhiRenderTarget)
+				{
+					SAFE_RELEASE(m_texture);
+					m_bIsInitialized = m_bIsValid = false;
+					return E_FAIL;
+				}
 				if (m_rhiRenderTarget && m_rhiRenderTarget->GetColorTexture(0))
 				{
 					m_bOwnsRHIRenderTarget = true;
+					m_bIsValid = true;
 					m_texture->initWithRHITexture(m_rhiRenderTarget->GetColorTexture(0), false);
 					const auto texFmt = (format == PixelFormat::X8R8G8B8) ? TextureInfo::FMT_X8R8G8B8 : TextureInfo::FMT_A8R8G8B8;
 					const auto subType = isScreenSize ? TextureInfo::TYPE_SCREENSIZE : TextureInfo::TYPE_UNKNOWN;
@@ -527,6 +642,7 @@ HRESULT ParaEngine::TextureEntityOpenGL::InvalidateDeviceObjects()
 
 HRESULT ParaEngine::TextureEntityOpenGL::DeleteDeviceObjects()
 {
+	CancelPendingTextureLoads();
 	m_bIsInitialized = false;
 	m_dynamicPixels.clear();
 	if (m_bOwnsRHIRenderTarget && m_rhiRenderTarget)
@@ -789,108 +905,89 @@ TextureEntity* ParaEngine::TextureEntityOpenGL::CreateTexture(const uint8 * pTex
 
 TextureEntity* TextureEntityOpenGL::LoadUint8Buffer(const uint8 * pTexels, int width, int height, int rowLength, int bytesPerPixel, uint32 nMipLevels /*= 0*/, D3DPOOL dwCreatePool /*= D3DPOOL_MANAGED*/, DWORD nFormat /*= 0*/)
 {
-	if (!pTexels)
-		return NULL;
+	if (!pTexels || width <= 0 || height <= 0 || width > INT_MAX / 4 / height ||
+		(bytesPerPixel != 1 && bytesPerPixel != 3 && bytesPerPixel != 4))
+		return nullptr;
 
 	if (SurfaceType != DynamicTexture)
 	{
 		UnloadAsset();
 		SurfaceType = DynamicTexture;
 	}
-	if (m_pTextureInfo && (m_pTextureInfo->m_width != width || m_pTextureInfo->m_height != height))
+
+	// Keep the old texture and its CPU shadow together until the upload succeeds.
+	const int count = width * height;
+	std::vector<uint8> rgba;
+	if (bytesPerPixel == 3)
 	{
-		UnloadAsset();
-		m_pTextureInfo->m_width = -1;
-		m_pTextureInfo->m_height = -1;
+		rgba.resize(count * 4);
+		for (int i = 0; i < count; ++i)
+		{
+			rgba[i * 4] = pTexels[i * 3];
+			rgba[i * 4 + 1] = pTexels[i * 3 + 1];
+			rgba[i * 4 + 2] = pTexels[i * 3 + 2];
+			rgba[i * 4 + 3] = 255;
+		}
+		pTexels = rgba.data();
 	}
 
-#ifdef PARA_ENABLE_OPENGL
-	const bool creatingTexture = !m_texture;
-#endif
-	int dataLen = width * height * bytesPerPixel;
-	if (bytesPerPixel == 4)
+	const bool creatingTexture = !m_texture || m_texture->getPixelsWide() != width ||
+		m_texture->getPixelsHigh() != height || bytesPerPixel == 1 || m_texture->GetFormat() != PixelFormat::A8R8G8B8;
+	if (creatingTexture)
 	{
-		m_dynamicPixels.assign(pTexels, pTexels + dataLen);
-		if (!m_texture)
+		const Size size((float)width, (float)height);
+		auto* next = new (std::nothrow) GLTexture2D();
+		bool uploaded = false;
+		if (next && bytesPerPixel == 1)
 		{
-			// for now, we do not generate mipmap.
-			m_texture = new (std::nothrow) GLTexture2D();
-			m_texture->initWithData(pTexels, dataLen, PixelFormat::A8R8G8B8, width, height, Size((float)width, (float)height));
+			static int nSupportA8PixelFormat = -1;
+			if (nSupportA8PixelFormat != 0 && next->initWithData(pTexels, count, PixelFormat::A8, width, height, size))
+			{
+				nSupportA8PixelFormat = 1;
+				uploaded = true;
+			}
+			else
+			{
+				std::vector<DWORD> alpha(count);
+				for (int i = 0; i < count; ++i)
+					alpha[i] = static_cast<DWORD>(pTexels[i]) << 24;
+				uploaded = next->initWithData(alpha.data(), count * 4, PixelFormat::A8R8G8B8, width, height, size);
+				// Two failed uploads say nothing about A8 support. Let a retry probe it again.
+				if (uploaded && nSupportA8PixelFormat == -1)
+					nSupportA8PixelFormat = 0;
+			}
 		}
-		else
+		else if (next)
+			uploaded = next->initWithData(pTexels, count * 4, PixelFormat::A8R8G8B8, width, height, size);
+
+		if (!uploaded)
 		{
-			m_texture->updateWithData(pTexels, 0, 0, width, height);
+			SAFE_RELEASE(next);
+			if (!m_texture)
+			{
+				m_bIsInitialized = false;
+				m_bIsValid = false;
+				SetState(AssetEntity::ASSET_STATE_FAILED_TO_LOAD);
+			}
+			return nullptr;
 		}
+		SAFE_RELEASE(m_texture);
+		m_texture = next;
+	}
+	else if (!m_texture->updateWithData(pTexels, 0, 0, width, height))
+		return nullptr;
+
+	if (bytesPerPixel == 1)
+	{
+		m_dynamicPixels.assign(count * 4, 255);
+		for (int i = 0; i < count; ++i)
+			m_dynamicPixels[i * 4 + 3] = pTexels[i];
 	}
 	else if (bytesPerPixel == 3)
-	{
-		dataLen = width * height * 4;
-		uint8 *pp = new uint8[dataLen];
-		int index = 0, x = 0, y = 0;
-		for (y = 0; y < height; y++)
-		{
-			for (x = 0; x < width; x++)
-			{
-				int n = (y * 3 * width) + 3 * x;
-				pp[index++] = pTexels[n];
-				pp[index++] = pTexels[n + 1];
-				pp[index++] = pTexels[n + 2];
-				pp[index++] = 0xff;
-			}
-		}
-		m_dynamicPixels.assign(pp, pp + dataLen);
-		pTexels = pp;
-		if (!m_texture)
-		{
-			// for now, we do not generate mipmap.
-			m_texture = new (std::nothrow) GLTexture2D();
-			m_texture->initWithData(pTexels, dataLen, PixelFormat::A8R8G8B8, width, height, Size((float)width, (float)height));
-		}
-		else
-		{
-			m_texture->updateWithData(pTexels, 0, 0, width, height);
-		}
-		delete[] pp;
-	}
-	else if (bytesPerPixel == 1)
-	{
-		/** -1 not determined, 0 do not support A8, 1 support A8. we will only try it once. */
-		static int nSupportA8PixelFormat = -1;
-		if (!m_texture)
-		{
-			// for now, we do not generate mipmap.
-			m_texture = new (std::nothrow) GLTexture2D();
-		}
+		m_dynamicPixels.swap(rgba);
+	else
+		m_dynamicPixels.assign(pTexels, pTexels + count * 4);
 
-		int nSize = width * height;
-		m_dynamicPixels.resize(nSize * 4);
-		for (int x = 0; x < nSize; ++x)
-		{
-			m_dynamicPixels[x * 4 + 0] = 255;
-			m_dynamicPixels[x * 4 + 1] = 255;
-			m_dynamicPixels[x * 4 + 2] = 255;
-			m_dynamicPixels[x * 4 + 3] = pTexels[x];
-		}
-
-		if (nSupportA8PixelFormat == 0 || !m_texture->initWithData(pTexels, dataLen, PixelFormat::A8, width, height, Size((float)width, (float)height)))
-		{
-			if (nSupportA8PixelFormat == -1)
-				nSupportA8PixelFormat = 0;
-			DWORD* pData = new DWORD[nSize];
-			for (int x = 0; x < nSize; ++x)
-			{
-				pData[x] = (pTexels[x]) << 24;
-			}
-			if (!m_texture->initWithData(pData, width*height * 4, PixelFormat::A8R8G8B8, width, height, Size((float)width, (float)height)))
-			{
-				SAFE_DELETE(m_texture);
-			}
-			delete[] pData;
-		}
-		else if (nSupportA8PixelFormat == -1)
-			nSupportA8PixelFormat = 1;
-	}
-	
 #ifdef PARA_ENABLE_OPENGL
 	// Model UVs can extend outside the first tile. Match the addressing of a
 	// disk-backed power-of-two texture when its pixels are edited in memory.
@@ -1085,7 +1182,7 @@ bool ParaEngine::TextureEntityOpenGL::LoadFromImage(const ParaImage* pImage, UIN
 
 	const ParaImage& image = *pImage;
 
-	auto format = ResolveTextureFormat(*this, dwTextureFormat);
+	auto format = TexturePreparation::ResolveTextureFormat(*this, dwTextureFormat);
 	if (texture && texture->initWithImage(pImage, format, IsGuiAtlasCandidate(*this)))
 	{
 		if (texture->getPixelsWide() == 0) {
@@ -1186,7 +1283,7 @@ bool ParaEngine::TextureEntityOpenGL::LoadFromImage(ImageEntity * imageEntity, P
 				}
 			}
 #endif
-			auto format = ResolveTextureFormat(*this, dwTextureFormat);
+			auto format = TexturePreparation::ResolveTextureFormat(*this, dwTextureFormat);
 
 			if (texture && texture->initWithImage(&image, format, IsGuiAtlasCandidate(*this)))
 			{

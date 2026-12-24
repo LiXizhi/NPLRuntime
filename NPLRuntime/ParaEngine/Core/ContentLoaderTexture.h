@@ -1,11 +1,14 @@
 #pragma once
 #include <boost/shared_ptr.hpp>
+#include <memory>
 #include "TextureEntity.h"
 #include "IDataLoader.h"
 
 namespace ParaEngine
 {
 	struct AssetFileEntry;
+	class CAsyncLoader;
+	class PreparedTextureImage;
 
 	/**
 	* CTextureLoader implementation of IDataLoader
@@ -39,12 +42,18 @@ namespace ParaEngine
 
 		/** the loader failed because the asset file the following file needs to be downloaded from the asset web server. */
 		boost::shared_ptr<AssetFileEntry> m_pAssetFileEntry;
+		unsigned m_loadGeneration;
+		bool m_loadFailed = false;
 	public:
 		/**
 		* @param sFileName: if this is "", m_asset->GetLocalFileName() is used.
 		*/
 		CTextureLoader(asset_ptr<TextureEntity>& pAsset, const char* sFileName = NULL);
 		~CTextureLoader();
+		// Transfers ownership of this loader to the queue. A manifest retry
+		// retains the original generation and cannot initialize caller memory.
+		void Enqueue(CAsyncLoader& queue, IRenderDevice* device, bool manifestRetry);
+		ResourceRequest_ptr MakeRequest(IRenderDevice* device, bool manifestRetry);
 
 		/** clean up everything */
 		HRESULT CleanUp();
@@ -93,12 +102,30 @@ namespace ParaEngine
 		char* m_pData;
 		int m_cBytes;
 	private:
+		friend class CTextureLoader;
+		unsigned m_loadGeneration;
+		bool m_locked = false;
+		bool m_manifestRetry = false;
+		bool m_resourceError = false;
+		bool m_invalidPayload = false;
+		// Owned by the loader that joins this worker before destruction.
+		CAsyncLoader* m_deferredQueue = nullptr;
+		bool m_allowBlocks = true;
+		std::unique_ptr<PreparedTextureImage> m_prepared;
+		bool IsCurrent() const;
+
 		// This is a private function that either Locks and copies the data (D3D9) 
 		bool PopulateTexture();
 
 	public:
 		CTextureProcessor(asset_ptr<TextureEntity>& pAsset);
 		~CTextureProcessor();
+
+		// The source remains owned by the request's loader until preparation
+		// finishes. Never decompress the same archive entry a second time.
+		bool DeferLargePng(CAsyncLoader& queue, void* data, int size);
+		bool IsDeferred() const { return m_deferredQueue != nullptr; }
+		bool HasPreparedImage() const { return m_prepared != nullptr; }
 
 		/** Get render device */
 		IRenderDevice* GetRenderDevice();

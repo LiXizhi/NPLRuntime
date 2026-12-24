@@ -45,6 +45,7 @@ Each container type object stores a mouse focus object, which can be NULL or one
 The GUIRoot object contains the top level mouse focus object.
 */
 #include "ParaEngine.h"
+#include "Core/FrameStageTrace.h"
 #include "SceneObject.h"
 #include "AutoCamera.h"
 #include "ParaWorldAsset.h"
@@ -718,6 +719,7 @@ void	CGUIRoot::AdvanceGUI(float fElapsedTime, int nPipelineOrder)
 	}
 	STRUCT_DRAG_AND_DROP *pdrag = &IObjectDrag::DraggingObject;
 
+	FrameStageTrace::RenderBreakdown guiTrace;
 	GUIState* pGUIState = &m_stateGUI;
 	/// clean up GUI state
 	pGUIState->CleanupGUIState();
@@ -749,6 +751,7 @@ void	CGUIRoot::AdvanceGUI(float fElapsedTime, int nPipelineOrder)
 
 		// update which 3d object are visible.
 		Update3DObject(fElapsedTime);
+		guiTrace.Lap("guiSetup");
 		if (painter->isActive())
 		{
 			for (auto iter = GetChildren()->begin(); iter != GetChildren()->end(); iter++)
@@ -757,9 +760,16 @@ void	CGUIRoot::AdvanceGUI(float fElapsedTime, int nPipelineOrder)
 				/// skip any node that is not visible
 				if (!(pObjChild->m_bIsVisible))
 					continue;
+#ifdef _WIN32
+				const int childId = pObjChild->GetID();
+#endif
 				pObjChild->DoRender(pGUIState, fElapsedTime);
+#ifdef _WIN32
+				guiTrace.Lap("guiTree", childId);
+#endif
 			}
 			painter->Flush();
+			guiTrace.Lap("guiFlush");
 
 			//////////////////////////////////////////////////////////////////////////
 			// render highlighting markers
@@ -776,6 +786,7 @@ void	CGUIRoot::AdvanceGUI(float fElapsedTime, int nPipelineOrder)
 				((CGUIBase*)pdrag->pDragging)->DoRender(pGUIState, fElapsedTime);
 			}
 			painter->end();
+			guiTrace.Lap("guiOverlay");
 		}
 
 		if (bIsRelativeTo3D && painter->isActive()) {
@@ -801,6 +812,7 @@ void	CGUIRoot::AdvanceGUI(float fElapsedTime, int nPipelineOrder)
 			}
 		}
 	}
+	guiTrace.Lap("guiSelf");
 }
 
 void VisitAllObjects(CGUIRoot& root, const std::function<void(CGUIBase* pObj)> & callbackFunc)

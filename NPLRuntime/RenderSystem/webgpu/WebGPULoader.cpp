@@ -12,45 +12,16 @@ namespace ParaEngine
 	namespace
 	{
 #if !defined(__EMSCRIPTEN__)
+		// Identical symbol names in Dawn and newer wgpu-native builds hide
+		// incompatible structure layouts and callback calling conventions.
 		void* LoadWebGPUSharedLibrary()
 		{
 #if defined(_WIN32)
-			const char* kCandidates[] = {
-				"webgpu_dawn.dll",
-				"wgpu_native.dll",
-				"dawn.dll"
-			};
-			for (const char* dll : kCandidates)
-			{
-				HMODULE h = ::LoadLibraryA(dll);
-				if (h)
-					return reinterpret_cast<void*>(h);
-			}
-			return nullptr;
+			return reinterpret_cast<void*>(::LoadLibraryA("wgpu_native.dll"));
 #elif defined(__APPLE__)
-			const char* kCandidates[] = {
-				"libwebgpu_dawn.dylib",
-				"libwgpu_native.dylib"
-			};
-			for (const char* lib : kCandidates)
-			{
-				void* h = ::dlopen(lib, RTLD_NOW | RTLD_LOCAL);
-				if (h)
-					return h;
-			}
-			return nullptr;
+			return ::dlopen("libwgpu_native.dylib", RTLD_NOW | RTLD_LOCAL);
 #else
-			const char* kCandidates[] = {
-				"libwebgpu_dawn.so",
-				"libwgpu_native.so"
-			};
-			for (const char* lib : kCandidates)
-			{
-				void* h = ::dlopen(lib, RTLD_NOW | RTLD_LOCAL);
-				if (h)
-					return h;
-			}
-			return nullptr;
+			return ::dlopen("libwgpu_native.so", RTLD_NOW | RTLD_LOCAL);
 #endif
 		}
 
@@ -106,11 +77,19 @@ namespace ParaEngine
 		moduleHandle = LoadWebGPUSharedLibrary();
 		if (!moduleHandle)
 			return false;
+		const auto versionFn = reinterpret_cast<uint32_t (WGPU_CALL*)()>(ResolveSym(moduleHandle, "wgpuGetVersion"));
+		const uint32_t version = versionFn ? versionFn() : 0;
+		if (version != 0x16010005u)
+		{
+			OUTPUT_LOG("[ParaRHI-WebGPU] Unsupported wgpu-native ABI 0x%08x, expected 22.1.0.5.\n", version);
+			Unload();
+			return false;
+		}
 
 #define LOAD_WGPU_REQ(fn) \
 		do { \
 			fn = reinterpret_cast<decltype(fn)>(ResolveSym(moduleHandle, #fn)); \
-			if (!fn) { Unload(); return false; } \
+			if (!fn) { OUTPUT_LOG("[ParaRHI-WebGPU] Missing entry point %s\n", #fn); Unload(); return false; } \
 		} while (0)
 
 #define LOAD_WGPU_OPT(fn) \
@@ -118,7 +97,6 @@ namespace ParaEngine
 
 		LOAD_WGPU_REQ(wgpuCreateInstance);
 		LOAD_WGPU_REQ(wgpuInstanceRelease);
-		LOAD_WGPU_OPT(wgpuInstanceProcessEvents);
 		LOAD_WGPU_REQ(wgpuInstanceCreateSurface);
 		LOAD_WGPU_REQ(wgpuInstanceRequestAdapter);
 
@@ -127,19 +105,19 @@ namespace ParaEngine
 		LOAD_WGPU_OPT(wgpuSurfaceUnconfigure);
 		LOAD_WGPU_REQ(wgpuSurfaceGetCurrentTexture);
 		LOAD_WGPU_REQ(wgpuSurfacePresent);
-		LOAD_WGPU_OPT(wgpuSurfaceGetPreferredFormat);
+		LOAD_WGPU_REQ(wgpuSurfaceGetCapabilities);
+		LOAD_WGPU_REQ(wgpuSurfaceCapabilitiesFreeMembers);
 
 		LOAD_WGPU_REQ(wgpuAdapterRelease);
 		LOAD_WGPU_OPT(wgpuAdapterHasFeature);
-		LOAD_WGPU_OPT(wgpuAdapterGetProperties);
+		LOAD_WGPU_REQ(wgpuAdapterGetInfo);
+		LOAD_WGPU_REQ(wgpuAdapterInfoFreeMembers);
 		LOAD_WGPU_REQ(wgpuAdapterRequestDevice);
 
 		LOAD_WGPU_REQ(wgpuDeviceRelease);
 		LOAD_WGPU_OPT(wgpuDeviceDestroy);
-		LOAD_WGPU_OPT(wgpuDeviceTick);
-		LOAD_WGPU_OPT(wgpuDevicePoll);
+		LOAD_WGPU_REQ(wgpuDevicePoll);
 		LOAD_WGPU_OPT(wgpuDeviceHasFeature);
-		LOAD_WGPU_OPT(wgpuDeviceSetUncapturedErrorCallback);
 		LOAD_WGPU_REQ(wgpuDeviceGetQueue);
 
 		LOAD_WGPU_REQ(wgpuDeviceCreateBuffer);
@@ -206,6 +184,18 @@ namespace ParaEngine
 
 #undef LOAD_WGPU_REQ
 #undef LOAD_WGPU_OPT
+#if defined(_WIN32)
+		// wgpu-native can leave worker threads running after the last
+		// instance is released. Unmapping their code during a retry or
+		// renderer switch crashes the process. Pin only a validated ABI.
+		HMODULE runtime = nullptr;
+		if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+			reinterpret_cast<LPCWSTR>(moduleHandle), &runtime))
+		{
+			Unload();
+			return false;
+		}
+#endif
 		return true;
 #endif
 	}
@@ -238,12 +228,10 @@ namespace ParaEngine
 		(void)instance;
 #endif
 #else
-		if (wgpuDeviceTick && device)
-			wgpuDeviceTick(device);
+		// wgpu-native 22 exports a non-implemented instance event pump.
+		(void)instance;
 		if (wgpuDevicePoll && device)
-			wgpuDevicePoll(device, 1, nullptr);
-		if (wgpuInstanceProcessEvents && instance)
-			wgpuInstanceProcessEvents(instance);
+			wgpuDevicePoll(device, 0, nullptr);
 #endif
 	}
 
@@ -253,7 +241,9 @@ namespace ParaEngine
 		emscripten_sleep(1);
 		ProcessEvents(instance, device);
 #else
-		ProcessEvents(instance, device);
+		(void)instance;
+		if (wgpuDevicePoll && device)
+			wgpuDevicePoll(device, 1, nullptr);
 #endif
 	}
 }

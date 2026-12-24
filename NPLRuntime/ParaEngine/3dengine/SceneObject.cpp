@@ -2545,6 +2545,9 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		RenderShadowMap();
 		batch.bias = previous;
 	}
+#ifdef _WIN32
+	sceneTrace.Lap("throughShadow");
+#endif
 
 	m_sceneState->dTimeDelta = oldDelta;
 
@@ -2555,13 +2558,16 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	//
 	//////////////////////////////////////////////////////////////////////////
 
+	FrameStageTrace::RenderBreakdown preBlockTrace;
 	BlockWorldClient::GetInstance()->DrawMultiFrameBlockWorld();
+	preBlockTrace.Lap("distant");
 	// Bind the scene G-buffer before drawing global terrain or blocks.
 	if (!m_pBlockWorldClient->PrepareAllRenderTargets() &&
 		m_pBlockWorldClient->GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER)
 		m_pBlockWorldClient->SetBlockRenderMethod(BLOCK_RENDER_FAST_SHADER);
 
 	//////////////////////////////////////////////////////////////////////////
+	preBlockTrace.Lap("targets");
 	/// Web forward terrain shares the current color buffer. All near geometry follows its depth clear.
 	auto* distantRenderer = m_pBlockWorldClient->GetMultiFrameRenderer();
 	if (distantRenderer) distantRenderer->BeginTerrainView();
@@ -2576,7 +2582,9 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	if (!(sceneState.m_bSkipTerrain))
 		RenderSelection(RENDER_GLOBAL_TERRAIN);
 
+	preBlockTrace.Lap("terrain");
 	m_pBlockWorldClient->PreRender();
+	preBlockTrace.Lap("blockPrep");
 	sceneTrace.Lap("preBlock");
 	m_pBlockWorldClient->Render(BlockRenderPass_Opaque);
 	m_pBlockWorldClient->Render(BlockRenderPass_AlphaTest);
@@ -2734,22 +2742,30 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	}
 
 	sceneState.collectBMaxGlass = false;
+#ifdef _WIN32
+	sceneTrace.Lap("bipeds");
+#endif
 	m_pBlockWorldClient->RenderDeferredLighting();
 	sceneTrace.Lap("characters");
 
 	//////////////////////////////////////////////////////////////////////////
 	/// Draw SkyBox : we shall render sky after terrain but before transparent meshes, to make z-buffer work better. 
+	FrameStageTrace::RenderBreakdown skyTrace;
 	if (!forwardBackground && IsRenderSky() && !(sceneState.m_bSkipSky))
 	{
 		RenderSelection(RENDER_SKY_BOX);
+		skyTrace.Lap("skyBox");
 		// this function should be called after sky box is drawn.
 		BlockWorldClient::GetInstance()->DrawMultiFrameBlockWorldOnSky();
+		skyTrace.Lap("skyDistant");
 	}
 
 	// The outline writes color at silhouette pixels with no scene depth. Draw
 	// it after the sky so the sky cannot cover the exterior edge.
 	RenderSelection(RENDER_SELECTION);
+	skyTrace.Lap("selection");
 	RenderHeadOnDisplay(3);
+	skyTrace.Lap("heads");
 
 	//////////////////////////////////////////////////////////////////////////
 	/// draw missile objects
@@ -2765,6 +2781,10 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	m_pBlockWorldClient->Render(BlockRenderPass_ReflectedWater);
 	if (deferredOcean)
 		pOcean->Render(&sceneState);
+	skyTrace.Lap("water");
+#ifdef _WIN32
+	sceneTrace.Lap("skyWater");
+#endif
 	m_pBlockWorldClient->DoPostRenderingProcessing(BlockRenderPass_Opaque);
 
 	// draw overlays solid
@@ -3580,6 +3600,7 @@ int CSceneObject::RenderCharacters(SceneState& sceneState, SceneState::List_Post
 	int nObjCount = 0;
 	if (!listPRBiped.empty())
 	{
+		FrameStageTrace::RenderBreakdown avatarTrace;
 		//render drop shadow
 		if (m_dropShadowRenderer && !IsShadowMapEnabled() && !m_bRenderMeshShadow && m_renderDropShadow && !sceneState.IsShadowPass())
 		{
@@ -3619,7 +3640,9 @@ int CSceneObject::RenderCharacters(SceneState& sceneState, SceneState::List_Post
 		// run the occlusion test pass, if there are more than 8 small objects to render. 
 		// PerformOcclusionTest(sceneState.listPRBiped, sceneState, 8);
 
+		avatarTrace.Lap("drop");
 		CGlobals::GetEffectManager()->BeginEffect(TECH_CHARACTER, &(sceneState.m_pCurrentEffect));
+		avatarTrace.Lap("charEffect");
 
 		auto& batch = sceneState.characterBatch;
 		const bool collect = &listPRBiped == &sceneState.listPRBiped && !batch.collecting &&
@@ -3633,6 +3656,7 @@ int CSceneObject::RenderCharacters(SceneState& sceneState, SceneState::List_Post
 			sceneState.SetCameraToCurObjectDistance(item.m_fObjectToCameraDistance);
 			const int before = RenderDevice::GetPerfCount(RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER);
 			item.m_pRenderObject->Draw(&sceneState);
+			avatarTrace.Lap("charDraw");
 			if (item.m_pRenderObject)
 				static_cast<CBipedObject*>(item.m_pRenderObject)->RecordDrawTriangles(
 					RenderDevice::GetPerfCount(RenderDevice::DRAW_PERF_TRIANGLES_CHARACTER) - before);
@@ -4244,8 +4268,14 @@ void CSceneObject::RenderShadowMap()
 
 	SceneState& sceneState = *(m_sceneState.get());
 	CShadowMap* pShadowMap = CGlobals::GetEffectManager()->GetShadowMap();
+#ifdef _WIN32
+	FrameStageTrace::Breakdown shadowTrace;
+#endif
 	if ((pShadowMap != 0) && SUCCEEDED(pShadowMap->BeginShadowPass()))
 	{
+#ifdef _WIN32
+		shadowTrace.Lap("shadowBegin");
+#endif
 		sceneState.SetShadowPass(true);
 		double oldDelta = sceneState.dTimeDelta;
 		sceneState.dTimeDelta = 0; // this ensures that particles are not animated another time during shadow map pass.
@@ -4257,6 +4287,9 @@ void CSceneObject::RenderShadowMap()
 		}
 
 		BlockWorldClient::GetInstance()->RenderShadowMap();
+#ifdef _WIN32
+		shadowTrace.Lap("shadowWorld");
+#endif
 
 		// Drawing Render list with Instancing
 		RenderShadowList(sceneState.listShadowCasters, sceneState);
@@ -5139,6 +5172,22 @@ static HRESULT SceneObject_StepPhysics_s(CSceneObject* /*cls*/, float fDeltaTime
 	return S_OK;
 }
 
+#ifdef _WIN64
+static HRESULT SceneObject_ReserveShadowMap_s(CSceneObject*, int size)
+{
+	if (auto* shadow = CGlobals::GetEffectManager()->GetShadowMap())
+		shadow->ReserveShadowMap(size);
+	return S_OK;
+}
+
+static HRESULT SceneObject_ReservedShadowMapSize_s(CSceneObject*, int* size)
+{
+	auto* shadow = CGlobals::GetEffectManager()->GetShadowMap();
+	*size = shadow ? shadow->ReservedShadowMapSize() : 0;
+	return S_OK;
+}
+#endif
+
 int CSceneObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 {
 	CBaseObject::InstallFields(pClass, bOverride);
@@ -5235,6 +5284,9 @@ int CSceneObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("Save GlowMap", FieldType_void, (void*)ScreenShotGlowMap_s, NULL, NULL, NULL, bOverride);
 #endif
 	pClass->AddField("ShadowMapSize", FieldType_Int, (void*)SetShadowMapTexelSize_s, NULL, NULL, NULL, bOverride);
+#ifdef _WIN64
+	pClass->AddField("ReservedShadowMapSize", FieldType_Int, (void*)SceneObject_ReserveShadowMap_s, (void*)SceneObject_ReservedShadowMapSize_s, NULL, NULL, bOverride);
+#endif
 
 	return S_OK;
 }

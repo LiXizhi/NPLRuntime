@@ -85,6 +85,10 @@ namespace ParaEngine
 		*/
 		DWORD close();
 
+		// For world backups consisting of individual disk files. Check the
+		// finished archive against each source before publishing it.
+		bool CloseVerified();
+
 		/** compress without zip header*/
 		static int Compress(std::string& outstring, const char* src, int nSrcSize, int compressionlevel = -1);
 

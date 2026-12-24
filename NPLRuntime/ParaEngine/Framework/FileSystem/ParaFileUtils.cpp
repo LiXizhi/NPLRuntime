@@ -287,9 +287,8 @@ bool ParaEngine::CParaFileUtils::SaveBufferToFile(const std::string& filename, b
 			{
 				file.write(buffer, bufSize);
 			}
-			bool ok = !file.fail();
 			file.close();
-			return ok;
+			return !file.fail();
 		}
 	}
 	catch (...) {}

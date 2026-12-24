@@ -17,7 +17,7 @@
 #include <vector>
 #include <stdexcept>
 #if defined(USE_MUJOCO) && !defined(NPL_ROBOT_NO_MUJOCO_HEADER)
-#include <mujoco/mujoco.h>
+#include "MujocoRuntime.h"
 #endif
 
 namespace ParaScripting {
@@ -72,7 +72,7 @@ inline bool RobotReadResourceBytes(const std::string& path, std::vector<char>& o
 inline std::string MuJoCoResourcePath(const std::string& filename) {
     static const int slot = []() {
         mjpResourceProvider provider;
-        mjp_defaultResourceProvider(&provider);
+        NPL_MJ(mjp_defaultResourceProvider)(&provider);
         provider.prefix = "pararobot";
         provider.open = [](mjResource* resource) -> int {
             try {
@@ -93,7 +93,7 @@ inline std::string MuJoCoResourcePath(const std::string& filename) {
             delete static_cast<std::vector<char>*>(resource->data);
             resource->data = nullptr;
         };
-        return mjp_registerResourceProvider(&provider);
+        return NPL_MJ(mjp_registerResourceProvider)(&provider);
     }();
     if (slot <= 0) throw std::runtime_error("cannot register robot resource provider");
     return "pararobot:" + filename;

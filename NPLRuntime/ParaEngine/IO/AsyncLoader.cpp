@@ -64,6 +64,12 @@ IndirectServerAddress=http://patch.paraengine.com/assets/
 #include "UrlLoaders.h"
 
 #include "AsyncLoader.h"
+#include "DeviceWorkBudget.h"
+#if !defined(USE_NULL_RENDERER) && !defined(NPLRUNTIME_SERVER) && !defined(EMSCRIPTEN_SINGLE_THREAD) && !defined(PARAENGINE_MOBILE)
+#define PE_THREADED_TEXTURE_PREPARATION
+#include "Core/ContentLoaderTexture.h"
+#include "Core/TexturePreparation.h"
+#endif
 
 using namespace ParaEngine;
 
@@ -86,6 +92,10 @@ using namespace ParaEngine;
 #endif
 
 const int DEFAULT_IO_THREADS = 1;
+#ifdef PE_THREADED_TEXTURE_PREPARATION
+static constexpr int TextureQueue = ResourceRequestID_AudioFile + 1;
+static_assert(TextureQueue < MAX_PROCESS_QUEUE, "Texture queue outside async loader");
+#endif
 
 /** easy define :-) */
 #define ASSETS_LOG(nLevel, ...) if(m_nLogLevel<=nLevel){ SERVICE_LOG1(g_asset_logger, ## __VA_ARGS__) }
@@ -199,14 +209,35 @@ CResourceRequestQueue::~CResourceRequestQueue()
 {
 }
 
+void CResourceRequestQueue::SetCapacity(int capacity)
+{
+	boost_mutex_scoped_lock lock(m_mutex);
+	// Shrinking a circular buffer below its occupancy would discard work.
+	m_container.set_capacity((std::max)(size_type(capacity), m_container.size()));
+}
+
+int CResourceRequestQueue::GetCapacity() const
+{
+	boost_mutex_scoped_lock lock(m_mutex);
+	return static_cast<int>(m_container.capacity());
+}
+
 CResourceRequestQueue::BufferStatus CResourceRequestQueue::try_push(ResourceRequest_ptr& item)
 {
-	if (full())
-	{
-		if (capacity() < MAX_RESOURCE_QUEUE_SIZE)
-			set_capacity((std::min)((int)capacity() + DEFAULT_RESOURCE_QUEUE_SIZE, MAX_RESOURCE_QUEUE_SIZE));
-	}
-	return concurrent_ptr_queue<ResourceRequest_ptr>::try_push(item);
+	// Admission is limited by AddWorkItem. Already accepted requests must
+	// always reach their next stage, including unlock, retry and shutdown.
+	boost_mutex_scoped_lock lock(m_mutex);
+	if (m_container.full())
+		m_container.set_capacity(m_container.capacity() + DEFAULT_RESOURCE_QUEUE_SIZE);
+	const bool first = m_container.empty();
+	m_container.push_back(item);
+	item.reset();
+	const auto result = m_container.full() ? BufferFull : first ? BufferFirst : BufferNormal;
+	const bool notify = m_use_event;
+	lock.unlock();
+	if (notify)
+		m_condition_variable.notify_one();
+	return result;
 }
 
 ///////////////////////////////////////////////////////
@@ -321,6 +352,10 @@ bool ParaEngine::CAsyncLoader::CreateWorkerThreads(int nProcessorQueueID, int nM
 			sName = "Asset_BigFile";
 		else if (nProcessorQueueID == ResourceRequestID_AudioFile)
 			sName = "AudioFile";
+#ifdef PE_THREADED_TEXTURE_PREPARATION
+		else if (nProcessorQueueID == TextureQueue)
+			sName = "Texture";
+#endif
 		OUTPUT_LOG("CAsyncLoader QueueID:%d(%s) has %d worker threads\n", nProcessorQueueID, sName.c_str(), nMaxCount);
 	}
 	return true;
@@ -343,13 +378,13 @@ int ParaEngine::CAsyncLoader::GetWorkerThreadsCount(int nProcessorQueueID)
 void ParaEngine::CAsyncLoader::SetProcessorQueueSize(int nProcessorQueueID, int nSize)
 {
 	if (nProcessorQueueID >= 0 && nProcessorQueueID < MAX_PROCESS_QUEUE && nSize>0)
-		m_ProcessQueues[nProcessorQueueID].set_capacity(nSize);
+		m_ProcessQueues[nProcessorQueueID].SetCapacity(nSize);
 }
 
 int ParaEngine::CAsyncLoader::GetProcessorQueueSize(int nProcessorQueueID)
 {
 	if (nProcessorQueueID >= 0 && nProcessorQueueID < MAX_PROCESS_QUEUE)
-		return (int)m_ProcessQueues[nProcessorQueueID].capacity();
+		return m_ProcessQueues[nProcessorQueueID].GetCapacity();
 	else
 		return 0;
 }
@@ -451,7 +486,7 @@ int CAsyncLoader::Stop()
 	for(i=0; i<nWorkerCount; ++i)
 	{
 		ResourceRequest_ptr msg(new ResourceRequest(ResourceRequestType_Quit));
-		m_ProcessQueues[m_workers[i]->GetProcessorQueueID()].push(msg);
+		m_ProcessQueues[m_workers[i]->GetProcessorQueueID()].try_push(msg);
 	}
 
 	// set the interrupt signal, so some downloading process will exit gracefully.
@@ -480,7 +515,7 @@ int CAsyncLoader::Stop()
 		for (size_t i = 0; i < count; i++)
 		{
             ResourceRequest_ptr msg(new ResourceRequest(ResourceRequestType_Quit));
-            m_IOQueue.push(msg);
+            m_IOQueue.try_push(msg);
 		}
         for (size_t i = 0; i < count; i++)
         {
@@ -490,24 +525,33 @@ int CAsyncLoader::Stop()
 	}
 
 
-	// clear all queued messages,  since we already called WaitForAllItems(). the following should never be needed. 
-	// however, for safety we just empty all queued items. 
+	// No device calls after teardown. Release the queued processors (including
+	// any prepared pixel storage) before reporting the stopped loader as idle.
 	ResourceRequest_ptr req;
 	for(i=0; i<MAX_PROCESS_QUEUE; ++i)
 	{
 		while(m_ProcessQueues[i].try_pop(req))
 		{
-			OUTPUT_LOG("warning: process queue %d still has pending item %s \n", i, req->m_pDataLoader->GetFileName());
+			if (req->m_pDataLoader)
+				OUTPUT_LOG("warning: process queue %d still has pending item %s \n", i, req->m_pDataLoader->GetFileName());
 		}
 	}
 
 	while(m_IOQueue.try_pop(req))
 	{
-		OUTPUT_LOG("warning: IO queue still has pending item %s \n", req->m_pDataLoader->GetFileName());
+		if (req->m_pDataLoader)
+			OUTPUT_LOG("warning: IO queue still has pending item %s \n", req->m_pDataLoader->GetFileName());
 	}
 	while(m_RenderThreadQueue.try_pop(req))
 	{
-		OUTPUT_LOG("warning: render queue still has pending item %s \n", req->m_pDataLoader->GetFileName());
+		if (req->m_pDataLoader)
+			OUTPUT_LOG("warning: render queue still has pending item %s \n", req->m_pDataLoader->GetFileName());
+	}
+	req.reset();
+	{
+		ParaEngine::Lock lock_(m_request_stats);
+		m_NumOutstandingResources = 0;
+		m_nRemainingBytes = 0;
 	}
 
 #ifdef PARAENGINE_CLIENT
@@ -617,6 +661,10 @@ int CAsyncLoader::Start(int nWorkerCount)
 	CreateWorkerThreads(ResourceRequestID_Asset_BigFile, DEFAULT_BIGFILE_THREAD_COUNT);
 	// queue[4] is for remote background asset loading (Big file only). (1 threads process it)
 	CreateWorkerThreads(ResourceRequestID_AudioFile, DEFAULT_AUDIOFILE_THREAD_COUNT);
+#ifdef PE_THREADED_TEXTURE_PREPARATION
+	if (TexturePreparation::Enabled())
+		CreateWorkerThreads(TextureQueue, TexturePreparation::MaxWorkers);
+#endif
 	
 
 	OUTPUT_LOG("CAsyncLoader is started with 1 IO thread and %d worker threads\n", (int)m_workers.size());
@@ -672,18 +720,12 @@ int CAsyncLoader::FileIOThreadProc_HandleRequest(ResourceRequest_ptr& ResourceRe
 
 		// Add it to the ProcessQueue
 		const int targetQueueID = ResourceRequest->m_nProcessorQueueID;
-		if (m_ProcessQueues[targetQueueID].try_push(ResourceRequest) == CResourceRequestQueue::BufferOverFlow)
-		{
-			OUTPUT_LOG("ERROR: AsyncLoader IO msg(to proc) failed push to m_ProcessQueues because queue is full\n");
-		}
+		m_ProcessQueues[targetQueueID].try_push(ResourceRequest);
 #ifdef EMSCRIPTEN_SINGLE_THREAD
-		else
+		for (auto* worker : m_workers)
 		{
-			for (auto* worker : m_workers)
-			{
-				if (worker && worker->GetProcessorQueueID() == targetQueueID && worker->m_thread)
-					worker->m_thread->WakeUp();
-			}
+			if (worker && worker->GetProcessorQueueID() == targetQueueID && worker->m_thread)
+				worker->m_thread->WakeUp();
 		}
 #endif
 	}
@@ -720,10 +762,9 @@ int CAsyncLoader::FileIOThreadProc_HandleRequest(ResourceRequest_ptr& ResourceRe
 		ResourceRequest->m_bLock = false;
 		if (ResourceRequest->m_pDataProcessor->IsDeviceObject())
 		{
-			if (m_RenderThreadQueue.try_push(ResourceRequest) == m_RenderThreadQueue.BufferOverFlow)
-			{
-				OUTPUT_LOG("ERROR: AsyncLoader IO msg(COPY) failed push to m_RenderThreadQueue because queue is full\n");
-			}
+			if (DeviceWork::TraceEnabled())
+				ResourceRequest->m_deviceQueuedUs = DeviceWork::NowUs();
+			m_RenderThreadQueue.try_push(ResourceRequest);
 		}
 		else
 		{
@@ -764,7 +805,6 @@ int CAsyncLoader::FileIOThreadProc(unsigned int id)
 CO_ASYNC CAsyncLoader::ProcessingCorountineThreadProc(CoroutineThread* co_thread)
 {
 	ResourceRequest_ptr ResourceRequest;
-	HRESULT hr = S_OK;
 	ProcessorWorkerThread* pThreadData = (ProcessorWorkerThread*)(co_thread->GetThreadData());
 	if(pThreadData == 0) CO_RETURN;
 
@@ -815,6 +855,7 @@ CO_ASYNC CAsyncLoader::ProcessingCorountineThreadProc(CoroutineThread* co_thread
 		// ASSETS_LOG(Log_All, "DEBUG: process msg %s\n", ResourceRequest->m_pDataLoader->GetFileName());
 		
 		// Decompress the data
+		HRESULT hr = S_OK;
 		if( !ResourceRequest->m_bError )
 		{
 			void* pData = NULL;
@@ -839,19 +880,7 @@ CO_ASYNC CAsyncLoader::ProcessingCorountineThreadProc(CoroutineThread* co_thread
 		}
 
 		
-		ResourceRequest->m_bLock = true;
-		if (ResourceRequest->m_pDataProcessor->IsDeviceObject())
-		{
-			// Add it to the RenderThreadQueue
-			if (m_RenderThreadQueue.try_push(ResourceRequest) == m_RenderThreadQueue.BufferOverFlow)
-			{
-				OUTPUT_LOG("ERROR: AsyncLoader process msg failed push to m_RenderThreadQueue because queue is full \n");
-			}
-		}
-		else
-		{
-			ProcessDeviceWorkItemImp(ResourceRequest);
-		}
+		DispatchProcessedRequest(ResourceRequest);
 		if ((GetTimeUS() - sliceStartUS) >= 2500)
 		{
 			CO_AWAIT(co_thread->Sleep(0));
@@ -864,7 +893,6 @@ CO_ASYNC CAsyncLoader::ProcessingCorountineThreadProc(CoroutineThread* co_thread
 int CAsyncLoader::ProcessingThreadProc(ProcessorWorkerThread* pThreadData)
 {
 	ResourceRequest_ptr ResourceRequest;
-	HRESULT hr = S_OK;
 
 	if(pThreadData == 0)
 		return E_FAIL;
@@ -910,16 +938,43 @@ int CAsyncLoader::ProcessingThreadProc(ProcessorWorkerThread* pThreadData)
 		// ASSETS_LOG(Log_All, "DEBUG: process msg %s\n", ResourceRequest->m_pDataLoader->GetFileName());
 		
 		// Decompress the data
+		HRESULT hr = S_OK;
 		if( !ResourceRequest->m_bError )
 		{
-			void* pData = NULL;
+			auto* processor = ResourceRequest->m_pDataProcessor;
+			void* pData = nullptr;
 			int cDataSize = 0;
-			hr = ResourceRequest->m_pDataLoader->Decompress( &pData, &cDataSize );
-			if( SUCCEEDED( hr ) )
+#ifdef PE_THREADED_TEXTURE_PREPARATION
+			auto* texture = TexturePreparation::Enabled() &&
+				(nQueueID == ResourceRequestID_Local || nQueueID == TextureQueue)
+				? dynamic_cast<CTextureProcessor*>(processor) : nullptr;
+			if (texture && texture->IsDeferred())
 			{
-				// Process the data
-				ResourceRequest->m_pDataProcessor->SetProcessorWorkerData(pThreadData);
-				hr = ResourceRequest->m_pDataProcessor->Process( pData, cDataSize );
+				pData = texture->m_pData;
+				cDataSize = texture->m_cBytes;
+			}
+			else
+#endif
+				hr = ResourceRequest->m_pDataLoader->Decompress(&pData, &cDataSize);
+			if (SUCCEEDED(hr))
+			{
+#ifdef PE_THREADED_TEXTURE_PREPARATION
+				// Move the existing request, including the owning archive buffer.
+				// Do not charge it twice or stall unrelated local/URL processors.
+				if (texture && nQueueID == ResourceRequestID_Local && !interruption_requested() &&
+					texture->DeferLargePng(*this, pData, cDataSize))
+				{
+					m_ProcessQueues[TextureQueue].try_push(ResourceRequest);
+					continue;
+				}
+#endif
+				processor->SetProcessorWorkerData(pThreadData);
+				hr = processor->Process(pData, cDataSize);
+#ifdef PE_THREADED_TEXTURE_PREPARATION
+				if (texture && texture->HasPreparedImage())
+					if (auto* loader = dynamic_cast<CTextureLoader*>(ResourceRequest->m_pDataLoader))
+						loader->CleanUp();
+#endif
 			}
 		}
 
@@ -934,19 +989,7 @@ int CAsyncLoader::ProcessingThreadProc(ProcessorWorkerThread* pThreadData)
 		}
 
 		
-		ResourceRequest->m_bLock = true;
-		if (ResourceRequest->m_pDataProcessor->IsDeviceObject())
-		{
-			// Add it to the RenderThreadQueue
-			if (m_RenderThreadQueue.try_push(ResourceRequest) == m_RenderThreadQueue.BufferOverFlow)
-			{
-				OUTPUT_LOG("ERROR: AsyncLoader process msg failed push to m_RenderThreadQueue because queue is full \n");
-			}
-		}
-		else
-		{
-			ProcessDeviceWorkItemImp(ResourceRequest);
-		}
+		DispatchProcessedRequest(ResourceRequest);
 	}
 	return 0;
 }
@@ -1028,8 +1071,7 @@ int ParaEngine::CAsyncLoader::AddWorkItem( IDataLoader* pDataLoader, IDataProces
 	if( ppDeviceObject)
 		*ppDeviceObject = NULL;
 
-	AddWorkItem(msg);
-	return S_OK;
+	return AddWorkItem(msg);
 #endif
 }
 
@@ -1048,25 +1090,61 @@ int ParaEngine::CAsyncLoader::AddWorkItem( ResourceRequest_ptr& msg)
 		ASSETS_LOG(Log_Remote, "AddWorkItem(%d) %s\n", (int)(msg->m_nProcessorQueueID), name);
 	}
 	int nSizeBytes = msg->m_pDataLoader->GetEstimatedSizeInBytes();
-
-	if(this->m_IOQueue.try_push(msg) != this->m_IOQueue.BufferOverFlow)
+	const bool device = msg->m_pDataProcessor->IsDeviceObject();
 	{
-		ParaEngine::Lock lock_(this->m_request_stats);
-		this->m_nRemainingBytes += nSizeBytes;
-		this->m_NumOutstandingResources ++;
-#ifdef EMSCRIPTEN_SINGLE_THREAD
-		for (auto& t : this->m_io_threads)
+		// Account before publication. A URL worker may finish immediately.
+		ParaEngine::Lock lock_(m_request_stats);
+		// URL requests never consume the device budget. Keep them independent
+		// of a stalled render queue and retain the original IO admission limit.
+		if (!device && m_IOQueue.size() >= MAX_RESOURCE_QUEUE_SIZE)
+			return E_FAIL;
+		const bool rejectDevice = device && m_NumOutstandingResources >= MAX_RESOURCE_QUEUE_SIZE;
+		++m_NumOutstandingResources;
+		m_nRemainingBytes += nSizeBytes;
+		if (rejectDevice)
 		{
-			if (t)
-				t->WakeUp();
+			// Never release the last device reference on a download worker.
+			// Queue only its failure notification, without reading or decoding.
+			if (msg->m_pHR)
+				*msg->m_pHR = E_FAIL;
+			msg->m_bLock = false;
+			msg->m_bError = true;
+			msg->m_last_error_code = E_FAIL;
+			if (DeviceWork::TraceEnabled())
+				msg->m_deviceQueuedUs = DeviceWork::NowUs();
+			m_RenderThreadQueue.try_push(msg);
+			return S_OK;
 		}
-#endif
+		m_IOQueue.try_push(msg);
 	}
-	else
+#ifdef EMSCRIPTEN_SINGLE_THREAD
+	for (auto& t : m_io_threads)
 	{
-		OUTPUT_LOG("warning: there is no more room in the CAsyncLoader worker queue for asset file %s\n", name);
+		if (t)
+			t->WakeUp();
 	}
+#endif
 	return S_OK;
+}
+
+void ParaEngine::CAsyncLoader::DispatchProcessedRequest(ResourceRequest_ptr& request)
+{
+	request->m_bLock = true;
+	if (request->m_pDataProcessor->IsDeviceObject())
+	{
+		if (DeviceWork::TraceEnabled())
+			request->m_deviceQueuedUs = DeviceWork::NowUs();
+		m_RenderThreadQueue.try_push(request);
+		return;
+	}
+
+	// URL completions run inline on the processing thread. This measures
+	// completion through callback dispatch, excluding later NPL execution.
+	const bool traceUrl = DeviceWork::TraceEnabled() && dynamic_cast<CUrlProcessor*>(request->m_pDataProcessor);
+	const auto start = traceUrl ? DeviceWork::NowUs() : 0;
+	ProcessDeviceWorkItemImp(request);
+	if (traceUrl)
+		OUTPUT_LOG("AsyncURL dispatchUs=%lld\n", static_cast<long long>(DeviceWork::NowUs() - start));
 }
 
 void ParaEngine::CAsyncLoader::ProcessDeviceWorkItemImp(ResourceRequest_ptr& ResourceRequest, bool bRetryLoads)
@@ -1082,7 +1160,9 @@ void ParaEngine::CAsyncLoader::ProcessDeviceWorkItemImp(ResourceRequest_ptr& Res
 			if (E_TRYAGAIN == hr && bRetryLoads && ResourceRequest->m_pDataProcessor->IsDeviceObject())
 			{
 				// add it back to the list
-				m_RenderThreadQueue.push(ResourceRequest);
+				if (DeviceWork::TraceEnabled())
+					ResourceRequest->m_deviceQueuedUs = DeviceWork::NowUs();
+				m_RenderThreadQueue.try_push(ResourceRequest);
 
 				// move on to the next guy
 				return;
@@ -1097,29 +1177,32 @@ void ParaEngine::CAsyncLoader::ProcessDeviceWorkItemImp(ResourceRequest_ptr& Res
 		}
 
 		ResourceRequest->m_bCopy = true;
-		if (ResourceRequest->m_pDataProcessor->IsDeviceObject())
+#ifdef PE_THREADED_TEXTURE_PREPARATION
+		// Prepared textures already own their CPU pixels. Their CopyToResource
+		// is a no-op, so finish the upload and release the budget in this tick.
+		auto* texture = !ResourceRequest->m_bError && TexturePreparation::Enabled()
+			? dynamic_cast<CTextureProcessor*>(ResourceRequest->m_pDataProcessor) : nullptr;
+		if (texture && texture->HasPreparedImage())
+			ResourceRequest->m_bLock = false;
+		else
+#endif
 		{
-			if (m_IOQueue.try_push(ResourceRequest) == m_IOQueue.BufferOverFlow)
+			if (ResourceRequest->m_pDataProcessor->IsDeviceObject())
 			{
-				OUTPUT_LOG("ERROR: AsyncLoader render msg(lock) failed push to m_IOQueue because queue is full\n");
-			}
+				m_IOQueue.try_push(ResourceRequest);
 #ifdef EMSCRIPTEN_SINGLE_THREAD
-			else
-			{
 				for (auto& t : m_io_threads)
 				{
 					if (t)
 						t->WakeUp();
 				}
-			}
 #endif
-		}
-		else
-		{
-			FileIOThreadProc_HandleRequest(ResourceRequest);
+			}
+			else
+				FileIOThreadProc_HandleRequest(ResourceRequest);
+			return;
 		}
 	}
-	else
 	{
 		// ASSETS_LOG(Log_Debug, "DEBUG: render msg(unlock) %s\n", ResourceRequest->m_pDataLoader->GetFileName());
 
@@ -1171,12 +1254,59 @@ void ParaEngine::CAsyncLoader::ProcessDeviceWorkItemImp(ResourceRequest_ptr& Res
 
 void ParaEngine::CAsyncLoader::ProcessDeviceWorkItems( int CurrentNumResourcesToService, bool bRetryLoads )
 {
-	HRESULT hr = S_OK;
-	ResourceRequest_ptr ResourceRequest;
+	DrainDeviceQueue(CurrentNumResourcesToService, bRetryLoads, 0);
+}
 
-	for( int i = 0; (i<CurrentNumResourcesToService) && m_RenderThreadQueue.try_pop(ResourceRequest); i++ )
+void ParaEngine::CAsyncLoader::ProcessFrameDeviceWork()
+{
+	bool guardPrepared = false;
+#if defined(_WIN64) && defined(PE_THREADED_TEXTURE_PREPARATION)
+	static const bool enabled = DeviceWork::GuardPreparedUploads(
+		std::getenv("PE_ASYNC_DEVICE_BUDGET_MS"), TexturePreparation::Enabled());
+	guardPrepared = enabled;
+#elif defined(_WIN32) && defined(PE_THREADED_TEXTURE_PREPARATION)
+	// Win32 also guards inline unlocks on low-core machines and when
+	// background preparation is explicitly disabled.
+	static const bool enabled = !std::getenv("PE_ASYNC_DEVICE_BUDGET_MS");
+	guardPrepared = enabled;
+#endif
+	DrainDeviceQueue(100, false, DeviceWork::FrameBudgetMs(), guardPrepared);
+}
+
+void ParaEngine::CAsyncLoader::DrainDeviceQueue(int count, bool retryLoads, int budgetMs, bool guardPrepared)
+{
+	bool (*isUpload)(const ResourceRequest_ptr&) = nullptr;
+#ifdef PE_THREADED_TEXTURE_PREPARATION
+	if (guardPrepared)
 	{
-		ProcessDeviceWorkItemImp(ResourceRequest, bRetryLoads);
+		isUpload = [](const ResourceRequest_ptr& request) {
+#if defined(_WIN32) && !defined(_WIN64)
+			// The synchronous path keeps the source until Destroy(). Its lock
+			// pass does no decode, so only classify the subsequent unlock.
+			if (!request->m_bError && !request->m_bLock)
+			{
+				auto* texture = dynamic_cast<CTextureProcessor*>(request->m_pDataProcessor);
+				return texture && texture->m_cBytes > 0 && TexturePreparation::PngReservation(
+					reinterpret_cast<const unsigned char*>(texture->m_pData), texture->m_cBytes) != 0;
+			}
+#endif
+			auto* texture = !request->m_bError && request->m_bLock
+				? dynamic_cast<CTextureProcessor*>(request->m_pDataProcessor) : nullptr;
+			return texture && texture->HasPreparedImage();
+		};
+	}
+#endif
+	const bool trace = DeviceWork::TraceEnabled();
+	const int depth = trace ? static_cast<int>(m_RenderThreadQueue.size()) : 0;
+	auto sample = DeviceWork::Drain<ResourceRequest_ptr>(m_RenderThreadQueue, count, budgetMs, trace,
+		[this, retryLoads](ResourceRequest_ptr& request) { ProcessDeviceWorkItemImp(request, retryLoads); },
+		DeviceWork::NowUs, isUpload);
+	if (trace && sample.count)
+	{
+		OUTPUT_LOG("AsyncDevice depth=%d remaining=%d items=%d budgetMs=%d hit=%d headWaitUs=%lld slowestUs=%lld elapsedUs=%lld endUs=%lld\n",
+			depth, static_cast<int>(m_RenderThreadQueue.size()), sample.count, sample.effectiveBudgetMs, int(sample.hitBudget),
+			static_cast<long long>(sample.headWaitUs), static_cast<long long>(sample.slowestUs),
+			static_cast<long long>(sample.elapsedUs), static_cast<long long>(DeviceWork::NowUs()));
 	}
 }
 

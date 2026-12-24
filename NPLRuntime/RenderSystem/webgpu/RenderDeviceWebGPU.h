@@ -34,7 +34,8 @@ namespace ParaEngine
 			WGPUTextureFormat surfaceFormat,
 			bool supportsBC,
 			bool supportsFloat32Filterable,
-			const std::string& adapterName);
+			const std::string& adapterName,
+			bool isSoftwareAdapter);
 		virtual ~RenderDeviceWebGPU() override;
 
 		bool Initialize(uint32_t width, uint32_t height, bool vsync);
@@ -167,7 +168,7 @@ namespace ParaEngine
 			uint64_t lastIbSize = 0;
 		};
 
-		void InitCaps();
+		void InitCaps(bool isSoftwareAdapter);
 		bool ConfigureSurface(uint32_t width, uint32_t height, bool vsync);
 		bool CreateDefaultResources(uint32_t width, uint32_t height);
 		bool EnsureSwapChainTexture();

@@ -18,8 +18,8 @@ elseif(APPLE)
 	target_link_libraries(libjpeg INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/mac/libjpeg.a)
 elseif(NPLRUNTIME_SERVER OR LINUX)
 	# The bundled Linux headers declare ABI 90 but the archive implements
-	# ABI 62. Use a matched pair for desktop texture and screenshot I/O.
-	if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NPLRUNTIME_SERVER)
+	# ABI 62 and is x86-only. ARM64 servers need the system pair too.
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (NOT NPLRUNTIME_SERVER OR NPL_LINUX_ARM64_CLIENT))
 		if(NPL_LINUX_ARM64_CLIENT)
 			find_package(JPEG REQUIRED)
 		else()

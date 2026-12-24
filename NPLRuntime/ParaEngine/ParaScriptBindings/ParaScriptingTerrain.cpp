@@ -370,11 +370,10 @@ namespace ParaScripting
 		return false;
 	}
 
-	void ParaTerrain::SaveBlockWorld(bool saveToTemp)
+	bool ParaTerrain::SaveBlockWorld(bool saveToTemp)
 	{
 		BlockWorldClient* mgr = BlockWorldClient::GetInstance();
-		if (mgr)
-			return mgr->SaveToFile(saveToTemp);
+		return mgr && mgr->SaveToFile(saveToTemp);
 	}
 
 	void ParaTerrain::DeleteAllBlocks()

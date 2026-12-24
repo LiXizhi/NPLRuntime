@@ -400,7 +400,7 @@ namespace ParaScripting
 
 		static bool IsInBlockWorld();
 
-		static void SaveBlockWorld(bool saveToTemp);
+		static bool SaveBlockWorld(bool saveToTemp);
 
 		static void DeleteAllBlocks();
 

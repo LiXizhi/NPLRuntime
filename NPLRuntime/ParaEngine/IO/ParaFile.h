@@ -7,6 +7,7 @@ namespace ParaEngine
 {
 	struct CParaFileInfo;
 	class CArchive;
+	enum class DiskFileMode;
 	
 	using namespace std;
 	
@@ -296,9 +297,8 @@ namespace ParaEngine
 		* @param filename: the file name to open. if it is "<memory>" and bReadOnly is false. it is a memory file. 
 		* @param bReadyOnly: if true, the file is loaded for read-only access.
 		*	The disk file is searched, then the ZIP files are searched. If false,
-		*	only the disk file is searched. On Windows this opens an update stream
-		*	at the beginning, creating a missing file and preserving existing data.
-		*	Use CreateNewFile to truncate. Disk streams have no backing buffer.
+		*	open a disk stream for update at byte zero, preserving existing content or creating
+		*	a missing file. Use CreateNewFile to truncate, or OpenAppendFile to append.
 		* @param relativePath: a relative path file name. it can be NULL,
 		*	in which case filename is treated as a root path name
 		* @param bUseCompressed: default to false. if this is true and the file is stored compressed on disk, it will be loaded as raw compressed file.
@@ -348,6 +348,7 @@ namespace ParaEngine
 		* @param bAutoMakeFilePath: if true, the file path will be created, if not exists
 		*/
 		PE_CORE_DECL bool CreateNewFile(const char* filename, bool bAutoMakeFilePath = true);
+		PE_CORE_DECL bool OpenAppendFile(const char* filename);
 		/**
 		* no longer release the file buffer when this file object is destroyed.
 		*/
@@ -410,9 +411,9 @@ namespace ParaEngine
 		*	1: FILE_CURRENT The starting point is the current value of the file pointer.
 		*	2: FILE_END The starting point is the current end-of-file position.
 		*/
-		void SetFilePointer(int lDistanceToMove, int dwMoveMethod);
+		bool SetFilePointer(int lDistanceToMove, int dwMoveMethod);
 #ifdef WIN32
-		bool TrySetFilePointer(int lDistanceToMove, int dwMoveMethod);
+		bool TrySetFilePointer(int distance, int method) { return SetFilePointer(distance, method); }
 #endif
 
 		/**
@@ -618,9 +619,9 @@ namespace ParaEngine
 		PE_CORE_DECL void seek(int offset);
 		PE_CORE_DECL void seekRelative(int offset);
 		PE_CORE_DECL void close();
-#ifdef WIN32
+		PE_CORE_DECL bool Flush();
+		PE_CORE_DECL bool CloseChecked();
 		bool IsDiskFileOpened() const { return m_bDiskFileOpened; }
-#endif
 
 		DWORD GetLastModifiedTime() const;
 		bool SetLastModifiedTime(DWORD lastWriteTime);
@@ -664,11 +665,9 @@ namespace ParaEngine
 		bool m_bIsCompressed : 1;
 		/** memory file opened */
 		bool m_bMemoryFile : 1;
-#ifdef WIN32
-		// A CRT update stream needs a positioning operation when changing direction.
+		// Update streams require a positioning operation when changing direction.
 		bool m_lastRead : 1;
 		bool m_lastWrite : 1;
-#endif
 		// Force alignment to next boundary.
 		DWORD: 0;
 		/// file buffer
@@ -688,5 +687,6 @@ namespace ParaEngine
 
 		DWORD m_lastModifiedTime;
 		bool m_restoreLastModifiedTimeAfterClose;
+		bool OpenFileImpl(const char* filename, DiskFileMode mode, const char* relativePath, bool bUseCompressed, uint32 dwWhereToOpen);
 	};
 }

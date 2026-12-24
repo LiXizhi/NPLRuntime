@@ -11,6 +11,8 @@
 #include "ParaEngine.h"
 #include "ZipArchive.h"
 #include "ZipWriter.h"
+#include "AsyncWorldBackup.h"
+#include <climits>
 #include "Framework/FileSystem/ReadFile.h"
 #include "MemReadFile.h"
 #include <algorithm>
@@ -532,16 +534,11 @@ int CZipArchive::GetFileCount()
 	return (int)(m_FileList.size());
 }
 
-bool CZipArchive::GeneratePkgFile2(const char *filename)
+// Keep a single PKG v2 index writer for disk archives and the immutable
+// XML payload sent to the background world save worker.
+template<class Output>
+static bool WritePkgIndexV2(Output& file, const std::vector<SZipFileEntryPtr>& entries, bool ignoreCase)
 {
-	CParaFile file;
-	if (!file.CreateNewFile(filename))
-		return false;
-
-	ParaEngine::Lock lock_(m_mutex);
-
-	ReBuild();
-
 	// pkg header
 	file.WriteString(".pkg", 4);
 	// version number
@@ -558,10 +555,10 @@ bool CZipArchive::GeneratePkgFile2(const char *filename)
 	file.WriteString(comments, nLen);
 
 	// IgnoreCase
-	file.WriteByte(m_bIgnoreCase ? 1 : 0);
+	file.WriteByte(ignoreCase ? 1 : 0);
 
 	// center directory
-	int nEntryNum = (int)(m_FileList.size());
+	int nEntryNum = (int)(entries.size());
 	file.WriteDWORD(nEntryNum);
 
 	int i = 0;
@@ -571,7 +568,7 @@ bool CZipArchive::GeneratePkgFile2(const char *filename)
 		// get name buff size
 		for (; i < nEntryNum; i++)
 		{
-			SZipFileEntry &entry = *(m_FileList[i].m_pEntry);
+			SZipFileEntry &entry = *(entries[i].m_pEntry);
 			nameBlockSize += entry.fileNameLen + 1;
 		}
 	}
@@ -585,7 +582,7 @@ bool CZipArchive::GeneratePkgFile2(const char *filename)
 		input.reserve(nameBlockSize);
 		for (i = 0; i < nEntryNum; i++)
 		{
-			SZipFileEntry &entry = *(m_FileList[i].m_pEntry);
+			SZipFileEntry &entry = *(entries[i].m_pEntry);
 			input += entry.zipFileName;
 			input.push_back(0);
 		}
@@ -603,7 +600,7 @@ bool CZipArchive::GeneratePkgFile2(const char *filename)
 
 		for (i = 0; i < nEntryNum; i++)
 		{
-			SZipFileEntry &entry = *(m_FileList[i].m_pEntry);
+			SZipFileEntry &entry = *(entries[i].m_pEntry);
 			file.write(entry.zipFileName, entry.fileNameLen);
 			file.WriteByte(0);
 		}
@@ -614,10 +611,10 @@ bool CZipArchive::GeneratePkgFile2(const char *filename)
 	DWORD nameOffset = 0;
 	for (i = 0; i < nEntryNum; ++i)
 	{
-		if (m_FileList[i].m_pEntry == nullptr)
+		if (entries[i].m_pEntry == nullptr)
 			continue;
 
-		SZipFileEntry &entry = *(m_FileList[i].m_pEntry);
+		SZipFileEntry &entry = *(entries[i].m_pEntry);
 		// name len
 		auto nFileNameLen = entry.fileNameLen;
 		file.write(&nFileNameLen, sizeof(WORD));
@@ -641,11 +638,72 @@ bool CZipArchive::GeneratePkgFile2(const char *filename)
 		dataPos += entry.CompressedSize;
 	}
 
+	return true;
+}
+
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+namespace
+{
+	// CParaFile memory streams use the NPL pool. Keep worker buffers local.
+	struct PackageIndex
+	{
+		std::string bytes;
+		void write(const void* data, size_t n) { bytes.append(static_cast<const char*>(data), n); }
+		void WriteString(const char* data, size_t n) { write(data, n); }
+		void WriteDWORD(DWORD value) { write(&value, sizeof(value)); }
+		void WriteByte(BYTE value) { write(&value, 1); }
+		size_t getPos() const { return bytes.size(); }
+	};
+}
+
+bool ParaEngine::AsyncWorldBackup::EncodePrivateXml(const std::string& xml, std::string& encoded)
+{
+	if (xml.empty() || xml.size() > INT_MAX) return false;
+	try
+	{
+		std::string compressed;
+		if (CZipWriter::Compress(compressed, xml.data(), static_cast<int>(xml.size())) != 1 ||
+			compressed.size() > INT_MAX) return false;
+		PackageIndex output;
+		// The legacy writer uses the default case-insensitive archive with
+		// a single deflated member named "data". No file manager is needed.
+		SZipFileEntry entry;
+		entry.SetFileName("data", 4);
+		entry.RefreshHash(true);
+		entry.CompressionMethod = 8;
+		entry.CompressedSize = static_cast<DWORD>(compressed.size());
+		entry.UncompressedSize = static_cast<DWORD>(xml.size());
+		if (!WritePkgIndexV2(output, {&entry}, true) || compressed.size() > INT_MAX - output.bytes.size()) return false;
+		output.bytes.append(compressed);
+		std::string().swap(compressed);
+
+		// Verify with the engine's ordinary in-memory XML archive reader.
+		std::string restored;
+		if (!GetFirstFileData(output.bytes.data(), output.bytes.size(), restored) || restored != xml) return false;
+		encoded.swap(output.bytes);
+		return true;
+	}
+	catch (...) { return false; }
+}
+#endif
+
+bool CZipArchive::GeneratePkgFile2(const char *filename)
+{
+	CParaFile file;
+	if (!file.CreateNewFile(filename))
+		return false;
+
+	ParaEngine::Lock lock_(m_mutex);
+
+	ReBuild();
+
+	if (!WritePkgIndexV2(file, m_FileList, m_bIgnoreCase)) return false;
+	const auto nEntryNum = static_cast<int>(m_FileList.size());
 	// write data
 	{
 		vector<unsigned char> cData;
 
-		for (i = 0; i < nEntryNum; ++i)
+		for (int i = 0; i < nEntryNum; ++i)
 		{
 			if (m_FileList[i].m_pEntry == nullptr)
 				continue;
@@ -1310,9 +1368,13 @@ bool CZipArchive::ReadFile(FileHandle &handle, LPVOID lpBuffer, DWORD nNumberOfB
 			return false;
 		}
 
-		// memset(pcData, 0, compressedSize );
-		m_pFile->seek(m_FileList[index].m_pEntry->fileDataPosition);
-		m_pFile->read(pcData, compressedSize);
+		if (!m_pFile->seek(m_FileList[index].m_pEntry->fileDataPosition) ||
+			m_pFile->read(pcData, compressedSize) != compressedSize)
+		{
+			delete[] pcData;
+			if (bCopyBuffer) delete[] (unsigned char*)pBuf;
+			return false;
+		}
 
 		// Setup the inflate stream.
 		z_stream stream;
@@ -1330,11 +1392,9 @@ bool CZipArchive::ReadFile(FileHandle &handle, LPVOID lpBuffer, DWORD nNumberOfB
 		if (err == Z_OK)
 		{
 			err = inflate(&stream, Z_FINISH);
+			const bool complete = err == Z_STREAM_END && stream.total_out == uncompressedSize;
 			inflateEnd(&stream);
-			if (err == Z_STREAM_END)
-				err = Z_OK;
-			err = Z_OK;
-			inflateEnd(&stream);
+			err = complete ? Z_OK : Z_DATA_ERROR;
 		}
 		delete[] pcData;
 		if (err == Z_OK)

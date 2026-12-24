@@ -1,7 +1,8 @@
 #pragma once
 
-#ifdef _WIN64
+#ifdef _WIN32
 #include <cstdio>
+#include <cstring>
 #elif defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
 #include <chrono>
 #include <cstdio>
@@ -15,7 +16,10 @@ namespace ParaEngine
 class FrameStageTrace
 {
 public:
-#ifdef _WIN64
+#ifndef _WIN32
+    struct RenderBreakdown { void Lap(const char*, int = -1) {} };
+#endif
+#ifdef _WIN32
     static void Mark(const char* stage, double requestedWaitMs = 0)
     {
         if (Enabled())
@@ -26,6 +30,16 @@ public:
     {
         if (Enabled())
             Current().Finish();
+    }
+
+    static void AwaitDispatch(double delayMs, const char* policy)
+    {
+        if (!Enabled())
+            return;
+        auto& trace = Current();
+        trace.Record(policy, delayMs);
+        trace.pendingAsync = true;
+        trace.waitPolicy = policy;
     }
 
 private:
@@ -40,6 +54,10 @@ private:
     bool overflow = false;
     LARGE_INTEGER frequency = {};
     double requestedMs = 0;
+    double actualWaitMs = 0;
+    const char* waitPolicy = "none";
+    bool pendingAsync = false;
+    unsigned waits = 0;
 
     // The collector can interrupt GUI drawing as well as the NPL update.
     // These boundaries are nested in the enclosing stage, never added to it.
@@ -51,10 +69,55 @@ private:
     };
     AtomicSample active = {}, longest = {};
     unsigned atomicCount = 0;
+    struct Detail { const char* name; LONGLONG ticks; bool render; };
+    Detail details[48] = {};
+    double sceneMs = 0, guiMs = 0;
+    LONGLONG maxChildTicks = 0;
+    int maxChildId = -1;
+    unsigned detailCount = 0;
+
+public:
+    // Nested measurements are reported alongside the enclosing stage. They
+    // must not split scene3D or move the attribution of a GC interruption.
+    class Breakdown
+    {
+        LARGE_INTEGER start{};
+    public:
+        Breakdown() { if (SlowStagesEnabled()) ::QueryPerformanceCounter(&start); }
+        void Lap(const char* name, int childId = -1, bool render = false)
+        {
+            if (!SlowStagesEnabled()) return;
+            LARGE_INTEGER now;
+            ::QueryPerformanceCounter(&now);
+            auto& t = Current();
+            unsigned i = 0;
+            while (i < t.detailCount && t.details[i].name != name) ++i;
+            if (i < sizeof(t.details) / sizeof(t.details[0]))
+            {
+                if (i == t.detailCount) t.details[t.detailCount++] = { name, 0, render };
+                t.details[i].ticks += now.QuadPart - start.QuadPart;
+            }
+            else
+                t.overflow = true;
+            if (childId >= 0 && now.QuadPart - start.QuadPart > t.maxChildTicks)
+            {
+                t.maxChildTicks = now.QuadPart - start.QuadPart;
+                t.maxChildId = childId;
+            }
+            start = now;
+        }
+    };
+    struct RenderBreakdown : Breakdown
+    {
+        void Lap(const char* name, int childId = -1) { Breakdown::Lap(name, childId, true); }
+    };
+private:
 
     FrameStageTrace()
     {
         ::QueryPerformanceFrequency(&frequency);
+        if (!SlowStagesEnabled())
+            return;
         // Keep clients compatible with older or alternative NPL runtimes.
         using Register = void (*)(void (*)(unsigned, unsigned));
         HMODULE module = ::GetModuleHandleW(L"lua.dll");
@@ -99,7 +162,7 @@ private:
             duration(0), duration(1), duration(2), duration(3), duration(4), longest.heapKB, atomicCount);
     }
 
-    static bool Enabled()
+    static bool SlowStagesEnabled()
     {
         static const bool enabled = [] {
             char value[2] = {};
@@ -107,13 +170,23 @@ private:
         }();
         return enabled;
     }
+    static bool AllFramesEnabled()
+    {
+        static const bool enabled = [] {
+            char value[2] = {};
+            return ::GetEnvironmentVariableA("PE_WINDOWS_FRAME_TRACE", value, sizeof(value)) == 1 && value[0] == '1';
+        }();
+        return enabled;
+    }
+    static bool Enabled() { return AllFramesEnabled() || SlowStagesEnabled(); }
     static FrameStageTrace& Current()
     {
         static thread_local FrameStageTrace trace;
         return trace;
     }
-    void Record(const char* stage, double wait)
+    double Record(const char* stage, double wait)
     {
+        const auto previous = count ? points[count - 1].qpc.QuadPart : 0;
         // Preserve both endpoints even when the host skips several renders.
         if (count == sizeof(points) / sizeof(points[0]))
         {
@@ -123,8 +196,22 @@ private:
         auto& point = points[count++];
         point.stage = stage;
         ::QueryPerformanceCounter(&point.qpc);
-        ::QueryThreadCycleTime(::GetCurrentThread(), &point.cycles);
+        if (SlowStagesEnabled())
+            ::QueryThreadCycleTime(::GetCurrentThread(), &point.cycles);
+        const double elapsed = (point.qpc.QuadPart - previous) * 1000.0 / frequency.QuadPart;
+        // A Present interval can include multiple dispatches if the FRC skips rendering.
+        if (std::strcmp(stage, "timer") == 0 || (pendingAsync && std::strcmp(stage, "dispatch") == 0))
+        {
+            if (!pendingAsync)
+                waitPolicy = "deadline";
+            pendingAsync = false;
+            actualWaitMs += elapsed;
+            ++waits;
+        }
+        if (std::strcmp(stage, "scene3D") == 0) sceneMs += elapsed;
+        if (std::strcmp(stage, "gui") == 0) guiMs += elapsed;
         requestedMs += wait;
+        return elapsed;
     }
     double Ms(unsigned first, unsigned last) const
     {
@@ -132,9 +219,19 @@ private:
     }
     void Finish()
     {
-        Record("presentCall", 0);
+        // postUI is the last boundary before IRenderDevice::Present.
+        const double presentMs = Record("presentCall", 0);
         const auto& last = points[count - 1];
-        if (points[0].stage == nullptr && Ms(0, count - 1) >= 24.0)
+        if (AllFramesEnabled() && points[0].stage == nullptr)
+        {
+            const double gap = Ms(0, count - 1);
+            OUTPUT_LOG("WindowsFrame tid=%lu hz=%lld end=%lld gapMs=%.3f workMs=%.3f presentMs=%.3f "
+                       "policy=%s waits=%u requestedMs=%.3f waitMs=%.3f wakeErrorMs=%.3f sceneMs=%.3f guiMs=%.3f\n",
+                ::GetCurrentThreadId(), frequency.QuadPart, last.qpc.QuadPart, gap,
+                gap - presentMs - actualWaitMs, presentMs, waitPolicy, waits, requestedMs, actualWaitMs,
+                actualWaitMs - requestedMs, sceneMs, guiMs);
+        }
+        if (SlowStagesEnabled() && points[0].stage == nullptr && Ms(0, count - 1) >= 24.0)
         {
             // Include raw boundaries for joining a callback or a lock wait to
             // the containing stage. A planned wait is not application work.
@@ -151,18 +248,46 @@ private:
                 }
                 pos += n;
             }
+            // Keep the original stage line within the logger's line limit.
+            // Match the render subtotals by the same thread and QPC endpoint.
+            char render[800] = {};
+            size_t used = 0;
+            for (unsigned i = 0; i < detailCount; ++i)
+            {
+                const bool extra = details[i].render;
+                size_t& length = extra ? used : pos;
+                const size_t remaining = (extra ? sizeof(render) : sizeof(stages)) - length;
+                const int n = std::snprintf((extra ? render : stages) + length, remaining, " sub_%s=%.3f",
+                    details[i].name, details[i].ticks * 1000.0 / frequency.QuadPart);
+                if (n < 0 || size_t(n) >= remaining)
+                {
+                    overflow = true;
+                    break;
+                }
+                length += n;
+            }
             stages[pos] = 0;
             OUTPUT_LOG("FrameStages tid=%lu hz=%lld prev=%lld end=%lld gap=%.3f requestedMs=%.3f overflow=%u%s\n",
                 ::GetCurrentThreadId(), frequency.QuadPart, points[0].qpc.QuadPart, last.qpc.QuadPart,
                 Ms(0, count - 1), requestedMs, unsigned(overflow), stages);
+            if (used)
+                OUTPUT_LOG("FrameRenderDetail tid=%lu end=%lld guiChildId=%d guiChildMs=%.3f%s\n",
+                    ::GetCurrentThreadId(), last.qpc.QuadPart, maxChildId, maxChildTicks * 1000.0 / frequency.QuadPart, render);
             LogAtomic();
         }
         points[0] = last;
         points[0].stage = nullptr;
         count = 1;
         atomicCount = 0;
+        detailCount = 0;
+        sceneMs = guiMs = 0;
+        maxChildTicks = 0;
+        maxChildId = -1;
         overflow = false;
         requestedMs = 0;
+        actualWaitMs = 0;
+        waitPolicy = "none";
+        waits = 0;
     }
 #elif defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
     // Aggregate on the render thread. Avoid per-frame logging on slow machines.
@@ -245,8 +370,6 @@ public:
 #else
     static void Mark(const char*, double = 0) {}
     static void Presented() {}
-#endif
-#if !defined(__linux__) || defined(ANDROID) || defined(__EMSCRIPTEN__)
     struct Breakdown { void Lap(const char*) {} };
 #endif
 };

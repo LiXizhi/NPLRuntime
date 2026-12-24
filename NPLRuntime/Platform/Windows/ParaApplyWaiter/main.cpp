@@ -7,324 +7,263 @@
 // Desc:	Tiny native launcher helper for 430/431 channel force update.
 //-----------------------------------------------------------------------------
 #include <windows.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <string>
 #include <vector>
-#include <set>
 #include <cstdio>
 #include <cstdlib>
-#include <cctype>
+#include <cerrno>
 
 namespace ParaApplyWaiter
 {
-	static std::string g_rootDir;
+	using std::wstring;
 
 	static void Log(const char* fmt, ...)
 	{
-		char msg[2048];
+		char msg[1024];
 		va_list args;
 		va_start(args, fmt);
-		vsnprintf(msg, sizeof(msg) - 1, fmt, args);
+		vsnprintf(msg, sizeof(msg), fmt, args);
 		va_end(args);
-		msg[sizeof(msg) - 1] = '\0';
-
 		SYSTEMTIME st;
 		GetLocalTime(&st);
-		char line[2200];
-		snprintf(line, sizeof(line) - 1, "[%04d-%02d-%02d %02d:%02d:%02d] [ParaApplyWaiter] %s\n",
+		char line[1200];
+		snprintf(line, sizeof(line), "[%04d-%02d-%02d %02d:%02d:%02d] [ParaApplyWaiter] %s\n",
 			st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, msg);
-		line[sizeof(line) - 1] = '\0';
-
 		OutputDebugStringA(line);
-
-		std::string logPath = g_rootDir + "auto_update_log.txt";
-		FILE* fp = fopen(logPath.c_str(), "ab");
-		if (fp)
+		if (FILE* fp = _wfopen(L"auto_update_log.txt", L"ab"))
 		{
-			fwrite(line, 1, strlen(line), fp);
+			fputs(line, fp);
 			fclose(fp);
 		}
 	}
 
-	static std::string ToLower(const std::string& s)
+	// Parse complete keys only. Quoted installation paths can contain spaces
+	// and text such as "waitPid=" that is not a separate argument.
+	struct Parameters
 	{
-		std::string r = s;
-		for (size_t i = 0; i < r.size(); ++i)
-			r[i] = (char)tolower((unsigned char)r[i]);
-		return r;
-	}
-
-	static std::string Trim(const std::string& s)
-	{
-		size_t b = s.find_first_not_of(" \t\r\n");
-		if (b == std::string::npos) return "";
-		size_t e = s.find_last_not_of(" \t\r\n");
-		return s.substr(b, e - b + 1);
-	}
-
-	struct CmdParams
-	{
-		static std::string Get(const std::string& cmdLine, const std::string& key, const std::string& def = "")
+		explicit Parameters(const wchar_t* command)
 		{
-			std::string lower = ToLower(cmdLine);
-			std::string k = ToLower(key) + "=";
-			size_t pos = lower.find(k);
-			if (pos == std::string::npos)
-				return def;
-			pos += k.size();
-			if (pos < cmdLine.size() && cmdLine[pos] == '"')
+			int count = 0;
+			if (auto argv = CommandLineToArgvW(command, &count))
 			{
-				size_t end = cmdLine.find('"', pos + 1);
-				if (end != std::string::npos)
-					return cmdLine.substr(pos + 1, end - pos - 1);
-				return cmdLine.substr(pos + 1);
+				for (int i = 1; i < count; ++i)
+					values.emplace_back(argv[i]);
+				LocalFree(argv);
 			}
-			size_t end = cmdLine.find(' ', pos);
-			if (end == std::string::npos)
-				end = cmdLine.size();
-			return cmdLine.substr(pos, end - pos);
 		}
+
+		wstring Get(const wchar_t* key, const wchar_t* fallback = L"") const
+		{
+			const size_t length = wcslen(key);
+			for (const auto& arg : values)
+				if (arg.size() > length && arg[length] == L'=' && !_wcsnicmp(arg.c_str(), key, length))
+					return arg.substr(length + 1);
+			return fallback;
+		}
+
+		bool Number(const wchar_t* key, const wchar_t* fallback, DWORD& result) const
+		{
+			const auto value = Get(key, fallback);
+			if (value.empty() || value.find_first_not_of(L"0123456789") != wstring::npos)
+				return false;
+			errno = 0;
+			result = wcstoul(value.c_str(), nullptr, 10);
+			return errno != ERANGE;
+		}
+
+		std::vector<wstring> values;
 	};
 
-	static std::string GetModuleDir()
+	static wstring FullPath(const wstring& name)
 	{
-		char path[MAX_PATH * 2] = { 0 };
-		GetModuleFileNameA(NULL, path, sizeof(path) - 1);
-		std::string dir = path;
-		size_t pos = dir.find_last_of("\\/");
-		if (pos != std::string::npos)
-			dir = dir.substr(0, pos + 1);
-		return dir;
+		if (name.empty()) return {};
+		std::vector<wchar_t> path(32768);
+		const DWORD n = GetFullPathNameW(name.c_str(), (DWORD)path.size(), path.data(), nullptr);
+		return n && n < path.size() ? wstring(path.data(), n) : wstring();
 	}
 
-	static bool IsAbsolutePath(const std::string& p)
+	static bool WaitForProcessExit(DWORD pid, DWORD timeoutSec)
 	{
-		return (p.size() >= 2 && p[1] == ':') || (p.size() >= 2 && p[0] == '\\' && p[1] == '\\');
-	}
-
-	static void WaitForProcessExit(DWORD pid, int timeoutSec)
-	{
-		if (pid == 0)
-			return;
-		HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
-		if (h == NULL)
+		if (!pid) return true;
+		HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+		if (!process)
 		{
-			Log("waitPid=%lu already exited (OpenProcess err=%lu)", (unsigned long)pid, (unsigned long)GetLastError());
-			return;
+			const DWORD error = GetLastError();
+			// An inaccessible process may still be saving a world.
+			Log("OpenProcess(%lu) failed err=%lu", pid, error);
+			return error == ERROR_INVALID_PARAMETER;
 		}
-		Log("waiting for game process %lu to exit (timeout %ds)...", (unsigned long)pid, timeoutSec);
-		DWORD waitMs = timeoutSec > 0 ? (DWORD)timeoutSec * 1000 : INFINITE;
-		DWORD r = WaitForSingleObject(h, waitMs);
-		if (r == WAIT_OBJECT_0)
-			Log("process %lu exited", (unsigned long)pid);
-		else if (r == WAIT_TIMEOUT)
-			Log("warning: timed out waiting for process %lu, continue anyway", (unsigned long)pid);
-		else
-			Log("warning: WaitForSingleObject returned %lu (err=%lu)", (unsigned long)r, (unsigned long)GetLastError());
-		CloseHandle(h);
-		Sleep(500);
+		Log("waiting for game process %lu to exit (timeout %lus)...", pid, timeoutSec);
+		const DWORD result = WaitForSingleObject(process, timeoutSec ? timeoutSec * 1000 : INFINITE);
+		CloseHandle(process);
+		if (result != WAIT_OBJECT_0)
+			Log("wait failed or timed out, leaving update pending (result=%lu)", result);
+		return result == WAIT_OBJECT_0;
 	}
 
-	static bool IsResidualEngineName(const std::string& exeNameLower)
+	// A second client may have unsaved edits. Do not kill it or recursively
+	// change attributes on the installation, user worlds or linked directories.
+	static bool InstallationBusy(const wstring& root, DWORD excludePid)
 	{
-		return exeNameLower == "paraengineclient.exe" || exeNameLower == "paracraft.mem.exe";
-	}
-
-	static int KillResidualEngines(const std::set<DWORD>& excludePids, const char* selfExeName, const char* launcherExeName)
-	{
-		int killed = 0;
-		std::string selfLower = ToLower(selfExeName ? selfExeName : "");
-		std::string launcherLower = ToLower(launcherExeName ? launcherExeName : "");
-		std::string rootLower = ToLower(g_rootDir);
-
 		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-		if (snap == INVALID_HANDLE_VALUE)
+		if (snap == INVALID_HANDLE_VALUE) return true;
+		PROCESSENTRY32W entry = {};
+		entry.dwSize = sizeof(entry);
+		bool busy = false;
+		for (BOOL ok = Process32FirstW(snap, &entry); ok; ok = Process32NextW(snap, &entry))
 		{
-			Log("warning: CreateToolhelp32Snapshot failed err=%lu", (unsigned long)GetLastError());
-			return 0;
-		}
-		PROCESSENTRY32 pe;
-		pe.dwSize = sizeof(pe);
-		if (Process32First(snap, &pe))
-		{
-			do
-			{
-				DWORD pid = pe.th32ProcessID;
-				if (excludePids.count(pid) > 0)
-					continue;
-				std::string exeLower = ToLower(pe.szExeFile);
-				if (exeLower == selfLower || exeLower == launcherLower)
-					continue;
-				if (!IsResidualEngineName(exeLower))
-					continue;
-				std::string imgLower;
-				HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
-				if (hProc)
-				{
-					char img[MAX_PATH * 2] = { 0 };
-					DWORD size = sizeof(img) - 1;
-					if (QueryFullProcessImageNameA(hProc, 0, img, &size))
-						imgLower = ToLower(img);
-					if (imgLower.empty() || imgLower.compare(0, rootLower.size(), rootLower) != 0)
-					{
-						CloseHandle(hProc);
-						continue;
-					}
-					if (TerminateProcess(hProc, 0))
-					{
-						Log("killed residual engine process %lu (%s)", (unsigned long)pid, pe.szExeFile);
-						++killed;
-					}
-					else
-					{
-						Log("warning: failed to kill process %lu err=%lu", (unsigned long)pid, (unsigned long)GetLastError());
-					}
-					CloseHandle(hProc);
-				}
-			} while (Process32Next(snap, &pe));
+			if (entry.th32ProcessID == excludePid || (_wcsicmp(entry.szExeFile, L"ParaEngineClient.exe")
+				&& _wcsicmp(entry.szExeFile, L"ParaCraft.mem.exe")))
+				continue;
+			HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+			if (!process) continue;
+			std::vector<wchar_t> path(32768);
+			DWORD size = (DWORD)path.size();
+			busy = QueryFullProcessImageNameW(process, 0, path.data(), &size)
+				&& !_wcsnicmp(path.data(), root.c_str(), root.size());
+			CloseHandle(process);
+			if (busy) break;
 		}
 		CloseHandle(snap);
-		return killed;
+		return busy;
 	}
 
-	static int ClearReadOnlyRecursive(const std::string& dir, int depth = 0)
+	static bool ReadText(const wstring& path, wstring& value)
 	{
-		if (depth > 32)
-			return 0;
-		int count = 0;
-		std::string pattern = dir + "*";
-		WIN32_FIND_DATAA fd;
-		HANDLE h = FindFirstFileA(pattern.c_str(), &fd);
-		if (h == INVALID_HANDLE_VALUE)
-			return 0;
-		do
+		// Windows limits the UTF-16 command line to 32767 characters.
+		HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE) return false;
+		LARGE_INTEGER length;
+		DWORD read = 0;
+		bool ok = GetFileSizeEx(file, &length) && length.QuadPart > 0 && length.QuadPart <= 32767 * 4;
+		std::string bytes(ok ? (size_t)length.QuadPart : 0, 0);
+		ok = ok && ReadFile(file, bytes.data(), (DWORD)bytes.size(), &read, nullptr) && read == bytes.size();
+		CloseHandle(file);
+		if (!ok || bytes.find('\0') != std::string::npos) return false;
+		// New NPL commands use UTF-8. Older clients also emit the system code page.
+		value.resize(bytes.size());
+		int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), read, value.data(), (int)value.size());
+		if (!n)
+			n = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, bytes.data(), read, value.data(), (int)value.size());
+		if (!n) return false;
+		value.resize(n);
+		value.erase(0, value.find_first_not_of(L"\ufeff \t\r\n"));
+		value.erase(value.find_last_not_of(L" \t\r\n") + 1);
+		return !value.empty() && value.find_first_of(L"\r\n") == wstring::npos;
+	}
+
+	struct Handoff
+	{
+		wstring command, version;
+		BY_HANDLE_FILE_INFORMATION manifest = {};
+
+		bool Read(const wstring& cmdFile)
 		{
-			if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
-				continue;
-			std::string full = dir + fd.cFileName;
-			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-			{
-				count += ClearReadOnlyRecursive(full + "\\", depth + 1);
-			}
-			else if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
-			{
-				if (SetFileAttributesA(full.c_str(), fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY))
-					++count;
-			}
-		} while (FindNextFileA(h, &fd));
-		FindClose(h);
-		return count;
-	}
+			if (!ReadText(cmdFile, command)) return false;
+			const Parameters args((L"launcher " + command).c_str());
+			const auto directory = cmdFile.substr(0, cmdFile.find_last_of(L"\\/") + 1);
+			const auto list = FullPath(args.Get(L"applyManifestFile"));
+			const auto ver = FullPath(args.Get(L"applyVerFile"));
+			if (_wcsicmp(list.c_str(), (directory + L"430apply.manifest").c_str())
+				|| _wcsicmp(ver.c_str(), (directory + L"430applyVer.txt").c_str())
+				|| !ReadText(ver, version) || version.compare(0, 4, L"ver=") != 0 || version.size() <= 4)
+				return false;
 
-	static std::string ReadTextFile(const std::string& path)
-	{
-		FILE* fp = fopen(path.c_str(), "rb");
-		if (!fp)
-			return "";
-		std::string content;
-		char buf[4096];
-		size_t n;
-		while ((n = fread(buf, 1, sizeof(buf), fp)) > 0)
-			content.append(buf, n);
-		fclose(fp);
-		return content;
-	}
+			// Match the installation named by NPL, not the bitness of this
+			// helper. A Win32 launcher can manage an x64 installation.
+			const auto arch = args.Get(L"updateArchitecture");
+			const auto cache = args.Get(L"430storagePath");
+			if (!arch.empty() || !cache.empty())
+			{
+				if ((arch != L"x86" && arch != L"x64") || cache != L"caches/" + arch + L"/"
+					|| args.Get(L"updateAppId").empty()
+					|| _wcsicmp(list.c_str(), FullPath(cache + L"430apply.manifest").c_str()))
+					return false;
+			}
+			else if (!_wcsicmp(list.c_str(), FullPath(L"caches/x86/430apply.manifest").c_str())
+				|| !_wcsicmp(list.c_str(), FullPath(L"caches/x64/430apply.manifest").c_str()))
+				return false;
 
-	static const char* GetSelfExeName()
-	{
-		static char name[MAX_PATH] = { 0 };
-		if (name[0] == 0)
-		{
-			char path[MAX_PATH * 2] = { 0 };
-			GetModuleFileNameA(NULL, path, sizeof(path) - 1);
-			std::string p = path;
-			size_t pos = p.find_last_of("\\/");
-			snprintf(name, sizeof(name) - 1, "%s", (pos != std::string::npos) ? p.c_str() + pos + 1 : p.c_str());
+			HANDLE file = CreateFileW(list.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (file == INVALID_HANDLE_VALUE) return false;
+			bool ok = GetFileInformationByHandle(file, &manifest) && (manifest.nFileSizeLow || manifest.nFileSizeHigh);
+			CloseHandle(file);
+			return ok;
 		}
-		return name;
-	}
+
+		bool Matches(const Handoff& next) const
+		{
+			return command == next.command && version == next.version
+				&& manifest.dwVolumeSerialNumber == next.manifest.dwVolumeSerialNumber
+				&& manifest.nFileIndexHigh == next.manifest.nFileIndexHigh
+				&& manifest.nFileIndexLow == next.manifest.nFileIndexLow
+				&& manifest.nFileSizeHigh == next.manifest.nFileSizeHigh
+				&& manifest.nFileSizeLow == next.manifest.nFileSizeLow
+				&& CompareFileTime(&manifest.ftLastWriteTime, &next.manifest.ftLastWriteTime) == 0;
+		}
+	};
 }
 
-int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR lpCmdLine, int)
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 {
 	using namespace ParaApplyWaiter;
+	const Parameters options(GetCommandLineW());
+	std::vector<wchar_t> module(32768);
+	DWORD n = GetModuleFileNameW(nullptr, module.data(), (DWORD)module.size());
+	if (!n || n >= module.size()) return 1;
+	const wstring exe(module.data(), n);
+	const auto dir = exe.substr(0, exe.find_last_of(L"\\/") + 1);
+	if (!SetCurrentDirectoryW(dir.c_str())) return 1;
+	auto root = FullPath(options.Get(L"rootDir", L"."));
+	if (root.empty() || !SetCurrentDirectoryW(root.c_str())) return 1;
+	if (root.back() != L'\\') root.push_back(L'\\');
 
-	g_rootDir = GetModuleDir();
-	SetCurrentDirectoryA(g_rootDir.c_str());
+	DWORD pid, timeoutSec, exclude;
+	if (!options.Number(L"waitPid", L"0", pid) || !options.Number(L"waitTimeoutSec", L"180", timeoutSec)
+		|| timeoutSec >= INFINITE / 1000 || !options.Number(L"excludePid", L"0", exclude))
+		return 1;
+	if (!_wcsicmp(options.Get(L"cleanMode").c_str(), L"true"))
+		return InstallationBusy(root, exclude) ? 1 : 0;
 
-	std::string cmdLine = lpCmdLine ? lpCmdLine : "";
-	std::string targetDir = CmdParams::Get(cmdLine, "rootDir", "");
-	if (!targetDir.empty())
+	const auto launcher = FullPath(options.Get(L"launcherExe", L"ParaCraft.exe"));
+	const auto cmdFile = FullPath(options.Get(L"cmdFile", L"caches/430applyCmd.txt"));
+	Handoff initial, current;
+	if (launcher.empty() || !initial.Read(cmdFile))
 	{
-		if (targetDir.back() != '\\' && targetDir.back() != '/')
-			targetDir.push_back('\\');
-		g_rootDir = targetDir;
+		Log("missing or invalid update command, manifest or version");
+		return 1;
 	}
-	std::string launcherExe = CmdParams::Get(cmdLine, "launcherExe", "ParaCraft.exe");
-	bool cleanMode = ToLower(CmdParams::Get(cmdLine, "cleanMode", "false")) == "true";
-	DWORD waitPid = (DWORD)atoi(CmdParams::Get(cmdLine, "waitPid", "0").c_str());
-	DWORD excludePid = (DWORD)atoi(CmdParams::Get(cmdLine, "excludePid", "0").c_str());
-	int waitTimeoutSec = atoi(CmdParams::Get(cmdLine, "waitTimeoutSec", "180").c_str());
-	std::string cmdFile = CmdParams::Get(cmdLine, "cmdFile", "caches/430applyCmd.txt");
-
-	Log("started, cmdline: %s", cmdLine.c_str());
-
-	std::set<DWORD> excludePids;
-	excludePids.insert(GetCurrentProcessId());
-	if (excludePid != 0)
-		excludePids.insert(excludePid);
-
-	if (cleanMode)
+	if (!WaitForProcessExit(pid, timeoutSec)) return 1;
+	if (InstallationBusy(root, 0))
 	{
-		int killed = KillResidualEngines(excludePids, GetSelfExeName(), launcherExe.c_str());
-		int cleared = ClearReadOnlyRecursive(g_rootDir);
-		Log("cleanMode: killed %d residual process(es), cleared read-only on %d file(s)", killed, cleared);
-		return 0;
+		Log("another client is running in this installation, leaving update pending");
+		return 1;
+	}
+	// A separate check may withdraw the package or publish a new batch while
+	// this process waits. Never apply the new batch on behalf of an old one.
+	if (!current.Read(cmdFile) || !initial.Matches(current))
+	{
+		Log("update changed or was withdrawn while waiting");
+		return 1;
 	}
 
-	if (waitPid != 0)
-		WaitForProcessExit(waitPid, waitTimeoutSec);
-
-	int killed = KillResidualEngines(excludePids, GetSelfExeName(), launcherExe.c_str());
-	if (killed > 0)
-		Sleep(500);
-
-	int cleared = ClearReadOnlyRecursive(g_rootDir);
-	if (cleared > 0)
-		Log("cleared read-only on %d file(s)", cleared);
-
-	if (!IsAbsolutePath(cmdFile))
-		cmdFile = g_rootDir + cmdFile;
-	std::string args = Trim(ReadTextFile(cmdFile));
-	if (args.empty())
-		Log("warning: cmd file %s missing or empty, launching with empty args", cmdFile.c_str());
-
-	std::string launcherPath = IsAbsolutePath(launcherExe) ? launcherExe : (g_rootDir + launcherExe);
-
-	std::string fullCmd = "\"" + launcherPath + "\"";
-	if (!args.empty())
-		fullCmd += " " + args;
-
-	Log("starting launcher: %s", fullCmd.c_str());
-
-	STARTUPINFOA si;
-	PROCESS_INFORMATION pi;
-	ZeroMemory(&si, sizeof(si));
+	wstring command = L"\"" + launcher + L"\" " + current.command;
+	STARTUPINFOW si = {};
 	si.cb = sizeof(si);
-	ZeroMemory(&pi, sizeof(pi));
-
-	std::vector<char> cmdBuf(fullCmd.begin(), fullCmd.end());
-	cmdBuf.push_back('\0');
-
-	if (!CreateProcessA(NULL, cmdBuf.data(), NULL, NULL, FALSE, 0, NULL, g_rootDir.c_str(), &si, &pi))
+	PROCESS_INFORMATION pi = {};
+	if (!CreateProcessW(launcher.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, root.c_str(), &si, &pi))
 	{
-		DWORD err = GetLastError();
-		Log("error: CreateProcess failed err=%lu", (unsigned long)err);
-		if (GetEnvironmentVariableA("PARAENGINE_NO_CRASH_DIALOG", nullptr, 0) == 0)
+		const DWORD error = GetLastError();
+		Log("CreateProcess failed err=%lu", error);
+		if (!GetEnvironmentVariableW(L"PARAENGINE_NO_CRASH_DIALOG", nullptr, 0))
 		{
-			char msg[1024];
-			snprintf(msg, sizeof(msg) - 1, "Failed to start %s (error %lu). Please restart the application.", launcherPath.c_str(), (unsigned long)err);
-			MessageBoxA(NULL, msg, "ParaCraft Update", MB_OK | MB_ICONERROR);
+			wstring message = L"Failed to start " + launcher + L" (error " + std::to_wstring(error)
+				+ L"). Please restart the application.";
+			MessageBoxW(nullptr, message.c_str(), L"ParaCraft Update", MB_OK | MB_ICONERROR);
 		}
 		return 2;
 	}

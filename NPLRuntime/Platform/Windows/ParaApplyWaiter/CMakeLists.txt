@@ -15,7 +15,7 @@ set_target_properties(ParaApplyWaiter PROPERTIES
 	DEBUG_OUTPUT_NAME "ParaApplyWaiter_d"
 )
 
-if(MSVC)
+if(MSVC AND NOT PARAENGINE_COMPILE_LIB)
 	ADD_CUSTOM_COMMAND(
 		TARGET ParaApplyWaiter
 		POST_BUILD

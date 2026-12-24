@@ -93,7 +93,7 @@ namespace ParaEngine
 		virtual float GetFPS() override;
 		virtual void UpdateFrameStats(double fTime);
 		
-		void Render();
+		bool Render();
 		void HandleUserInput();
 		/** this function is called whenever the application is disabled or enabled. usually called when receiving the WM_ACTIVATEAPP message.
 		* [main thread only]

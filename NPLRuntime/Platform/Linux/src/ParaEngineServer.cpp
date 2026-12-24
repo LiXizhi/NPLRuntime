@@ -18,6 +18,10 @@
 #include "ParaEngineService.h"
 
 #include "util/keyboard.h"
+#ifdef __linux__
+#include <csignal>
+#include <unistd.h>
+#endif
 
 using namespace ParaEngine;
 
@@ -28,6 +32,22 @@ ParaEngine::IParaEngineApp* CreateParaEngineApp()
 
 int main(int argc, char **argv)
 {
+#ifdef __linux__
+	// Accept termination requests before app construction starts the workers.
+	// A launcher may have blocked these signals or ignored SIGINT.
+	struct sigaction action = {};
+	action.sa_handler = CParaEngineService::Signal_Handler;
+	sigemptyset(&action.sa_mask);
+	action.sa_flags = SA_RESTART;
+	sigset_t stopSignals;
+	sigemptyset(&stopSignals);
+	sigaddset(&stopSignals, SIGTERM);
+	sigaddset(&stopSignals, SIGINT);
+	if (sigaction(SIGTERM, &action, nullptr) || sigaction(SIGINT, &action, nullptr) ||
+		sigprocmask(SIG_UNBLOCK, &stopSignals, nullptr))
+		return EXIT_FAILURE;
+	std::signal(SIGPIPE, SIG_IGN);
+#endif
 	int exit_code = 0;
 
 	bool bServiceMode = false;
@@ -52,13 +72,24 @@ int main(int argc, char **argv)
 		}
 		else if (argv[i])
 		{
-			if (sCmdLine.empty())
-				sCmdLine = argv[i];
-			else
+			std::string arg(argv[i]);
+#ifdef __linux__
+			// POSIX shells remove quotes. Preserve a script or key=value as
+			// one argument in the engine's space-delimited command line.
+			if (arg.find('=') == std::string::npos && arg.size() >= 4 &&
+				(arg.compare(arg.size() - 4, 4, ".lua") == 0 || arg.compare(arg.size() - 4, 4, ".npl") == 0))
+				arg.insert(0, "bootstrapper=");
+			const auto eq = arg.find('=');
+			if (eq != std::string::npos && arg.find('"') == std::string::npos &&
+				(arg.find_first_of(" \t", eq + 1) != std::string::npos ||
+				 (arg.compare(0, 13, "bootstrapper=") == 0 && arg.find_first_of(",;") != std::string::npos)))
 			{
-				sCmdLine += " ";
-				sCmdLine += argv[i];
+				arg.insert(eq + 1, 1, '"');
+				arg.push_back('"');
 			}
+#endif
+			if (!sCmdLine.empty()) sCmdLine += " ";
+			sCmdLine += arg;
 		}
 	}
 
@@ -73,7 +104,11 @@ int main(int argc, char **argv)
 	ParaEngine::CParaEngineServerApp myServerApp(sCmdLine.c_str());
 	ParaEngine::CParaEngineService service;
 
+#ifdef __linux__
+	service.AcceptKeyStroke(!bServiceMode && !bInterpreterMode && isatty(STDIN_FILENO));
+#else
 	service.AcceptKeyStroke(!bServiceMode && !bInterpreterMode);
+#endif
 
 	exit_code = service.Run((argc>0) ? sCmdLine.c_str() : NULL, &myServerApp);
 

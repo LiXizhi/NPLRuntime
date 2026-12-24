@@ -9,6 +9,10 @@ add_library(RenderSystemRHICore
     RHIBackendRegistry.cpp
 )
 
+if (WIN32)
+    target_sources(RenderSystemRHICore PRIVATE WindowsAdapterSelection.cpp WindowsAdapterSelection.h)
+endif()
+
 target_include_directories(RenderSystemRHICore PUBLIC
     ${PROJECT_SOURCE_DIR}/ParaEngine/Framework/Interface
     ${PROJECT_SOURCE_DIR}/ParaEngine/renderer

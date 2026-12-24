@@ -227,6 +227,7 @@ namespace ParaEngine
         ATTRIBUTE_METHOD1(ParaEngineSettings, IsMobilePlatform_s, bool*) { *p1 = cls->IsMobilePlatform(); return S_OK; }
         
         ATTRIBUTE_METHOD1(ParaEngineSettings, Is64BitsSystem_s, bool*) { *p1 = cls->Is64BitsSystem(); return S_OK; }
+        ATTRIBUTE_METHOD1(ParaEngineSettings, SupportsSafeDownloadResume_s, bool*) { *p1 = true; return S_OK; }
 
         ATTRIBUTE_METHOD(ParaEngineSettings, RecreateRenderer_s) { cls->RecreateRenderer(); return S_OK; }
 
