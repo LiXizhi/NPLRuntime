@@ -45,13 +45,14 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(BlockRegion, GetChunksLoaded_s, int*) { *p1 = cls->GetChunksLoaded(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, SetChunksLoaded_s, int) { cls->SetChunksLoaded((uint32)p1); return S_OK; }
 
+		ATTRIBUTE_METHOD1(BlockRegion, HasLoadFailed_s, bool*) { *p1 = cls->HasLoadFailed(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, IsLocked_s, bool*) { *p1 = !cls->CanClear(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, IsRegionWriteOwner_s, bool*) { *p1 = cls->IsRegionWriteOwner(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, SetLocked_s, bool) { cls->SetLocked(p1); return S_OK; }
 
 		ATTRIBUTE_METHOD1(BlockRegion, IsModified_s, bool*) { *p1 = cls->IsModified(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, SetModified_s, bool) { cls->SetModified(p1); return S_OK; }
-		ATTRIBUTE_METHOD1(BlockRegion, LoadFromFile_s, const char*) { return cls->TryLoadFromFile(p1) ? S_OK : E_FAIL; }
+		ATTRIBUTE_METHOD1(BlockRegion, LoadFromFile_s, const char*) { return cls->TryLoadFromFile(p1) && !cls->HasLoadFailed() ? S_OK : E_FAIL; }
 		ATTRIBUTE_METHOD1(BlockRegion, SaveToFile_s, const char*) { cls->SaveToFile(p1); return S_OK; }
 		
 		ATTRIBUTE_METHOD1(BlockRegion, GetTag_s, const char**) { *p1 = cls->GetTag().c_str(); return S_OK; }
@@ -72,6 +73,9 @@ namespace ParaEngine
 
 		/* if locked, all block access functions takes no effect. Since it is either being loaded or saved asynchronously. */
 		bool IsLocked();
+		bool HasLoadFailed() const { return m_loadFailed; }
+		bool IsLoading() const { return m_loading && !m_loadFailed; }
+		bool CanUnload() const { return !m_bIsLocked && !m_loading && m_nEventAsyncLoadWorldFinished == LoadIdle; }
 		void SetLocked(bool bLocked);
 		bool IsRegionWriteOwner() { return m_bIsLocked && m_readWriteLock.IsCurrentThreadHasWriterLock(); }
 		bool TryLoadFromFile(const char* filename);
@@ -149,6 +153,11 @@ namespace ParaEngine
 		bool AcceptPublishedSave(const RegionSaveSnapshot& snapshot);
 
 		void Load();
+		// Owner thread only. Retry the original world, never a script import.
+		bool RetryLoad();
+		// Check a previous session's staged bytes without a live world or callbacks.
+		static bool ValidateStagedFile(const std::string& path, int size);
+		bool NeedsFileProtection() const { return m_loadFailed || m_loadAttempts != 0; }
 
 		// called every frame move 
 		void OnFrameMove();
@@ -156,7 +165,7 @@ namespace ParaEngine
 		void OnLoadWorldFinished();
 		void OnUnloadWorld();
 
-		bool CanClear() const { return !m_bIsLocked && !m_loading && m_nEventAsyncLoadWorldFinished == 0; }
+		bool CanClear() const { return CanUnload() && !m_loadFailed; }
 		void DeleteAllBlocks();
 		bool LastClearSucceeded() const { return m_lastClearSucceeded; }
 		ATTRIBUTE_METHOD1(BlockRegion, LastClearSucceeded_s, bool*) { *p1 = cls->LastClearSucceeded(); return S_OK; }
@@ -261,7 +270,6 @@ namespace ParaEngine
 
 		CBlockWorld* GetBlockWorld();
 
-		void LoadWorldThreadFunc();
 		void LoadFromFile(const char* sFilename = NULL);
 
 		void BeginRead();
@@ -281,6 +289,9 @@ namespace ParaEngine
 		bool PublishSave(const std::string& staging, const std::string& filename, bool extended);
 		void CompleteSave(const std::string& filename, bool extended);
 
+		void StartAsyncRead();
+		void ClearBlockData();
+		void ParseRegion(CParaFile* pFile);
 		void ParserFile(CParaFile* pFile);
 		void ParserFile1_0(CParaFile* pFile);
 
@@ -336,8 +347,13 @@ namespace ParaEngine
 		BlockReadWriteLock m_readWriteLock;
 
 		std::thread m_thread;
-		std::atomic<int32> m_nEventAsyncLoadWorldFinished;
+		enum LoadEvent { LoadFinishing = -1, LoadIdle, LoadSucceeded, LoadMissing, LoadError };
+		std::atomic<LoadEvent> m_nEventAsyncLoadWorldFinished{LoadIdle};
+		std::atomic<bool> m_loadFailed{false};
 		bool m_cacheLoadedSurface = false;
+		bool m_retryStaged = false;
+		unsigned m_loadAttempts = 0;
+		std::chrono::steady_clock::time_point m_nextLoadRetry{};
 		uint32 m_nChunksLoaded;
 
 		std::string m_sName;

@@ -106,6 +106,7 @@ namespace ParaEngine
 		bool InitCommandLineParams() override;
 		void LoadAndApplySettings();
 		bool UpdateScreenDevice();
+		void FinishScreenReset();
 		bool UpdateViewPort();
 		void ApplyFullscreenWindowStyle(HWND hWnd, bool bFullscreen);
 		void handle_mainloop_timer(const boost::system::error_code& err);
@@ -153,6 +154,8 @@ namespace ParaEngine
 		bool m_bUpdateScreenDevice;
 		bool m_bSizeChanged;
 		bool m_deviceResetPending = false;
+		WindowsGraphicsRecovery::ScreenReset m_screenReset;
+		std::optional<bool> m_renderBeforeReset;
 		bool m_bModeChanged;
 		bool m_bAllowWindowClosing;
 		bool m_bHasNewConfig;

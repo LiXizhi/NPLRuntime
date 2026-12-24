@@ -2634,10 +2634,10 @@ namespace
 	const char* JoltCpuRequirements()
 	{
 #ifdef _WIN32
-		if (RuntimeCapabilities::Current().process == RuntimeCapabilities::Architecture::X64)
-			return "SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT";
+		if (RuntimeCapabilities::Win32JoltUsesSse2 && RuntimeCapabilities::Current().process == RuntimeCapabilities::Architecture::X86)
+			return "SSE2";
 #endif
-		return "SSE4.1 and SSE4.2";
+		return "SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT";
 	}
 
 	bool CanLoadJolt()
@@ -2731,7 +2731,7 @@ IParaPhysics* CPhysicsWorld::GetPhysicsInterface()
 	const bool wantJolt = strcmp(GetPhysicsEngine(), "jolt") == 0;
 	const bool allowJolt = CanLoadJolt();
 	if (!allowJolt)
-		OUTPUT_LOG("physics: skipping Jolt, %s are required\n", JoltCpuRequirements());
+		OUTPUT_LOG("physics: skipping Jolt, requires %s\n", JoltCpuRequirements());
 	m_pPhysicsWorld = RuntimeCapabilities::CreatePhysics<IParaPhysics>(wantJolt, allowJolt,
 		[](bool jolt) -> IParaPhysics* {
 #ifdef PHYSICS_STATICLIB

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <chrono>
 #include <string>
 #include <string_view>
 
@@ -12,6 +13,25 @@ namespace ParaEngine
 	{
 	public:
 		enum class Startup { Default, Trial, SuccessfulTrial, ConfirmedDeviceLoss };
+		// A failed resize does not imply device loss. Bound the burst of fast
+		// retries, then poll slowly so the session can recover without input.
+		struct ScreenReset
+		{
+			using Clock = std::chrono::steady_clock;
+			enum class Action { Retry, RestoreWindow, Suspend };
+			unsigned failures = 0;
+			Clock::time_point nextAttempt{};
+			bool Suspended() const { return nextAttempt != Clock::time_point{}; }
+			bool RetryDue(Clock::time_point now) const { return Suspended() && now >= nextAttempt; }
+			Action Failed(bool windowed, Clock::time_point now)
+			{
+				if (failures < 3) ++failures;
+				if (failures < 3) return Action::Retry;
+				if (!windowed) return Action::RestoreWindow;
+				nextAttempt = now + std::chrono::seconds(1);
+				return Action::Suspend;
+			}
+		};
 		// Keep the process restart budget separate from the persistent driver
 		// preference and from configuration appended by VerifyCommandLine.
 		struct Restart

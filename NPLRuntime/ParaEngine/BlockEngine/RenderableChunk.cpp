@@ -328,13 +328,6 @@ namespace ParaEngine
 			m_activeMode = uint16_t(mode);
 	}
 
-	static uint64_t ChunkRevision(const BlockRegion& region, int32_t packed)
-	{
-		Uint16x3 pos;
-		UnpackChunkIndex(packed, pos.x, pos.y, pos.z);
-		return region.DistantRevision(pos.x * 16, pos.z * 16);
-	}
-
 	BlockRegion* RenderableChunk::GetPendingRegion() const
 	{
 		if (!m_pWorld || !m_pWorld->IsInBlockWorld())
@@ -388,11 +381,16 @@ namespace ParaEngine
 					region->BeginRead();
 					if (region->GetChunk(render.m_packedChunkID, false) == chunk)
 					{
-						if (ChunkRevision(*region, render.m_packedChunkID) == render.m_pendingRevision)
+						if (chunk->MeshRevision() == render.m_pendingRevision)
 							return true;
-						// Leave an existing mesh visible. The render thread will
-						// discard this incomplete build and request another one.
-						if (!wasDirty) return false;
+						render.m_pendingInterrupted = true;
+						if (wasDirty)
+						{
+							// The upload queue skips dirty slots altogether.
+							render.m_retryMesh = true;
+							render.SetChunkDirty(true);
+						}
+						return false;
 					}
 				}
 			}
@@ -1001,6 +999,7 @@ namespace ParaEngine
 	{
 		m_pendingMode = 0;
 		m_pendingClean = false;
+		m_pendingInterrupted = false;
 		m_pendingSource = 0;
 		m_pendingRevision = 0;
 		m_pendingRays.reset();
@@ -1275,7 +1274,9 @@ namespace ParaEngine
 			return;
 		}
 
-		BuildReadScope reads(*this, pOwnerBlockRegion, Lock_, pnCpuYieldCount);
+		// After an edit interrupted a build, finish one section under the read
+		// lock. Otherwise a writer every frame can interrupt every attempt.
+		BuildReadScope reads(*this, pOwnerBlockRegion, m_retryMesh ? nullptr : Lock_, pnCpuYieldCount);
 
 		// make chunk not dirty anymore, safe to call, since main thread has write lock that will 
 		// not modify the block world when this function is being executed. 
@@ -1289,7 +1290,6 @@ namespace ParaEngine
 		ClearBuilderBuffer();
 		m_pendingClean = clean;
 		m_pendingSource = pOwnerBlockRegion->DistantSource();
-		m_pendingRevision = ChunkRevision(*pOwnerBlockRegion, m_packedChunkID);
 
 		BlockChunk* pChunk = pOwnerBlockRegion->GetChunk(m_packedChunkID, false);
 		if (!pChunk)
@@ -1298,6 +1298,7 @@ namespace ParaEngine
 			m_cachedOpaqueLayerMask = 0;
 			return;
 		}
+		m_pendingRevision = pChunk->MeshRevision();
 		m_cachedVisGraph = pChunk->GetRenderVisibilityGraph();
 		m_cachedOpaqueLayerMask = pChunk->GetOpaqueLayerMask();
 		//------------------------------------------------------------------------
@@ -1471,24 +1472,41 @@ namespace ParaEngine
 
 	void RenderableChunk::UploadFromMemoryToDeviceBuffer()
 	{
-		// A clear or import can also occur while a completed build waits
-		// in the upload queue. Never publish its old vertices or ray data.
+		// A clear or unload invalidates the whole source. Ordinary edits are
+		// local to a section, even when they share a distant terrain patch.
 		if (m_pendingSource)
 		{
-			auto* region = GetPendingRegion();
-			if (!region || ChunkRevision(*region, m_packedChunkID) != m_pendingRevision)
-			{
-				// An edit anywhere in the 64x64 patch can supersede this build.
-				// Retry this section without bumping the shared revision again.
-				auto* chunk = region && HasRenderableMesh() ? region->GetChunk(m_packedChunkID, false) : nullptr;
-				if (chunk)
-					chunk->SetDirty(true);
-				else
-					SetChunkDirty(true);
+			auto discard = [&] {
+				m_retryMesh = false;
+				SetChunkDirty(true);
 				ClearBuilderBuffer();
-				return;
+			};
+			auto* region = GetPendingRegion();
+			if (!region) return discard();
+			// A script batch can acquire the region after GetPendingRegion.
+			// Never wait for it or hold the lock across a GPU upload.
+			Scoped_ReadLock<BlockReadWriteLock> read(region->GetReadWriteLock(), std::try_to_lock, __func__);
+			if (!read.locked() || region->IsLocked() || region->DistantSource() != m_pendingSource)
+				return discard();
+			auto* chunk = region->GetChunk(m_packedChunkID, false);
+			if (!chunk && m_pendingRevision) return discard();
+			if (chunk && (m_pendingInterrupted || chunk->MeshRevision() != m_pendingRevision))
+			{
+				// Keep the last mesh for a single edit. Under continuous edits
+				// display a complete intermediate snapshot on the retry, leaving
+				// the latest change dirty. Never display a partial build.
+				if (!chunk->IsDirty()) chunk->SetDirty(true);
+				if (!m_retryMesh || m_pendingInterrupted || !m_pendingRevision)
+				{
+					m_retryMesh = true;
+					if (!HasRenderableMesh()) SetChunkDirty(true);
+					ClearBuilderBuffer();
+					return;
+				}
+				m_pendingClean = false;
 			}
 		}
+		m_retryMesh = false;
 		// A second toggle can arrive before the asynchronous build finishes.
 		// Preserve the current mesh if it is already the requested clean one.
 		if (m_pendingClean && m_activeMode != m_pendingMode && !DetailPending() && !IsDirty())
@@ -1706,6 +1724,7 @@ namespace ParaEngine
 
 	void RenderableChunk::ClearChunkData()
 	{
+		m_retryMesh = false;
 		DropCachedMesh();
 		m_retained.reset();
 		m_detailMode = -1;

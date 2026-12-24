@@ -13,6 +13,7 @@
 #include "IO/ParaFile.h"
 #include "IO/WorldSaveTransaction.h"
 #include "IO/WorldFileList.h"
+#include "IO/AsyncWorldBackup.h"
 #include "IO/ZipWriter.h"
 #include "util/Log.h"
 #include "StringHelper.h"
@@ -308,6 +309,102 @@ static void CheckWindowsArchive(const disk::path& data)
 	Check(FileTimeToSystemTime(&info.ftLastWriteTime, &utc) && utc.wYear == 2020, "archive timestamp retained after close");
 }
 
+static void CheckWorldSources(const disk::path& app, const disk::path& profile)
+{
+	const std::string world = "worlds/Source/";
+	for (const auto* name : {"code/main.lua", "code/other.NPL", "code/test.js"})
+		Put(profile / world / name, "edit");
+	Put(app / world / "code/MAIN.LUA", "base");
+	const auto installed = CFileUtils::GetDataFromFile((world + "code/main.lua").c_str());
+	Check(!installed.isNull() && installed.GetSize() == 4 && std::string(installed.GetBytes(), 4) == "base" &&
+		!CFileUtils::FileExist((world + "code/test.js").c_str()), "world text cannot override module lookup");
+	Check(CFileUtils::GetStringFromFile(world + "code/main.lua") == "edit" &&
+		CFileUtils::GetStringFromFile(world + "code/test.js") == "edit", "editor reads world text as data");
+	Check(!CParaFile::CopyFile((world + "code/main.lua").c_str(), (world + "code/other.NPL").c_str(), false) &&
+		CFileUtils::GetStringFromFile(world + "code/other.NPL") == "edit", "no overwrite includes profile-only NPL files");
+	CSearchResult files;
+	Check(ListWorldFiles(files, world, true) && files.GetNumOfResult() == 4 &&
+		WorldSizeBytes(world) == 12, "count user world source bytes once");
+	for (int i = 0; i < files.GetNumOfResult(); ++i)
+	{
+		if (files.GetItemData(i)->IsDirectory()) continue;
+		const auto* source = files.GetWorldSource(i);
+		Check(source && *source == Path(profile / world / files.GetItem(i)) &&
+			CFileUtils::GetStringFromFile(*source) == "edit", "strict scan pins the profile source for Save As");
+	}
+	files.Release();
+	Check(!files.GetWorldSource(0), "release profile source mappings");
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+	Put(profile / world / ".codeblock/test.lua", "export");
+	Put(profile / world / ".codeblock/settings.json", "local");
+	Put(profile / world / ".codeblock/.private.lua", "hidden");
+	Put(profile / world / ".codeblock/sub/local.js", "nested");
+	Put(profile / world / ".vscode/local.js", "local");
+	const auto zip = Path(profile / "source.zip");
+	Check(WorldSaveTransaction::Begin(world), "lock source world");
+	Check(AsyncWorldBackup::Start(world, "Source", zip, false), "start source backup");
+	int status = 0;
+	for (int i = 0; i < 5000 && status >= 0 && status < 100; ++i)
+	{
+		status = AsyncWorldBackup::Poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	AsyncWorldBackup::Release();
+	Check(WorldSaveTransaction::Finish(true) && status == 100, "publish verified source backup");
+	auto* manager = CFileManager::GetInstance();
+	Check(manager->OpenArchive(zip), "mount source backup");
+	CParaFile entry;
+	const bool ok = entry.OpenFile("Source/code/main.lua") && entry.getSize() == 4 &&
+		std::string(entry.getBuffer(), 4) == "edit";
+	entry.close();
+	// CParaFile retains its first lookup name for archive fallback after close().
+	CParaFile codeEntry;
+	const bool exported = codeEntry.OpenFile("Source/.codeblock/test.lua") && codeEntry.getSize() == 6 &&
+		std::string(codeEntry.getBuffer(), 6) == "export";
+	codeEntry.close();
+	const bool skipped = !manager->DoesFileExist("Source/.codeblock/settings.json") &&
+		!manager->DoesFileExist("Source/.codeblock/.private.lua") && !manager->DoesFileExist("Source/.codeblock/sub/local.js") &&
+		!manager->DoesFileExist("Source/.vscode/local.js");
+	manager->CloseArchive(zip);
+	Check(exported, "back up exported code block text");
+	Check(skipped, "exclude local settings and hidden files");
+	Check(ok, "ZIP contains edited text even when installed source has equal size");
+#endif
+}
+
+static void CheckWorldDeletes(const disk::path& app, const disk::path& profile)
+{
+	const auto root = "worlds/DesignHouse/";
+	const auto world = "worlds/DesignHouse/Old/";
+	const auto tag = "worlds/DesignHouse/Old/tag.xml";
+	const auto region = "worlds/DesignHouse/Old/blockWorld/0_0.raw";
+	const auto zip = "worlds/DesignHouse/Old.zip";
+	Put(app / tag, "original");
+	Put(app / zip, "archive");
+	Put(app / region, "old");
+	Put(profile / tag, "edited");
+	Check(!CFileUtils::IsDiskFileMissing(tag) && !CFileUtils::IsDiskFileMissing(region) &&
+		CFileUtils::IsDiskFileMissing("worlds/absent.raw"), "distinguish missing, installed and profile files");
+	Check(CParaFile::DeleteFile(zip) == 1 && CParaFile::DeleteFile(zip) == 0 &&
+		!CFileUtils::FileExist(zip) && disk::exists(app / zip), "hide installed-only world exactly once");
+	Check(!CParaFile::DeleteFile(std::string(world) + "./"), "dot alias cannot create a removal mask");
+	Check(CParaFile::DeleteFile(world) == 1 && !disk::exists(profile / world) &&
+		CFileUtils::GetStringFromFile(Path(app / tag)) == "original", "remove only the profile world");
+	CParaFileInfo info;
+	Check(!CFileUtils::FileExist(world) && !CFileUtils::GetFileInfo(tag, info) &&
+		CFileUtils::IsDiskFileMissing(region) && CFileUtils::GetStringFromFile("./WORLDS\\DesignHouse/old/tag.xml").empty() &&
+		!CFileUtils::OpenFile(tag, DiskFileMode::Read).IsValid(), "hidden world cannot fall back to installed files");
+	CSearchResult files;
+	files.InitSearch(root);
+	CFileUtils::FindDiskFiles(files, files.GetRootPath(), "*.*", 3);
+	Check(files.GetNumOfResult() == 0 && !ListWorldFiles(files, world, true), "hidden worlds omitted from merged scans");
+	CParaFile append;
+	Check(append.OpenAppendFile(tag) && append.WriteString("new") == 3 && append.CloseChecked(), "recreate world");
+	Check(CFileUtils::GetStringFromFile(tag) == "new" && !CFileUtils::FileExist(region) &&
+		WorldSizeBytes(world) == 3 && ListWorldFiles(files, world, true) && files.GetNumOfResult() == 1,
+		"recreation must not seed old files or merge the previous terrain");
+}
+
 static void Run(const disk::path& fixture)
 {
 	CheckNplSaveSlices();
@@ -368,7 +465,19 @@ static void Run(const disk::path& fixture)
 		Check((name == "save.txt" && text == "user" && result.GetItemData(i)->m_dwFileSize == 4) ||
 			(name == "new.txt" && text == "new") || (name == "original.txt" && text == "legacy"), "merged search read");
 	}
-	Check(!ListWorldFiles(result, "worlds/Test", true) && !result.GetNumOfResult(), "reject unreadable overlay source");
+	Put(app / "worlds/Test/load.lua", "installed");
+	Put(data / "worlds/Test/load.lua", "shadow");
+	Put(data / "worlds/Test/a~1.txt", "tilde");
+	Check(CFileUtils::GetStringFromFile("worlds/Test/load.lua") == "shadow" &&
+		CFileUtils::GetStringFromFile("worlds/Test/a~1.txt") == "tilde", "read edited text and a literal tilde");
+	Check(ListWorldFiles(result, "worlds/Test", true) && result.GetNumOfResult() == 6, "exclude profile program from archive");
+	for (int i = 0; i < result.GetNumOfResult(); ++i)
+		if (result.GetItem(i) == "bad.DLL")
+			Check(result.GetItemData(i)->m_dwFileSize == 9 && !result.GetWorldSource(i), "only installed DLL is visible");
+	Check(WorldSizeBytes("worlds/Test") == 30, "count profile program bytes without publishing them");
+	disk::remove(app / "worlds/Test/load.lua");
+	disk::remove(data / "worlds/Test/load.lua");
+	disk::remove(data / "worlds/Test/a~1.txt");
 	disk::remove(data / "worlds/Test/bad.DLL");
 	Check(ListWorldFiles(result, "worlds/Test", true) && result.GetNumOfResult() == 4, "strict merged world scan");
 	Check(WorldSizeBytes("worlds/Test") == 4 + 6 + 3 + 9, "streamed size with shadowed installed files");
@@ -390,6 +499,8 @@ static void Run(const disk::path& fixture)
 	CheckWindowsPaths(app, data);
 	CParaWorldAsset assets;
 	CheckWindowsArchive(data);
+	CheckWorldSources(app, data);
+	CheckWorldDeletes(app, data);
 	for (bool missing : {false, true})
 	{
 		CZipWriter backup;
@@ -410,6 +521,14 @@ static void Run(const disk::path& fixture)
 			Check(result.GetItemData(i)->m_dwFileSize == 9, "user policy metadata shadowed installation");
 	CFileUtils::SetWritablePath(Path(app));
 	Check(CFileUtils::GetStringFromFile(world) == "factory", "switch back to installation");
+	const char* exact = "temp/delete-target.txt";
+	Put(app / exact, "selected");
+	Put(data / exact, "untouched");
+	disk::current_path(data);
+	const auto removed = CParaFile::DeleteFile(exact);
+	disk::current_path(app);
+	Check(removed == 1 && !disk::exists(app / exact) && disk::exists(data / exact),
+		"delete the validated writable target even when the working directory changes");
 }
 
 static std::string ReadBytes(const char* path)
@@ -792,6 +911,7 @@ public:
 		++cached;
 	}
 
+	void SetExtendedForTest(bool extended) { m_requiresExtendedHeight = extended; }
 	void AddRegions(int count)
 	{
 		m_requiresExtendedHeight = true;
@@ -876,6 +996,7 @@ static void CheckRegionBatches(const disk::path& profile)
 	std::vector<std::string> expected;
 	for (bool deferred : {false, true})
 	{
+		blocks.SetExtendedForTest(!deferred);
 		prepare(true); // Compare publication alone with identical prepared journals.
 		double peak = 0, total = 0;
 		int calls = 0, workers = 0;
@@ -901,6 +1022,7 @@ static void CheckRegionBatches(const disk::path& profile)
 				if (step == 2)
 				{
 					++workers;
+					blocks.SetExtendedForTest(true); // First tall block appeared after capture.
 					Check(!AsyncWorldSave::Publish(false) && Tx::PollWork(true) == 1 &&
 						blocks.region.IsModified() && !blocks.cached, "worker must not update live regions");
 				}
@@ -933,8 +1055,9 @@ static void CheckRegionBatches(const disk::path& profile)
 	// The last region changes after its move, before the owner accepts it.
 	blocks.GetRegion(count - 1, 0)->SetChunkColumnTimeStamp(0, 0, 82);
 	while ((step = AsyncWorldSave::StepRegions()) == 0) {}
-	Check(step == -1 && !AsyncWorldSave::Publish(false) && !AsyncWorldSave::Seal() &&
-		blocks.GetRegion(count - 1, 0)->IsModified(), "stale receipt cannot clear a new edit or seal");
+	Check(step == 1 && blocks.GetRegion(count - 1, 0)->IsModified() && blocks.cached == count - 1 &&
+		AsyncWorldSave::Publish(false) && Tx::PollWork(true) == 1,
+		"late edit stays dirty without caching a mismatched surface or vetoing publication");
 	rollback();
 
 	for (int i = 0; i < 500 && disk::exists(abandoned); ++i)
@@ -958,6 +1081,180 @@ static void CheckRegionBatches(const disk::path& profile)
 		"partial batch restored previous files and retained edits");
 }
 
+static void CheckRegionLoadFailures(const disk::path& profile)
+{
+	const char* file = "worlds/BadRegion/blockWorld.lastsave/0_0.raw";
+	const char* saved = "worlds/BadRegion/blockWorld/0_0.raw";
+	const char* stagedEntities = "worlds/BadRegion/blockWorld.lastsave/0_0.region.xml";
+	const char* savedEntities = "worlds/BadRegion/blockWorld/0_0.region.xml";
+	for (bool async : {false, true})
+	{
+		// The reopen at the end of each pass publishes the repaired pair.
+		Put(profile / stagedEntities, "<staged/>");
+		Put(profile / savedEntities, "<saved/>");
+		Put(profile / saved, "installed");
+		AsyncSaveTestWorld blocks;
+		blocks.GetWorldInfo().ResetWorldName("worlds/BadRegion/worldconfig.txt");
+		blocks.SetIsServerWorld(false);
+		blocks.SetUseAsyncLoadWorld(async);
+		auto& region = blocks.region;
+		Put(profile / file, "broken");
+		region.Load();
+		for (int i = 0; i < 3000 && !region.CanUnload(); ++i)
+		{
+			Sleep(1);
+			region.OnFrameMove();
+		}
+		Check(region.HasLoadFailed() && region.CanUnload() && !region.CanClear() && region.IsLocked() &&
+			blocks.GetNumOfLockedBlockRegion() == 0, "reject invalid RAW without consuming a loader slot");
+		region.SetModified();
+		region.SaveToFile();
+		blocks.AddRegions(2);
+		auto& healthy = *blocks.extra.front();
+		healthy.SetModified();
+		healthy.SetChunkColumnTimeStamp(0, 0, async ? 24 : 23);
+		// After a restart the failed region may not have been visited. Its
+		// staging pair must stay out of publication, even if XML is seen first.
+		const auto unseen = "worlds/BadRegion/blockWorld.lastsave/3_4.raw";
+		const auto committed = "worlds/BadRegion/blockWorld/3_4.raw";
+		const auto xml = "worlds/BadRegion/blockWorld/3_4.region.xml";
+		Put(profile / committed, "original");
+		Put(profile / xml, "original entities");
+		Put(profile / "worlds/BadRegion/blockWorld.lastsave/3_4.region.xml", "stale entities");
+		WriteFileBytes(unseen, std::string("colb\0\0\0\0\4\0\0\x40", 12));
+		if (async)
+		{
+			Check(AsyncWorldSave::Start(&blocks), "prepare healthy region despite failed neighbor");
+			WaitForSnapshot();
+			Check(AsyncWorldSave::Arm(&blocks) && WorldSaveTransaction::Begin("worlds/BadRegion/"), "arm partial save");
+			int step;
+			do {
+				step = AsyncWorldSave::StepRegions();
+				if (step == 2) Check(WorldSaveTransaction::PollWork(true) == 1, "write healthy neighbor");
+			} while (step == 0 || step == 2);
+			Check(step == 1 && AsyncWorldSave::Publish(true) && WorldSaveTransaction::PollWork(true) == 1 &&
+				AsyncWorldSave::Seal() && WorldSaveTransaction::PollWork(true) == 1, "seal partial save");
+			AsyncWorldSave::Release();
+		}
+		else Check(blocks.SaveToFile(true) && blocks.SaveToFile(false), "publish healthy neighbor");
+		Check(!region.IsModified() && !healthy.IsModified() && blocks.GetNumOfFailedBlockRegion() == 2 &&
+			ReadBytes(committed) == "original" && ReadBytes(xml) == "original entities" &&
+			ReadBytes(file) == "broken" && ReadBytes(saved) == "installed" &&
+			ReadBytes(stagedEntities) == "<staged/>" && ReadBytes(savedEntities) == "<saved/>",
+			"failed load protects both RAW and entity copies");
+		const auto good = ReadBytes("worlds/BadRegion/blockWorld/1_0.raw");
+		WriteFileBytes(file, good);
+		blocks.SetUseAsyncLoadWorld(false);
+		Check(region.RetryLoad() && !region.IsLocked() && blocks.GetNumOfFailedBlockRegion() == 1 &&
+			region.GetChunkColumnTimeStamp(0, 0) == (async ? 24 : 23), "retry reads repaired file");
+		WriteFileBytes(unseen, good);
+		AsyncSaveTestWorld reopened;
+		reopened.GetWorldInfo().ResetWorldName("worlds/BadRegion/worldconfig.txt");
+		Check(reopened.SaveToFile(false) && !reopened.GetNumOfFailedBlockRegion() && ReadBytes(committed) == good &&
+			ReadBytes(xml) == "stale entities", "reopen publishes valid unvisited quick saves");
+	}
+
+	AsyncSaveTestWorld blocks;
+	blocks.GetWorldInfo().ResetWorldName("worlds/BadRegion/worldconfig.txt");
+	// A good committed region cannot mask an inaccessible newer quick save.
+	blocks.region.SetModified();
+	blocks.region.SaveToFile(saved);
+	Check(!blocks.region.IsModified(), "create valid fallback");
+	{
+		BlockRegion imported(0, 0, &blocks);
+		Check(BlockRegion::LoadFromFile_s(&imported, "worlds/BadRegion/missing.raw") == E_FAIL &&
+			imported.HasLoadFailed(), "explicit import cannot fall back to another RAW");
+	}
+	{
+		BlockRegion truncated(0, 0, &blocks);
+		const char* legacy = "worlds/BadRegion/truncated.raw";
+		WriteFileBytes(legacy, std::string("colb\0\0\0\0\4\0\0\x40", 12));
+		Check(BlockRegion::LoadFromFile_s(&truncated, legacy) == E_FAIL && truncated.HasLoadFailed(),
+			"legacy RAW missing its custom-data terminator cannot trigger generation");
+		const std::string prefix("colb\0\0\0\0\4\0\0\x40\x64\0\0\0\x40\1", 18);
+		for (const auto& field : {std::string("\x02\x01\x02\x01\x80", 5), std::string("\x0d", 1),
+			std::string("\x0d\x80\x80\x80\x80\x10", 6)})
+		{
+			BlockRegion invalid(0, 0, &blocks);
+			WriteFileBytes(legacy, prefix + field);
+			Check(BlockRegion::LoadFromFile_s(&invalid, legacy) == E_FAIL && invalid.HasLoadFailed(),
+				"truncated or overflowing encoded values must fail the entire RAW");
+		}
+	}
+	Put(profile / file, "broken");
+	HANDLE lock = CreateFileW((profile / file).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	Check(lock != INVALID_HANDLE_VALUE, "lock staging RAW");
+	const auto shadow = Path(profile / "shadow") + "/";
+	WriteFileBytes((shadow + file).c_str(), ReadBytes(saved));
+	auto* manager = CFileManager::GetInstance();
+	Check(manager->AddSearchPath(shadow.c_str()), "same-name older region on search path");
+	blocks.SetUseAsyncLoadWorld(false);
+	blocks.region.Load();
+	CloseHandle(lock);
+	manager->RemoveSearchPath(shadow.c_str());
+	Check(blocks.region.HasLoadFailed() && ReadBytes(file) == "broken", "unreadable staging is not missing");
+
+	AsyncSaveTestWorld streaming;
+	streaming.GetWorldInfo().ResetWorldName("worlds/Streaming/worldconfig.txt");
+	streaming.SetIsServerWorld(false);
+	streaming.SetUseAsyncLoadWorld(true);
+	streaming.AddRegions(2);
+	streaming.extra.front()->Load(); // No owner tick until after the save.
+	streaming.region.SetModified();
+	streaming.region.SetChunkColumnTimeStamp(0, 0, 41);
+	Check(streaming.extra.front()->IsLoading() && AsyncWorldSave::Start(&streaming), "prepare during streaming");
+	WaitForSnapshot();
+	Check(AsyncWorldSave::Arm(&streaming) && WorldSaveTransaction::Begin("worlds/Streaming/"),
+		"native loading of an unrelated region does not veto save");
+	int step;
+	do { step = AsyncWorldSave::StepRegions(); } while (step == 0);
+	Check(step == 2, "transfer RAW to worker");
+	streaming.region.SetChunkColumnTimeStamp(0, 0, 42);
+	Check(WorldSaveTransaction::PollWork(true) == 1, "publish snapshot");
+	do { step = AsyncWorldSave::StepRegions(); } while (step == 0);
+	Check(step == 1 && AsyncWorldSave::Publish(true) && WorldSaveTransaction::PollWork(true) == 1 &&
+		AsyncWorldSave::Seal() && WorldSaveTransaction::PollWork(true) == 1, "seal while streaming");
+	AsyncWorldSave::Release();
+	const auto path = streaming.GetWorldInfo().GetBlockRegionFileName(0, 0, false);
+	auto timestamp = [&]() {
+		BlockRegion diskRegion(0, 0, &streaming);
+		Check(BlockRegion::LoadFromFile_s(&diskRegion, path.c_str()) == S_OK, "decode full save");
+		return diskRegion.GetChunkColumnTimeStamp(0, 0);
+	};
+	Check(streaming.region.IsModified() && timestamp() == 41 && !streaming.cached, "seal snapshot and retain new edit");
+	Check(streaming.SaveToFile(false) && !streaming.region.IsModified() && timestamp() == 42,
+		"next full save publishes the later edit");
+	streaming.region.SetLocked(true);
+	Check(streaming.SaveToFile(true), "clean script batch may be skipped");
+	streaming.region.SetModified();
+	Check(!streaming.SaveToFile(true) && AsyncWorldSave::Start(&streaming), "dirty batch waits during async save");
+	WaitForSnapshot();
+	Check(AsyncWorldSave::Arm(&streaming) && WorldSaveTransaction::Begin("worlds/Streaming/") &&
+		AsyncWorldSave::StepRegions() == 0, "wait for script batch to finish");
+	streaming.region.SetLocked(false);
+	// Force a multi-slice capture without a machine-specific time assertion.
+	// Every yield invalidates the last partial snapshot of this same region.
+	const std::string largeTag(8 * 1024 * 1024, 't');
+	BlockRegion::SetTag_s(&streaming.region, largeTag.c_str());
+	for (int tries = 0; tries < 100; ++tries)
+	{
+		step = AsyncWorldSave::StepRegions();
+		if (step == 2) Check(WorldSaveTransaction::PollWork(true) == 1, "write after unlock");
+		if (step == 1) break;
+		streaming.region.SetChunkColumnTimeStamp(0, 0, 43 + tries);
+	}
+	Check(step == 1 && streaming.region.IsModified() && AsyncWorldSave::Publish(true) &&
+		WorldSaveTransaction::PollWork(true) == 1 && AsyncWorldSave::Seal() && WorldSaveTransaction::PollWork(true) == 1,
+		"continuous changes progress without dropping edits");
+	BlockRegion captured(0, 0, &streaming);
+	const char* tag = nullptr;
+	Check(BlockRegion::LoadFromFile_s(&captured, path.c_str()) == S_OK &&
+		BlockRegion::GetTag_s(&captured, &tag) == S_OK && tag && largeTag == tag &&
+		captured.GetChunkColumnTimeStamp(0, 0) < streaming.region.GetChunkColumnTimeStamp(0, 0),
+		"continuous changes leave a complete readable snapshot");
+	AsyncWorldSave::Release();
+}
+
 static void CheckAsyncSave(const disk::path& profile)
 {
 	Check(AsyncWorldSave::EscapeXmlPart("a  b   c    d\r\n\t<&>\"'", false) ==
@@ -966,6 +1263,7 @@ static void CheckAsyncSave(const disk::path& profile)
 		"\r\n\t  &lt;&amp;&gt;&quot;&apos;", "attribute escaping");
 	CheckAsyncJournal(profile);
 	CheckRegionBatches(profile);
+	CheckRegionLoadFailures(profile);
 	AsyncSaveTestWorld blocks;
 	auto& region = blocks.region;
 	const char* dir = "worlds/AsyncTest/";
@@ -1142,6 +1440,16 @@ static void CheckIncrementalPublish(CBlockWorld& blocks, const disk::path& profi
 static void CheckDurabilityFailures(const disk::path& profile)
 {
 	const auto pending = profile / "worlds/.pe-save-Test.v1/pending";
+	// A short-lived directory reader can briefly deny the final rename.
+	Check(WorldSaveTransaction::Begin(world), "begin transient journal lock");
+	HANDLE reader = CreateFileW(pending.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	Check(reader != INVALID_HANDLE_VALUE, "open journal without delete sharing");
+	std::thread release([reader] { Sleep(10); CloseHandle(reader); });
+	const bool sealed = WorldSaveTransaction::Finish(true);
+	release.join();
+	Check(sealed && !disk::exists(pending), "retry a transient journal directory lock");
+
 	Check(WorldSaveTransaction::Begin(world), "begin journal barrier failure");
 	HANDLE lock = CreateFileW((pending / "index").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
 		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1247,9 +1555,15 @@ static int CheckInstalledData(const std::string& phase)
 	CParaEngineAppBase application;
 	const char* oldFile = "worlds/Test/history.txt";
 	const char* config = "config/config.txt";
+	const auto unicode = Path(L"worlds/Test/\u4e16\u754c~1.txt");
 	if (phase == "--save")
 	{
 		CheckExactDeletes(profile);
+		WriteFileBytes("worlds/Test/.codeblock/test.lua", "edited");
+		WriteFileBytes("worlds/Test/www/camera.js", "camera");
+		WriteFileBytes(unicode.c_str(), "unicode");
+		Put(profile / "worlds/Deleted/tag.xml", "local");
+		Check(CParaFile::DeleteFile("worlds/Deleted/") == 1, "remove a world in a protected installation");
 		Check(CFileUtils::GetStringFromFile(oldFile) == "old", "read installed world");
 		Check(CParaFile::CreateDirectory("worlds/Test/extra/") && disk::is_directory(profile / world / "extra"), "create user directory");
 		CParaFile append;
@@ -1333,6 +1647,11 @@ static int CheckInstalledData(const std::string& phase)
 	Check(CFileUtils::GetStringFromFile(oldFile) == "old+new", "append retained original bytes");
 	Check(CFileUtils::GetStringFromFile("worlds/Test/edit.txt") == "Xbc", "update retained untouched bytes");
 	Check(CFileUtils::GetStringFromFile(config) == "profile", "settings on restart");
+	Check(CFileUtils::GetStringFromFile("worlds/Test/.codeblock/test.lua") == "edited" &&
+		CFileUtils::GetStringFromFile("worlds/Test/www/camera.js") == "camera" &&
+		CFileUtils::GetStringFromFile(unicode) == "unicode", "world source text and Unicode on restart");
+	Check(!CFileUtils::FileExist("worlds/Deleted/tag.xml") && !CFileUtils::FileExist("worlds/Deleted/") &&
+		CFileUtils::GetStringFromFile(Path(app / "worlds/Deleted/tag.xml")) == "factory", "deleted world stays hidden on restart");
 	Check(CFileUtils::GetStringFromFile(Path(app / oldFile)) == "old", "installed file preserved");
 	Check(CFileUtils::GetStringFromFile(Path(app / config)) == "installed", "installed settings preserved");
 	Check(ReadBytes(dataFile) == ReadBytes(staging), "world on restart");

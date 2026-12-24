@@ -3,6 +3,12 @@
 
 namespace ParaEngine
 {
+#ifdef WIN32
+	// For explicit data reads by editors. Never use this in an asset,
+	// module, shader or plugin loader. Empty leaves normal lookup intact.
+	std::string WorldSourcePath(const char* filename);
+#endif
+
 	// NPL numbers preserve byte counts exactly up to 2^53. A negative
 	// value means an incomplete scan or an unavailable space query.
 	double WorldSizeBytes(const std::string& directory);

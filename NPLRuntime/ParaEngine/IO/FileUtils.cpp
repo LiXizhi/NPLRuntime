@@ -16,6 +16,7 @@
 #include "ZipWriter.h"
 #include <cerrno>
 #include <climits>
+#include <initializer_list>
 #include <time.h>
 #include <sys/stat.h>
 
@@ -161,41 +162,82 @@ namespace
 {
 	using ParaEngine::CFileUtils;
 
+	const std::string& InstallRoot()
+	{
+		static const std::string initial = CFileUtils::GetInitialDirectory();
+		return initial;
+	}
+
 	bool SeparateUserRoot()
 	{
 		// Both directories are absolute, canonical and have a trailing slash.
 		// SetWritablePath can change between calls, including in tests.
-		static const std::string initial = CFileUtils::GetInitialDirectory();
+		const auto& initial = InstallRoot();
 		const auto& root = CFileUtils::GetWritablePath();
 		return !root.empty() && _stricmp(root.c_str(), initial.c_str()) != 0;
 	}
 
-	bool UserDataName(const std::string& name)
+	std::wstring NativePath(const std::string& path)
 	{
-		if (name.empty() || name.back() == ' ' || name.back() == '.' || name.find(':') != std::string::npos)
-			return false;
-		// Short filenames must not bypass the installer-owned policy file.
-		if (!_stricmp(name.c_str(), "windows-update.xml") || name.find('~') != std::string::npos)
-			return false;
-		const auto dot = name.find_last_of('.');
-		if (dot != std::string::npos)
-		{
-			for (const char* ext : { ".dll", ".exe", ".com", ".bat", ".cmd", ".ps1", ".lua", ".luac", ".npl",
-				".js", ".vbs", ".fx", ".fxh", ".hlsl", ".glsl", ".vert", ".frag", ".cso", ".pfxz", ".spv" })
-				if (!_stricmp(name.c_str() + dot, ext))
-					return false;
-		}
-		return true;
+#ifdef DEFAULT_FILE_ENCODING
+		return ParaEngine::StringHelper::MultiByteToWideChar(path.c_str(), DEFAULT_FILE_ENCODING);
+#else
+		return fs::path(path).wstring();
+#endif
 	}
 
+	bool ValidUserName(const std::string& name)
+	{
+		return !name.empty() && name.back() != ' ' && name.back() != '.' && name.find_first_of(":*?") == std::string::npos;
+	}
+
+	bool HasExtension(const std::string& name, std::initializer_list<const char*> extensions)
+	{
+		const auto dot = name.find_last_of('.');
+		if (dot != std::string::npos)
+			for (const auto* ext : extensions)
+				if (!_stricmp(name.c_str() + dot, ext)) return true;
+		return false;
+	}
+
+	bool WorldSourceName(const std::string& name)
+	{
+		return HasExtension(name, { ".lua", ".luac", ".npl", ".js", ".fx", ".fxh", ".hlsl",
+			".glsl", ".vert", ".frag", ".cso", ".pfxz", ".spv" });
+	}
+
+	bool ProgramName(const std::string& name)
+	{
+		return HasExtension(name, { ".dll", ".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs" });
+	}
+
+	// A literal tilde is valid in a world name. Never use a DOS short name
+	// (e.g. a truncated shader extension) to bypass the asset lookup policy.
+	bool LiteralWorldName(const std::string& relative, const std::string& name)
+	{
+		const auto full = ParaEngine::WindowsLongPath(NativePath(CFileUtils::GetWritablePath() + relative));
+		WIN32_FIND_DATAW data{};
+		const HANDLE handle = FindFirstFileW(full.c_str(), &data);
+		if (handle == INVALID_HANDLE_VALUE)
+		{
+			const auto error = GetLastError();
+			return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+		}
+		FindClose(handle);
+		return CompareStringOrdinal(NativePath(name).c_str(), -1, data.cFileName, -1, TRUE) == CSTR_EQUAL;
+	}
+
+	enum class Lookup { Asset, WorldData, Mask };
+
 	// Only the data subtree may shadow the installed copy.
-	std::string UserDataPath(const char* filename)
+	std::string UserDataPath(const char* filename, Lookup mode = Lookup::Asset)
 	{
 		if (!filename || !*filename || *filename == '/' || *filename == '\\' || !SeparateUserRoot())
 			return {};
 		std::string path(filename);
 		std::replace(path.begin(), path.end(), '\\', '/');
 		std::string normalized;
+		bool world = false;
 		for (size_t pos = 0; pos < path.size();)
 		{
 			const auto end = path.find('/', pos);
@@ -203,11 +245,17 @@ namespace
 			pos = end == std::string::npos ? path.size() : end + 1;
 			if (name.empty() || name == ".")
 				continue;
-			if (!UserDataName(name)) // Includes '..' and its Win32 aliases.
-				return {};
+			if (!ValidUserName(name)) return {}; // Includes '..' and its Win32 aliases.
+			if (mode != Lookup::Mask)
+			{
+				if (ProgramName(name)) return {};
+				if (WorldSourceName(name) && !(world && mode == Lookup::WorldData && end == std::string::npos)) return {};
+				if (!world && (!_stricmp(name.c_str(), "windows-update.xml") || name.find('~') != std::string::npos)) return {};
+			}
 			if (normalized.empty())
 			{
-				if (_stricmp(name.c_str(), "worlds") && _stricmp(name.c_str(), "config") &&
+				world = !_stricmp(name.c_str(), "worlds");
+				if (!world && _stricmp(name.c_str(), "config") &&
 					_stricmp(name.c_str(), "temp") && _stricmp(name.c_str(), "database") &&
 					_stricmp(name.c_str(), "userdata") && _stricmp(name.c_str(), "log.txt"))
 					return {};
@@ -215,14 +263,74 @@ namespace
 			else
 				normalized += '/';
 			normalized += name;
+			if (mode != Lookup::Mask && world && name.find('~') != std::string::npos && !LiteralWorldName(normalized, name))
+				return {};
 		}
 		return normalized;
 	}
 
-	std::string UserReadPath(const char* filename)
+	bool MissingError(DWORD error)
 	{
-		const auto normalized = UserDataPath(filename);
-		if (normalized.empty()) return {};
+		return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+	}
+
+	bool WorldPath(const std::string& relative)
+	{
+		return !_strnicmp(relative.c_str(), "worlds/", 7);
+	}
+
+	// Deletion in a split install must survive a restart without touching the
+	// installation. Keep masks outside worlds, so a new world of the same name
+	// can use its own files without inheriting stale regions from the old one.
+	std::wstring WorldMasks()
+	{
+		return ParaEngine::WindowsLongPath(NativePath(CFileUtils::GetWritablePath() + ".pe-removed"), true);
+	}
+
+	bool WorldRemoved(const std::string& relative)
+	{
+		if (!WorldPath(relative)) return false;
+		auto path = WorldMasks();
+		for (const auto& part : fs::path(NativePath(relative)))
+		{
+			path += L"\\" + part.native();
+			const DWORD attr = GetFileAttributesW((path + L"\\.deleted").c_str());
+			if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return true;
+			if (attr == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_PATH_NOT_FOUND) break;
+		}
+		return false;
+	}
+
+	bool MarkRemoved(const std::string& relative, std::wstring& marker)
+	{
+		auto path = WorldMasks();
+		auto ensure = [](const std::wstring& dir) {
+			if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+			const DWORD attr = GetFileAttributesW(dir.c_str());
+			return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) && !(attr & FILE_ATTRIBUTE_REPARSE_POINT);
+		};
+		if (!ensure(path)) return false;
+		for (const auto& part : fs::path(NativePath(relative)))
+		{
+			path += L"\\" + part.native();
+			if (!ensure(path)) return false;
+		}
+		marker = path + L"\\.deleted";
+		HANDLE handle = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+		return handle != INVALID_HANDLE_VALUE && CloseHandle(handle);
+	}
+
+	std::string UserReadPath(const char* filename, bool& removed, Lookup mode = Lookup::Asset)
+	{
+		const auto normalized = UserDataPath(filename, mode);
+		removed = false;
+		if (normalized.empty())
+		{
+			// A masked directory also hides its installed scripts. Their user
+			// copies remain invisible to normal asset and module resolution.
+			removed = WorldRemoved(UserDataPath(filename, Lookup::Mask));
+			return {};
+		}
 		const auto& root = CFileUtils::GetWritablePath();
 		std::string candidate = root + normalized;
 		// Check the leaf first. Most misses only cost one extra probe. Do not
@@ -236,7 +344,13 @@ namespace
 			const DWORD attr = GetFileAttributesA(current.c_str());
 #endif
 			if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+			{
+				// A denied or inaccessible profile file must not silently
+				// substitute the older installed terrain.
+				const bool blocked = attr == INVALID_FILE_ATTRIBUTES && !MissingError(GetLastError());
+				removed = (blocked && WorldPath(normalized)) || WorldRemoved(normalized);
 				return {};
+			}
 			const auto slash = current.find_last_of("/\\");
 			if (slash == std::string::npos) break;
 			current.resize(slash);
@@ -252,22 +366,54 @@ namespace
 		return CFileUtils::GetWritableFullPathForFilename(filename);
 	}
 
-	std::wstring NativePath(const std::string& path)
+	int DeleteWorldEntry(const char* filename, bool directory)
 	{
-#ifdef DEFAULT_FILE_ENCODING
-		return ParaEngine::StringHelper::MultiByteToWideChar(path.c_str(), DEFAULT_FILE_ENCODING);
-#else
-		return fs::path(path).wstring();
+		const auto relative = UserDataPath(filename, Lookup::WorldData);
+		if (directory && WorldPath(relative))
+		{
+			const std::string raw(filename);
+			const auto last = raw.find_last_not_of("/\\");
+			if (last == raw.npos || raw[last] == '.' || raw[last] == ' ') return 0;
+		}
+		const auto target = CFileUtils::IsAbsolutePath(filename) ? std::string(filename) :
+			CFileUtils::GetWritableFullPathForFilename(filename);
+		auto erase = [&]() {
+			auto* files = ParaEngine::CParaFileUtils::GetInstance();
+			return directory ? files->DeleteDirectory(target) : int(files->Delete(target));
+		};
+		if (!WorldPath(relative) || WorldRemoved(relative)) return erase();
+		const auto installed = ParaEngine::WindowsLongPath(NativePath(InstallRoot() + relative));
+		const DWORD original = GetFileAttributesW(installed.c_str());
+		if (original == INVALID_FILE_ATTRIBUTES) return MissingError(GetLastError()) ? erase() : 0;
+		if ((original & FILE_ATTRIBUTE_REPARSE_POINT) || bool(original & FILE_ATTRIBUTE_DIRECTORY) != directory) return 0;
+
+		// A mask lives outside the world journal. Never create one as a
+		// side-effect of a transaction that can still roll back.
+#ifdef PE_HAS_WORLD_SAVE_TRANSACTION
+		if (ParaEngine::WorldSaveTransaction::Active()) return 0;
 #endif
+		bool removed;
+		const bool copy = !UserReadPath(filename, removed, Lookup::WorldData).empty();
+		if (!copy)
+		{
+			const auto local = ParaEngine::WindowsLongPath(NativePath(CFileUtils::GetWritablePath() + relative));
+			if (GetFileAttributesW(local.c_str()) != INVALID_FILE_ATTRIBUTES || !MissingError(GetLastError())) return 0;
+		}
+		std::wstring marker;
+		if (!MarkRemoved(relative, marker)) return 0;
+		if (!copy) return 1;
+		const int result = erase();
+		if (!result) ::DeleteFileW(marker.c_str());
+		return result;
 	}
 
 	// First append/update must retain installed bytes. Publish a complete
 	// copy without replacing a concurrent writer's file. Never seed downloads.
 	bool SeedUserData(const char* filename, const std::string& target)
 	{
-		const auto relative = UserDataPath(filename);
+		const auto relative = UserDataPath(filename, Lookup::WorldData);
 		if (relative.empty() || !_strnicmp(relative.c_str(), "temp/", 5) ||
-			CFileUtils::FileExistRaw(target.c_str()) || !CFileUtils::FileExistRaw(relative.c_str()))
+			CFileUtils::FileExistRaw(target.c_str()) || !CFileUtils::FileExistRaw(relative.c_str()) || WorldRemoved(relative))
 			return true;
 		if (!CFileUtils::MakeDirectoryFromFilePath(target.c_str())) return false;
 		const auto finalPath = ParaEngine::WindowsLongPath(NativePath(target));
@@ -291,7 +437,9 @@ bool ParaEngine::CFileUtils::FileExist(const char* filename)
 bool ParaEngine::CFileUtils::FileExist2(const char * filename, std::string * pDiskFile)
 {
 #ifdef WIN32
-	const auto user = UserReadPath(filename);
+	bool removed;
+	const auto user = UserReadPath(filename, removed);
+	if (removed) return false;
 	if (!user.empty())
 	{
 		if (pDiskFile) *pDiskFile = user;
@@ -353,9 +501,13 @@ bool ParaEngine::CFileUtils::CopyFile(const char* src, const char* dest, bool bO
 #ifdef PE_HAS_WORLD_SAVE_TRANSACTION
 	if (WorldSaveTransaction::Active() && !WorldSaveTransaction::Protect(dest)) return false;
 #endif
-	if (!bOverride && FileExist(dest))
+	if (!bOverride)
 	{
-		return false;
+		if (FileExist(dest)) return false;
+#ifdef WIN32
+		// NPL and shader files are deliberately absent from the asset overlay.
+		if (!WorldSourcePath(dest).empty()) return false;
+#endif
 	}
 	CParaFile fileFrom;
 	fileFrom.OpenAssetFile(src);
@@ -376,7 +528,9 @@ bool ParaEngine::CFileUtils::CopyFile(const char* src, const char* dest, bool bO
 	else
 	{
 #ifdef WIN32
-		const auto source = UserReadPath(src);
+		bool removed;
+		const auto source = UserReadPath(src, removed);
+		if (removed) return false;
 		const auto input = source.empty() ? std::string(src) : source;
 		if (!FileExistRaw(input.c_str())) return false;
 		return CParaFileUtils::GetInstance()->Copy(input, WriteTarget(dest), bOverride);
@@ -464,7 +618,7 @@ bool ParaEngine::CFileUtils::DeleteFile(const char* filename)
 	if (WorldSaveTransaction::Active() && (!WorldSaveTransaction::Protect(filename))) return false;
 #endif
 #ifdef WIN32
-	return CParaFileUtils::GetInstance()->Delete(WriteTarget(filename));
+	return DeleteWorldEntry(filename, false) > 0;
 #else
 	return CParaFileUtils::GetInstance()->Delete(filename);
 #endif
@@ -481,7 +635,7 @@ int ParaEngine::CFileUtils::DeleteDirectory(const char* filename)
 	if (WorldSaveTransaction::Active() && !WorldSaveTransaction::Protect(filename)) return 0;
 #endif
 #ifdef WIN32
-	return CParaFileUtils::GetInstance()->DeleteDirectory(WriteTarget(filename));
+	return DeleteWorldEntry(filename, true);
 #else
 	return CParaFileUtils::GetInstance()->DeleteDirectory(filename);
 #endif
@@ -508,7 +662,7 @@ int ParaEngine::CFileUtils::DeleteFiles(const std::string& sFilePattern, bool bS
 		(sFilePattern.size() == 2 || (sFilePattern[2] != '/' && sFilePattern[2] != '\\'))) return 0;
 	const auto path = IsAbsolutePath(sFilePattern) ? sFilePattern : GetWritableFullPathForFilename(sFilePattern);
 	if (path.back() == '/' || path.back() == '\\')
-		return CFileUtils::DeleteDirectory(path.c_str()) > 0 ? 1 : 0;
+		return CFileUtils::DeleteDirectory(sFilePattern.c_str()) > 0 ? 1 : 0;
 
 	const auto pattern = GetFileName(path);
 	const bool wildcard = pattern.find_first_of("*?") != std::string::npos;
@@ -516,7 +670,12 @@ int ParaEngine::CFileUtils::DeleteFiles(const std::string& sFilePattern, bool bS
 	const auto nativePattern = WindowsLongPath(NativePath(path));
 	WIN32_FIND_DATAW data{};
 	HANDLE handle = ::FindFirstFileW(nativePattern.c_str(), &data);
-	if (handle == INVALID_HANDLE_VALUE) return 0;
+	if (handle == INVALID_HANDLE_VALUE)
+	{
+		if (!wildcard && MissingError(GetLastError()) && WorldPath(UserDataPath(sFilePattern.c_str())))
+			return CFileUtils::DeleteFile(sFilePattern.c_str()) ? 1 : 0;
+		return 0;
+	}
 	std::unique_ptr<void, decltype(&::FindClose)> search(handle, &::FindClose);
 	if (!wildcard)
 	{
@@ -526,7 +685,7 @@ int ParaEngine::CFileUtils::DeleteFiles(const std::string& sFilePattern, bool bS
 			::CompareStringOrdinal(NativePath(pattern).c_str(), -1, data.cFileName, -1, TRUE) != CSTR_EQUAL)
 			return 0;
 		search.reset();
-		return CFileUtils::DeleteFile(path.c_str()) ? 1 : 0;
+		return CFileUtils::DeleteFile(sFilePattern.c_str()) ? 1 : 0;
 	}
 
 	// Collect matches before mutating the directory. Route each deletion
@@ -639,7 +798,9 @@ namespace ParaEngine
 bool ParaEngine::CFileUtils::GetFileInfo(const char* filename, CParaFileInfo& fileInfo)
 {
 #ifdef WIN32
-	const auto user = UserReadPath(filename);
+	bool removed;
+	const auto user = UserReadPath(filename, removed);
+	if (removed) return false;
 	if (!user.empty())
 	{
 		if (!_GetFileInfo_(user.c_str(), fileInfo)) return false;
@@ -689,7 +850,9 @@ bool ParaEngine::CFileUtils::GetFileInfo(const char* filename, CParaFileInfo& fi
 ParaEngine::FileData ParaEngine::CFileUtils::GetDataFromFile(const char* filename)
 {
 #ifdef WIN32
-	const auto user = UserReadPath(filename);
+	bool removed;
+	const auto user = UserReadPath(filename, removed);
+	if (removed) return {};
 	if (!user.empty())
 		return CParaFileUtils::GetInstance()->GetDataFromFile(user);
 #endif
@@ -710,9 +873,25 @@ ParaEngine::FileData ParaEngine::CFileUtils::GetDataFromFile(const char* filenam
 	return data;
 }
 
+#ifdef WIN32
+std::string ParaEngine::WorldSourcePath(const char* filename)
+{
+	if (!filename || !SeparateUserRoot()) return {};
+	const auto* extension = strrchr(filename, '.');
+	if (!extension || !WorldSourceName(extension)) return {};
+	bool removed;
+	return UserReadPath(filename, removed, Lookup::WorldData);
+}
+#endif
+
 std::string ParaEngine::CFileUtils::GetStringFromFile(const std::string& filename)
 {
-	auto data = GetDataFromFile(filename.c_str());
+	const auto* path = filename.c_str();
+#ifdef WIN32
+	const auto source = WorldSourcePath(path);
+	if (!source.empty()) path = source.c_str();
+#endif
+	auto data = GetDataFromFile(path);
 	if (data.isNull())
 		return "";
 
@@ -783,7 +962,9 @@ std::string ParaEngine::CFileUtils::GetWritableFullPathForFilename(const std::st
 std::string ParaEngine::CFileUtils::GetFullPathForFilename(const std::string &filename)
 {
 #ifdef WIN32
-	const auto user = UserReadPath(filename.c_str());
+	bool removed;
+	const auto user = UserReadPath(filename.c_str(), removed);
+	if (removed) return {};
 	if (!user.empty())
 		return user;
 #endif
@@ -796,10 +977,37 @@ bool ParaEngine::CFileUtils::FileExistRaw(const char* filename)
 	return CParaFileUtils::GetInstance()->Exists(filename);
 }
 
+bool ParaEngine::CFileUtils::IsDiskFileMissing(const char* filename)
+{
+	if (!filename || !*filename) return false;
+#ifdef WIN32
+	auto missing = [](const std::string& path) {
+		const auto full = WindowsLongPath(NativePath(path));
+		return !full.empty() && GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES && MissingError(GetLastError());
+	};
+	const auto relative = UserDataPath(filename);
+	if (!relative.empty() && !missing(GetWritablePath() + relative)) return false;
+	if (WorldRemoved(relative)) return true;
+	if (!relative.empty() && !missing(InstallRoot() + relative)) return false;
+	if (!missing(filename)) return false;
+	const auto& dev = CParaFile::GetDevDirectory();
+	return dev.empty() || IsAbsolutePath(filename) || missing(dev + filename);
+#else
+	// A denied stat or an I/O error does not imply an uncreated region.
+	auto missing = [](const std::string& path) {
+		STAT_STRUCT info;
+		return LSTAT_FUNC(path.c_str(), &info) != 0 && errno == ENOENT;
+	};
+	return !FileExist(filename) && missing(GetWritableFullPathForFilename(filename)) && missing(filename);
+#endif
+}
+
 int ParaEngine::CFileUtils::GetFileSize(const char* sFilePath)
 {
 #ifdef WIN32
-	const auto user = UserReadPath(sFilePath);
+	bool removed;
+	const auto user = UserReadPath(sFilePath, removed);
+	if (removed) return 0;
 	if (!user.empty()) sFilePath = user.c_str();
 #endif
 	int nResult = 0;
@@ -840,7 +1048,12 @@ ParaEngine::FileHandle ParaEngine::CFileUtils::OpenFile(const char* filename, Di
 	}
 	else {
 #ifdef WIN32
-		if (!bWrite) sFilePath = UserReadPath(filename);
+		if (!bWrite)
+		{
+			bool removed;
+			sFilePath = UserReadPath(filename, removed);
+			if (removed) return {};
+		}
 		if (sFilePath.empty())
 #endif
 		sFilePath = filename;
@@ -1072,11 +1285,16 @@ struct WorldSizeCounter
 	}
 };
 
-static bool FindFiles_Recursive(ParaEngine::CSearchResult& result, fs::path rootPath, const std::string& reFilePattern, int nSubLevel, bool userData, bool strict = false, bool recursive = false, WorldSizeCounter* total = nullptr)
+static bool FindFiles_Recursive(ParaEngine::CSearchResult& result, fs::path rootPath, const std::string& reFilePattern, int nSubLevel,
+	bool userData, bool strict = false, bool recursive = false, WorldSizeCounter* total = nullptr, const std::string& overlay = {})
 {
 	try
 	{
 		int nFileCount = 0;
+#ifdef WIN32
+		const bool masks = !userData && !overlay.empty() &&
+			GetFileAttributesW((fs::path(WorldMasks()) / NativePath(overlay)).make_preferred().c_str()) != INVALID_FILE_ATTRIBUTES;
+#endif
 
 		fs::directory_iterator end_itr; // default construction yields past-the-end
 		for (fs::directory_iterator iter(rootPath); iter != end_itr; ++iter)
@@ -1095,16 +1313,35 @@ static bool FindFiles_Recursive(ParaEngine::CSearchResult& result, fs::path root
 			if (strict && sEntryName.size() > 8 && sEntryName.compare(sEntryName.size() - 8, 8, ".writing") == 0 &&
 				sEntryName.find(".raw.lod.") != std::string::npos)
 				continue;
+			bool physicalSource = false;
 #ifdef WIN32
-			if (strict && (sEntryName.empty() || NativePath(sEntryName) != iter->path().filename().wstring() ||
+			if (masks && WorldRemoved(overlay + "/" + sEntryName)) continue;
+			if ((strict || userData) && (!ValidUserName(sEntryName) || NativePath(sEntryName) != iter->path().filename().wstring() ||
 				(GetFileAttributesW(iter->path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)))
-				return false;
-			if (userData && (!UserDataName(sEntryName) || (GetFileAttributesW(iter->path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)))
 			{
-				// A relative read would skip this source and could silently
-				// substitute the installed copy. Don't relax the overlay policy.
 				if (strict) return false;
 				continue;
+			}
+			if (userData)
+			{
+				const bool world = WorldPath(overlay) || !_stricmp(overlay.c_str(), "worlds");
+				if (world && ProgramName(sEntryName) && fs::is_regular_file(iter->status()))
+				{
+					// Count physical bytes without exposing an untrusted program
+					// through the overlay or copying it into a world archive.
+					if (total && !total->Add(iter->path(), true)) return false;
+					if (strict && !total) OUTPUT_LOG("world scan skipped program file: %s\n", sEntryName.c_str());
+					continue;
+				}
+				// Pin the actual profile file for backup and Save As without
+				// enabling script or shader shadowing in the asset loader.
+				physicalSource = world && WorldSourceName(sEntryName) && fs::is_regular_file(iter->status());
+				if (!physicalSource && (WorldSourceName(sEntryName) || ProgramName(sEntryName) ||
+					(!world && (sEntryName.find('~') != std::string::npos || !_stricmp(sEntryName.c_str(), "windows-update.xml")))))
+				{
+					if (strict) return false;
+					continue;
+				}
 			}
 #endif
 			if (strict && fs::is_symlink(iter->symlink_status())) return false;
@@ -1114,7 +1351,8 @@ static bool FindFiles_Recursive(ParaEngine::CSearchResult& result, fs::path root
 				file_attr = 16;
 				if (nSubLevel > 0)
 				{
-					if (!FindFiles_Recursive(result, iter->path(), reFilePattern, nSubLevel - 1, userData, strict, recursive, total) && strict) return false;
+					const auto child = overlay.empty() ? std::string() : overlay + "/" + sEntryName;
+					if (!FindFiles_Recursive(result, iter->path(), reFilePattern, nSubLevel - 1, userData, strict, recursive, total, child) && strict) return false;
 				}
 				if (strict && recursive && nSubLevel == 0) return false;
 				if (total) continue;
@@ -1163,6 +1401,12 @@ static bool FindFiles_Recursive(ParaEngine::CSearchResult& result, fs::path root
 			}
 			else if (fs::is_regular_file(iter->status()))
 			{
+#ifdef WIN32
+				// Do not add the installed script a second time under a case
+				// variant. Save As would overwrite the just-copied edit.
+				if (strict && !userData && WorldPath(overlay) && WorldSourceName(sEntryName) &&
+					CFileUtils::FileExistRaw((CFileUtils::GetWritablePath() + overlay + "/" + sEntryName).c_str())) continue;
+#endif
 				if (total)
 				{
 					if (!total->Add(iter->path(), userData)) return false;
@@ -1188,8 +1432,10 @@ static bool FindFiles_Recursive(ParaEngine::CSearchResult& result, fs::path root
 #endif
 					const auto size = fs::file_size(iter->path());
 					if (strict && size > INT_MAX) return false;
+					const int index = result.GetNumOfResult();
 					if (!result.AddResult(sFullPath, (DWORD)size, file_attr, &fileLastWriteTime, &fileLastWriteTime, &fileLastWriteTime))
 						return false;
+					if (physicalSource && result.GetNumOfResult() > index) result.SetWorldSource(index, sFullPath);
 				}
 			}
 			else if (strict) return false;
@@ -1210,7 +1456,7 @@ static bool ScanWorldFiles(ParaEngine::CSearchResult& result, const std::string&
 	const int depth = recursive ? 64 : 0;
 	result.InitSearch(root, depth, maxFiles, 0);
 	bool found = false;
-	auto scan = [&](const std::string& dir, bool userData) {
+	auto scan = [&](const std::string& dir, bool userData, const std::string& overlay = {}) {
 #ifdef WIN32
 		fs::path path(WindowsLongPath(NativePath(dir), true));
 		if (total) total->rootChars = path.native().size();
@@ -1228,10 +1474,12 @@ static bool ScanWorldFiles(ParaEngine::CSearchResult& result, const std::string&
 #ifdef WIN32
 		const DWORD attrs = GetFileAttributesW(path.c_str());
 		if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+		bool removed;
+		if (userData && UserReadPath(overlay.c_str(), removed).empty()) return false;
 #endif
 		result.SetRootPath(dir);
 		found = true;
-		return FindFiles_Recursive(result, path, "*", depth, userData, true, recursive, total);
+		return FindFiles_Recursive(result, path, "*", depth, userData, true, recursive, total, overlay);
 	};
 	try
 	{
@@ -1241,8 +1489,8 @@ static bool ScanWorldFiles(ParaEngine::CSearchResult& result, const std::string&
 		{
 			const auto user = UserDataPath(root.c_str());
 			if (user.empty()) return false;
-			complete = scan(CFileUtils::GetWritableFullPathForFilename(user + "/"), true)
-				&& scan(CFileUtils::GetInitialDirectory() + user + "/", false);
+			complete = scan(CFileUtils::GetWritableFullPathForFilename(user + "/"), true, user)
+				&& (WorldRemoved(user) || scan(InstallRoot() + user + "/", false, user));
 		}
 		else
 #endif
@@ -1304,7 +1552,7 @@ double ParaEngine::WorldFreeBytes(const std::string& directory)
 
 void ParaEngine::CFileUtils::FindDiskFiles(CSearchResult& result, const std::string& sRootPath, const std::string& sFilePattern, int nSubLevel)
 {
-	auto scan = [&](const std::string& path, bool userData) {
+	auto scan = [&](const std::string& path, bool userData, const std::string& overlay = {}) {
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
 		fs::path rootPath(WindowsLongPath(NativePath(path), true));
 #else
@@ -1329,7 +1577,7 @@ void ParaEngine::CFileUtils::FindDiskFiles(CSearchResult& result, const std::str
 #else
 		result.SetRootPath(path);
 #endif
-		FindFiles_Recursive(result, rootPath, sFilePattern, nSubLevel, userData);
+		FindFiles_Recursive(result, rootPath, sFilePattern, nSubLevel, userData, false, false, nullptr, overlay);
 	};
 #ifdef WIN32
 	if (!IsAbsolutePath(sRootPath) && SeparateUserRoot())
@@ -1339,11 +1587,13 @@ void ParaEngine::CFileUtils::FindDiskFiles(CSearchResult& result, const std::str
 		std::string relative = sRootPath;
 		if (!relative.empty() && relative.back() != '/' && relative.back() != '\\')
 			relative += '/';
-		const auto user = UserReadPath(relative.c_str());
+		bool removed;
+		const auto user = UserReadPath(relative.c_str(), removed);
+		const auto overlay = UserDataPath(relative.c_str(), Lookup::Mask);
 		const auto installed = CParaFileUtils::GetInstance()->GetFullPathForFilename(relative);
-		if (!user.empty()) scan(user + "/", true);
-		scan(installed, false);
-		if (!user.empty()) result.SetRootPath(relative);
+		if (!user.empty()) scan(user + "/", true, overlay);
+		if (!removed && !WorldRemoved(overlay)) scan(installed, false, overlay);
+		if (!user.empty() || removed) result.SetRootPath(relative);
 		return;
 	}
 #endif

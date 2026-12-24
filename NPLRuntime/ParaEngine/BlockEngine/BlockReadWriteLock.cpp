@@ -85,6 +85,16 @@ void ParaEngine::BlockReadWriteLock::BeginRead(const char* job)
 		m_trace->readers.push_back({GetCurrentThreadId(), job, GetTimeUS()});
 }
 
+bool ParaEngine::BlockReadWriteLock::TryBeginRead(const char* job)
+{
+	std::unique_lock<std::mutex> guard(m_mutex, std::try_to_lock);
+	if (!guard.owns_lock() || !StartRead())
+		return false;
+	if (m_trace)
+		m_trace->readers.push_back({GetCurrentThreadId(), job, GetTimeUS()});
+	return true;
+}
+
 void ParaEngine::BlockReadWriteLock::EndRead()
 {
 	std::unique_lock<std::mutex> Lock_(m_mutex);

@@ -13,6 +13,7 @@
 #else
 #include <tinyxml.h>
 #endif
+#include <cstdio>
 #include "BlockModel.h"
 #include "BlockConfig.h"
 #include "BlockCommon.h"
@@ -346,6 +347,15 @@ bool CBlockWorld::SaveBlockMaterialData()
 }
 
 #ifndef NPLRUNTIME_SERVER
+// A full save promotes older quick saves too. A loader must finish
+// validating an existing staged RAW before we copy it over the live file.
+static bool LoadingStagedRegion(CBlockWorld* world, BlockRegion* region)
+{
+	if (!region->IsLoading()) return false;
+	auto name = world->GetWorldInfo().GetBlockRegionFileName(region->GetRegionX(), region->GetRegionZ(), true);
+	return !CFileUtils::IsDiskFileMissing(CFileUtils::GetWritableFullPathForFilename(name).c_str());
+}
+
 static bool IsPublishedBlockFile(const std::string& name)
 {
 	// .raw.lod is a rebuildable cache. The distant terrain worker may
@@ -378,7 +388,44 @@ static bool CopyBlockFile(const std::string& src, const std::string& dst, int ex
 	return CFileUtils::CloseFile(in) && ok;
 }
 
-static bool PublishBlockChanges(const std::string& from, const std::string& to, const std::string& workFile = {})
+// Freeze the region state on the owner thread. The worker must never
+// inspect a live region or assume a quick save was read in this session.
+struct RegionPublication
+{
+	std::bitset<64 * 64> failed, loaded;
+	std::string prefix;
+
+	explicit RegionPublication(CBlockWorld* world)
+	{
+		if (!world) return;
+		failed = world->FailedRegionFiles();
+		prefix = world->GetWorldInfo().GetWorldName();
+		if (!prefix.empty()) prefix += '_';
+		for (char& ch : prefix) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+		for (size_t i = 0; i < loaded.size(); ++i)
+		{
+			auto* region = world->GetRegion(i % 64, i / 64);
+			if (region && !region->IsLoading() && !failed[i]) loaded.set(i);
+		}
+	}
+
+	// WorldNameFactory prefixes RAW names in legacy worlds. The paired
+	// entity file always uses just the coordinates.
+	int Key(std::string name, bool& raw) const
+	{
+		for (char& ch : name) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+		raw = name.size() >= 4 && name.compare(name.size() - 4, 4, ".raw") == 0;
+		if (raw && name.compare(0, prefix.size(), prefix)) return -1;
+		const auto offset = raw ? prefix.size() : 0;
+		unsigned x, z;
+		if (std::sscanf(name.c_str() + offset, "%2u_%2u", &x, &z) != 2 || x >= 64 || z >= 64) return -1;
+		if (name.substr(offset) != std::to_string(x) + "_" + std::to_string(z) + (raw ? ".raw" : ".region.xml")) return -1;
+		return int(x + z * 64);
+	}
+};
+
+static bool PublishBlockChanges(const std::string& from, const std::string& to, RegionPublication& regions,
+	const std::string& workFile = {})
 {
 	// Never promote stale installation-side staging files. Previous quick
 	// saves may include unloaded regions, so the live dirty set is insufficient.
@@ -393,12 +440,22 @@ static bool PublishBlockChanges(const std::string& from, const std::string& to, 
 		const auto* item = result.GetItemData(i);
 		if (!item) return false;
 		if (item->IsDirectory() || !IsPublishedBlockFile(item->m_sFileName)) continue;
+		bool raw;
+		const int key = regions.Key(item->m_sFileName, raw);
+		if (key >= 0 && regions.failed[key]) continue;
 		const auto src = lastSaveDir + item->m_sFileName;
 		const auto dst = gameSaveDir + item->m_sFileName;
 		int oldSize = 0;
 		const auto match = MatchWorldFile(dst, src, static_cast<int>(item->m_dwFileSize), oldSize);
 		if (match == WorldFileMatch::Error) return false;
 		if (match == WorldFileMatch::Same) continue;
+		if (key >= 0 && raw && !regions.loaded[key] &&
+			!BlockRegion::ValidateStagedFile(src, static_cast<int>(item->m_dwFileSize)))
+		{
+			OUTPUT_LOG("error: preserving committed region, invalid staged file %s\n", src.c_str());
+			regions.failed.set(key);
+			continue;
+		}
 		changes.push_back(item);
 		// Allow space for the replacement, before-images and journal records.
 		required += static_cast<uint64_t>(item->m_dwFileSize) + oldSize + 8192;
@@ -423,6 +480,10 @@ static bool PublishBlockChanges(const std::string& from, const std::string& to, 
 	if (!CFileUtils::MakeDirectoryFromFilePath(gameSaveDir.c_str())) return false;
 	for (const auto* item : changes)
 	{
+		// Its XML may have been enumerated before a damaged RAW.
+		bool raw;
+		const int key = regions.Key(item->m_sFileName, raw);
+		if (key >= 0 && regions.failed[key]) continue;
 		const auto src = lastSaveDir + item->m_sFileName;
 		const auto dst = gameSaveDir + item->m_sFileName;
 		const auto staging = workFile.empty() ? dst + ".writing" : workFile;
@@ -469,6 +530,7 @@ namespace AsyncWorldSave
 			std::map<uint16_t, Item> items;
 			fs::path scratch;
 			std::string rootPath, scratchName, workFile;
+			std::bitset<64 * 64> failedRegions;
 			std::atomic<int> progress{0};
 
 			void RetireSnapshots() noexcept
@@ -560,6 +622,8 @@ namespace AsyncWorldSave
 			size_t next = 0, accepted = 0, bytes = 0;
 			bool writing = false, published = false, done = false;
 			bool advancing = false, failed = false;
+			int restarts = 0;
+			std::chrono::steady_clock::time_point waitingSince{};
 		};
 
 		struct Session
@@ -660,8 +724,9 @@ namespace AsyncWorldSave
 				for (int i = 0; i < 64 * 64; ++i)
 				{
 					auto* region = world->GetRegion(i % 64, i / 64);
-					if (!region) continue;
-					if (region->IsLocked()) return false;
+					// The final capture will wait for dirty script batches. Never
+					// collect partial native loads or incomplete script data here.
+					if (!region || region->IsLocked()) continue;
 					if (region->IsModified())
 						session.pending.emplace_back(i, region->GetSaveGeneration());
 				}
@@ -983,6 +1048,10 @@ namespace AsyncWorldSave
 		using Clock = std::chrono::steady_clock;
 		const auto deadline = Clock::now() + std::chrono::milliseconds(3);
 		constexpr size_t count = 64 * 64;
+		auto waitForWriter = [&]() {
+			if (stage.waitingSince == Clock::time_point{}) stage.waitingSince = Clock::now();
+			return Clock::now() - stage.waitingSince < std::chrono::seconds(10) ? 0 : -1;
+		};
 		if (stage.writing)
 		{
 			if (!stage.published) return -1;
@@ -993,14 +1062,16 @@ namespace AsyncWorldSave
 				const auto& file = stage.files[stage.accepted];
 				const auto key = file.key;
 				auto* region = world->GetRegion(key % 64, key / 64);
-				if (!region || region->IsLocked() || region->GetSaveGeneration() != file.snapshot.generation)
-					return -1;
+				if (!region || region->NeedsFileProtection() || region->IsLoading() ||
+					region->DistantSource() != file.snapshot.source) return -1;
+				if (region->IsLocked()) return waitForWriter();
+				stage.waitingSince = {};
 				WorldSaveTransaction::OnRollback([world, key, region] {
 					if (world->GetRegion(key % 64, key / 64) == region) region->SetModified(true);
 				});
 				if (!region->AcceptPublishedSave(file.snapshot) || currentOwner != world ||
 					session.regions.get() != &stage || world->GetRegion(key % 64, key / 64) != region ||
-					region->IsModified()) return -1;
+					region->DistantSource() != file.snapshot.source) return -1;
 				if (!file.prepared.empty()) ++session.consumed;
 				++stage.accepted;
 				if (Clock::now() >= deadline) return 0;
@@ -1015,7 +1086,17 @@ namespace AsyncWorldSave
 		{
 			const auto key = static_cast<uint16_t>(stage.next);
 			auto* region = world->GetRegion(key % 64, key / 64);
-			if (region && region->IsLocked()) return -1;
+			if (region && region->IsLocked())
+			{
+				if (region->IsLoading() || region->HasLoadFailed() || !region->IsModified())
+				{
+					if (session.cursor) return -1;
+					++stage.next;
+					continue;
+				}
+				return waitForWriter();
+			}
+			stage.waitingSince = {};
 			if (session.cursor && (!region || !region->IsModified())) return -1;
 			if (region && region->IsModified())
 			{
@@ -1034,10 +1115,21 @@ namespace AsyncWorldSave
 				auto& file = stage.files.back();
 				if (file.prepared.empty())
 				{
-					// Later edits and regions beyond the preparation budget
-					// use the same bounded serializer, never a synchronous RAW save.
-					if (!region->CaptureSaveSnapshot(file.snapshot, session.cursor, deadline)) return -1;
+					// A partial serialization cannot mix generations. After two
+					// interruptions finish just this region in one owner slice.
+					// Compression and file I/O stay on the worker.
+					const bool changed = session.cursor && file.snapshot.generation != region->GetSaveGeneration();
+					if (changed)
+					{
+						if (file.snapshot.source != region->DistantSource()) return -1;
+						session.cursor.reset();
+						file.snapshot = {};
+						++stage.restarts;
+					}
+					if (!region->CaptureSaveSnapshot(file.snapshot, session.cursor,
+						stage.restarts >= 2 ? (Clock::time_point::max)() : deadline)) return -1;
 					if (session.cursor) return 0;
+					stage.restarts = 0;
 					stage.bytes += file.snapshot.bytes.size();
 				}
 			}
@@ -1046,13 +1138,20 @@ namespace AsyncWorldSave
 		}
 		if (stage.files.empty())
 		{
-			// A callback or an intervening edit may have dirtied an earlier
-			// key while the worker owned the journal. Never seal a stale set.
+			// Newer edits on already visited keys stay dirty for the next
+			// revision. Only wait for an existing staged file being validated.
 			for (int i = 0; i < 64 * 64; ++i)
 			{
 				auto* region = world->GetRegion(i % 64, i / 64);
-				if (region && (region->IsLocked() || region->IsModified())) return -1;
+				if (region && !region->NeedsFileProtection() && LoadingStagedRegion(world, region))
+				{
+					if (stage.waitingSince == Clock::time_point{}) stage.waitingSince = Clock::now();
+					return Clock::now() - stage.waitingSince < std::chrono::seconds(30) ? 0 : -1;
+				}
 			}
+			// The first tall block may have appeared between capture slices.
+			if (world->RequiresExtendedHeight() && QueueText(world->GetWorldInfo().GetBlockGameSaveDir(true) +
+				"extended-height.xml", "<ExtendedHeight/>", false) != 1) return -1;
 			stage.done = true;
 			return 1;
 		}
@@ -1085,9 +1184,7 @@ namespace AsyncWorldSave
 			{
 				session.regions = std::make_shared<RegionStage>();
 				auto& info = currentOwner->GetWorldInfo();
-				if (QueueText(info.GetBlockMaterialFileName(true), BuildBlockMaterialXml(), false) != 1 ||
-					(currentOwner->RequiresExtendedHeight() &&
-						QueueText(info.GetBlockGameSaveDir(true) + "extended-height.xml", "<ExtendedHeight/>", false) != 1))
+				if (QueueText(info.GetBlockMaterialFileName(true), BuildBlockMaterialXml(), false) != 1)
 				{
 					session.regions->failed = true;
 					return -1;
@@ -1119,9 +1216,11 @@ namespace AsyncWorldSave
 		if (full && (from.empty() || to.empty())) return false;
 		session.size = std::make_shared<double>(-1);
 		return WorldSaveTransaction::StartWork([full, from, to, path = session.directory,
+			regions = RegionPublication(full ? currentOwner : nullptr),
 			size = session.size, batch = session.batch, files = std::move(session.texts)]() mutable {
 			if (!PreparePaths(*batch) || !WriteTexts(files, batch->workFile) ||
-				(full && from != to && !PublishBlockChanges(from, to, batch->workFile))) return false;
+				(full && from != to && !PublishBlockChanges(from, to, regions, batch->workFile))) return false;
+			batch->failedRegions = regions.failed;
 			*size = WorldSizeBytes(path);
 			return *size >= 0;
 		}, false);
@@ -1136,6 +1235,8 @@ namespace AsyncWorldSave
 	{
 		if (session.regions && !session.regions->done) return false;
 		if (!currentOwner || !session.armed || !PartsComplete() || !WorldSaveTransaction::Owns(session.directory)) return false;
+		if (WorldSaveTransaction::WorkPending()) return false;
+		currentOwner->RememberFailedRegions(session.batch->failedRegions);
 		return WorldSaveTransaction::StartWork([batch = session.batch, files = std::move(session.texts)]() mutable {
 			const bool ok = WriteTexts(files, batch->workFile);
 			// No more writes can use this scratch folder after the final
@@ -1209,9 +1310,15 @@ bool CBlockWorld::SaveToFile(bool saveToTemp)
 	}
 	else if (!WorldSaveTransaction::Owns(directory)) return false;
 #endif
-	// Do not start a new save while a loader or script owns a region.
+	// Native loads of new regions do not own edits in this revision.
 	for (const auto& entry : m_regionCache)
-		if (entry.second->IsLocked()) return false;
+	{
+		if (entry.second->NeedsFileProtection()) continue;
+		if (entry.second->IsLocked() && !entry.second->IsLoading() && entry.second->IsModified()) return false;
+#ifndef NPLRUNTIME_SERVER
+		if (!saveToTemp && LoadingStagedRegion(this, entry.second)) return false;
+#endif
+	}
 	if (!SaveBlockMaterialData()) return false;
 	if (m_requiresExtendedHeight && !SaveWorldMetadata(m_worldInfo.GetBlockGameSaveDir(true) + "extended-height.xml", "<ExtendedHeight/>"))
 		return false;
@@ -1219,7 +1326,7 @@ bool CBlockWorld::SaveToFile(bool saveToTemp)
 	{
 		const auto key = entry->first;
 		auto* region = entry->second;
-		if (!region->IsModified()) continue;
+		if (region->IsLoading() || region->HasLoadFailed() || !region->IsModified()) continue;
 #ifdef PE_HAS_WORLD_SAVE_TRANSACTION
 		{
 			// SaveToFile clears the dirty bit before the remaining files commit.
@@ -1248,7 +1355,9 @@ bool CBlockWorld::SaveToFile(bool saveToTemp)
 		std::string gameSaveDir = m_worldInfo.GetBlockGameSaveDir(false);
 		if (!lastSaveDir.empty() && !gameSaveDir.empty() && lastSaveDir != gameSaveDir)
 		{
-			if (!PublishBlockChanges(lastSaveDir, gameSaveDir)) return false;
+			RegionPublication regions(this);
+			if (!PublishBlockChanges(lastSaveDir, gameSaveDir, regions)) return false;
+			RememberFailedRegions(regions.failed);
 		}
 	}
 #endif
@@ -1285,6 +1394,7 @@ void ParaEngine::CBlockWorld::LeaveWorld()
 	}
 
 	m_renderChunksByPosition.clear();
+	m_unloadedFailedRegions.reset();
 	m_pendingRegionLoads.clear();
 	m_trimRegionCache = false;
 	m_freeRenderChunks = m_activeChunks;
@@ -1464,7 +1574,7 @@ bool ParaEngine::CBlockWorld::UnloadRegion(uint16_t block_x, int32_t block_y, ui
 	uint16_t rx, rz;
 	int16_t ry;
 	BlockRegion* pRegion = GetRegion(block_x, block_y, block_z, rx, ry, rz);
-	if (pRegion && pRegion->CanClear()) {
+	if (pRegion && pRegion->CanUnload()) {
 		const int index = pRegion->GetPackedRegionIndex();
 		UnloadRegion(pRegion, bAutoSave);
 		return m_pRegions[index] == nullptr;
@@ -1518,6 +1628,7 @@ void CBlockWorld::UnloadRegion(BlockRegion* pRegion, bool bAutoSave)
 						m_unloadedColumnHeights[key] = std::move(heights);
 					}
 			}
+			m_unloadedFailedRegions[pRegion->GetPackedRegionIndex()] = pRegion->NeedsFileProtection();
 			m_pRegions[pRegion->GetPackedRegionIndex()] = NULL;
 			m_regionCache.erase(pRegion->GetPackedRegionIndex());
 			pRegion->OnUnloadWorld();
@@ -2955,7 +3066,7 @@ bool CBlockWorld::UnloadUnusedRegion()
 	for (const auto& entry : m_regionCache)
 	{
 		auto* region = entry.second;
-		if (!region->CanClear() || (!IsRemote() && region->IsModified())) continue;
+		if (!region->CanUnload() || (!IsRemote() && region->IsModified())) continue;
 		Uint16x3 center;
 		region->GetCenterBlockWs(&center);
 		const int dist = (std::max)(abs(int(m_curCenterBlockId.x) - center.x), abs(int(m_curCenterBlockId.z) - center.z));
@@ -3375,12 +3486,24 @@ void ParaEngine::CBlockWorld::OnFrameMove()
 	}
 }
 
+std::bitset<64 * 64> ParaEngine::CBlockWorld::FailedRegionFiles() const
+{
+	auto failed = m_unloadedFailedRegions;
+	for (const auto& entry : m_regionCache)
+	{
+		auto* region = entry.second;
+		if (region->NeedsFileProtection()) failed.set(entry.first);
+		else if (!region->IsLoading()) failed.reset(entry.first);
+	}
+	return failed;
+}
+
 int ParaEngine::CBlockWorld::GetNumOfLockedBlockRegion()
 {
 	int nCount = 0;
 	for (auto& iter : m_regionCache)
 	{
-		if (iter.second->IsLocked())
+		if (iter.second->IsLocked() && !iter.second->HasLoadFailed())
 			nCount++;
 	}
 	return nCount;
@@ -3397,7 +3520,7 @@ int ParaEngine::CBlockWorld::GetTotalNumOfLoadedChunksInLockedBlockRegion()
 	int nCount = 0;
 	for (auto& iter : m_regionCache)
 	{
-		if (iter.second->IsLocked())
+		if (iter.second->IsLocked() && !iter.second->HasLoadFailed())
 			nCount += iter.second->GetChunksLoaded();
 	}
 	return nCount;
@@ -3586,6 +3709,7 @@ int ParaEngine::CBlockWorld::InstallFields(CAttributeClass* pClass, bool bOverri
 	pClass->AddField("IsAsyncLightCalculation", FieldType_Bool, (void*)SetAsyncLightCalculation_s, (void*)IsAsyncLightCalculation_s, NULL, NULL, bOverride);
 
 	pClass->AddField("RenderBlocks", FieldType_Bool, (void*)SetRenderBlocks_s, (void*)IsRenderBlocks_s, NULL, NULL, bOverride);
+	pClass->AddField("NumOfFailedBlockRegion", FieldType_Int, (void*)NULL, (void*)GetNumOfFailedBlockRegion_s, NULL, NULL, bOverride);
 	pClass->AddField("NumOfLockedBlockRegion", FieldType_Int, (void*)NULL, (void*)GetNumOfLockedBlockRegion_s, NULL, NULL, bOverride);
 	pClass->AddField("NumOfBlockRegion", FieldType_Int, (void*)NULL, (void*)GetNumOfBlockRegion_s, NULL, NULL, bOverride);
 	pClass->AddField("MaxCacheRegionCount", FieldType_Int, (void*)SetMaxCacheRegionCount_s, (void*)GetMaxCacheRegionCount_s, NULL, NULL, bOverride);

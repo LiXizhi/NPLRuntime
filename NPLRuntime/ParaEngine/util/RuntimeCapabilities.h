@@ -36,6 +36,7 @@ namespace RuntimeCapabilities
 		Architecture process = Architecture::Unknown;
 		Architecture host = Architecture::Unknown;
 		bool supportsX64 = false;
+		bool sse2 = false;
 		bool sse42 = false;
 		bool avx = false;
 		bool sse3 = false;
@@ -51,10 +52,11 @@ namespace RuntimeCapabilities
 
 	// XGETBV itself is unsafe until the OS has enabled XSAVE.
 	template<typename ReadXcr0>
-	void DecodeX86(Features& out, std::uint32_t ecx, ReadXcr0 readXcr0)
+	void DecodeX86(Features& out, std::uint32_t ecx, std::uint32_t edx, ReadXcr0 readXcr0)
 	{
 		const std::uint32_t sse = (1u << 19) | (1u << 20);
 		const std::uint32_t avx = (1u << 26) | (1u << 27) | (1u << 28);
+		out.sse2 = (edx & (1u << 26)) != 0;
 		out.sse3 = (ecx & (1u << 0)) != 0;
 		out.ssse3 = (ecx & (1u << 9)) != 0;
 		out.sse42 = (ecx & sse) == sse;
@@ -62,13 +64,23 @@ namespace RuntimeCapabilities
 		out.avx = (ecx & avx) == avx && (readXcr0() & 6u) == 6u;
 	}
 
+	// Jolt.cmake skips SSE4 for the MSVC "Win32" platform. The GCC and
+	// Clang paths explicitly enable -msse4.2 and -mpopcnt on both x86 ABIs.
+#if defined(_MSC_VER) && !defined(__clang__)
+	constexpr bool Win32JoltUsesSse2 = true;
+#else
+	constexpr bool Win32JoltUsesSse2 = false;
+#endif
+
 	inline bool CanUseJolt(const Features& cpu)
 	{
-		// The x64 Jolt build uses MOVSHDUP, PSHUFB and POPCNT in its SSE4
+		if (cpu.process == Architecture::X86 && Win32JoltUsesSse2)
+			return cpu.sse2;
+		// The optimized Jolt build uses MOVSHDUP, PSHUFB and POPCNT in its SSE4
 		// math paths. A guest CPU can expose these features independently.
-		if (cpu.process == Architecture::X64)
+		if (cpu.process == Architecture::X64 || cpu.process == Architecture::X86)
 			return cpu.sse3 && cpu.ssse3 && cpu.sse42 && cpu.popcnt;
-		return cpu.process == Architecture::Arm64 || (cpu.process == Architecture::X86 && cpu.sse42);
+		return cpu.process == Architecture::Arm64;
 	}
 
 	inline bool CanLoadWindowsPlugin(std::string moduleName, const Features& cpu)
@@ -151,12 +163,12 @@ namespace RuntimeCapabilities
 		if (registers[0] >= 1)
 		{
 			__cpuid(registers, 1);
-			DecodeX86(out, static_cast<std::uint32_t>(registers[2]), [] { return _xgetbv(0); });
+			DecodeX86(out, static_cast<std::uint32_t>(registers[2]), static_cast<std::uint32_t>(registers[3]), [] { return _xgetbv(0); });
 		}
 #elif defined(__i386__) || defined(__x86_64__)
 		unsigned a, b, c, d;
 		if (__get_cpuid(1, &a, &b, &c, &d))
-			DecodeX86(out, c, [] {
+			DecodeX86(out, c, d, [] {
 				unsigned low, high;
 				__asm__ volatile ("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
 				return low;
