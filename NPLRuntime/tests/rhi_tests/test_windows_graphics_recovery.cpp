@@ -280,23 +280,52 @@ namespace
 		return !restart.Schedule(true, false) && !restart.Schedule(false, false);
 	}
 
+	std::string OnlyGraphicsLog(const std::filesystem::path& directory)
+	{
+		std::filesystem::path archive;
+		for (const auto& entry : std::filesystem::directory_iterator(directory))
+		{
+			if (entry.path().filename().wstring().rfind(L"log.txt.graphics-", 0) != 0 || entry.path().extension() != L".log")
+				continue;
+			if (!archive.empty())
+				return {};
+			archive = entry.path();
+		}
+		std::ifstream file(archive);
+		return {std::istreambuf_iterator<char>(file), {}};
+	}
+
 	bool CheckRecovery(const std::filesystem::path& directory)
 	{
 		using Startup = WindowsGraphicsRecovery::Startup;
 		const auto log = directory / L"log.txt";
+		// Crash names are reserved at startup, so filename order can differ from write order.
+		const auto older = directory / L"log.txt.graphics-200-1-D3D11-hang.log";
+		const auto other = directory / L"other.txt.graphics-100-1-D3D11.log";
+		std::ofstream(older) << "old";
+		std::filesystem::last_write_time(older, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+		std::ofstream(directory / L"log.txt.graphics-100-1-D3D11.log") << "latest";
+		std::ofstream(other) << "unrelated";
 		const auto original = SetUnhandledExceptionFilter(HostFilter);
 		WindowsGraphicsRecovery clean;
 		clean.Open(L"clean-exit");
 		clean.WatchForCrash(log.wstring(), L"D3D12");
 		clean.StopWatching();
-		bool passed = clean.TakeAutomaticStartup() == Startup::Default && SetUnhandledExceptionFilter(HostFilter) == HostFilter;
+		bool passed = clean.TakeAutomaticStartup() == Startup::Default && SetUnhandledExceptionFilter(HostFilter) == HostFilter
+			&& OnlyGraphicsLog(directory) == "latest";
+		clean.ArchiveLog("before logger initialization");
+		passed = passed && OnlyGraphicsLog(directory).find("before logger initialization") != std::string::npos;
 
 		WindowsGraphicsRecovery session;
 		session.Open(L"test-client");
 		std::ofstream(log) << "original: entering world\n";
 		session.WatchForCrash(log.wstring(), L"D3D12");
 		passed = passed && NotifyHost(EXCEPTION_BREAKPOINT) && forwarded == 1 && session.TakeAutomaticStartup() == Startup::Default;
+		passed = passed && OnlyGraphicsLog(directory).find("0x80000003") != std::string::npos;
 		passed = passed && NotifyHost(EXCEPTION_ACCESS_VIOLATION) && forwarded == 2;
+		const auto crash = OnlyGraphicsLog(directory);
+		passed = passed && crash.find("original: entering world") != std::string::npos &&
+			crash.find("0xC0000005") != std::string::npos && crash.find("0x80000003") == std::string::npos;
 		session.StopWatching();
 
 		WindowsGraphicsRecovery nextLaunch, simultaneous, otherClient;
@@ -316,30 +345,27 @@ namespace
 		passed = passed && NotifyHost(EXCEPTION_ACCESS_VIOLATION) && forwarded == 3;
 		trial.StopWatching();
 		passed = passed && session.TakeAutomaticStartup() == Startup::Default;
-		bool originalSaved = false, trialSaved = false;
-		for (const auto& entry : std::filesystem::directory_iterator(directory))
-		{
-			if (entry.path() == log)
-				continue;
-			std::ifstream file(entry.path());
-			std::string contents{std::istreambuf_iterator<char>(file), {}};
-			if (contents.find("0xC0000005") == std::string::npos)
-				continue;
-			originalSaved |= contents.find("original: entering world") != std::string::npos;
-			trialSaved |= contents.find("trial: entering world") != std::string::npos && contents.find("trial=1") != std::string::npos;
-		}
-		passed = passed && originalSaved && trialSaved;
+		const auto trialCrash = OnlyGraphicsLog(directory);
+		passed = passed && trialCrash.find("0xC0000005") != std::string::npos &&
+			trialCrash.find("trial: entering world") != std::string::npos && trialCrash.find("trial=1") != std::string::npos;
 		session.WatchForCrash(log.wstring(), L"Vulkan");
+		session.ReportHang(35, false, true);
+		passed = passed && OnlyGraphicsLog(directory).find("Main thread stalled for 35 s") != std::string::npos;
 		passed = passed && NotifyHost(EXCEPTION_ACCESS_VIOLATION) && session.TakeAutomaticStartup() == Startup::Default;
+		passed = passed && OnlyGraphicsLog(directory).find("0xC0000005") != std::string::npos;
 		session.StopWatching();
 
 		session.RememberDeviceLoss();
+		passed = passed && OnlyGraphicsLog(directory).find("Confirmed D3D12 device loss") != std::string::npos &&
+			std::filesystem::exists(other) && std::filesystem::exists(log);
 		passed = passed && nextLaunch.TakeAutomaticStartup() == Startup::ConfirmedDeviceLoss &&
 			simultaneous.TakeAutomaticStartup() == Startup::ConfirmedDeviceLoss;
 		const wchar_t oldDriver[] = L"previous driver";
 		const auto changed = RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\ParaEngine\\GraphicsRecovery", L"device-lost|test-client",
 			REG_SZ, oldDriver, sizeof(oldDriver));
-		passed = passed && CheckSuccessfulTrial(log);
+		const auto unrelated = directory / L"log.txt.graphics-notes.log";
+		std::ofstream(unrelated) << "not an engine archive";
+		passed = passed && CheckSuccessfulTrial(log) && std::filesystem::exists(unrelated);
 		passed = (SetUnhandledExceptionFilter(original) == HostFilter) && passed;
 		return passed && changed == ERROR_SUCCESS && nextLaunch.TakeAutomaticStartup() == Startup::Default;
 	}

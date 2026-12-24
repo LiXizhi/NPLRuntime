@@ -33,7 +33,6 @@ namespace ParaEngine
 		const unsigned retryAfterLaunches = 5;
 		const unsigned maxRetryAfterLaunches = 40;
 		const size_t keptDumps = 5;
-		const size_t keptArchives = 20;
 
 		std::wstring TrialClaimKey(std::wstring executable, const std::wstring& drivers)
 		{
@@ -189,6 +188,45 @@ namespace ParaEngine
 			std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 			for (size_t i = count; i < files.size(); ++i)
 				DeleteFileW((directory + files[i].second).c_str());
+		}
+
+		// The uploader needs the timestamp, PID and backend in the name. Keep one
+		// snapshot by write time without allocating on the exception filter path.
+		void KeepLatestGraphicsLog(const std::wstring& logFile, const wchar_t* written = nullptr)
+		{
+			wchar_t path[MAX_PATH * 2];
+			if (logFile.empty() || logFile.find_first_of(L"*?") != std::wstring::npos ||
+				_snwprintf_s(path, _TRUNCATE, L"%ls.graphics-*.log", logFile.c_str()) < 0)
+				return;
+			const size_t base = logFile.find_last_of(L"\\/") + 1;
+			const size_t stamp = logFile.size() - base + wcslen(L".graphics-");
+			WIN32_FIND_DATAW file, latest = {};
+			HANDLE find = FindFirstFileW(path, &file);
+			if (find == INVALID_HANDLE_VALUE)
+				return;
+			do
+			{
+				if ((file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || wcslen(file.cFileName) <= stamp)
+					continue;
+				const wchar_t* time = file.cFileName + stamp;
+				const wchar_t* dash = time + wcsspn(time, L"0123456789");
+				if (dash == time || *dash != L'-')
+					continue;
+				const wchar_t* pid = dash + 1;
+				const size_t digits = wcsspn(pid, L"0123456789");
+				if (!digits || pid[digits] != L'-')
+					continue;
+
+				// A writer knows which file to keep even when timestamps coincide.
+				// At startup the most recently modified archive wins.
+				if (written && _wcsicmp(file.cFileName, written + base) == 0)
+					continue;
+				if (!written && (!latest.cFileName[0] || CompareFileTime(&file.ftLastWriteTime, &latest.ftLastWriteTime) > 0))
+					std::swap(latest, file);
+				if (file.cFileName[0] && wcsncpy_s(path + base, _countof(path) - base, file.cFileName, _TRUNCATE) == 0)
+					DeleteFileW(path);
+			} while (FindNextFileW(find, &file));
+			FindClose(find);
 		}
 	}
 
@@ -626,18 +664,22 @@ namespace ParaEngine
 
 	void WindowsGraphicsRecovery::ArchiveTo(const std::wstring& archive, const char* diagnostic) const
 	{
-		const BOOL copied = CopyFileW(m_logFile.c_str(), archive.c_str(), TRUE);
+		const BOOL copied = CopyFileW(m_logFile.c_str(), archive.c_str(), FALSE);
 		// Even if the logger has not opened its file yet, preserve a diagnostic for this event.
 		HANDLE file = CreateFileW(archive.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
-			copied ? OPEN_EXISTING : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			copied ? OPEN_EXISTING : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (file != INVALID_HANDLE_VALUE)
 		{
 			DWORD written;
 			WriteFile(file, "\r\n", 2, &written, nullptr);
-			WriteFile(file, diagnostic, static_cast<DWORD>(std::strlen(diagnostic)), &written, nullptr);
+			const DWORD length = static_cast<DWORD>(std::strlen(diagnostic));
+			const bool saved = WriteFile(file, diagnostic, length, &written, nullptr) && written == length;
 			WriteFile(file, "\r\n", 2, &written, nullptr);
 			WriteFile(file, m_driversLine.c_str(), static_cast<DWORD>(m_driversLine.size()), &written, nullptr);
 			WriteFile(file, "\r\n", 2, &written, nullptr);
+			// Keep the new snapshot protected from deletion by concurrent clients.
+			if (saved)
+				KeepLatestGraphicsLog(m_logFile, archive.c_str());
 			CloseHandle(file);
 		}
 	}
@@ -715,10 +757,7 @@ namespace ParaEngine
 		const size_t split = m_dumpPrefix.find_last_of(L'\\');
 		if (split != std::wstring::npos)
 			KeepNewest(m_dumpPrefix.substr(0, split + 1), L"ParaEngine-*.dmp", keptDumps);
-		const size_t logSplit = m_logFile.find_last_of(L"\\/");
-		const std::wstring directory = logSplit == std::wstring::npos ? std::wstring() : m_logFile.substr(0, logSplit + 1);
-		const std::wstring logName = logSplit == std::wstring::npos ? m_logFile : m_logFile.substr(logSplit + 1);
-		KeepNewest(directory, logName + L".graphics-*.log", keptArchives);
+		KeepLatestGraphicsLog(m_logFile);
 	}
 
 	void WindowsGraphicsRecovery::ReportHang(unsigned int seconds, bool startup, bool closedByUser)
