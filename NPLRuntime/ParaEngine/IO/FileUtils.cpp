@@ -18,6 +18,9 @@
 #ifdef WIN32
 #include <direct.h>
 #include <windows.h>
+#include "WindowsLongPath.h"
+#include <memory>
+#include <cerrno>
 #include <io.h>
 #include <sys/locking.h>
 #include <sys/utime.h>
@@ -84,6 +87,20 @@
 
 namespace fs = boost::filesystem;
 #define BOOST_FILESYSTEM_NO_DEPRECATED
+
+#ifdef WIN32
+namespace
+{
+	std::wstring NativePath(const std::string& path)
+	{
+#ifdef DEFAULT_FILE_ENCODING
+		return ParaEngine::StringHelper::MultiByteToWideChar(path.c_str(), DEFAULT_FILE_ENCODING);
+#else
+		return fs::path(path).wstring();
+#endif
+	}
+}
+#endif
 
 
 std::map<std::string, ParaEngine::CFileUtils::EmbeddedResource> ParaEngine::CFileUtils::s_all_resources;
@@ -302,11 +319,17 @@ bool ParaEngine::CFileUtils::SaveBufferToFile(const string& filename, bool bRepl
 
 bool ParaEngine::CFileUtils::DeleteFile(const char* filename)
 {
+#ifdef WIN32
+	if (!filename || !*filename) return false;
+#endif
 	return CParaFileUtils::GetInstance()->Delete(filename);
 }
 
 int ParaEngine::CFileUtils::DeleteDirectory(const char* filename)
 {
+#ifdef WIN32
+	if (!filename || !*filename) return 0;
+#endif
 	return CParaFileUtils::GetInstance()->DeleteDirectory(filename);
 }
 
@@ -321,6 +344,61 @@ int ParaEngine::CFileUtils::DeleteFiles(const std::string& sFilePattern, bool bS
 		}
 	}
 
+#ifdef WIN32
+	// Win32 file patterns apply to the final component only. Recursion is
+	// requested explicitly by a directory path with a trailing separator.
+	if (sFilePattern.empty() || sFilePattern.find('\0') != std::string::npos) return 0;
+	// Drive-relative patterns (D:*.tmp) could enumerate on one drive and
+	// subsequently resolve the matched names against another.
+	if (sFilePattern.size() >= 2 && sFilePattern[1] == ':' &&
+		(sFilePattern.size() == 2 || (sFilePattern[2] != '/' && sFilePattern[2] != '\\'))) return 0;
+	const auto path = IsAbsolutePath(sFilePattern) ? sFilePattern : GetWritableFullPathForFilename(sFilePattern);
+	if (path.back() == '/' || path.back() == '\\')
+		return CFileUtils::DeleteDirectory(path.c_str()) > 0 ? 1 : 0;
+
+	const auto pattern = GetFileName(path);
+	const bool wildcard = pattern.find_first_of("*?") != std::string::npos;
+	if (pattern.empty() || pattern.back() == ' ' || (!wildcard && pattern.back() == '.')) return 0;
+	const auto nativePattern = WindowsLongPath(NativePath(path));
+	WIN32_FIND_DATAW data{};
+	HANDLE handle = ::FindFirstFileW(nativePattern.c_str(), &data);
+	if (handle == INVALID_HANDLE_VALUE) return 0;
+	std::unique_ptr<void, decltype(&::FindClose)> search(handle, &::FindClose);
+	if (!wildcard)
+	{
+		// Keep native case matching but reject trailing-dot and short-name
+		// aliases. Never turn a file removal into a directory removal.
+		if ((data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) ||
+			::CompareStringOrdinal(NativePath(pattern).c_str(), -1, data.cFileName, -1, TRUE) != CSTR_EQUAL)
+			return 0;
+		search.reset();
+		return CFileUtils::DeleteFile(path.c_str()) ? 1 : 0;
+	}
+
+	// Collect matches before mutating the directory.
+	std::vector<std::string> matches;
+	do
+	{
+		if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) continue;
+#ifdef DEFAULT_FILE_ENCODING
+		const std::string name = StringHelper::WideCharToMultiByte(data.cFileName, DEFAULT_FILE_ENCODING);
+#else
+		const std::string name = fs::path(data.cFileName).string();
+#endif
+		// A normal Win32 delete trims trailing dots and spaces. Do not
+		// resolve such an entry to a different file with a similar name.
+		if (!name.empty() && name.back() != '.' && name.back() != ' ' && NativePath(name) == data.cFileName)
+			matches.push_back(name);
+	} while (::FindNextFileW(handle, &data));
+	if (::GetLastError() != ERROR_NO_MORE_FILES) return 0;
+	search.reset();
+
+	int count = 0;
+	const auto parent = GetParentDirectoryFromPath(path);
+	for (const auto& name : matches)
+		if (CFileUtils::DeleteFile((parent + name).c_str())) ++count;
+	return count;
+#else
 	// search in writable disk files
 	int nCount = 0;
 	std::string sRootPath = GetParentDirectoryFromPath(sFilePattern);
@@ -328,11 +406,7 @@ int ParaEngine::CFileUtils::DeleteFiles(const std::string& sFilePattern, bool bS
 	sRootPath = GetWritableFullPathForFilename(sRootPath);
 	std::string sFullPattern = GetWritableFullPathForFilename(sFilePattern);
 	boost::system::error_code err_code;
-#if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-	LPCWSTR sFullPattern16 = StringHelper::MultiByteToWideChar(sFullPattern.c_str(), DEFAULT_FILE_ENCODING);
-#else 
 	const auto& sFullPattern16 = sFullPattern;
-#endif
 	if (fs::is_directory(sFullPattern16, err_code))
 	{
 		nCount = CFileUtils::DeleteDirectory(sFullPattern.c_str());
@@ -356,6 +430,7 @@ int ParaEngine::CFileUtils::DeleteFiles(const std::string& sFilePattern, bool bS
 		OUTPUT_LOG("%d files removed from directory %s\n", nCount, sFilePattern.c_str());
 	}
 	return nCount;
+#endif
 }
 
 namespace ParaEngine
@@ -363,9 +438,9 @@ namespace ParaEngine
 	bool _GetFileInfo_(const char* filename, CParaFileInfo& fileInfo)
 	{
 		STAT_STRUCT info;
-#ifdef DEFAULT_FILE_ENCODING
-		LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename, DEFAULT_FILE_ENCODING);
-		if (_wstati64(filename16, &info)) {
+#ifdef WIN32
+		const auto filename16 = WindowsLongPath(NativePath(filename));
+		if (_wstati64(filename16.c_str(), &info)) {
 			// file not found
 			return false;
 		}
@@ -413,7 +488,11 @@ bool ParaEngine::CFileUtils::GetFileInfo(const char* filename, CParaFileInfo& fi
 		std::string sAbsFilePath = CParaFile::GetDevDirectory() + filename;
 		if (_GetFileInfo_(sAbsFilePath.c_str(), fileInfo))
 		{
+#ifdef WIN32
+			fileInfo.m_sFullpath = sAbsFilePath;
+#else
 			fileInfo.m_dwFileAttributes = 0;
+#endif
 			return true;
 		}
 	}
@@ -529,12 +608,6 @@ std::string ParaEngine::CFileUtils::GetWritableFullPathForFilename(const std::st
 
 	RemoveDoubleSlashesInString(sFilePath);
 
-#ifdef WIN32
-	// since we are using fopen without file length limit. 
-	// std::replace(sFilePath.begin(), sFilePath.end(), '/', '\\');
-	// sFilePath = std::string("\\\\?\\") + sFilePath;
-#endif
-
 	return sFilePath;
 }
 
@@ -554,8 +627,8 @@ int ParaEngine::CFileUtils::GetFileSize(const char* sFilePath)
 	int nResult = 0;
 	try
 	{
-#if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-		LPCWSTR sFilePath16 = StringHelper::MultiByteToWideChar(sFilePath, DEFAULT_FILE_ENCODING);
+#ifdef WIN32
+		const auto sFilePath16 = WindowsLongPath(NativePath(sFilePath));
 #else 
 		const auto& sFilePath16 = sFilePath;
 #endif
@@ -585,13 +658,19 @@ ParaEngine::FileHandle ParaEngine::CFileUtils::OpenFile(const char* filename, bo
 		sFilePath = filename;
 	}
 
-#if WIN32 && defined(DEFAULT_FILE_ENCODING)
-	std::wstring sFilePath16 = StringHelper::MultiByteToWideChar(sFilePath.c_str(), DEFAULT_FILE_ENCODING);
-	FILE* pFile = _wfopen(sFilePath16.c_str(), bRead ? (bWrite ? L"w+b" : L"rb") : L"wb");
-	if (pFile == 0 && bWrite)
+#ifdef WIN32
+	// Update and append open an existing file without truncating it. Only
+	// create on ENOENT, and never overwrite a file created in the meantime.
+	const auto path = WindowsLongPath(NativePath(sFilePath));
+	const bool update = bRead && bWrite;
+	const wchar_t* mode = update ? L"r+b" : (bRead ? L"rb" : L"wb");
+	FILE* pFile = _wfopen(path.c_str(), mode);
+	if (!pFile && bWrite && errno == ENOENT)
 	{
 		MakeDirectoryFromFilePath(sFilePath.c_str());
-		pFile = _wfopen(sFilePath16.c_str(), bRead ? (bWrite ? L"w+b" : L"rb") : L"wb");
+		pFile = _wfopen(path.c_str(), update ? L"w+bx" : mode);
+		if (!pFile && update && errno == EEXIST)
+			pFile = _wfopen(path.c_str(), mode);
 	}
 #else
 	FILE* pFile = fopen(sFilePath.c_str(), bRead ? (bWrite ? "w+b" : "rb") : "wb");
@@ -604,7 +683,11 @@ ParaEngine::FileHandle ParaEngine::CFileUtils::OpenFile(const char* filename, bo
 	
 	if (pFile == 0) 
 	{
+#ifdef WIN32
+		OUTPUT_LOG("failed to open file: %s with mode %ls\n", sFilePath.c_str(), mode);
+#else
 		OUTPUT_LOG("failed to open file: %s with mode %s\n", sFilePath.c_str(), bRead ? (bWrite ? "w+b" : "rb") : "wb");
+#endif
 	}
 	else
 	{
@@ -633,8 +716,12 @@ bool ParaEngine::CFileUtils::SetFilePointer(FileHandle& fileHandle, int lDistanc
 			OUTPUT_LOG("error: unknown SetFilePointer() move method\r\n");
 			return false;
 		}
+#ifdef WIN32
+		return fseek(fileHandle.m_pFile, lDistanceToMove, dwMoveMethod) == 0 && !ferror(fileHandle.m_pFile);
+#else
 		fseek(fileHandle.m_pFile, lDistanceToMove, dwMoveMethod);		
 		return true;
+#endif
 	}
 	return false;
 }
@@ -652,8 +739,16 @@ bool ParaEngine::CFileUtils::SetEndOfFile(FileHandle& fileHandle)
 {
 	if (fileHandle.IsValid())
 	{
+#ifdef WIN32
+		FILE* stream = fileHandle.m_pFile;
+		if (fseek(stream, 0, SEEK_CUR) != 0 || fflush(stream) != 0 || ferror(stream))
+			return false;
+		const auto pos = _ftelli64(stream);
+		return pos >= 0 && _chsize_s(_fileno(stream), pos) == 0 && _fseeki64(stream, pos, SEEK_SET) == 0;
+#else
 		fseek(fileHandle.m_pFile, 0, SEEK_END);		
 		return true;
+#endif
 	}
 	return false;
 }
@@ -777,7 +872,7 @@ void FindFiles_Recursive(ParaEngine::CSearchResult& result, fs::path rootPath, c
 					ParaEngine::TimetToFileTime(lastWriteTime, &fileLastWriteTime);
 
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-					std::wstring sFullPath16 = iter->path().wstring();
+					const auto sFullPath16 = ParaEngine::WindowsPathWithoutPrefix(iter->path().native());
 					const char* pUtf8Full = ParaEngine::StringHelper::WideCharToMultiByte(sFullPath16.c_str(), DEFAULT_FILE_ENCODING);
 					std::string sFullPath = pUtf8Full ? pUtf8Full : "";
 #else
@@ -797,7 +892,7 @@ void FindFiles_Recursive(ParaEngine::CSearchResult& result, fs::path rootPath, c
 					FILETIME fileLastWriteTime;
 					ParaEngine::TimetToFileTime(lastWriteTime, &fileLastWriteTime);
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-					std::wstring sFullPath16 = iter->path().wstring();
+					const auto sFullPath16 = ParaEngine::WindowsPathWithoutPrefix(iter->path().native());
 					const char* pUtf8Full = ParaEngine::StringHelper::WideCharToMultiByte(sFullPath16.c_str(), DEFAULT_FILE_ENCODING);
 					std::string sFullPath = pUtf8Full ? pUtf8Full : "";
 #else
@@ -822,7 +917,7 @@ void FindFiles_Recursive(ParaEngine::CSearchResult& result, fs::path rootPath, c
 					FILETIME fileLastWriteTime;
 					ParaEngine::TimetToFileTime(lastWriteTime, &fileLastWriteTime);
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-					std::wstring sFullPath16 = iter->path().wstring();
+					const auto sFullPath16 = ParaEngine::WindowsPathWithoutPrefix(iter->path().native());
 					const char* pUtf8Full = ParaEngine::StringHelper::WideCharToMultiByte(sFullPath16.c_str(), DEFAULT_FILE_ENCODING);
 					std::string sFullPath = pUtf8Full ? pUtf8Full : "";
 #else
@@ -844,17 +939,23 @@ void ParaEngine::CFileUtils::FindDiskFiles(CSearchResult& result, const std::str
 {
 	std::string path = GetWritableFullPathForFilename(sRootPath);
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-	LPCWSTR path16 = StringHelper::MultiByteToWideChar(path.c_str(), DEFAULT_FILE_ENCODING);
+	const auto path16 = WindowsLongPath(NativePath(path), true);
 #else
 	auto path16 = path;
 #endif
 	fs::path rootPath(path16);
 	if (!fs::exists(rootPath) || !fs::is_directory(rootPath)) {
-		OUTPUT_LOG("directory does not exist %s \n", rootPath.string().c_str());
+		OUTPUT_LOG("directory does not exist %s \n", path.c_str());
 		return;
 	}
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-	std::string root = StringHelper::WideCharToMultiByte(rootPath.wstring().c_str(), DEFAULT_FILE_ENCODING);
+	// Match the normalized names emitted by FindFiles_Recursive. Resolving
+	// dot segments in only the entries would break relative result names.
+	const auto root16 = WindowsPathWithoutPrefix(rootPath.native());
+	std::string root = StringHelper::WideCharToMultiByte(root16.c_str(), DEFAULT_FILE_ENCODING);
+	CParaFile::ToCanonicalFilePath(root, root, false);
+	if (root.empty()) return;
+	if (root.back() != '/') root += '/';
 	result.SetRootPath(root);
 #else
 	result.SetRootPath(rootPath.string());
@@ -876,6 +977,25 @@ bool ParaEngine::CFileUtils::AddDiskSearchPath(const std::string& sFile, bool nF
 
 bool ParaEngine::CFileUtils::WriteLastModifiedTimeToDisk(FileHandle& fileHandle, const std::string& fileName, const time_t& lastModifiedTime)
 {
+#ifdef WIN32
+	// The stream already identifies the writable file. Reopening by name can
+	// select a different copy (search paths, a concurrent rename).
+	if (lastModifiedTime == static_cast<time_t>(-1) || fileHandle.m_pArchive || !fileHandle.IsValid() ||
+		fflush(fileHandle.m_pFile) != 0 || ferror(fileHandle.m_pFile))
+		return false;
+	const int fd = _fileno(fileHandle.m_pFile);
+	if (fd < 0)
+		return false;
+	const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+	if (handle == INVALID_HANDLE_VALUE || !handle)
+		return false;
+
+	// DOS local time was converted by mktime. Keep the full 64-bit epoch
+	// value, including ZIP dates after 2038. The CRT still owns this handle.
+	FILETIME stamp;
+	TimetToFileTime(lastModifiedTime, &stamp);
+	return ::SetFileTime(handle, &stamp, &stamp, &stamp) != FALSE;
+#else
 	bool op_result = false;
 	if (!fileName.empty())
 	{
@@ -889,11 +1009,7 @@ bool ParaEngine::CFileUtils::WriteLastModifiedTimeToDisk(FileHandle& fileHandle,
 			sFilePath = GetWritablePath() + fileName;
 			sFilePath = GetFullPathForFilename(sFilePath);
 		}
-#if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-		std::wstring sFilePath16 = StringHelper::MultiByteToWideChar(sFilePath.c_str(), DEFAULT_FILE_ENCODING);
-#else
 		auto sFilePath16 = sFilePath;
-#endif
 		fs::path filePath(sFilePath16);
 		boost::system::error_code err_code;
 		fs::last_write_time(filePath, lastModifiedTime, err_code);
@@ -901,4 +1017,5 @@ bool ParaEngine::CFileUtils::WriteLastModifiedTimeToDisk(FileHandle& fileHandle,
 	}
 
 	return op_result;
+#endif
 }

@@ -296,12 +296,9 @@ namespace ParaEngine
 		* @param filename: the file name to open. if it is "<memory>" and bReadOnly is false. it is a memory file. 
 		* @param bReadyOnly: if true, the file is loaded for read-only access.
 		*	The disk file is searched, then the ZIP files are searched. If false,
-		*	only the disk file is searched, and that the file is a write-only file.
-		*	NOTE1: Calling any of the write method in read-only mode or calling any read method
-		*	in write-only mode will lead to unexpected result.
-		*	NOTE2: for opening write-only file, check the file existence first to prevent file overridden
-		*	the file will be opened with OPEN_ALWAYS tag by Windows API CreateFile(). The file pointer is
-		*	the end of file.
+		*	only the disk file is searched. On Windows this opens an update stream
+		*	at the beginning, creating a missing file and preserving existing data.
+		*	Use CreateNewFile to truncate. Disk streams have no backing buffer.
 		* @param relativePath: a relative path file name. it can be NULL,
 		*	in which case filename is treated as a root path name
 		* @param bUseCompressed: default to false. if this is true and the file is stored compressed on disk, it will be loaded as raw compressed file.
@@ -414,6 +411,9 @@ namespace ParaEngine
 		*	2: FILE_END The starting point is the current end-of-file position.
 		*/
 		void SetFilePointer(int lDistanceToMove, int dwMoveMethod);
+#ifdef WIN32
+		bool TrySetFilePointer(int lDistanceToMove, int dwMoveMethod);
+#endif
 
 		/**
 		* The SetEndOfFile function moves the end-of-file (EOF) position for the specified file to
@@ -618,6 +618,9 @@ namespace ParaEngine
 		PE_CORE_DECL void seek(int offset);
 		PE_CORE_DECL void seekRelative(int offset);
 		PE_CORE_DECL void close();
+#ifdef WIN32
+		bool IsDiskFileOpened() const { return m_bDiskFileOpened; }
+#endif
 
 		DWORD GetLastModifiedTime() const;
 		bool SetLastModifiedTime(DWORD lastWriteTime);
@@ -661,6 +664,11 @@ namespace ParaEngine
 		bool m_bIsCompressed : 1;
 		/** memory file opened */
 		bool m_bMemoryFile : 1;
+#ifdef WIN32
+		// A CRT update stream needs a positioning operation when changing direction.
+		bool m_lastRead : 1;
+		bool m_lastWrite : 1;
+#endif
 		// Force alignment to next boundary.
 		DWORD: 0;
 		/// file buffer

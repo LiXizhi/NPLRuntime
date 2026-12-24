@@ -7,6 +7,9 @@
 // Notes: 
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#ifdef _WIN32
+#include "WindowsLongPath.h"
+#endif
 #include "ZipWriter.h"
 #include "MemReadFile.h"
 #include "FileUtils.h"
@@ -74,7 +77,7 @@ namespace ParaEngine
 		{
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
 			const WCHAR* pWide = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
-			boost::filesystem::path filePath(pWide ? pWide : L"");
+			boost::filesystem::path filePath(WindowsLongPath(pWide ? pWide : L""));
 #else
 			boost::filesystem::path filePath(filename);
 #endif
