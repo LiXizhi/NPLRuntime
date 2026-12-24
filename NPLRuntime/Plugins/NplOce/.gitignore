@@ -1,0 +1,3 @@
+# Separate source checkouts used by both the static and Windows DLL builds.
+/NplOce/
+/NplOce-Deps/
