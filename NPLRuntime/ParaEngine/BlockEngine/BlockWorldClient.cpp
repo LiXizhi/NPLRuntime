@@ -7,10 +7,12 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include "BlockIndex.h"
+#include "Core/FrameStageTrace.h"
 #include "RealWorldGeometry.h"
 #include "RealWorldCity.h"
 #include "BMaxModel/RealWorldModels.h"
 #include <bitset>
+#include <cstdlib>
 #include <sstream>
 #include "SceneObject.h"
 #include "BipedObject.h"
@@ -130,6 +132,10 @@ namespace ParaEngine
 
 #ifdef PARAENGINE_MOBILE
 		SetGroupByChunkBeforeTexture(true);
+#elif defined(WIN32)
+		const char* order = std::getenv("PE_CHUNK_FIRST");
+		if (order && order[0] == '1' && !order[1])
+			SetGroupByChunkBeforeTexture(true);
 #endif
 
 		SAFE_DELETE(m_pLightGrid);
@@ -305,6 +311,9 @@ namespace ParaEngine
 	void BlockWorldClient::DeleteAllBlocks()
 	{
 		Scoped_WriteLock<BlockReadWriteLock> lock_(GetReadWriteLock());
+		// Do not partially clear the world if any region still needs a frame.
+		for (const auto& entry : m_regionCache)
+			if (!entry.second->CanClear()) return;
 		for (std::map<int, BlockRegion*>::iterator iter = m_regionCache.begin(); iter != m_regionCache.end(); iter++)
 		{
 			iter->second->DeleteAllBlocks();
@@ -322,6 +331,7 @@ namespace ParaEngine
 	{
 		if (!m_isInWorld)
 			return;
+		FrameStageTrace::RenderBreakdown blockTrace;
 		Vector3 camWorldPos = CGlobals::GetSceneState()->vEye;
 		Uint16x3 camBlockPos;
 		BlockCommon::ConvertToBlockIndex(camWorldPos.x, camWorldPos.y, camWorldPos.z, camBlockPos.x, camBlockPos.y, camBlockPos.z);
@@ -337,6 +347,7 @@ namespace ParaEngine
 		if (!bIsShadowPass)
 			GetLightGrid().UpdateLighting();
 
+		if (!bIsShadowPass) blockTrace.Lap("lighting");
 		bool bCameraChanged = !m_bHasLastMainCameraState;
 		if (!bIsShadowPass && m_bHasLastMainCameraState)
 		{
@@ -356,6 +367,7 @@ namespace ParaEngine
 		m_nBufferRebuildCountThisTick = 0;
 		if (bIsShadowPass || m_isVisibleChunkDirty || bCameraChanged || (GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER && GetUseSunlightShadowMap()))
 			UpdateVisibleChunks(bIsShadowPass);
+		if (!bIsShadowPass) blockTrace.Lap("visible");
 
 		m_solidRenderTasks.clear();
 		m_alphaTestRenderTasks.clear();
@@ -367,6 +379,7 @@ namespace ParaEngine
 		float verticalOffset = GetVerticalOffset();
 		if (!bIsShadowPass)
 			ChunkVertexBuilderManager::GetInstance().UploadPendingChunksToDevice();
+		if (!bIsShadowPass) blockTrace.Lap("chunkUpload");
 		if (IsRenderBlocks())
 		{
 			// please note m_visibleChunks is already arranged in a spiral pattern around the eye.
@@ -378,6 +391,7 @@ namespace ParaEngine
 			if ((m_terrainZigZagEnabled || m_blockBevelEnabled) && !bIsShadowPass && m_nBufferRebuildCountThisTick > 0)
 				m_nextZigZagScan = {};
 			ClearVisibleChunksToByteLimit(bIsShadowPass);
+			if (!bIsShadowPass) blockTrace.Lap("rebuild");
 
 #ifdef PRINT_CHUNK_LOG
 			static int64 g_lastTime = GetTimeUS();
@@ -433,6 +447,7 @@ namespace ParaEngine
 
 		if (m_reflectedWaterRenderTasks.size() > 0)
 			sort(m_reflectedWaterRenderTasks.begin(), m_reflectedWaterRenderTasks.end(), CompareRenderOrder);
+		if (!bIsShadowPass) blockTrace.Lap("renderTasks");
 	}
 
 	void BlockWorldClient::RenderShadowMap()
@@ -442,9 +457,18 @@ namespace ParaEngine
 			!GetUseSunlightShadowMap())
 			return;
 		// prepare shadow pass
+#ifdef _WIN32
+		FrameStageTrace::Breakdown shadowTrace;
+#endif
 		PreRender(true);
+#ifdef _WIN32
+		shadowTrace.Lap("shadowCull");
+#endif
 		// make sure all shaders are replaced.
 		PrepareAllRenderTargets(false);
+#ifdef _WIN32
+		shadowTrace.Lap("gbuffer");
+#endif
 		CGlobals::GetEffectManager()->SetAllEffectsTechnique(EffectManager::EFFECT_GEN_SHADOWMAP);
 
 		if (m_alphaTestRenderTasks.size() == 0 && m_solidRenderTasks.size() == 0 && m_alphaBlendRenderTasks.size() == 0)
@@ -717,11 +741,7 @@ namespace ParaEngine
 					pEffectManager->BeginEffect(TECH_BLOCK, &pEffect);
 				}
 			}
-			else if (dwRenderMethod == BLOCK_RENDER_FAST_SHADER)
-			{
-				pEffectManager->BeginEffect(TECH_BLOCK, &pEffect);
-			}
-			else if (dwRenderMethod == BLOCK_RENDER_FIXED_FUNCTION)
+			else if (dwRenderMethod == BLOCK_RENDER_FAST_SHADER || dwRenderMethod == BLOCK_RENDER_FIXED_FUNCTION)
 			{
 				pEffectManager->BeginEffect(TECH_BLOCK, &pEffect);
 			}
@@ -758,6 +778,9 @@ namespace ParaEngine
 				// time -= ((int)(time / (2*MATH_PI)))*(2*MATH_PI);
 				time = (int)(time * 1000) % 1000000;
 				Vector4 v4((float)time, 0.f, 0.f, 0.f);
+				// The forward shader uses w to skip foliage motion and specular glints at level 0.
+				if (dwRenderMethod == BLOCK_RENDER_FIXED_FUNCTION)
+					v4.w = 1.f;
 				const bool bFancyEffect = (dwRenderMethod == BLOCK_RENDER_FANCY_SHADER && nRenderPass != BlockRenderPass_AlphaBlended);
 				const bool bWetGlassActive = bFancyEffect && IsBlockWetGlassActive(pEffect);
 				const bool writeSurfaceCodes = bFancyEffect && nRenderPass == BlockRenderPass_Opaque;
@@ -2373,6 +2396,14 @@ namespace ParaEngine
 
 		if (m_dwBlockRenderMethod != method)
 		{
+			// Both forward presets use TECH_BLOCK and the same vertex lighting.
+			// Only the draw parameters change, so keep the visible chunk buffers.
+			if (!m_realWorldMode && method != BLOCK_RENDER_FANCY_SHADER && m_dwBlockRenderMethod != BLOCK_RENDER_FANCY_SHADER)
+			{
+				m_dwBlockRenderMethod = method;
+				return;
+			}
+
 			if (method == BLOCK_RENDER_FANCY_SHADER)
 			{
 				if (CGlobals::GetSettings().GetMultiSampleType() != 0)
@@ -2456,7 +2487,7 @@ namespace ParaEngine
 			}
 			// The general tessellator uses identical block vertices for
 			// standard and deferred rendering. Keep them during a temporary
-			// RealWorld promotion. Fixed function has baked lighting.
+			// RealWorld promotion between those two modes.
 			const bool share = m_realWorldCache && method != BLOCK_RENDER_FIXED_FUNCTION
 				&& m_dwBlockRenderMethod != BLOCK_RENDER_FIXED_FUNCTION;
 			m_dwBlockRenderMethod = method;
@@ -4330,6 +4361,10 @@ namespace ParaEngine
 
 	void BlockWorldClient::UpdateVisibleChunks(bool bIsShadowPass /*= false*/)
 	{
+		static const bool useOcclusion = [] {
+			const char* value = std::getenv("PE_SOFTWARE_OCCLUSION");
+			return !(value && value[0] == '0' && !value[1]);
+		}();
 		m_visibleChunks.clear();
 		if (m_activeChunkDim <= 0)
 			return;
@@ -4427,7 +4462,8 @@ namespace ParaEngine
 			bool clipZeroToOne = true;
 			if (auto* pDev = CGlobals::GetRenderDevice())
 				clipZeroToOne = pDev->GetCaps().clipSpaceZeroToOne;
-			m_softwareOccluder.BeginFrame(matViewProj, camWorldPos, renderOrig, clipZeroToOne);
+			if (useOcclusion) m_softwareOccluder.BeginFrame(matViewProj, camWorldPos, renderOrig, clipZeroToOne);
+			else m_softwareOccluder.Reset();
 
 		}
 
@@ -4459,13 +4495,13 @@ namespace ParaEngine
 				box.SetMinMax(worldMin - renderOrig, worldMin - renderOrig + vChunkSize);
 				CShapeBox bounds;
 				bounds.SetMinMax(worldMin - renderOrig, worldMin - renderOrig + vChunkSize);
-				if (!frustum->TestBox(&box) || !bounds.Intersect(sEyeSphere) || (!bIsShadowPass && dist > 1 && m_softwareOccluder.IsRenderAABBOccluded(box))) continue;
+				if (!frustum->TestBox(&box) || !bounds.Intersect(sEyeSphere) || (useOcclusion && !bIsShadowPass && dist > 1 && m_softwareOccluder.IsRenderAABBOccluded(box))) continue;
 				auto& chunk = GetActiveChunk(x, y, z);
 				if (!chunk.IsNearbyChunksLoaded()) continue;
 				// Keep new sections in the list through their first upload, which happens after culling.
 				if (chunk.IsDirty() || chunk.GetTotalFaceCount() || !chunk.IsReadyOrEmpty() || chunk.ShouldRebuildRenderBuffer(this, false, true))
 					AddToVisibleChunk(chunk, dist, nRenderFrameCount);
-				if (!bIsShadowPass && dist <= 8 && !chunk.IsDirty())
+				if (useOcclusion && !bIsShadowPass && dist <= 8 && !chunk.IsDirty())
 				{
 					chunk.RefreshVisibilityCache(this);
 					Vector3 minCorner, maxCorner;
@@ -4476,7 +4512,7 @@ namespace ParaEngine
 		}
 		if (!bIsShadowPass)
 		{
-			m_softwareOccluder.FinalizeHierarchy();
+			if (useOcclusion) m_softwareOccluder.FinalizeHierarchy();
 			m_isVisibleChunkDirty = false;
 		}
 	}
@@ -5515,8 +5551,10 @@ uint16_t ParaEngine::BlockWorldClient::GetDistantPatchCoverage(CBaseCamera& came
         const auto found = m_renderChunksByPosition.find(GetBlockSparseIndex(pos.x, pos.y, pos.z));
         auto* chunk = found == m_renderChunksByPosition.end() ? nullptr : found->second;
         const int index = chunk ? chunk->GetViewIndex() : -1;
+        // Match FillRenderQueue even while an edit is being rebuilt. Drawing the
+        // distant surface over a still-visible floor causes a one-frame flash.
         if (index >= 0 && size_t(index) < m_visibleChunks.size() && m_visibleChunks[index] == chunk &&
-            !chunk->IsDirty() && chunk->IsReadyOrEmpty() && chunk->GetTotalFaceCount())
+            chunk->HasRenderableMesh())
         {
             ready |= bit;
             continue;

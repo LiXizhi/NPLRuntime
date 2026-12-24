@@ -19,6 +19,22 @@ Pure Windows batch launchers that start `build-win64\bin\ParaEngineClient.exe` n
 | `run_paracraft_530_opengl.bat` | `OpenGL 3.3 / 2.1` | Legacy OpenGL backend |
 | `run_paracraft_530_webgpu.bat` | `WebGPU` | Uses Dawn/wgpu if present, otherwise falls back cleanly |
 
+## D3D12 WARP removal stress test
+
+Build `test_d3d12_dynamic_buffer` in Release first. Run each command from the
+repository root, separately from timing benchmarks.
+
+```powershell
+python -B tests/windows/stress_warp_removal.py build-win64 --runs 120
+python -B tests/windows/stress_warp_removal.py build-win32 --runs 120
+```
+
+The runner launches up to three test processes concurrently and shares up to
+four logical processors with CPU load workers. Use `--mask 0x1` for a single
+logical processor if CPU 0 is available. Each test must exit successfully and
+produce its own WARP device-loss diagnostic. An unsupported device returns 77.
+The test deliberately removes a software device in a dedicated process.
+
 ## Parameterized Launcher
 
 ```bat

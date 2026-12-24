@@ -15,6 +15,7 @@ ProcessOneChunk() is most time consuming. takes 20-30ms per chunk (typically 300
 #include "BlockWorld.h"
 #include "ParaTime.h"
 #include "ChunkVertexBuilderManager.h"
+#include "ChunkUploadTrace.h"
 #include "CoroutineThread.h"
 
 using namespace ParaEngine;
@@ -114,13 +115,37 @@ void ParaEngine::ChunkVertexBuilderManager::Cleanup()
 	m_pBlockWorld = nullptr;
 }
 
+namespace
+{
+	int ChunkUploadBudgetUs()
+	{
+#ifdef _WIN32
+		static const int budget = [] {
+			const char* text = std::getenv("PE_CHUNK_UPLOAD_BUDGET_US");
+			if (!text || !*text) return 3000;
+			char* end = nullptr;
+			const long value = std::strtol(text, &end, 10);
+			return *end || value < 0 || value > 1000000 ? 3000 : static_cast<int>(value);
+		}();
+		return budget;
+#else
+		return 0;
+#endif
+	}
+}
+
 void ParaEngine::ChunkVertexBuilderManager::UploadPendingChunksToDevice()
 {
 	int nChunkCount = 0;
 	int nByteCount = 0;
+	auto* trace = ChunkUploadTrace::Current();
+	if (trace) trace->Begin();
 	// Only use the short burst for clean mode conversions on desktop defaults.
 	// Explicit streaming budgets and edits keep their original limits.
 	bool burst = m_nMaxChunksToUploadPerTick == 8 && m_nMaxBytesToUploadPerTick == 4*1024*1024;
+	int budget = burst && m_nMaxUploadingChunks == 4 ? ChunkUploadBudgetUs() : 0;
+	const auto deadline = budget ? ChunkUploadTrace::Clock::now() + std::chrono::microseconds(budget)
+		: ChunkUploadTrace::Stamp{};
 #ifdef PRINT_CHUNK_LOG
 	int64 nFromTime = GetTimeUS();
 #endif
@@ -128,67 +153,68 @@ void ParaEngine::ChunkVertexBuilderManager::UploadPendingChunksToDevice()
 	{
 		RenderableChunk* pChunk = NULL;
 		{
-			std::lock_guard<std::mutex> Lock_(m_mutex);
+			std::lock_guard<std::mutex> lock(m_mutex);
+			if (trace) trace->lockUs += trace->Lap();
 			if (m_pendingUploadChunks.empty())
 				break;
-			std::stable_sort(m_pendingUploadChunks.begin(), m_pendingUploadChunks.end(), [](RenderableChunk* a, RenderableChunk* b){
-				return (a->IsDirtyByBlockChange() && !b->IsDirtyByBlockChange());
-			});
-			for (auto iter = m_pendingUploadChunks.begin(); iter != m_pendingUploadChunks.end();)
+
+			// Edits first, FIFO within each class. Do not sort or allocate
+			// scratch storage under the producer's mutex on every dequeue.
+			const bool groupNeighbors = !m_pendingChunks.empty() &&
+				(int)m_pendingUploadChunks.size() < (std::max)(4, m_nMaxUploadingChunks);
+			auto canUpload = [&](RenderableChunk* chunk, bool edited) {
+				if (!groupNeighbors || chunk->GetChunkViewDistance() >= 3 || chunk->IsDirty())
+					return true;
+				auto adjacent = [chunk](RenderableChunk* other) {
+					auto distance = chunk->GetChunkPosWs();
+					distance.Subtract(other->GetChunkPosWs());
+					distance.Abs();
+					return distance.x + distance.y + distance.z == 1;
+				};
+				for (auto* building : m_pendingChunks)
+					if ((edited || building->IsDirtyByBlockChange()) && adjacent(building))
+						return false;
+				// A deferred edit would precede every ordinary chunk in
+				// priority order, regardless of its original queue index.
+				if (!edited)
+					for (auto* waiting : m_pendingUploadChunks)
+						if (waiting->IsDirtyByBlockChange() && adjacent(waiting))
+							return false;
+				return true;
+			};
+			for (bool edited : { true, false })
 			{
-				pChunk = *iter;
-				bool bShouldBatchLoadChunk = false;
-				int nPendingCount = m_pendingChunks.size();
-				bool bDiryBlockBlockChange = pChunk->IsDirtyByBlockChange();
-				if (!pChunk->IsDirty() && pChunk->GetChunkViewDistance()<3 && (nPendingCount > 0)
-					&& (int)m_pendingUploadChunks.size() < max((int)4, m_nMaxUploadingChunks) )
+				const auto next = std::find_if(m_pendingUploadChunks.begin(), m_pendingUploadChunks.end(),
+					[&](RenderableChunk* chunk) {
+						return chunk->IsDirtyByBlockChange() == edited && canUpload(chunk, edited);
+					});
+				if (next != m_pendingUploadChunks.end())
 				{
-					// we will handle a very special case here, where pending chunks are neighbors of the uploaded chunks.
-					// in such case, we will try to wait until neighbor chunks are also uploaded together 
-					// in the same render tick to remove possible visual defects introduced.
-					for (RenderableChunk* pPendingChunk : m_pendingChunks)
+					// Never split the near-camera edit group or a clean detail
+					// conversion. Leave deferred work in place for AddChunk's
+					// duplicate check. A fresh tick always makes progress.
+					auto* candidate = *next;
+					if (budget && nChunkCount > 0 && candidate->GetChunkViewDistance() >= 3 &&
+						!candidate->IsDirty() && !candidate->DetailPending() &&
+						ChunkUploadTrace::Clock::now() >= deadline)
 					{
-						auto dPos = pChunk->GetChunkPosWs();
-						dPos.Subtract(pPendingChunk->GetChunkPosWs());
-						dPos.Abs();
-						if ((dPos.x + dPos.y + dPos.z) == 1 && (bDiryBlockBlockChange || pPendingChunk->IsDirtyByBlockChange()))
-						{
-							bShouldBatchLoadChunk = true;
-							break;
-						}
+						if (trace) trace->yielded = true;
+						break;
 					}
-					if (!bShouldBatchLoadChunk && !bDiryBlockBlockChange)
-					{
-						// also compare with current uploading chunks just in case it contains adjacent chunk with dirty blocks.
-						for (auto iter1 = m_pendingUploadChunks.begin(); iter1 != iter && iter1 != m_pendingUploadChunks.end(); iter1++)
-						{
-							auto pChunk1 = *iter1;
-							if (pChunk != pChunk1 && pChunk1->IsDirtyByBlockChange())
-							{
-								auto dPos = pChunk->GetChunkPosWs();
-								dPos.Subtract(pChunk1->GetChunkPosWs());
-								dPos.Abs();
-								if ((dPos.x + dPos.y + dPos.z) == 1)
-								{
-									bShouldBatchLoadChunk = true;
-									break;
-								}
-							}
-						}
-					}
-				}
-				if (!bShouldBatchLoadChunk){
-					iter = m_pendingUploadChunks.erase(iter);
+					pChunk = candidate;
+					m_pendingUploadChunks.erase(next);
 					break;
 				}
-				else{
-					pChunk = NULL;
-					++iter;
-				}
 			}
+			if (trace) trace->pending = (int)m_pendingUploadChunks.size();
 		}
+		if (trace) trace->pickUs += trace->Lap();
 		if (pChunk)
 		{
+			if (trace && pChunk->IsDirtyByBlockChange()) ++trace->edits;
+			if (budget && ((pChunk->GetChunkViewDistance() < 3 && pChunk->IsDirtyByBlockChange()) ||
+				pChunk->DetailPending()))
+				budget = 0;
 #ifdef PRINT_CHUNK_LOG
 			Uint16x3 posChunk = pChunk->GetChunkPosWs();
 			OUTPUT_LOG("UploadPendingChunksToDevice: %d %d %d \n", posChunk.x, posChunk.y, posChunk.z);
@@ -212,10 +238,18 @@ void ParaEngine::ChunkVertexBuilderManager::UploadPendingChunksToDevice()
 					pChunk->ClearBuilderBuffer();
 				}
 			}
+			if (trace)
+			{
+				const auto us = trace->Lap();
+				trace->workUs += us;
+				if (us > trace->peakUs) trace->peakUs = us;
+			}
 			std::lock_guard<std::mutex> Lock_(m_mutex);
+			if (trace) trace->lockUs += trace->Lap();
 			pChunk->SetChunkBuildState(RenderableChunk::ChunkBuild_Ready);
 			nByteCount += pChunk->GetVertexBufferBytes();
 			++nChunkCount;
+			if (trace) trace->pickUs += trace->Lap();
 			const int scale = burst ? 2 : 1;
 			if (nChunkCount >= m_nMaxChunksToUploadPerTick * scale || nByteCount >= m_nMaxBytesToUploadPerTick * scale)
 				break;
@@ -229,6 +263,7 @@ void ParaEngine::ChunkVertexBuilderManager::UploadPendingChunksToDevice()
 #endif
 	m_lastUploadBytes = nByteCount;
 	m_lastUploadCount = nChunkCount;
+	if (trace) trace->Finish(nChunkCount, nByteCount);
 }
 
 int ParaEngine::ChunkVertexBuilderManager::GetPendingChunksCount()
@@ -236,6 +271,12 @@ int ParaEngine::ChunkVertexBuilderManager::GetPendingChunksCount()
 	std::lock_guard<std::mutex> Lock_(m_mutex);
 	int nSize = m_pendingChunks.size();
 	return nSize;
+}
+
+int ParaEngine::ChunkVertexBuilderManager::GetPendingUploadChunksCount()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return static_cast<int>(m_pendingUploadChunks.size());
 }
 
 void ParaEngine::ChunkVertexBuilderManager::StartChunkBuildThread(CBlockWorld* pBlockWorld)
@@ -354,6 +395,7 @@ int ParaEngine::ChunkVertexBuilderManager::InstallFields(CAttributeClass* pClass
 	pClass->AddField("MaxChunksToUploadPerTick", FieldType_Int, (void*)SetMaxChunksToUploadPerTick_s, (void*)GetMaxChunksToUploadPerTick_s, NULL, NULL, bOverride);
 	pClass->AddField("MaxBytesToUploadPerTick", FieldType_Int, (void*)SetMaxBytesToUploadPerTick_s, (void*)GetMaxBytesToUploadPerTick_s, NULL, NULL, bOverride);
 	pClass->AddField("PendingChunksCount", FieldType_Int, (void*)0, (void*)GetPendingChunksCount_s, NULL, NULL, bOverride);
+	pClass->AddField("PendingUploadChunksCount", FieldType_Int, nullptr, (void*)GetPendingUploadChunksCount_s, nullptr, nullptr, bOverride);
 
 	return S_OK;
 }

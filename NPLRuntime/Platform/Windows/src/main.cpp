@@ -26,6 +26,7 @@
 
 #include "RenderWindowDelegate.h"
 #include "WindowsApplication.h"
+#include "WindowsSingleInstance.h"
 
 using namespace ParaEngine;
 extern HINSTANCE g_hAppInstance;
@@ -165,12 +166,14 @@ INT WINAPI WinMain( HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, INT )
 	if (!sCmdLineUtf8.empty())
 	{
 		CCommandLineParams cmdParams(cmdLinePtr);
+		const auto target = WindowsSingleInstance::ProtocolTarget(sCmdLineUtf8);
 		const char* sSingle = cmdParams.GetAppCommandLineByParam("single", nullptr);
-		bool bSingleInstance = (sSingle && (strcmp(sSingle, "true") == 0 || strcmp(sSingle, "%22true%22") == 0))
-			|| (strstr(cmdLinePtr, "-single") != nullptr);
-		if (bSingleInstance)
+		const bool bSingleInstance = WindowsSingleInstance::IsParacraft(target)
+			? WindowsSingleInstance::HasSingleInstanceFlag(sCmdLineUtf8)
+			: sSingle && (strcmp(sSingle, "true") == 0 || strcmp(sSingle, "%22true%22") == 0);
+		if (bSingleInstance || strstr(cmdLinePtr, "-single") != nullptr)
 		{
-			HWND hExisting = ::FindWindowW(RenderWindowWin32::ClassName, nullptr);
+			HWND hExisting = WindowsSingleInstance::FindWindowForClient(target, RenderWindowWin32::ClassName);
 			if (hExisting && ::IsWindow(hExisting))
 			{
 				ForceForegroundWindow(hExisting);
@@ -202,6 +205,8 @@ INT WINAPI WinMain( HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, INT )
 
 	CWindowsApplication app(hInst);
 	app.InitApp(&renderWindow, cmdLinePtr);
+	WindowsSingleInstance::MarkWindow(renderWindow.GetHandle(),
+		app.GetAppCommandLineByParam("mc", nullptr), app.GetAppCommandLineByParam("channelId", nullptr));
 	exit_code = app.Run(hInst);
 
 	if (bRedirectConsole)

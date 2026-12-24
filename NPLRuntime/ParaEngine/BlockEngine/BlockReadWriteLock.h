@@ -32,6 +32,8 @@ namespace ParaEngine
 		/* recursive calls with same id is supported. internally it uses a counter. 
 		@param nWriterThreadId: usually thread id. if 0, it will be a hash value of the current thread id. */
 		void BeginWrite(size_t nWriterThreadId = 0, const char* job = "write");
+		// Non-recursive. A failed attempt never queues a writer or blocks readers.
+		bool TryBeginWrite(const char* job = "try write");
 		void EndWrite();
 
 		size_t  GetCurrentThreadId();
@@ -50,6 +52,12 @@ namespace ParaEngine
 
 		// we will allow recursive write lock on the same thread. 
 		uint32 GetWritelockRecursiveDepth() const;
+
+		// Only the owning writer may inspect its non-atomic nesting counters.
+		bool CanYieldFrameWrite()
+		{
+			return IsCurrentThreadHasWriterLock() && m_writelock_recursive_depth == 1 && !m_readlock_recursive_depth;
+		}
 	protected:
 		bool StartReadFromNewReader();
 		bool StartReadFromWaitingReader();
@@ -197,6 +205,9 @@ namespace ParaEngine
 			mutex_.BeginWrite(0, job_);
 			locked_ = true;
 		}
+
+		Scoped_WriteLock(Mutex& m, std::try_to_lock_t, const char* job = "try write")
+			: mutex_(m), job_(job), locked_(m.TryBeginWrite(job)) {}
 
 		// Destructor releases the lock.
 		~Scoped_WriteLock()

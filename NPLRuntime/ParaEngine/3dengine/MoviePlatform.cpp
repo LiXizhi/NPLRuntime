@@ -39,6 +39,14 @@ namespace
 #include "ParaImage.h"
 #include "ZipArchive.h"
 #include "AudioEngine2.h"
+#include "WorldSavePreview.h"
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER) && !defined(EMSCRIPTEN_SINGLE_THREAD)
+#include "WorldInfo.h"
+#include "IO/FileUtils.h"
+#include "StringHelper.h"
+#include <future>
+#include <memory>
+#endif
 
 
 using namespace ParaEngine;
@@ -380,6 +388,114 @@ bool CMoviePlatform::TakeScreenShot(const string& filename)
 {
 	return TakeScreenShot(filename, 0, 0, false);
 }
+
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER) && !defined(EMSCRIPTEN_SINGLE_THREAD)
+namespace ParaEngine
+{
+namespace WorldSavePreview
+{
+	// Like the save transaction, the owner consumes one result at a time.
+	// A future also drains on thread shutdown if the normal exit poll is missed.
+	static thread_local std::future<bool> pending;
+
+#ifdef USE_FREEIMAGE
+	static bool PublishPreview(const std::wstring& target, BYTE* bytes, DWORD size)
+	{
+		const auto scratch = target + L"." + std::to_wstring(GetCurrentProcessId()) +
+			L"-" + std::to_wstring(GetCurrentThreadId()) + L"-" + std::to_wstring(GetTickCount64()) + L".writing";
+		HANDLE file = ::CreateFileW(scratch.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE) return false;
+		DWORD written = 0;
+		const bool complete = ::WriteFile(file, bytes, size, &written, nullptr) && written == size && ::FlushFileBuffers(file);
+		if (::CloseHandle(file) && complete)
+		{
+			// A user screenshot or another client may have won the race.
+			if (::MoveFileExW(scratch.c_str(), target.c_str(), 0)) return true;
+			const DWORD err = ::GetLastError();
+			::DeleteFileW(scratch.c_str());
+			if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) return false;
+			const DWORD attr = ::GetFileAttributesW(target.c_str());
+			return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+		}
+		::DeleteFileW(scratch.c_str());
+		return false;
+	}
+
+	static bool EncodePreview(const std::wstring& path, std::unique_ptr<uint32_t[]> pixels,
+		int srcWidth, int srcHeight, int width, int height, bool topLeft)
+	{
+		using Bitmap = std::unique_ptr<FIBITMAP, decltype(&FreeImage_Unload)>;
+		using Memory = std::unique_ptr<FIMEMORY, decltype(&FreeImage_CloseMemory)>;
+		// Wrap the RGBA buffer without copying. Resample the channels first
+		// so only thumbnail-sized rows need orientation and RGB conversion.
+		Bitmap source(FreeImage_ConvertFromRawBitsEx(FALSE, reinterpret_cast<BYTE*>(pixels.get()),
+			FIT_BITMAP, srcWidth, srcHeight, srcWidth * 4, 32, 0, 0, 0, FALSE), FreeImage_Unload);
+		if (!source) return false;
+		Bitmap scaled(FreeImage_Rescale(source.get(), width, height, FILTER_BILINEAR), FreeImage_Unload);
+		if (!scaled || FreeImage_GetBPP(scaled.get()) != 32) return false;
+		Bitmap image(FreeImage_Allocate(width, height, 24), FreeImage_Unload);
+		if (!image) return false;
+		for (int y = 0; y < height; ++y)
+		{
+			const BYTE* src = FreeImage_GetScanLine(scaled.get(), y);
+			BYTE* dst = FreeImage_GetScanLine(image.get(), topLeft ? height - 1 - y : y);
+			for (int x = 0; x < width; ++x, src += 4, dst += 3)
+			{
+				dst[FI_RGBA_RED] = src[0];
+				dst[FI_RGBA_GREEN] = src[1];
+				dst[FI_RGBA_BLUE] = src[2];
+			}
+		}
+		Memory memory(FreeImage_OpenMemory(), FreeImage_CloseMemory);
+		BYTE* data = nullptr;
+		DWORD size = 0;
+		return memory && FreeImage_SaveToMemory(FIF_JPEG, image.get(), memory.get(), 90) &&
+			FreeImage_AcquireMemory(memory.get(), &data, &size) && data && size &&
+			PublishPreview(path, data, size);
+	}
+#endif
+
+	bool Start(const std::string& filename, int width, int height)
+	{
+#ifdef USE_FREEIMAGE
+		try
+		{
+			if (pending.valid() || width <= 0 || height <= 0 || width > 65535 || height > 65535 ||
+				width > INT_MAX / 4 / height || filename != CGlobals::GetWorldInfo()->GetWorldDirectory() + "preview.jpg")
+				return false;
+			const auto path = CFileUtils::GetWritableFullPathForFilename(filename);
+			if (!CParaFile::IsAbsolutePath(path) || !CParaFile::IsWritablePath(path)) return false;
+			const std::wstring target = StringHelper::MultiByteToWideChar(path.c_str(), DEFAULT_FILE_ENCODING);
+			auto* device = CGlobals::GetRenderDevice();
+			if (!device || target.empty()) return false;
+			const int w = static_cast<int>(device->GetBackBufferWidth());
+			const int h = static_cast<int>(device->GetBackBufferHeight());
+			if (w <= 0 || h <= 0 || w > INT_MAX / 4 / h) return false;
+			std::unique_ptr<uint32_t[]> pixels(new uint32_t[static_cast<size_t>(w) * h]);
+			if (!device->ReadPixels(0, 0, w, h, pixels.get())) return false;
+			EnsureFreeImageInitialized();
+			pending = std::async(std::launch::async, EncodePreview, target, std::move(pixels),
+				w, h, width, height, device->GetCaps().topLeftScreenOrigin);
+			return true;
+		}
+		catch (...) {}
+#endif
+		return false;
+	}
+
+	int Poll(bool wait)
+	{
+		if (!pending.valid()) return -1;
+		try
+		{
+			if (!wait && pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 0;
+			return pending.get() ? 1 : -1;
+		}
+		catch (...) { return -1; }
+	}
+}
+}
+#endif
 
 void CMoviePlatform::TakeScreenShot_Async(const string& filename, bool bEncode, int width, int height, screenshot_callback callback)
 {

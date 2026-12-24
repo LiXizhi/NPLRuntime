@@ -55,7 +55,10 @@ float3 PaintLobe(float3 base,float3 ray,float3 n,float light)
     float3 reflected=lerp(float3(.094,.087,.074),sky,elevation);
     reflected+=haze*float3(.82,.77,.69);
     float cover=0;
-    [branch] if(vPaintGrid.w>0 && r.y>-.09 && r.y<.97 && dot(ray,ray)<841)
+#ifndef PARA_FL_9_3
+    [branch]
+#endif
+    if(vPaintGrid.w>0 && r.y>-.09 && r.y<.97 && dot(ray,ray)<841)
     {
         float3 cell=(ray+vPaintEye.xyz-vPaintGrid.xyz)*vPaintGrid.w;
         cover=RoofVisibility(cell,r)*(1-smoothstep(20,29,length(ray)));

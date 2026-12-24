@@ -17,6 +17,8 @@
 #include "PluginManager.h"
 #ifdef WIN32
 #include <VersionHelpers.h>
+#include "util/RuntimeCapabilities.h"
+#include "util/StringHelper.h"
 #endif
 
 #include <boost/filesystem.hpp>
@@ -185,8 +187,10 @@ void DLLPlugInEntity::Init(const char* sFilename)
 	}
 
 #ifdef WIN32
-	// check for core dll files (case-insensitive so external working dirs like Paraworld always prefer matching x64 build DLLs)
-	std::string sKeyLower = GetKey();
+	// Never satisfy a missing built-in physics backend from the working
+	// directory or an archive. It may belong to another build or architecture.
+	// Leave explicit paths and third-party plugin names alone.
+	std::string sKeyLower = sDLLPath;
 	std::transform(sKeyLower.begin(), sKeyLower.end(), sKeyLower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 	if (sKeyLower.find("caudioengine") != std::string::npos || sKeyLower.find("physicsbt") != std::string::npos || sKeyLower.find("physicsjolt") != std::string::npos || sKeyLower.find("sqlite") != std::string::npos || sKeyLower.find("parawebview") != std::string::npos)
 	{
@@ -208,10 +212,21 @@ void DLLPlugInEntity::Init(const char* sFilename)
 		}
 		else
 		{
+			const bool barePhysics = sKeyLower == "physicsbt" || sKeyLower == "physicsbt_d" ||
+				sKeyLower == "physicsjolt" || sKeyLower == "physicsjolt_d";
+			if (barePhysics)
+				sDLLPath += ".dll";
 			std::string sFullPath = sModuleDir + CParaFile::GetFileName(sDLLPath);
-			if (CParaFile::DoesFileExist2(sFullPath.c_str(), FILE_ON_DISK))
+			if (!sModuleDir.empty() && CParaFile::DoesFileExist2(sFullPath.c_str(), FILE_ON_DISK))
 			{
 				sDLLPath = sFullPath;
+			}
+			else if (barePhysics || sKeyLower == "physicsbt.dll" || sKeyLower == "physicsbt_d.dll" ||
+				sKeyLower == "physicsjolt.dll" || sKeyLower == "physicsjolt_d.dll")
+			{
+				OUTPUT_LOG("Skipping missing physics plugin in module directory: %s\n", sFullPath.c_str());
+				m_bIsValid = false;
+				return;
 			}
 			else if (sKeyLower.find("sqlite") != std::string::npos)
 			{
@@ -245,10 +260,15 @@ void DLLPlugInEntity::Init(const char* sFilename)
 				std::string sTargetFile = CParaFile::GetWritablePath() + "temp/plugins/" + CParaFile::GetFileName(sDLLPath);
 				CParaFile::CreateDirectory(sTargetFile.c_str());
 				CParaFile fileTarget;
-				if (fileTarget.OpenFile(sTargetFile.c_str(), false))
+				if (fileTarget.CreateNewFile(sTargetFile.c_str(), false))
 				{
-					fileTarget.SetEndOfFile();
-					fileTarget.write(file.getBuffer(), file.getSize());
+					const int written = fileTarget.write(file.getBuffer(), file.getSize());
+					if (!fileTarget.CloseChecked() || static_cast<size_t>(written) != file.getSize())
+					{
+						OUTPUT_LOG("Failed to extract plugin %s\n", sDLLPath.c_str());
+						m_bIsValid = false;
+						return;
+					}
 					
 					OUTPUT_LOG("Security warning: dll file %s is deployed from zip archive to %s \n", sDLLPath.c_str(), sTargetFile.c_str());
 					sDLLPath = sTargetFile;
@@ -268,6 +288,15 @@ void DLLPlugInEntity::Init(const char* sFilename)
 	}
 	
 #ifdef WIN32
+	// Directory scans also reach the plugin loader. Never bypass the CPU
+	// check or initialize a robotics dependency as an NPL plugin.
+	const std::string moduleName = CParaFile::GetFileName(sDLLPath);
+	if (!RuntimeCapabilities::CanLoadWindowsPlugin(moduleName, RuntimeCapabilities::Current()))
+	{
+		OUTPUT_LOG("Skipping incompatible or non-plugin module %s\n", moduleName.c_str());
+		m_bIsValid = false;
+		return;
+	}
 	m_hDLL = (HINSTANCE)ParaEngine::LoadLibrary(sDLLPath.c_str());
 #else
 	//// if there is no slash in the file name, add './' to load only from the current directory. 
@@ -301,7 +330,8 @@ void DLLPlugInEntity::Init(const char* sFilename)
 		if (pLibDescription != 0)
 		{
 			// call the function
-			m_sLibDescription = pLibDescription();
+			const char* description = pLibDescription();
+			m_sLibDescription = description ? description : "";
 			//OUTPUT_LOG("lib desc %s \r\n", m_sLibDescription.c_str());
 		}
 		else
@@ -317,6 +347,7 @@ void DLLPlugInEntity::Init(const char* sFilename)
 #endif
 			// handle the error
 			FreeLibrary();
+			return;
 #endif
 		}
 
@@ -346,6 +377,7 @@ void DLLPlugInEntity::Init(const char* sFilename)
 #endif
 			// handle the error
 			FreeLibrary();
+			return;
 #endif
 		}
 		int nClassNum=0;
@@ -355,8 +387,12 @@ void DLLPlugInEntity::Init(const char* sFilename)
 		{
 			// call the function
 			nClassNum= pLibNumberClasses();
-			//OUTPUT_LOG("lib classes count %d \r\n", nClassNum);
-			m_listClassDesc.reserve(nClassNum);
+			if (nClassNum < 0)
+			{
+				OUTPUT_LOG("Failed loading %s: invalid class count %d\n", sDLLPath.c_str(), nClassNum);
+				FreeLibrary();
+				return;
+			}
 		}
 		else
 		{
@@ -371,10 +407,11 @@ void DLLPlugInEntity::Init(const char* sFilename)
 #endif
 			// handle the error
 			FreeLibrary();
+			return;
 #endif
 		}
 		lpFnLibClassDesc pLibClassDesc = (lpFnLibClassDesc)ParaEngine::GetProcAddress(m_hDLL, "LibClassDesc");
-		if (pLibDescription != 0)
+		if (pLibClassDesc != 0)
 		{
 			// call the function
 			for (int i=0; i<nClassNum; ++i)
@@ -390,25 +427,22 @@ void DLLPlugInEntity::Init(const char* sFilename)
 				}
 			}
 		}
-		else
-		{
-#if !defined(NONE_STRICT_NPL_DLL_INTERFACE)
-#ifdef	WIN32
-			OUTPUT_LOG("failed loading %s : because it does not expose the LibClassDesc method\r\n", sDLLPath.c_str());
+		// Activation-only plugins have no classes. A plugin advertising
+		// classes must also provide the descriptor entry point.
+#if defined(NONE_STRICT_NPL_DLL_INTERFACE)
+		else if (nClassNum > 0)
 #else
-			const char* sErrorMsg = dlerror();
-			if(sErrorMsg == 0)
-				sErrorMsg = "unknown error";
-			OUTPUT_LOG("warning: ParaEngine::GetProcAddress( %s ) failed because %s\n", sDLLPath.c_str(), sErrorMsg);
+		else
 #endif
-			// handle the error
+		{
+			OUTPUT_LOG("Failed loading %s: missing LibClassDesc\n", sDLLPath.c_str());
 			FreeLibrary();
-#endif
+			return;
 		}
 
 #ifdef WIN32
 		lpFnLibInit pLibInit = (lpFnLibInit)ParaEngine::GetProcAddress(m_hDLL, "LibInit");
-		if (pLibDescription != 0)
+		if (pLibInit != 0)
 		{
 			// call the function
 			pLibInit();
@@ -426,24 +460,21 @@ void DLLPlugInEntity::Init(const char* sFilename)
 	else
 	{
 #ifdef WIN32
-		char szBuf[256]; 
-		LPVOID lpMsgBuf;
-		DWORD dw = GetLastError(); 
-
-		FormatMessage(
-			FORMAT_MESSAGE_ALLOCATE_BUFFER | 
-			FORMAT_MESSAGE_FROM_SYSTEM,
-			NULL,
-			dw,
-			MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-			(LPTSTR) &lpMsgBuf,
-			0, NULL );
-
-		sprintf(szBuf, 
-			"%s (%s) failed with error %d: %s\n", 
-			"LoadLibrary", sDLLPath.c_str(), dw, (const char*)lpMsgBuf); 
-
-		OUTPUT_LOG("%s", szBuf);
+		const DWORD error = GetLastError();
+		LPWSTR message = nullptr;
+		FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+			nullptr, error, 0, reinterpret_cast<LPWSTR>(&message), 0, nullptr);
+		std::string detail;
+		if (message)
+		{
+			detail = StringHelper::WideCharToMultiByte(message, CP_UTF8);
+			LocalFree(message);
+			// ERROR_BAD_EXE_FORMAT names the incompatible DLL via a %1 insert.
+			const auto insert = detail.find("%1");
+			if (error == ERROR_BAD_EXE_FORMAT && insert != std::string::npos)
+				detail.replace(insert, 2, dllName);
+		}
+		OUTPUT_LOG("LoadLibrary (%s) failed with error %lu: %s\n", sDLLPath.c_str(), error, detail.c_str());
 #else
 		const char* sErrorMsg = dlerror();
 		if(sErrorMsg == 0)

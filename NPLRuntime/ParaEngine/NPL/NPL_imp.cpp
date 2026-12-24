@@ -158,7 +158,7 @@ void CNPL_imp::FrameMove(float fElapsedTime)
 	CGlobals::GetEventsCenter()->FireAllUnhandledEvents();
 
 	// Async loaders.
-	CAsyncLoader::GetSingleton().ProcessDeviceWorkItems(100, false);
+	CAsyncLoader::GetSingleton().ProcessFrameDeviceWork();
 
 	///-- execute NPL network logic for one pass
 	GetNPLRuntime()->Run();

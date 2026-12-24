@@ -2,12 +2,80 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <cstring>
 #include <istream>
 #include <string>
 #include <vector>
 
 namespace ParaEngine
 {
+	// SDL can report WINDOWEVENT_CLOSE and QUIT in the same poll. A script
+	// that vetoes native closing confirms via ExitApp or just keeps running.
+	template<class Notify>
+	bool LinuxCloseRequested(bool allowed, bool& notified, Notify notify)
+	{
+		if (notified)
+			return false;
+		if (allowed)
+			return true;
+		notified = true;
+		notify();
+		return false;
+	}
+
+	// Match the engine's key="value" grammar after POSIX argv splitting.
+	inline std::string LinuxDesktopArgument(std::string token)
+	{
+		const auto scheme = token.find("://");
+		if (scheme == std::string::npos && (token.find('=') == std::string::npos || token.find('/') < token.find('=')) &&
+			token.size() >= 4 &&
+			token.compare(token.size() - 4, 4, ".p3d") == 0)
+			token.insert(0, "world=");
+		if (token.find('"') == std::string::npos && (token.find_first_of(" \t") != std::string::npos ||
+			((token.compare(0, 6, "world=") == 0 || scheme != std::string::npos) &&
+				token.find_first_of(",;") != std::string::npos)))
+		{
+			const auto pos = token.find('=');
+			token.insert(pos < scheme ? pos + 1 : 0, 1, '"');
+			token.push_back('"');
+		}
+		return token;
+	}
+
+	// One EOF-delimited command per connection, as in the desktop launcher.
+	// A peer that stays open cannot occupy the render thread or append forever.
+	struct LinuxCommandReader
+	{
+		static constexpr std::size_t MaxBytes = 16 * 1024;
+		static constexpr int MaxReads = 4;
+		enum class Status { Pending, Complete, Rejected };
+		int fd = -1;
+		std::int64_t acceptedMs = 0;
+		std::string command;
+
+		template<class Read>
+		Status Poll(std::int64_t nowMs, Read read)
+		{
+			char buffer[1024];
+			for (int i = 0; i < MaxReads; ++i)
+			{
+				const auto bytes = read(buffer, sizeof(buffer));
+				// Only expire a peer that still needs to send data. A long frame
+				// must not discard bytes or EOF already waiting in the kernel.
+				if (bytes == -1)
+					return nowMs - acceptedMs >= 2000 ? Status::Rejected : Status::Pending;
+				if (bytes == 0)
+					return command.empty() ? Status::Rejected : Status::Complete;
+				if (bytes < 0 || std::size_t(bytes) > sizeof(buffer) || std::size_t(bytes) > MaxBytes - command.size() ||
+					std::memchr(buffer, 0, std::size_t(bytes)))
+					return Status::Rejected;
+				command.append(buffer, std::size_t(bytes));
+			}
+			return Status::Pending;
+		}
+	};
+
 	// The desktop theme ships uncompressed, bottom-up BGR(A) TGA cursors.
 	// SDL color cursors use top-down RGBA with a top-left hotspot.
 	inline bool DecodeCursorTga(const unsigned char* data, size_t size,

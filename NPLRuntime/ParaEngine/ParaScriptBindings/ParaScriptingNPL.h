@@ -754,6 +754,15 @@ namespace ParaScripting
 		*/
 		static bool Decompress(const object& output);
 
+#ifdef _WIN32
+		// Keep the same options table alive through completion. Only one
+		// save codec job may run per caller thread. 1 started, 0 use sync.
+		static int StartSaveCodec(const object& options, bool decompress);
+		// 0 pending, 1 result published, -1 failed. Pass nil and wait=true
+		// on exit to drain and discard the result without touching the VM.
+		static int PollSaveCodec(const object& options, bool wait);
+#endif
+
 		/**  get the lua state in the runtime state
 		* @param name: the name of runtime state, if "", it's an anonymous runtime state. otherwise it should be a unique name.
 		* @param output: [in|out] it must be a table. and usually empty table. the output is written to this table.

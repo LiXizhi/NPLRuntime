@@ -53,6 +53,9 @@ extern "C"
 #include <luabind/raw_policy.hpp>
 
 #include "ParaScriptingIO.h"
+#include "IO/ParaFile.h"
+#include "IO/WorldFileCompare.h"
+#include "IO/WorldFileList.h"
 #include "ParaScriptingIC.h"
 #include "ParaScriptingGlobal.h"
 #include "ParaScriptingGUI.h"
@@ -270,6 +273,42 @@ static int luaopen_profiler_table(lua_State *L)
 #endif
 
 // #endif
+// World writers pass absolute writable paths. Comparing through an asset
+// search could mistake an installed file or a mounted archive for that copy.
+static bool IsWorldFilePath(const std::string& path)
+{
+	return !path.empty() && path.find('\0') == std::string::npos &&
+		CParaFile::IsAbsolutePath(path) && CParaFile::IsWritablePath(path);
+}
+
+// true = equal, false = missing target or changed, nil = comparison failed.
+static luabind::object WorldComparisonResult(WorldFileMatch result, lua_State* L)
+{
+	if (result == WorldFileMatch::Error) return luabind::object();
+	return luabind::object(L, result == WorldFileMatch::Same);
+}
+
+static luabind::object WorldFileEquals(const std::string& path, const std::string& bytes, lua_State* L)
+{
+	if (!IsWorldFilePath(path)) return luabind::object();
+	return WorldComparisonResult(MatchWorldText(path, bytes), L);
+}
+
+static luabind::object WorldFilesEqual(const std::string& target, const std::string& source, lua_State* L)
+{
+	if (!IsWorldFilePath(target) || !IsWorldFilePath(source)) return luabind::object();
+	int previousSize;
+	const int size = CFileUtils::GetFileSize(source.c_str());
+	return WorldComparisonResult(MatchWorldFile(target, source, size, previousSize), L);
+}
+
+// A failed or truncated enumeration must not look like an empty world.
+static ParaSearchResult SearchWorldFiles(const std::string& directory)
+{
+	static thread_local CSearchResult files;
+	return ListWorldFiles(files, directory, true) ? ParaSearchResult(&files) : ParaSearchResult();
+}
+
 void CNPLScriptingState::LoadHAPI_Globals()
 {
 	using namespace luabind;
@@ -603,6 +642,7 @@ void CNPLScriptingState::LoadHAPI_Globals()
 				.def("ZipAddData", &ParaZipWriter::ZipAddData)
 				.def("ZipAddFolder", &ParaZipWriter::ZipAddFolder)
 				.def("AddDirectory", &ParaZipWriter::AddDirectory)
+				.def("CloseVerified", &ParaZipWriter::CloseVerified)
 				.def("close", &ParaZipWriter::close),
 			class_<ParaFileSystemWatcher>("ParaFileSystemWatcher")
 				.def(constructor<>())
@@ -640,6 +680,11 @@ void CNPLScriptingState::LoadHAPI_Globals()
 			def("DoesFileExist", & ParaIO::DoesFileExist),
 			def("DoesFileExist", & ParaIO::DoesFileExist_),
 			def("BackupFile", & ParaIO::BackupFile),
+			def("WorldFileEquals", &WorldFileEquals, raw(_3)),
+			def("WorldFilesEqual", &WorldFilesEqual, raw(_3)),
+			def("SearchWorldFiles", &SearchWorldFiles),
+			def("GetWorldSizeBytes", &ParaEngine::WorldSizeBytes),
+			def("GetWorldFreeBytes", &ParaEngine::WorldFreeBytes),
 			def("SearchFiles", & ParaIO::SearchFiles),
 			def("SearchFiles", & ParaIO::SearchFiles_c),
 			def("GetCurDirectory", & ParaIO::GetCurDirectory),

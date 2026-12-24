@@ -116,6 +116,9 @@ namespace ParaEngine
 
 		void FillRenderQueue(CBlockWorld* pWorld,Vector3& renderOfs,float verticalOffset);
 
+		// Render thread: a pending replacement does not hide the uploaded mesh.
+		bool HasRenderableMesh() const { return !IsDirty() && !m_renderTasks.empty(); }
+
 		/** only dirty if chunk is first loaded or reused and all render buffer content can not be used to render
 		*/
 		void SetChunkDirty(bool isDirty)
@@ -267,7 +270,9 @@ namespace ParaEngine
 
 	protected:
 		void BuildRenderGroup();
-		void BuildRealWorld(BlockChunk*, int mode, Scoped_ReadLock<BlockReadWriteLock>* lock, int* yields);
+		struct BuildReadScope;
+		void BuildRealWorld(BlockChunk*, int mode, BuildReadScope* reads);
+		BlockRegion* GetPendingRegion() const;
 
 		void ResetInstanceGroups();
 
@@ -290,6 +295,9 @@ namespace ParaEngine
 		int32_t m_packedChunkID;
 		std::atomic<bool> m_isDirty;
 		bool m_pendingClean = false;
+		// Zero source denotes a synchronous build with no world-lock handoff.
+		uint64_t m_pendingSource = 0;
+		uint64_t m_pendingRevision = 0;
 		// -1 until first use, 0 for a return to blocks, otherwise the
 		// requested detail flags. Workers never dereference m_retained.
 		std::atomic<int16_t> m_detailMode{-1};

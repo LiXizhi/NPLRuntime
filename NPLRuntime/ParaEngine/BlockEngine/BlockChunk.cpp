@@ -79,7 +79,7 @@ namespace ParaEngine
 		m_emptyBlockSlotIndex = INVALID_BLOCK_INDEX;
 		m_uVisGraph = kVisGraphAllConnected;
 		m_opaqueLayerMask = 0;
-		m_bVisGraphDirty = false;
+		m_layerMaskDirty = m_bVisGraphDirty = false;
 		std::fill(m_lightmapArray.begin(),m_lightmapArray.end(),LightData());
 
 	}
@@ -245,7 +245,7 @@ namespace ParaEngine
 		int nIndexSize = (int)blockIndices.size();
 		if (nIndexSize > 0)
 		{
-			m_bVisGraphDirty = true;
+			MarkVisibilityGraphDirty();
 			uint16 nBlockIndex = blockIndices[0];
 			SetBlockTemplate(nBlockIndex, pTemplate);
 			Block* pBlock = GetBlock(nBlockIndex);
@@ -297,7 +297,7 @@ namespace ParaEngine
 				return;
 			}
 		}
-		m_bVisGraphDirty = true;
+		MarkVisibilityGraphDirty();
 		if (pTemplate)
 		{
 			int16 nIndex = FindBlock(pTemplate);
@@ -329,7 +329,7 @@ namespace ParaEngine
 		{
 			if (pBlock->GetUserData() != nData)
 			{
-				m_bVisGraphDirty = true;
+				MarkVisibilityGraphDirty();
 				BlockTemplate * pTemplate = pBlock->GetTemplate();
 				SetBlockEmpty(nBlockIndex, *pBlock);
 				
@@ -370,7 +370,7 @@ namespace ParaEngine
 				return;
 			}
 		}
-		m_bVisGraphDirty = true;
+		MarkVisibilityGraphDirty();
 		if (pTemplate)
 		{
 			int16 nIndex = FindBlock(pTemplate, nData);
@@ -842,7 +842,7 @@ namespace ParaEngine
 		int16 nIndex = m_blockIndices[nBlockIndex];
 		if (nIndex != -1)
 		{
-			m_bVisGraphDirty = true;
+			MarkVisibilityGraphDirty();
 			if (--m_occupiedCells == 0 && m_ownerBlockRegion) m_ownerBlockRegion->SetSectionOccupied(m_chunkId_rs, false);
 			m_blockIndices[nBlockIndex] = -1;
 			if (block.DecreaseInstanceCount() == 0)
@@ -876,7 +876,7 @@ namespace ParaEngine
 						m_ownerBlockRegion->RefreshBlockTemplateByIndex(blockId_rs.x, blockId_rs.y, blockId_rs.z, blockTemplate);
 						m_ownerBlockRegion->CheckNeighborChunkDirty(blockId_rs);
 						SetDirty(true);
-						m_bVisGraphDirty = true;
+						MarkVisibilityGraphDirty();
 					}
 				}
 			}
@@ -1002,7 +1002,7 @@ namespace ParaEngine
 		return true;
 	}
 
-	void BlockChunk::UpdateVisibilityGraph()
+	void BlockChunk::UpdateVisibilityGraph(bool layersOnly)
 	{
 		// Each pair of section faces has 256 disjoint paths between them.
 		// Fewer occupied cells cannot seal a face or form an opaque layer.
@@ -1010,7 +1010,7 @@ namespace ParaEngine
 		{
 			m_uVisGraph = kVisGraphAllConnected;
 			m_opaqueLayerMask = 0;
-			m_bVisGraphDirty = false;
+			m_layerMaskDirty = m_bVisGraphDirty = false;
 			return;
 		}
 
@@ -1040,7 +1040,7 @@ namespace ParaEngine
 		{
 			m_uVisGraph = kVisGraphAllConnected;
 			m_opaqueLayerMask = 0;
-			m_bVisGraphDirty = false;
+			m_layerMaskDirty = m_bVisGraphDirty = false;
 			return;
 		}
 
@@ -1048,7 +1048,7 @@ namespace ParaEngine
 		{
 			m_uVisGraph = kVisGraphFullyOpaque;
 			m_opaqueLayerMask = 0xFFFFu;
-			m_bVisGraphDirty = false;
+			m_layerMaskDirty = m_bVisGraphDirty = false;
 			return;
 		}
 
@@ -1060,6 +1060,10 @@ namespace ParaEngine
 				layerMask |= static_cast<uint16_t>(1u << cy);
 		}
 		m_opaqueLayerMask = layerMask;
+		m_layerMaskDirty = false;
+		// Occlusion only needs the occupied layers. Keep the graph dirty so
+		// a later traversal request still gets the exact flood-fill result.
+		if (layersOnly) return;
 
 		static constexpr uint64_t kMidLayerBoundaryMasks[4] = {
 			0x800180018001FFFFULL,
@@ -1154,7 +1158,7 @@ namespace ParaEngine
 		}
 
 		m_uVisGraph = visGraph;
-		m_bVisGraphDirty = false;
+		m_layerMaskDirty = m_bVisGraphDirty = false;
 	}
 
 	uint16_t BlockChunk::GetVisibilityGraph()
@@ -1164,10 +1168,19 @@ namespace ParaEngine
 		return m_uVisGraph;
 	}
 
+	uint16_t BlockChunk::GetRenderVisibilityGraph()
+	{
+		static const bool layersOnly = [] {
+			const auto* value = std::getenv("PE_CHUNK_LAYERS_ONLY");
+			return value && value[0] == '1' && !value[1];
+		}();
+		return layersOnly ? kVisGraphAllConnected : GetVisibilityGraph();
+	}
+
 	uint16_t BlockChunk::GetOpaqueLayerMask()
 	{
-		if (m_bVisGraphDirty)
-			UpdateVisibilityGraph();
+		if (m_layerMaskDirty)
+			UpdateVisibilityGraph(true);
 		return m_opaqueLayerMask;
 	}
 	

@@ -2,9 +2,10 @@
 #ifndef EMSCRIPTEN_SINGLE_THREAD
 #include <boost/thread/tss.hpp>
 #endif
-#include <boost/locale/encoding_utf.hpp>
+#include <boost/locale/utf.hpp>
 #include "util/StringHelper.h"
 #include "2dengine/GUIEdit.h"
+#include "ClipboardText.h"
 #include "SDL2/SDL.h"
 
 #ifdef __EMSCRIPTEN__
@@ -14,42 +15,36 @@
 namespace ParaEngine {
 	void CGUIEditBox::CopyToClipboard()
 	{
-		// Copy the selection text to the clipboard
-		if (m_nCaret != m_nSelStart)
-		{
-			int nFirst = Math::Min(m_nCaret, m_nSelStart);
-			int nLast = Math::Max(m_nCaret, m_nSelStart);
-			std::u16string text;
-			if (nLast - nFirst > 0)
-			{
-				text.resize(m_Buffer.GetTextSize() + 1);
-				if (m_PasswordChar == '\0')
-				{
-					text = std::u16string(m_Buffer.GetBuffer() + nFirst, m_Buffer.GetBuffer() + nLast);
-				}
-				else
-				{
-					for (int i = 0; i < (nLast - nFirst); ++i)
-					{
-						text[i] = m_PasswordChar;
-					}
-				}
-			}
-			text[nLast - nFirst] = '\0';  // Terminate it
-			std::string texta = "";
-			if (StringHelper::UTF16ToUTF8(text, texta)) {
-				StringHelper::CopyTextToClipboard(texta);
-			}
-		}
+		const auto& text = m_Buffer.GetUtf16Text();
+		const int first = Math::Min(m_nCaret, m_nSelStart);
+		const int last = Math::Max(m_nCaret, m_nSelStart);
+		if (first == last || !IsClipboardBoundary(text, first) || !IsClipboardBoundary(text, last))
+			return;
+
+		const auto selection = m_PasswordChar ? std::u16string(last - first, m_PasswordChar)
+			: text.substr(first, last - first);
+		std::string utf8;
+		if (StringHelper::UTF16ToUTF8(selection, utf8))
+			StringHelper::CopyTextToClipboard(utf8);
 	}
 
 	void CGUIEditBox::PasteFromClipboard()
 	{
-		DeleteSelectionText();
-		std::string text = StringHelper::GetTextFromClipboard();
-		if (m_Buffer.InsertStringA(m_nCaret, text.c_str())) {
-			PlaceCaret(m_nCaret + text.length());
-		}
+		const char* utf8 = StringHelper::GetTextFromClipboard();
+		if (!utf8 || !*utf8)
+			return;
+
+		// Decode before replacing the selection. Never splice UTF-8 at a UTF-16 index.
+		std::u16string paste;
+		if (!StringHelper::UTF8ToUTF16(utf8, paste))
+			return;
+		auto text = m_Buffer.GetUtf16Text();
+		const int next = ReplaceClipboardSelection(text, m_nCaret, m_nSelStart, paste);
+		if (next < 0 || !m_Buffer.SetText(text.c_str()))
+			return;
+
+		m_nFirstVisible = Math::Min(m_nFirstVisible, Math::Min(m_nCaret, m_nSelStart));
+		PlaceCaret(next);
 		m_nSelStart = m_nCaret;
 		m_bIsModified = true;
 	}
@@ -65,16 +60,24 @@ namespace ParaEngine {
 
 	const char* StringHelper::GetTextFromClipboard()
 	{
-#ifdef __EMSCRIPTEN__
-		static std::string s_clip_text;
-		s_clip_text =  JS::GetClipboardText();
-		return s_clip_text.c_str();
-#endif
 		static std::string text;
-		if (SDL_HasClipboardText() == SDL_FALSE) return "";
+#ifdef __EMSCRIPTEN__
+		text = JS::GetClipboardText();
+#else
+		// On X11 the availability check can request the selection a second time.
 		char* str = SDL_GetClipboardText();
+		if (!str) return "";
 		text = str;
 		SDL_free(str);
+#endif
+		// Reject incomplete or malformed UTF-8 for both ParaMisc and the native editor.
+		// The default string converter would silently skip malformed sequences.
+		using namespace boost::locale::utf;
+		for (auto it = text.cbegin(); it != text.cend();)
+		{
+			if (!is_valid_codepoint(utf_traits<char>::decode(it, text.cend())))
+				return "";
+		}
 		return text.c_str();
 	}
 }

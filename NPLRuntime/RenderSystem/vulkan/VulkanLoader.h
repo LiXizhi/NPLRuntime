@@ -1307,6 +1307,19 @@ struct VkImageBlit
 	VkOffset3D dstOffsets[2];
 };
 
+struct VkBufferMemoryBarrier
+{
+	VkStructureType sType;
+	const void* pNext;
+	VkFlags srcAccessMask;
+	VkFlags dstAccessMask;
+	uint32_t srcQueueFamilyIndex;
+	uint32_t dstQueueFamilyIndex;
+	VkBuffer buffer;
+	VkDeviceSize offset;
+	VkDeviceSize size;
+};
+
 struct VkImageMemoryBarrier
 {
 	VkStructureType sType;

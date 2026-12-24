@@ -199,6 +199,7 @@ namespace ParaEngine
 		uint16_t m_uVisGraph;
 		uint16_t m_opaqueLayerMask;
 		bool m_bVisGraphDirty;
+		bool m_layerMaskDirty = false;
 
 		inline bool IsBoundaryChunk() const { return m_isBoundaryChunk>0; }
 		void SetBoundaryChunk(bool val) { m_isBoundaryChunk = val ? 1:0; }
@@ -359,9 +360,10 @@ namespace ParaEngine
 		static bool GetBestOpaqueLayerSpan(uint16_t layerMask, int& outMinY, int& outMaxY);
 
 		/** Recompute 6-face cave connectivity graph and 16-bit opaque horizontal layer mask if dirty. */
-		void UpdateVisibilityGraph();
+		void UpdateVisibilityGraph(bool layersOnly = false);
+		uint16_t GetRenderVisibilityGraph();
 		uint16_t GetVisibilityGraph();
 		uint16_t GetOpaqueLayerMask();
-		inline void MarkVisibilityGraphDirty() { m_bVisGraphDirty = true; }
+		inline void MarkVisibilityGraphDirty() { m_layerMaskDirty = m_bVisGraphDirty = true; }
 	};
 }

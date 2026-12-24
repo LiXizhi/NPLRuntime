@@ -18,6 +18,15 @@
 #include "util/StringHelper.h"
 #include <boost/filesystem.hpp>
 #include "zlib.h"
+#include "AsyncWorldBackup.h"
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+#include "WorldFileList.h"
+#include "util/ParaTime.h"
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#endif
 
 
 using namespace ParaEngine;
@@ -60,7 +69,13 @@ namespace ParaEngine
 	void filetime2dosdatetime(const time_t& ft, WORD* dosdate, WORD* dostime)
 	{
 		// struct tm *st = gmtime(&ft); // convert to UTC time
-		struct tm* st = localtime(&ft); // convert to Local time
+#if defined(PE_HAS_ASYNC_WORLD_SAVE) && !defined(_WIN32)
+		struct tm storage;
+		struct tm* st = localtime_r(&ft, &storage);
+#else
+		struct tm* st = localtime(&ft);
+#endif
+		if (!st) return;
 
 		*dosdate = (uint16_t)(((st->tm_year + 1900 - 1980) & 0x7f) << 9);
 		*dosdate |= (uint16_t)(((st->tm_mon + 1) & 0xf) << 5);
@@ -94,6 +109,11 @@ namespace ParaEngine
 		catch (...)
 		{
 		}
+	}
+
+	static bool StoreUncompressed(const std::string& ext)
+	{
+		return ext == "pkg" || ext == "zip" || ext == "p3d" || ext == "ogg" || ext == "png" || ext == "jpg" || ext == "mp3";
 	}
 
 	/** a single file in zip archive to be written to disk */
@@ -159,7 +179,7 @@ namespace ParaEngine
 			{
 				std::string sExt = CParaFile::GetFileExtension(m_destFilename);
 				int CompressionLevel = -1;
-				if (sExt == "pkg" || sExt == "zip" || sExt == "p3d" || sExt == "ogg" || sExt == "png" || sExt == "jpg" || sExt == "mp3")
+				if (StoreUncompressed(sExt))
 				{
 					// no compression
 					if (m_pFile)
@@ -267,7 +287,7 @@ namespace ParaEngine
 				}
 			}
 		};
-		void SerializeCentralDirectoryFileHeader(CParaFile& file)
+		ZIP_CentralDirectory CentralHeader() const
 		{
 			ZIP_CentralDirectory _centralDirectoryFileHeader;
 			memset(&_centralDirectoryFileHeader, 0, sizeof(ZIP_CentralDirectory));
@@ -283,7 +303,13 @@ namespace ParaEngine
 
 			_centralDirectoryFileHeader.LocalHeaderOffset = static_cast<int32_t>(m_offsetOfSerializedLocalFileHeader);
 
-			file.write(&_centralDirectoryFileHeader, sizeof(ZIP_CentralDirectory));
+			return _centralDirectoryFileHeader;
+		}
+
+		void SerializeCentralDirectoryFileHeader(CParaFile& file)
+		{
+			auto header = CentralHeader();
+			file.write(&header, sizeof(header));
 			file.WriteString(m_destFilename);
 		};
 
@@ -376,8 +402,76 @@ bool CZipWriter::IsValid()
 
 DWORD CZipWriter::close()
 {
+	if (m_filename.empty()) return 0;
 	auto nCount = SaveAndClose();
+	m_filename.clear(); // the destructor must not re-open and truncate a closed ZIP
 	return nCount;
+}
+
+bool CZipWriter::CloseVerified()
+{
+	// SaveAndClose releases its deferred entries. Keep only the paired names,
+	// not the entire uncompressed world. The current writer uses classic ZIP.
+	try
+	{
+		const std::string archivePath = m_filename;
+		std::vector<std::pair<std::string, std::string>> sources;
+		bool supported = !m_entries.empty() && m_entries.size() < UINT16_MAX;
+		for (const auto* entry : m_entries)
+		{
+			if (entry->m_pFile || entry->m_filename.empty() || entry->m_destFilename.size() >= UINT16_MAX ||
+				!CFileUtils::FileExist(entry->m_filename.c_str()))
+				supported = false;
+			sources.emplace_back(entry->m_destFilename, entry->m_filename);
+		}
+		if (!supported)
+		{
+			removeAllEntries();
+			m_filename.clear();
+			return false;
+		}
+		if (close() != sources.size() || CFileUtils::GetFileSize(archivePath.c_str()) <= 0) return false;
+		// Open independently: a mounted archive or a loose file with the same
+		// name must never mask a missing or unreadable member.
+		CZipArchive archive(false);
+		if (!archive.Open(archivePath, 0) || archive.GetFileCount() != (int)sources.size()) return false;
+		std::vector<unsigned char> bytes;
+		unsigned char chunk[32768];
+		for (const auto& item : sources)
+		{
+			FileHandle member;
+			if (!archive.OpenFile(item.first.c_str(), member)) return false;
+			const auto size = archive.GetFileSize(member);
+			if (size > INT_MAX || CFileUtils::GetFileSize(item.second.c_str()) != (int)size) return false;
+			bytes.resize(size);
+			DWORD count = 0;
+			if (size && (!archive.ReadFile(member, bytes.data(), size, &count, nullptr) || count != size)) return false;
+			archive.CloseFile(member);
+			auto source = CFileUtils::OpenFile(item.second.c_str(), DiskFileMode::Read);
+			if (!source.IsValid()) return false;
+			bool same = true;
+			for (size_t pos = 0; pos < size; )
+			{
+				const int amount = (int)(std::min<size_t>)(sizeof(chunk), size - pos);
+				if (CFileUtils::ReadBytes(source, chunk, amount) != amount ||
+					memcmp(chunk, bytes.data() + pos, amount) != 0)
+				{
+					same = false;
+					break;
+				}
+				pos += amount;
+			}
+			if (same && CFileUtils::ReadBytes(source, chunk, 1) != 0) same = false;
+			if (!CFileUtils::CloseFile(source) || !same) return false;
+		}
+		return true;
+	}
+	catch (...)
+	{
+		removeAllEntries();
+		m_filename.clear();
+		return false;
+	}
 }
 
 void ParaEngine::CZipWriter::InitNewZip(const char* filename, const char* password)
@@ -506,24 +600,33 @@ int ParaEngine::CZipWriter::SaveAndClose()
 {
 	CParaFile file;
 	int nCount = 0;
-	if (file.OpenFile(m_filename.c_str(), false))
+	if (file.CreateNewFile(m_filename.c_str(), false))
 	{
-		// make file to 0 size
-		file.SetFilePointer(0, FILE_BEGIN);
-		file.SetEndOfFile();
-		file.SetFilePointer(0, FILE_BEGIN);
-
 		auto startPosition = file.getPos();
 
 		for (auto* entry : m_entries)
 		{
 			entry->SerializeLocalFileHeader(file);
+			// The file bindings use signed offsets. Reject a failed write or
+			// seek before a wrapped central directory can be emitted.
+			const uint64_t end = static_cast<uint64_t>(entry->m_offsetOfCompressedData) +
+				entry->m_localFileHeader.DataDescriptor.CompressedSize;
+			if (end > INT_MAX || file.getPos() != end)
+			{
+				removeAllEntries();
+				return 0;
+			}
 		}
 
 		auto offsetOfStartOfCDFH = file.getPos() - startPosition;
 		for (auto* entry : m_entries)
 		{
 			entry->SerializeCentralDirectoryFileHeader(file);
+			if (file.getPos() > INT_MAX)
+			{
+				removeAllEntries();
+				return 0;
+			}
 		}
 
 		ZIP_EndOfCentralDirectoryBlock _endOfCentralDirectoryBlock;
@@ -539,10 +642,315 @@ int ParaEngine::CZipWriter::SaveAndClose()
 		_endOfCentralDirectoryBlock.commentSize = 0;
 		file.write(&_endOfCentralDirectoryBlock, sizeof(ZIP_EndOfCentralDirectoryBlock));
 
-		file.close();
-		nCount = m_entries.size();
+		if (file.CloseChecked())
+			nCount = m_entries.size();
 	}
 
 	removeAllEntries();
 	return nCount;
 }
+
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+namespace ParaEngine
+{
+namespace AsyncWorldBackup
+{
+	namespace
+	{
+		namespace fs = std::filesystem;
+
+		bool EndsWith(const std::string& name, const std::string& suffix)
+		{
+			return name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+		}
+
+		fs::path DiskPath(const std::string& path)
+		{
+#if defined(_WIN32) && defined(DEFAULT_FILE_ENCODING)
+			return fs::path(StringHelper::MultiByteToWideChar(path.c_str(), DEFAULT_FILE_ENCODING));
+#else
+			return fs::path(path);
+#endif
+		}
+
+		// The regular ZIP reader can search the live asset manager and loaded
+		// archives. This job uses only physical streams, even on a missing file.
+		// Reuse the existing ZIP layout and raw Deflate implementation.
+		bool WriteMember(std::ofstream& out, ZipArchiveEntry& entry)
+		{
+			auto& header = entry.m_localFileHeader;
+			auto& data = header.DataDescriptor;
+			std::ifstream source(DiskPath(entry.m_filename), std::ios::binary);
+			std::string bytes(data.UncompressedSize, '\0');
+			if (!source.read(bytes.data(), bytes.size()) || source.peek() != EOF || source.bad()) return false;
+			data.CRC32 = crc32(0, reinterpret_cast<const Bytef*>(bytes.data()), data.UncompressedSize);
+			const auto ext = CParaFile::GetFileExtension(entry.m_destFilename);
+			if (!bytes.empty() && !StoreUncompressed(ext))
+			{
+				std::string compressed;
+				if (CZipWriter::Compress(compressed, bytes.data(), static_cast<int>(bytes.size())) != 1) return false;
+				bytes.swap(compressed);
+				header.CompressionMethod = 8;
+				GetFileTime(entry.m_filename, &header.LastModFileDate, &header.LastModFileTime);
+			}
+			entry.m_offsetOfSerializedLocalFileHeader = static_cast<size_t>(out.tellp());
+			if (entry.m_offsetOfSerializedLocalFileHeader > INT_MAX || bytes.size() > INT_MAX ||
+				static_cast<uint64_t>(entry.m_offsetOfSerializedLocalFileHeader) + sizeof(header) + entry.m_destFilename.size() + bytes.size() > INT_MAX)
+				return false;
+			data.CompressedSize = static_cast<DWORD>(bytes.size());
+			out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+			out.write(entry.m_destFilename.data(), entry.m_destFilename.size());
+			return !!out.write(bytes.data(), bytes.size());
+		}
+
+		template<class Header>
+		bool Match(std::ifstream& file, const Header& expected, const std::string& name)
+		{
+			Header header;
+			std::string filename(name.size(), '\0');
+			return file.read(reinterpret_cast<char*>(&header), sizeof(header)) && !memcmp(&header, &expected, sizeof(header))
+				&& file.read(filename.data(), filename.size()) && filename == name;
+		}
+
+		bool InflateMember(std::string& bytes, const SZIPFileDataDescriptor& data)
+		{
+			std::string raw(data.UncompressedSize, '\0');
+			z_stream stream{};
+			stream.next_in = reinterpret_cast<Bytef*>(bytes.data());
+			stream.avail_in = data.CompressedSize;
+			stream.next_out = reinterpret_cast<Bytef*>(raw.data());
+			stream.avail_out = data.UncompressedSize;
+			if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) return false;
+			const int result = inflate(&stream, Z_FINISH);
+			if (inflateEnd(&stream) != Z_OK || result != Z_STREAM_END || stream.avail_in || stream.avail_out) return false;
+			bytes.swap(raw);
+			return true;
+		}
+
+		bool VerifyMember(std::ifstream& file, const ZipArchiveEntry& entry)
+		{
+			const auto& header = entry.m_localFileHeader;
+			if (static_cast<size_t>(file.tellg()) != entry.m_offsetOfSerializedLocalFileHeader ||
+				!Match(file, header, entry.m_destFilename)) return false;
+			const auto& data = header.DataDescriptor;
+			std::string bytes(data.CompressedSize, '\0');
+			if (!file.read(bytes.data(), bytes.size())) return false;
+			if (header.CompressionMethod == 8 && !InflateMember(bytes, data)) return false;
+			if (crc32(0, reinterpret_cast<const Bytef*>(bytes.data()), data.UncompressedSize) != data.CRC32) return false;
+			std::ifstream source(DiskPath(entry.m_filename), std::ios::binary);
+			char buffer[32768];
+			for (size_t pos = 0; pos < bytes.size(); )
+			{
+				const auto n = (std::min)(bytes.size() - pos, sizeof(buffer));
+				if (!source.read(buffer, n) || memcmp(buffer, bytes.data() + pos, n)) return false;
+				pos += n;
+			}
+			return source && source.peek() == EOF && !source.bad();
+		}
+
+		struct Job
+		{
+			std::string folder, name, target, temp;
+			bool isPrivate = false;
+			fs::path scratch;
+			std::map<std::string, ZipArchiveEntry> entries;
+			std::atomic<bool> cancelled{false};
+			std::atomic<int> progress{0};
+			std::thread worker;
+
+			~Job()
+			{
+				cancelled.store(true);
+				if (worker.joinable()) worker.join();
+				if (!scratch.empty())
+				{
+					std::error_code ec;
+					fs::remove(scratch / "backup.zip", ec);
+					fs::remove(scratch, ec);
+				}
+			}
+
+			bool Collect()
+			{
+				CSearchResult files;
+				if (!ListWorldFiles(files, folder, true)) return false;
+				for (int i = 0; i < files.GetNumOfResult(); ++i)
+				{
+					const auto* item = files.GetItemData(i);
+					if (!item || cancelled.load()) return false;
+					if (item->IsDirectory()) continue;
+					const auto& relative = item->m_sFileName;
+					std::string lower = relative;
+					for (auto& c : lower) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+					// The distant terrain cache is regenerated independently and
+					// can be replaced while reading back a verified ZIP.
+					if (lower.empty() || lower.front() == '.' || EndsWith(lower, ".writing") ||
+						EndsWith(lower, ".raw.lod") || (isPrivate && EndsWith(lower, ".region.imp"))) continue;
+					const bool staged = lower.find("blockworld.lastsave/") == 0;
+					std::string member = relative;
+					if (staged || lower.find("blockworld/") == 0)
+						member = "blockWorld.lastsave/" + relative.substr(relative.find('/') + 1);
+					auto key = member;
+#ifdef _WIN32
+					for (auto& c : key) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+#endif
+					auto& entry = entries[key];
+					if (!staged && !entry.m_filename.empty()) continue;
+					const auto dest = name + "/" + member;
+					if (dest.size() >= UINT16_MAX || entries.size() >= UINT16_MAX) return false;
+					auto source = folder + relative;
+					if (!CFileUtils::IsAbsolutePath(source)) source = CFileUtils::GetFullPathForFilename(source);
+					if (source.empty()) return false;
+					entry.Init(dest.c_str(), source.c_str());
+					entry.m_localFileHeader.DataDescriptor.UncompressedSize = item->m_dwFileSize;
+				}
+				return !entries.empty();
+			}
+
+			bool Prepare()
+			{
+				if (entries.empty() && !Collect()) return false;
+				progress.store(5);
+				uint64_t required = 4096;
+				for (const auto& row : entries)
+				{
+					const auto& entry = row.second;
+					const auto n = entry.m_localFileHeader.DataDescriptor.UncompressedSize;
+					required += compressBound(n) + 128 + 2 * entry.m_destFilename.size();
+				}
+				const auto free = WorldFreeBytes(target.substr(0, target.find_last_of("/\\") + 1));
+				if (free >= 0 && free < required) return false;
+				std::ofstream out(DiskPath(temp), std::ios::binary);
+				if (!out) return false;
+				size_t done = 0;
+				for (auto& row : entries)
+				{
+					if (cancelled.load() || !WriteMember(out, row.second)) return false;
+					progress.store(static_cast<int>(5 + 65 * ++done / entries.size()));
+				}
+
+				ZIP_EndOfCentralDirectoryBlock end{};
+				end.sig = ZIP_CONST_ENDSIG;
+				end.entriesForThisDisk = end.entriesForWholeCentralDir = static_cast<uint16_t>(entries.size());
+				end.offsetOfCentralDir = static_cast<uint32_t>(out.tellp());
+				for (const auto& row : entries)
+				{
+					const auto& entry = row.second;
+					const auto central = entry.CentralHeader();
+					out.write(reinterpret_cast<const char*>(&central), sizeof(central));
+					out.write(entry.m_destFilename.data(), entry.m_destFilename.size());
+					if (cancelled.load() || !out || out.tellp() > INT_MAX - static_cast<int>(sizeof(end))) return false;
+				}
+				end.centralDirSize = static_cast<uint32_t>(out.tellp()) - end.offsetOfCentralDir;
+				out.write(reinterpret_cast<const char*>(&end), sizeof(end));
+				out.close();
+				if (!out) return false;
+
+				std::ifstream archive(DiskPath(temp), std::ios::binary);
+				done = 0;
+				for (const auto& row : entries)
+				{
+					if (cancelled.load() || !VerifyMember(archive, row.second)) return false;
+					progress.store(static_cast<int>(70 + 27 * ++done / entries.size()));
+				}
+				if (static_cast<uint32_t>(archive.tellg()) != end.offsetOfCentralDir) return false;
+				for (const auto& row : entries)
+					if (cancelled.load() || !Match(archive, row.second.CentralHeader(), row.second.m_destFilename)) return false;
+				return Match(archive, end, "") && archive.peek() == EOF && !archive.bad();
+			}
+
+			void Run() noexcept
+			{
+				bool ok = false;
+				try { ok = Prepare(); }
+				catch (...) {}
+				entries.clear();
+				progress.store(ok ? 99 : -1);
+			}
+		};
+		thread_local std::unique_ptr<Job> job;
+	}
+
+	bool EncodeXml(const std::string& xml, std::string& encoded)
+	{
+		if (xml.empty() || xml.size() > INT_MAX) return false;
+		try
+		{
+			ZipArchiveEntry entry;
+			entry.Init("data", "data");
+			auto& header = entry.m_localFileHeader;
+			auto& data = header.DataDescriptor;
+			std::string compressed;
+			if (CZipWriter::Compress(compressed, xml.data(), static_cast<int>(xml.size())) != 1 ||
+				compressed.size() > INT_MAX - sizeof(header) - sizeof(ZIP_CentralDirectory) -
+					sizeof(ZIP_EndOfCentralDirectoryBlock) - 2 * entry.m_destFilename.size()) return false;
+			header.CompressionMethod = 8;
+			data.UncompressedSize = static_cast<DWORD>(xml.size());
+			data.CompressedSize = static_cast<DWORD>(compressed.size());
+			data.CRC32 = crc32(0, reinterpret_cast<const Bytef*>(xml.data()), data.UncompressedSize);
+			const auto central = entry.CentralHeader();
+			ZIP_EndOfCentralDirectoryBlock end{};
+			end.sig = ZIP_CONST_ENDSIG;
+			end.entriesForThisDisk = end.entriesForWholeCentralDir = 1;
+			end.centralDirSize = static_cast<uint32_t>(sizeof(central) + entry.m_destFilename.size());
+			end.offsetOfCentralDir = static_cast<uint32_t>(sizeof(header) + entry.m_destFilename.size() + compressed.size());
+
+			std::string archive;
+			archive.reserve(end.offsetOfCentralDir + end.centralDirSize + sizeof(end));
+			archive.append(reinterpret_cast<const char*>(&header), sizeof(header));
+			archive.append(entry.m_destFilename).append(compressed);
+			archive.append(reinterpret_cast<const char*>(&central), sizeof(central));
+			archive.append(entry.m_destFilename);
+			archive.append(reinterpret_cast<const char*>(&end), sizeof(end));
+			if (!InflateMember(compressed, data) || compressed != xml) return false;
+			encoded.swap(archive);
+			return true;
+		}
+		catch (...) { return false; }
+	}
+
+	bool Start(const std::string& folder, const std::string& name, const std::string& filename, bool isPrivate)
+	{
+		if (job || folder.empty() || !WorldSaveTransaction::Owns(folder) || name.empty() || name == "." || name == ".." ||
+			name.find_first_of("/\\:") != std::string::npos || !EndsWith(filename, ".zip")) return false;
+		try
+		{
+			auto next = std::make_unique<Job>();
+			next->folder = folder;
+			if (next->folder.back() != '/' && next->folder.back() != '\\') next->folder += '/';
+			next->name = name;
+			next->isPrivate = isPrivate;
+			next->target = CFileUtils::GetWritableFullPathForFilename(filename);
+			const auto parent = next->target.substr(0, next->target.find_last_of("/\\") + 1);
+			if (parent.empty() || !CParaFile::IsWritablePath(next->target)) return false;
+			// Relative paths can require a merged user/installation view.
+			// Resolve that policy on the calling thread before dispatch.
+			if (!CFileUtils::IsAbsolutePath(folder) && !next->Collect()) return false;
+			const auto dir = parent + "." + GenerateUniqueIDByTime() + ".writing";
+			auto scratch = DiskPath(dir);
+			fs::create_directories(scratch.parent_path());
+			if (!fs::create_directory(scratch)) return false;
+			next->scratch = std::move(scratch);
+			next->temp = dir + "/backup.zip";
+			next->worker = std::thread(&Job::Run, next.get());
+			job = std::move(next);
+			return true;
+		}
+		catch (...) { return false; }
+	}
+
+	int Poll()
+	{
+		if (!job) return -1;
+		const int value = job->progress.load();
+		if (value != 99) return value;
+		job->worker.join();
+		const bool saved = CParaFile::MoveFile(job->temp.c_str(), job->target.c_str());
+		job->progress.store(saved ? 100 : -1);
+		return job->progress.load();
+	}
+
+	void Release() { job.reset(); }
+}
+}
+#endif

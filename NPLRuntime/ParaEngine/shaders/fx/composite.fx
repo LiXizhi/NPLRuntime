@@ -468,13 +468,21 @@ float4  GetNormal(float2 texCoord) {
 float4 DistantBand; // w = layer valid in this view
 sampler distantDepthSampler:register(s9) = sampler_state {MinFilter=Point;MagFilter=Point;MipFilter=None;};
 float farDepthAt(float2 uv) {
+#ifdef PARA_FL_9_3
+	return DistantBand.w>0.5 ? tex2D(distantDepthSampler,uv).r : 0;
+#else
 	return DistantBand.w>0.5 ? tex2Dlod(distantDepthSampler,float4(uv,0,0)).r : 0;
+#endif
 }
 bool farAt(float2 uv,float nearZ) {
 	return distantWins(farDepthAt(uv),nearZ,uv*screenParam,DistantBand);
 }
 float visibleDepth(float2 uv) {
+#ifdef PARA_FL_9_3
+	float n=tex2D(depthSampler,uv).r;
+#else
 	float n=tex2Dlod(depthSampler,float4(uv,0,0)).r;
+#endif
 	float z=farDepthAt(uv);
 	return distantWins(z,n,uv*screenParam,DistantBand) ? z : n;
 }
@@ -1583,8 +1591,23 @@ float3 OpeningLight(float3 pos, float3 normal, float3 viewDir,
                                 + fresnel * pow(highlight, 10.0));
 }
 
+#include "composite_fl93.h"
+
 PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 {
+#ifdef PARA_FL_9_3
+	// Keep both MRT outputs and their light-mask channels. Opening lights
+	// and indirect lighting are omitted on the low-end path.
+	float2 uv = input.texCoord;
+	float depth = GetDepth(uv);
+	float sky = max(depth, farDepthAt(uv)) < 0.01 ? 1 : 0;
+	float light = tex2D(matInfoSampler, uv).g;
+	PSOut result;
+	float3 lit = LightScene93(uv, 1 - timeMidnight).rgb;
+	result.Color = float4(farAt(uv, depth) ? tex2D(colorSampler, uv).rgb : lit, 1);
+	result.Color2 = float4(sky, light, light, 0);
+	return result;
+#else
 	//Initialize surface properties required for lighting calculation for any surface that is not part of the sky
 	SurfaceStruct surface = (SurfaceStruct)0;
 	float2 texCoord = input.texCoord;
@@ -1833,6 +1856,7 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	// r: sky occlusion mask (for god rays), g: sunlight visibility (for specular), b: raw sky lightmap
 	o.Color2 = float4(float(surface.mask_sky), surface.shadow * pow(rawLightmap.sky, 0.2f), rawLightmap.sky, gi.a);
 	return o;
+#endif
 }
 
 PSOut CompositePS0(VSOutput input) { return ShadeOpaque(input, false); }
@@ -2374,6 +2398,15 @@ void ApplyWaterRipples(inout SurfaceStruct2 surface)
 // alongside radiance for bilateral reconstruction at foreground silhouettes.
 float4 ScatterPS(VSOutput input) : COLOR
 {
+#ifdef PARA_FL_9_3
+	// Approximate the in-scattering with a single depth sample.
+	float z = visibleDepth(input.texCoord);
+	float path = min(z > 0.01 ? z : ShadowRadius, ShadowRadius);
+	float3 dir = mul(normalize(input.CameraEye), (float3x3)matViewInverse);
+	float phase = 0.08 + 0.92 * pow(saturate(dot(dir, sunDirection)), 6);
+	float amount = (1 - exp(-path * 0.036)) * phase * LightingStrength.z;
+	return float4(SunColor * amount * 0.26, min(z, 60000.0));
+#else
 	float2 uv = ClampViewUV(input.texCoord);
 	float z = visibleDepth(uv);
 	float endZ = min(z > 0.01 ? z : ShadowRadius, ShadowRadius);
@@ -2396,6 +2429,7 @@ float4 ScatterPS(VSOutput input) : COLOR
 	float amount = lit/count * (1-exp(-length(dir)*endZ*0.036)) * phase;
 	amount *= LightingStrength.z * (1-CloudThickness)*(1-rainStrength);
 	return float4(SunColor * amount * 0.26, min(z,60000.0));
+#endif
 }
 
 float3 SampleScattering(float2 uv, float z)
@@ -2419,6 +2453,11 @@ float3 SampleScattering(float2 uv, float z)
 // Store previous view-space Z in alpha. A negative value rejects moving actors.
 float4 TemporalPS(VSOutput input) : COLOR
 {
+#ifdef PARA_FL_9_3
+	// No reprojection. Keep the current linear color and depth for the resolve.
+	float z = visibleDepth(input.texCoord);
+	return float4(tex2D(colorSampler, input.texCoord).rgb, z < 0.01 ? -1 : z);
+#else
 	float2 uv = ClampViewUV(input.texCoord);
 	float3 now = tex2D(colorSampler,uv).rgb;
 	float z = GetDepth(uv);
@@ -2447,18 +2486,28 @@ float4 TemporalPS(VSOutput input) : COLOR
 	float trust = (category == 8 || category == 9 || category == 50) ? 0.36 : 0.72;
 	trust *= 1-smoothstep(0.08,0.48,delta);
 	return float4(lerp(now,bounded,trust),z);
+#endif
 }
 
 // One pixel, alternating targets. Robust log average suppresses isolated lamps.
 float4 MeterPS(VSOutput input) : COLOR
 {
 	float mean = 0;
+#ifdef PARA_FL_9_3
+	[unroll] for (int i=0; i<4; ++i)
+	{
+		float2 uv = (float2(i%2,i/2)+0.5)/2;
+		float3 c = tex2D(colorSampler,viewportOffset+uv*viewportScale).rgb;
+		mean += 16 * log2(clamp(dot(c,float3(0.2126,0.7152,0.0722)),0.008,2.5));
+	}
+#else
 	[loop] for (int i=0; i<64; ++i)
 	{
 		float2 uv = (float2(i%8,i/8)+0.5)/8;
 		float3 c = tex2Dlod(colorSampler,float4(viewportOffset+uv*viewportScale,0,0)).rgb;
 		mean += log2(clamp(dot(c,float3(0.2126,0.7152,0.0722)),0.008,2.5));
 	}
+#endif
 	float goal = clamp(pow(0.15/exp2(mean/64),0.46),0.65,2.25);
 	float old = HistoryOptions.y > 0 ? tex2D(compositeSampler,float2(0.5,0.5)).r : 1;
 	float adapted = lerp(old,goal,1-exp(-HistoryOptions.z*(goal < old ? 3.2 : 1.35)));
@@ -2467,6 +2516,10 @@ float4 MeterPS(VSOutput input) : COLOR
 
 float4 CompositePS1(VSOutput input) :COLOR
 {
+#ifdef PARA_FL_9_3
+	// Pass zero is display-referred. Bloom and the final resolve expect linear RGB.
+	return float4(GetAlbedoLinear(input.texCoord), 1);
+#else
 	SurfaceStruct2 surface = (SurfaceStruct2)0;
 	float2 texCoord = input.texCoord;
 	surface.texCoord = texCoord;
@@ -2593,6 +2646,7 @@ float4 CompositePS1(VSOutput input) :COLOR
 		CalculateCrepuscularLightShafts(surface);
 
 	return float4(surface.color.rgb, 1.0);
+#endif
 }
 
 // Five disjoint tiles in the existing HDR scratch target, with a gutter for
@@ -2614,6 +2668,15 @@ float3 BloomTap(float2 uv)
 
 float4 CompositePS2(VSOutput input) : COLOR
 {
+#ifdef PARA_FL_9_3
+	// Only the quarter-resolution tile is consumed by FinalPS.
+	float2 uv = input.texCoord * BloomQuarter.z;
+	float3 color = tex2D(colorSampler, uv).rgb;
+	float peak = max(color.r, max(color.g, color.b));
+	float knee = saturate(peak - 0.5);
+	float weight = max(peak - 1, 0.5 * knee * knee) / max(peak, 0.0001);
+	return float4(color * weight * step(max(uv.x, uv.y), 1), 1);
+#else
 	float2 uv = input.texCoord;
 	[branch] if (uv.x > 0.4 || uv.y > 0.5) return 0;
 	float3 tile = uv.y > 0.28125 ? (uv.x < 0.15625 ? BloomEighth : Bloom16)
@@ -2633,6 +2696,7 @@ float4 CompositePS2(VSOutput input) : COLOR
 	float3 axial = BloomTap(center + x) + BloomTap(center - x) + BloomTap(center + y) + BloomTap(center - y);
 	float3 outer = BloomTap(center + a) + BloomTap(center - a) + BloomTap(center + b) + BloomTap(center - b);
 	return float4(inner*0.125 + axial*0.0625 + outer*0.03125, 1);
+#endif
 }
 
 /* the final composition step to tonemap to monitor resolution.
@@ -2810,6 +2874,14 @@ float3 ApplyDistantClouds(float3 color, float3 cameraEye, float viewZ)
 
 float4 FinalPS(VSOutput input) :COLOR
 {
+#ifdef PARA_FL_9_3
+	float2 uv = input.texCoord;
+	float3 color = GetColorTexture(uv);
+	float3 bloom = tex2D(colorSampler, uv / BloomQuarter.z).rgb;
+	color += bloom * BloomEnabled * LightingStrength.w * 0.05;
+	float alpha = TransparentSky > 0.5 && visibleDepth(uv) < 0.01 ? 0 : 1;
+	return float4(pow(saturate(color), 1.0 / 2.2), alpha);
+#else
 	float2 texCoord = input.texCoord;
 	if (WaterView.x > 0.0f)
 	{
@@ -2915,10 +2987,15 @@ float4 FinalPS(VSOutput input) :COLOR
 
 	float outAlpha = (TransparentSky > 0.5f && depth < 0.01f && farZ < 0.01f) ? 0.0f : 1.0f;
 	return float4(color, outAlpha);
+#endif
 }
 
 float4 CompositeFXAA(VSOutput input) :COLOR
 {
+#ifdef PARA_FL_9_3
+	float4 filtered = FilterEdges93(input.texCoord);
+	return TransparentSky > 0.5 && visibleDepth(input.texCoord) < 0.01 ? 0 : filtered;
+#else
 	if (TransparentSky > 0.5f && visibleDepth(input.texCoord) < 0.01f)
 		return float4(0.0f, 0.0f, 0.0f, 0.0f);
 
@@ -2942,6 +3019,7 @@ float4 CompositeFXAA(VSOutput input) :COLOR
 		);
 	// FXAA returns edge luminance in alpha. The final scene is opaque.
 	return float4(filtered.rgb, 1.0f);
+#endif
 }
 
 
@@ -2994,6 +3072,9 @@ float3 BeadLayer(float2 metric, float density, float amplitude, float seed)
 
 float4 WindowGlassPS(VSOutput input) :COLOR
 {
+#ifdef PARA_FL_9_3
+    return CompositeFXAA(input);
+#else
     float4 base = CompositeFXAA(input);
     float depth = GetDepth(input.texCoord);
     float nearest = depth > 0.01 ? depth + 0.004 : 10000.0;
@@ -3035,6 +3116,7 @@ float4 WindowGlassPS(VSOutput input) :COLOR
     float3 sky = tex2Dlod(colorSampler,float4(saturate(input.texCoord+float2(0,-0.12)),0,0)).rgb;
     float3 lens = through * (1.0 - 0.14 * mask) + (0.13 + 0.57 * sky) * rim + 0.035 * tail;
     return float4(lerp(base.rgb,lens,mask),base.a);
+#endif
 }
 
 technique Default_Normal

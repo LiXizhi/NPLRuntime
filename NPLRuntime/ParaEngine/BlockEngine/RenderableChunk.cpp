@@ -20,6 +20,7 @@
 #include "RealWorldGeometry.h"
 #include "VertexFVF.h"
 #include "ChunkVertexBuilderManager.h"
+#include "ChunkUploadTrace.h"
 
 
 namespace ParaEngine
@@ -219,8 +220,7 @@ namespace ParaEngine
 
 	void RenderableChunk::FillRenderQueue(CBlockWorld* pWorld, Vector3& renderOfs, float verticalOffset)
 	{
-		// do not render dirty ones. 
-		if (m_isDirty || m_renderTasks.size() == 0)
+		if (!HasRenderableMesh())
 			return;
 
 		BlockRegion * pOwnerBlockRegion = pWorld->GetRegion(m_regionX, m_regionZ);
@@ -328,14 +328,87 @@ namespace ParaEngine
 			m_activeMode = uint16_t(mode);
 	}
 
+	static uint64_t ChunkRevision(const BlockRegion& region, int32_t packed)
+	{
+		Uint16x3 pos;
+		UnpackChunkIndex(packed, pos.x, pos.y, pos.z);
+		return region.DistantRevision(pos.x * 16, pos.z * 16);
+	}
+
+	BlockRegion* RenderableChunk::GetPendingRegion() const
+	{
+		if (!m_pWorld || !m_pWorld->IsInBlockWorld())
+			return nullptr;
+		auto* region = m_pWorld->GetRegion(m_regionX, m_regionZ);
+		if (!region || region->IsLocked() || region->DistantSource() != m_pendingSource)
+			return nullptr;
+		return region;
+	}
+
+	// Writers take world then region. Drop both in reverse order before
+	// yielding, since the writer may clear or unload the entire region.
+	struct RenderableChunk::BuildReadScope
+	{
+		RenderableChunk& render;
+		Scoped_ReadLock<BlockReadWriteLock>* worldLock;
+		int* yields;
+		BlockRegion* region;
+		const bool wasDirty;
+
+		BuildReadScope(RenderableChunk& render, BlockRegion* owner,
+			Scoped_ReadLock<BlockReadWriteLock>* worldLock, int* yields)
+			: render(render), worldLock(worldLock), yields(yields), region(owner), wasDirty(render.IsDirty())
+		{
+			region->BeginRead();
+		}
+		BuildReadScope(const BuildReadScope&) = delete;
+		BuildReadScope& operator=(const BuildReadScope&) = delete;
+		~BuildReadScope()
+		{
+			if (region) region->EndRead();
+		}
+
+		bool YieldToWriter(BlockChunk* chunk)
+		{
+			if (!worldLock || !worldLock->mutex().HasWaitingWriters())
+				return true;
+			if (yields) ++*yields;
+			region->EndRead();
+			region = nullptr;
+			worldLock->unlock();
+			worldLock->lock();
+
+			// Resolve by generation first. A new region or section may reuse
+			// an old address, and a template import may edit one in place.
+			if (!render.IsDirty() && render.GetChunkBuildState() == ChunkBuild_Rebuilding)
+			{
+				region = render.GetPendingRegion();
+				if (region)
+				{
+					region->BeginRead();
+					if (region->GetChunk(render.m_packedChunkID, false) == chunk)
+					{
+						if (ChunkRevision(*region, render.m_packedChunkID) == render.m_pendingRevision)
+							return true;
+						// Leave an existing mesh visible. The render thread will
+						// discard this incomplete build and request another one.
+						if (!wasDirty) return false;
+					}
+				}
+			}
+			render.SetChunkDirty(true);
+			return false;
+		}
+	};
+
 	// Keep the original tessellator's face visibility, AO, texture routing and
 	// lighting. Generated faces have variable counts, so flush by actual size
 	// instead of allocating from each template's cube face count.
-	void RenderableChunk::BuildRealWorld(BlockChunk* chunk, int mode, Scoped_ReadLock<BlockReadWriteLock>* lock, int* yields)
+	void RenderableChunk::BuildRealWorld(BlockChunk* chunk, int mode, BuildReadScope* reads)
 	{
 		using namespace RealWorld;
 		auto& tess = GetBlockTessellator();
-		auto& origin = chunk->m_minBlockId_ws;
+		auto origin = chunk->m_minBlockId_ws;
 		Builder builder;
 		std::vector<BlockVertexCompressed> batch;
 		// Rounding a log exposes the previously culled top of its support.
@@ -371,13 +444,8 @@ namespace ParaEngine
 			const Kind kind = classify(id);
 			for (uint16_t packed : group->instances)
 			{
-				if (lock && lock->mutex().HasWaitingWriters())
-				{
-					if (yields) ++*yields;
-					lock->unlock();
-					lock->lock();
-					if (!m_pWorld->IsInBlockWorld() || IsDirty()) return;
-				}
+				if (reads && !reads->YieldToWriter(chunk))
+					return;
 				BlockVertexCompressed* vertices = nullptr;
 				int count = tess.TessellateBlock(chunk, packed, BLOCK_RENDER_FANCY_SHADER, &vertices, group->m_materialId);
 				if (!count) continue;
@@ -637,7 +705,7 @@ namespace ParaEngine
 			m_cachedOpaqueLayerMask = 0;
 			return;
 		}
-		m_cachedVisGraph = pChunk->GetVisibilityGraph();
+		m_cachedVisGraph = pChunk->GetRenderVisibilityGraph();
 		m_cachedOpaqueLayerMask = pChunk->GetOpaqueLayerMask();
 
 		//------------------------------------------------------------------------
@@ -658,7 +726,7 @@ namespace ParaEngine
 		const int detail = m_pendingMode;
 		if (detail && dwShaderID == BLOCK_RENDER_FANCY_SHADER)
 		{
-			BuildRealWorld(pChunk, detail, nullptr, nullptr);
+			BuildRealWorld(pChunk, detail, nullptr);
 			return;
 		}
 		int32 nFaceCountCompleted = 0;
@@ -863,7 +931,7 @@ namespace ParaEngine
 			BlockChunk* pChunk = pOwnerBlockRegion->GetChunk(m_packedChunkID, false);
 			if (pChunk)
 			{
-				m_cachedVisGraph = pChunk->GetVisibilityGraph();
+				m_cachedVisGraph = pChunk->GetRenderVisibilityGraph();
 				m_cachedOpaqueLayerMask = pChunk->GetOpaqueLayerMask();
 			}
 		}
@@ -933,6 +1001,8 @@ namespace ParaEngine
 	{
 		m_pendingMode = 0;
 		m_pendingClean = false;
+		m_pendingSource = 0;
+		m_pendingRevision = 0;
 		m_pendingRays.reset();
 		m_pendingDetailFaces = 0;
 		for (auto& task : m_builder_tasks)
@@ -1196,24 +1266,16 @@ namespace ParaEngine
 
 	void RenderableChunk::RebuildRenderBufferToMemory(Scoped_ReadLock<BlockReadWriteLock>* Lock_, int* pnCpuYieldCount)
 	{
-		// call this function regularly to yield CPU to writer thread only if they are waiting to write data. 
-#define CHECK_YIELD_CPU_TO_WRITER   if(Lock_ && Lock_->mutex().HasWaitingWriters()){ \
-	nCpuYieldCount++;\
-	Lock_->unlock(); \
-	Lock_->lock(); \
-	if(!m_pWorld->IsInBlockWorld() || m_isDirty)\
-		return;\
-}
-
 		if (GetChunkBuildState() != ChunkBuild_Rebuilding)
 			return;
-		if (!m_pWorld)
+		BlockRegion* pOwnerBlockRegion = m_pWorld ? m_pWorld->GetRegion(m_regionX, m_regionZ) : nullptr;
+		if (!pOwnerBlockRegion || pOwnerBlockRegion->IsLocked())
+		{
+			SetChunkDirty(true);
 			return;
-		BlockRegion * pOwnerBlockRegion = m_pWorld->GetRegion(m_regionX, m_regionZ);
-		if (!pOwnerBlockRegion)
-			return;
+		}
 
-		Scoped_ReadLock<BlockReadWriteLock> regionLock_(pOwnerBlockRegion->GetReadWriteLock());
+		BuildReadScope reads(*this, pOwnerBlockRegion, Lock_, pnCpuYieldCount);
 
 		// make chunk not dirty anymore, safe to call, since main thread has write lock that will 
 		// not modify the block world when this function is being executed. 
@@ -1226,6 +1288,8 @@ namespace ParaEngine
 
 		ClearBuilderBuffer();
 		m_pendingClean = clean;
+		m_pendingSource = pOwnerBlockRegion->DistantSource();
+		m_pendingRevision = ChunkRevision(*pOwnerBlockRegion, m_packedChunkID);
 
 		BlockChunk* pChunk = pOwnerBlockRegion->GetChunk(m_packedChunkID, false);
 		if (!pChunk)
@@ -1234,21 +1298,20 @@ namespace ParaEngine
 			m_cachedOpaqueLayerMask = 0;
 			return;
 		}
-		m_cachedVisGraph = pChunk->GetVisibilityGraph();
+		m_cachedVisGraph = pChunk->GetRenderVisibilityGraph();
 		m_cachedOpaqueLayerMask = pChunk->GetOpaqueLayerMask();
-		int nCpuYieldCount = 0;
 		//------------------------------------------------------------------------
 		//fill instance group
 		m_pendingMode = uint16_t((std::max)(0, requested));
 		ResetInstanceGroups();
-		CHECK_YIELD_CPU_TO_WRITER;
+		if (!reads.YieldToWriter(pChunk)) return;
 		int32 totalFaceCount = BuildInstanceGroupsByIdAndData(pChunk);
-		CHECK_YIELD_CPU_TO_WRITER;
+		if (!reads.YieldToWriter(pChunk)) return;
 		if (totalFaceCount <= 0)
 			return;
 
 		SortAndMergeInstanceGroupsByTexture();
-		CHECK_YIELD_CPU_TO_WRITER;
+		if (!reads.YieldToWriter(pChunk)) return;
 		//----------------------------------------------------------
 		//2.create a big buffer to hold all blocks
 
@@ -1259,7 +1322,7 @@ namespace ParaEngine
 		const int detail = m_pendingMode;
 		if (detail && dwShaderID == BLOCK_RENDER_FANCY_SHADER)
 		{
-			BuildRealWorld(pChunk, detail, Lock_, pnCpuYieldCount);
+			BuildRealWorld(pChunk, detail, &reads);
 			return;
 		}
 		int32 nFaceCountCompleted = 0;
@@ -1379,13 +1442,15 @@ namespace ParaEngine
 						OUTPUT_LOG("fatal error: not enough face count in vertex buffer. \n");
 					}
 				}
-				CHECK_YIELD_CPU_TO_WRITER;
+				if (!reads.YieldToWriter(pChunk))
+				{
+					memoryBuffer.Unlock();
+					return;
+				}
 			}
 		}
 		m_memoryBuffers[nMemoryBufferIndex].SetUsedSize(vertexOffset * sizeof(BlockVertexCompressed));
 		memoryBuffer.Unlock();
-		if (pnCpuYieldCount)
-			*pnCpuYieldCount = nCpuYieldCount;
 	}
 
 	ParaMemoryBuffer RenderableChunk::RequestMemoryBuffer(int32 nFaceCountInVertexBuffer, int32* pBufferIndex)
@@ -1406,6 +1471,24 @@ namespace ParaEngine
 
 	void RenderableChunk::UploadFromMemoryToDeviceBuffer()
 	{
+		// A clear or import can also occur while a completed build waits
+		// in the upload queue. Never publish its old vertices or ray data.
+		if (m_pendingSource)
+		{
+			auto* region = GetPendingRegion();
+			if (!region || ChunkRevision(*region, m_packedChunkID) != m_pendingRevision)
+			{
+				// An edit anywhere in the 64x64 patch can supersede this build.
+				// Retry this section without bumping the shared revision again.
+				auto* chunk = region && HasRenderableMesh() ? region->GetChunk(m_packedChunkID, false) : nullptr;
+				if (chunk)
+					chunk->SetDirty(true);
+				else
+					SetChunkDirty(true);
+				ClearBuilderBuffer();
+				return;
+			}
+		}
 		// A second toggle can arrive before the asynchronous build finishes.
 		// Preserve the current mesh if it is already the requested clean one.
 		if (m_pendingClean && m_activeMode != m_pendingMode && !DetailPending() && !IsDirty())
@@ -1430,10 +1513,19 @@ namespace ParaEngine
 				const int32 usedFaces = (int32)(usedBytes / (sizeof(BlockVertexCompressed) * 4));
 				if (usedFaces <= 0)
 					continue;
+				auto* trace = ChunkUploadTrace::Current();
+				const auto before = trace ? ChunkUploadTrace::Clock::now() : ChunkUploadTrace::Stamp{};
 				ParaVertexBuffer* pBuffer = RequestVertexBuffer(usedFaces);
+				const auto allocated = trace ? ChunkUploadTrace::Clock::now() : ChunkUploadTrace::Stamp{};
+				if (trace) trace->allocUs += ChunkUploadTrace::Us(before, allocated);
 				if (pBuffer)
 				{
 					pBuffer->UploadMemoryBuffer(memBuffer.GetMemoryPointer(), (int32)usedBytes);
+					if (trace)
+					{
+						++trace->buffers;
+						trace->copyUs += ChunkUploadTrace::Us(allocated, ChunkUploadTrace::Clock::now());
+					}
 					bufferRemap[idx] = (int32)m_vertexBuffers.size() - 1;
 				}
 			}
@@ -1591,7 +1683,10 @@ namespace ParaEngine
 
 	int RenderableChunk::GetShaderID() const
 	{
-		return (m_dwShaderID < 0) ? m_pWorld->GetBlockRenderMethod() : m_dwShaderID;
+		// TECH_BLOCK reads sun and torch light from separate channels, even
+		// for a level 0 override. Baked RGB would light the same face twice.
+		const int method = m_dwShaderID < 0 ? m_pWorld->GetBlockRenderMethod() : m_dwShaderID;
+		return method == BLOCK_RENDER_FIXED_FUNCTION ? BLOCK_RENDER_FAST_SHADER : method;
 	}
 
 	void RenderableChunk::SetShaderID(int val)
@@ -1648,7 +1743,7 @@ namespace ParaEngine
 		}
 		else
 		{
-			m_cachedVisGraph = pChunk->GetVisibilityGraph();
+			m_cachedVisGraph = pChunk->GetRenderVisibilityGraph();
 			m_cachedOpaqueLayerMask = pChunk->GetOpaqueLayerMask();
 		}
 	}

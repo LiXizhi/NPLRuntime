@@ -27,6 +27,9 @@
 #include "OverlayObject.h"
 #include "LightObject.h"
 #include "NPLRuntime.h"
+#if defined(_WIN32) && !defined(PARAENGINE_MOBILE) && !defined(__EMSCRIPTEN__)
+#include "FileSystemWatcher.h"
+#endif
 #include "EventsCenter.h"
 #include "BootStrapper.h"
 #include "NPL/NPLHelper.h"
@@ -46,6 +49,9 @@
 #include "FileLogger.h"
 #include "Render/IRenderContext.h"
 #include "RHIBackendRegistry.h"
+#if defined(WIN32) && defined(PARA_RHI_MULTI_BACKEND)
+#include "StartupRenderProbe.h"
+#endif
 #include "renderer/RenderDevice.h"
 #include "InfoCenter/ICDBManager.h"
 #include "InfoCenter/ICConfigManager.h"
@@ -277,16 +283,34 @@ void ParaEngine::CParaEngineAppBase::InitRenderEnvironment()
 	ERHIBackend preferred = !Is3DRenderingEnabled()
 		? ERHIBackend::Null
 		: RHIBackendRegistry::GetInstance().ResolvePreferredBackend(GetAppCommandLine());
-	RHIBackendRegistry::GetInstance().SetPreferredBackend(preferred);
-
 	RenderConfiguration cfg;
 	cfg.renderWindow = m_pRenderWindow;
 	cfg.preferredBackend = preferred;
-#ifdef WIN32
-	// A recovery launch must report a failed D3D11 start instead of retrying the lost D3D12 path.
-	if (preferred == ERHIBackend::D3D11 && strcmp(GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") == 0)
-		cfg.allowSoftwareFallback = false;
+#if defined(WIN32) && defined(PARA_RHI_MULTI_BACKEND)
+	const bool recovery = strcmp(GetAppCommandLineByParam("graphicsrecovery", ""), "d3d11") == 0;
+	RHIBackendRegistry::ConfigureWindowsSelection(cfg, GetAppCommandLine(), recovery);
+	preferred = cfg.preferredBackend;
+	const char* probe = std::getenv("PE_GRAPHICS_PROBE");
+	if (probe && !strcmp(probe, "1"))
+	{
+		cfg.verifyStartup = [](IRenderDevice* device, ERHIBackend backend) {
+			const auto result = ProbeStartupDraw(*device);
+			OUTPUT_LOG("ParaRHI probe: backend=%s result=%s\n", RHIBackendRegistry::GetBackendName(backend),
+				result == StartupProbeResult::Passed ? "passed" :
+				result == StartupProbeResult::PixelMismatch ? "pixel-mismatch" : "inconclusive");
+			return result != StartupProbeResult::PixelMismatch;
+		};
+	}
+	cfg.reportBackendAttempt = [](ERHIBackend backend, ERHIAdapterPolicy pass, const char* result) {
+		const char* adapter = pass == ERHIAdapterPolicy::HardwareOnly ? "hardware" :
+			pass == ERHIAdapterPolicy::SoftwareOnly ? "software" : "default";
+		OUTPUT_LOG("ParaRHI attempt: backend=%s adapter=%s result=%s\n",
+			RHIBackendRegistry::GetBackendName(backend), adapter, result);
+	};
+	OUTPUT_LOG("ParaRHI selection: preferred=%s recovery=%d allowBackendFallback=%d allowSoftwareFallback=%d\n",
+		RHIBackendRegistry::GetBackendName(preferred), recovery, cfg.allowBackendFallback, cfg.allowSoftwareFallback);
 #endif
+	RHIBackendRegistry::GetInstance().SetPreferredBackend(preferred);
 	if (m_pRenderWindow && m_pRenderWindow->GetWidth() > 0 && m_pRenderWindow->GetHeight() > 0)
 	{
 		cfg.screenWidth = m_pRenderWindow->GetWidth();
@@ -302,10 +326,11 @@ void ParaEngine::CParaEngineAppBase::InitRenderEnvironment()
 	}
 	if (!m_pRenderDevice)
 	{
-		// The Windows host shows the native startup error when the recovery attempt fails.
-		if (!cfg.allowSoftwareFallback)
+		// A locked request must fail visibly instead of falling through to a different backend.
+		if (!cfg.allowBackendFallback)
 			return;
 		SAFE_DELETE(m_pRenderContext);
+		cfg.preferredBackend = ERHIBackend::Null;
 		m_pRenderContext = IRenderContext::Create(ERHIBackend::Null);
 		if (m_pRenderContext)
 			m_pRenderDevice = m_pRenderContext->CreateDevice(cfg);
@@ -326,11 +351,11 @@ void ParaEngine::CParaEngineAppBase::InitRenderEnvironment()
 			m_pRenderDevice->GetBackendType() != ERHIBackend::Null && caps.supportsInstancing)
 			m_pRootScene->EnableInstancing(true);
 
-		OUTPUT_LOG("ParaRHI initialized backend: %s (%s), FL=%u, MRT=%u\n",
+		OUTPUT_LOG("ParaRHI initialized backend: %s (%s), FL=%u, MRT=%u, software=%d\n",
 			caps.backendName ? caps.backendName : "Unknown",
 			caps.adapterName ? caps.adapterName : "Unknown",
 			caps.featureLevel,
-			caps.maxSimultaneousRTs);
+			caps.maxSimultaneousRTs, caps.isSoftwareAdapter);
 	}
 
 	ParaViewport vp;
@@ -570,12 +595,11 @@ HRESULT ParaEngine::CParaEngineAppBase::InvalidateDeviceObjects()
 	return S_OK;
 }
 
-void ParaEngine::CParaEngineAppBase::Render()
+bool ParaEngine::CParaEngineAppBase::Render()
 {
 	double fTime = m_fTime;
 	UpdateFrameStats(fTime);
 	CMoviePlatform* pMoviePlatform = CGlobals::GetMoviePlatform();
-	pMoviePlatform->BeginCaptureFrame();
 
 	float fElapsedTime = (float)(CGlobals::GetFrameRateController(FRC_RENDER)->FrameMove(fTime));
 	m_fElapsedTime = fElapsedTime;
@@ -583,7 +607,11 @@ void ParaEngine::CParaEngineAppBase::Render()
 	RenderDevice::ClearAllPerfCount();
 
 	FrameStageTrace::Mark("renderSetup");
-	m_pRenderDevice->BeginScene();
+	// A failed resize or device loss can leave no usable back buffer.
+	// Do not run scene callbacks, read back, or present a failed frame.
+	if (!m_pRenderDevice->BeginScene())
+		return false;
+	pMoviePlatform->BeginCaptureFrame();
 	FrameStageTrace::Mark("beginScene");
 	{
 		CGlobals::GetAssetManager()->RenderFrameMove(fElapsedTime);
@@ -628,9 +656,10 @@ void ParaEngine::CParaEngineAppBase::Render()
 		}
 	}
 
-	m_pRenderDevice->EndScene();
+	const bool rendered = m_pRenderDevice->EndScene();
 	RenderDevice::PublishFramePerfCounts();
 	pMoviePlatform->EndCaptureFrame();
+	return rendered;
 }
 
 void ParaEngine::CParaEngineAppBase::HandleUserInput()
@@ -918,8 +947,7 @@ bool ParaEngine::CParaEngineAppBase::RenderForReadback()
 	if (!getRenderEnabled() || !m_pRenderDevice || !m_pRenderWindow)
 		return false;
 
-	Render();
-	return true;
+	return Render();
 }
 
 bool ParaEngine::CParaEngineAppBase::RenderAndCapture(const char* filename, int width, int height)
@@ -939,7 +967,7 @@ bool ParaEngine::CParaEngineAppBase::ForceRender()
 	auto pRenderDevice = m_pRenderDevice;
 
 #ifndef ONLY_FORCERENDER_GUI 
-	Render();
+	if (!Render()) return false;
 	pRenderDevice->Flush();
 
 	return true;
@@ -1062,7 +1090,7 @@ HRESULT ParaEngine::CParaEngineAppBase::DoWork()
 		FrameStageTrace::Mark("frameEnd");
         if (getRenderEnabled() && Is3DRenderingEnabled() && m_pRenderDevice)
         {
-			Render();
+			if (!Render()) return E_FAIL;
 			FrameStageTrace::Mark("postUI");
 #ifdef __EMSCRIPTEN__
             if (!((IParaWebXR *)CGlobals::GetViewportManager()->GetChildAttributeObject("WebXR"))->GetIsXR())
@@ -1070,7 +1098,7 @@ HRESULT ParaEngine::CParaEngineAppBase::DoWork()
                 m_pRenderDevice->Present();
             }
 #else
-            m_pRenderDevice->Present();
+            if (!m_pRenderDevice->Present()) return E_FAIL;
             FrameStageTrace::Presented();
 #endif
         }
@@ -1264,9 +1292,18 @@ bool ParaEngine::CParaEngineAppBase::FinalCleanup()
 			CGlobals::GetEventsCenter()->FireEvent(event);
 		}
 	}
-	// AI simulator should be cleaned up prior to NPL runtime. 
+#if defined(_WIN32) && !defined(PARAENGINE_MOBILE) && !defined(__EMSCRIPTEN__)
+	// File events queue commands through AISim. Stop that producer first,
+	// but keep the watchers alive while NPL workers still hold raw pointers.
+	auto* watchers = CFileSystemWatcherService::GetInstance();
+	watchers->Stop();
+#endif
+	// AI simulator should be cleaned up prior to NPL runtime.
 	CGlobals::GetAISim()->CleanUp();
 	CGlobals::GetNPLRuntime()->Cleanup();
+#if defined(_WIN32) && !defined(PARAENGINE_MOBILE) && !defined(__EMSCRIPTEN__)
+	watchers->Clear();
+#endif
 	
 
 	CGlobals::GetMoviePlatform()->Cleanup();
@@ -1755,9 +1792,10 @@ void CParaEngineAppBase::LoadPackages()
 
 bool CParaEngineAppBase::FindParaEngineDirectory(const char* sHint)
 {
+	// Windows shell launches may inherit System32. A normal file lookup would
+	// cache that directory as the resource and profile root before we locate
+	// ParaEngine.sig and switch to the installation.
 #ifdef WIN32
-	// Shell launches can inherit System32. Probe the disk directly so no
-	// resource search can cache that directory before we find ParaEngine.sig.
 	const auto startupExists = CFileUtils::FileExistRaw;
 #else
 	const auto startupExists = [](const char* path) { return CParaFile::DoesFileExist(path, false); };
@@ -1864,29 +1902,38 @@ void ParaEngine::CParaEngineAppBase::BootStrapAndLoadConfig()
 	FindBootStrapper();
 	{
 		/// load settings from config/config.txt or config/config.new.txt
+		const auto explicitConfig = CBootStrapper::GetSingleton()->GetConfigFile();
+#ifdef WIN32
+		// A one-shot config belongs to the selected writable root. Do not
+		// replay or delete an installation copy when running from a profile.
+		string sConfigFile = CFileUtils::GetWritableFullPathForFilename("config/config.new.txt");
+#else
 		string sConfigFile = CParaFile::GetCurDirectory(CParaFile::APP_CONFIG_DIR) + "config.new.txt";
-		bool bHasNewConfig = CParaFile::DoesFileExist(sConfigFile.c_str());
-		if (!bHasNewConfig && HasNewConfig() && CBootStrapper::GetSingleton()->GetConfigFile().empty())
+#endif
+		const bool bHasNewConfig = explicitConfig.empty() && CParaFile::DoesFileExist(sConfigFile.c_str());
+		if (!bHasNewConfig && HasNewConfig() && explicitConfig.empty())
 		{
 			// config.new.txt was already loaded and consumed earlier in startup; do not overwrite it with config.txt
 			return;
 		}
-		if (bHasNewConfig)
-			SetHasNewConfig(true);
 		if (!bHasNewConfig)
-			sConfigFile = (CParaFile::GetCurDirectory(CParaFile::APP_CONFIG_DIR) + "config.txt");
+#ifdef WIN32
+			sConfigFile = CFileUtils::GetFullPathForFilename("config/config.txt");
+#else
+			sConfigFile = CParaFile::GetCurDirectory(CParaFile::APP_CONFIG_DIR) + "config.txt";
+#endif
 
-		string sFileName = CBootStrapper::GetSingleton()->GetConfigFile().empty() ? sConfigFile : CBootStrapper::GetSingleton()->GetConfigFile();
+		const string sFileName = explicitConfig.empty() ? sConfigFile : explicitConfig;
 		CParaFile file(sFileName.c_str());
 		if (!file.isEof())
 		{
 			string content = file.getBuffer();
 			ParaEngineSettings::GetSingleton().LoadDynamicFieldsFromString(content);
-		}
-
-		if (bHasNewConfig)
-		{
-			CParaFile::DeleteFile(sConfigFile, false);
+			if (bHasNewConfig)
+			{
+				SetHasNewConfig(true);
+				CParaFile::DeleteFile(sConfigFile, false);
+			}
 		}
 	}
 }

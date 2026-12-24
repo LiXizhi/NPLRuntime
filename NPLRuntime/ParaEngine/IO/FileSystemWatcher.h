@@ -4,7 +4,8 @@
 
 #include "dirmonitor/basic_dir_monitor.hpp"
 #include <boost/thread.hpp>
-#include <queue>
+#include <memory>
+#include <mutex>
 
 namespace ParaEngine
 {
@@ -27,9 +28,7 @@ namespace ParaEngine
 		~CFileSystemWatcher();
 
 	public:
-		/** must be called before you wait for worker thread to exit. when worker thread is existed,
-		* You can safely delete this class.
-		*/
+		/** Cancel pending callbacks and release directory handles. Idempotent. */
 		void Destroy();
 
 		/** add a directory to monitor. */
@@ -43,11 +42,12 @@ namespace ParaEngine
 		* @return number of events dispatched.
 		*/
 		int DispatchEvents();
+		bool HasPendingEvents() const;
 
-		/** if true(default), we will dispatch all callback event in the main thread. Otherwise event callback will be invoked from a IO thread created by this file watcher object*/
+		/** Opt in to main-thread delivery. By default the IO callback queues NPL work directly. */
 		void SetDispatchInMainThread(bool bMainThread);
 
-		/** if true(default), we will dispatch all callback event in the main thread. Otherwise event callback will be invoked from a IO thread created by this file watcher object*/
+		/** Opt in to main-thread delivery. By default the IO callback queues NPL work directly. */
 		bool IsDispatchInMainThread();
 
 		/** add an event call back, please note that the event callback may be called from the main thread or the io thread, depending on the IsDispatchInMainThread(). */
@@ -56,24 +56,9 @@ namespace ParaEngine
 		const std::string& GetName() const;
 		void SetName(const std::string& val);
 	private:
-		void FileHandler(const boost::system::error_code &ec, const boost::asio::dir_monitor_event &ev);
-
-		/** get unprocessed event */
-		std::queue < DirMonitorEvent > m_msg_queue;
-
-		void* m_monitor_imp;
-
-		/** locking the queue */
-		ParaEngine::mutex m_mutex;
-
-		/** the file event callback. */
-		FileSystemEvent_t m_file_event;
-
-		/** watcher name. */
+		struct Subscription;
+		std::shared_ptr<Subscription> m_subscription;
 		std::string m_name;
-
-		/** if true(default), we will dispatch all callback event in the main thread. Otherwise event callback will be invoked from a IO thread created by this file watcher object*/
-		bool m_bDispatchInMainThread;
 	};
 	typedef boost::shared_ptr<CFileSystemWatcher> CFileSystemWatcherPtr;
 
@@ -88,7 +73,10 @@ namespace ParaEngine
 
 		static CFileSystemWatcherService* GetInstance();
 
-		/** clear all system watcher references that is created by GetDirWatcher() */
+		/** Lifecycle thread only. Stop callbacks but keep NPL's borrowed watcher pointers valid until Clear(). */
+		void Stop();
+
+		/** Lifecycle thread only. Release watchers after NPL workers have stopped. */
 		void Clear();
 
 		/** create get a watcher by its name.
@@ -97,7 +85,7 @@ namespace ParaEngine
 		CFileSystemWatcherPtr GetDirWatcher(const std::string& name);
 
 		/** delete a watcher, it will no longer receive callbacks.
-		* @please note that if someone else still keeps a pointer to the directory watcher, it will not be deleted.
+		* References held during dispatch remain valid but inactive after removal.
 		*/
 		void DeleteDirWatcher(const std::string& name);
 
@@ -109,16 +97,19 @@ namespace ParaEngine
 		int DispatchEvents();
 
 		/** get io service object. */
-		boost::asio::io_context& GetIOService() {return *(m_io_service.get());}
+		boost::asio::io_context& GetIOService();
 
 		/** whether it is started. */
-		bool IsStarted() {return m_bIsStarted;}
+		bool IsStarted() { std::lock_guard<std::recursive_mutex> lock(m_lifecycle); return m_bIsStarted; }
 
 		/** start the io service in a different thread. this function can be called multiple times, where only the first time takes effect.  */
 		bool Start();
 	protected:
 		int fileWatcherThreadMain();
 	private:
+		// Watcher construction calls back into GetIOService and Start.
+		std::recursive_mutex m_lifecycle;
+		bool m_stopping = false;
 		file_watcher_map_t m_file_watchers;
 
 		boost::shared_ptr<boost::asio::io_context> m_io_service;

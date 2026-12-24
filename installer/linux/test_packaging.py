@@ -37,6 +37,23 @@ class PackageTest(unittest.TestCase):
                 out.addfile(item, io.BytesIO(body))
         return path
 
+    def test_desktop_second_launch(self):
+        # Argument preparation is independent of Linux's profile lock.
+        with patch.dict(sys.modules, fcntl=object()):
+            desktop_args = runpy.run_path(str(build.SOURCE / 'paracraft-530.py'))['desktop_args']
+        defaults = desktop_args([])
+        forwarded = ['--forward-args', 'singleinstance=true']
+        self.assertEqual(defaults, ['world=lixizhi_world_CodeBlockTest'] + forwarded)
+        for name in ('测试 世界.p3d', './测试 1,2;3=4.p3d'):
+            self.assertEqual(desktop_args([name]), forwarded + ['world=' + str(Path(name).absolute())])
+        args = ['multipleinstance=true', 'world=worlds/测试 1', 'paracraft://cmd/loadworld 530']
+        self.assertEqual(desktop_args(args), forwarded + args)
+        self.assertEqual(desktop_args(['paracraft://cmd/loadworld/530']), forwarded + ['paracraft://cmd/loadworld/530'])
+        with self.assertRaises(SystemExit):
+            desktop_args(['bad"name.p3d'])
+        with self.assertRaises(SystemExit):
+            desktop_args(['world="unfinished.p3d'])
+
     def test_cache_and_profile_separation(self):
         client, resources = build.read_archive(self.archive({'run-530.sh': b'excluded'}))
         self.assertEqual(len(resources), 1)

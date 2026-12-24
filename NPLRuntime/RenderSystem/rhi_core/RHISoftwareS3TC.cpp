@@ -84,21 +84,46 @@ namespace ParaEngine
 		if (!bytes)
 			return false;
 		outBlocks.resize(bytes);
-		const uint8_t* rgba = static_cast<const uint8_t*>(srcData);
+		const uint8_t* pixels = static_cast<const uint8_t*>(srcData);
+		const size_t pitch = width * channels;
 		uint8_t* dest = outBlocks.data();
 		for (size_t y = 0; y < height; y += 4)
 		{
 			for (size_t x = 0; x < width; x += 4)
 			{
-				uint8_t block[64];
-				for (size_t dy = 0; dy < 4; ++dy)
-					for (size_t dx = 0; dx < 4; ++dx)
+				alignas(unsigned int) uint8_t block[64];
+				// Only edge blocks need per-pixel clamping. Keep RGB expansion
+				// local to the block, without reading past a packed 3-byte pixel.
+				if (x + 4 <= width && y + 4 <= height)
+				{
+					const auto* first = pixels + y * pitch + x * channels;
+					if (channels == 4)
 					{
-						const size_t sx = x + dx < width ? x + dx : width - 1;
-						const size_t sy = y + dy < height ? y + dy : height - 1;
-						memcpy(block + (dy * 4 + dx) * 4, rgba + (sy * width + sx) * channels, channels);
-						if (channels == 3) block[(dy * 4 + dx) * 4 + 3] = 255;
+						for (size_t row = 0; row < 4; ++row)
+							memcpy(block + row * 16, first + row * pitch, 16);
 					}
+					else
+					{
+						for (size_t row = 0; row < 4; ++row)
+							for (size_t col = 0; col < 4; ++col)
+							{
+								auto* dst = block + row * 16 + col * 4;
+								memcpy(dst, first + row * pitch + col * 3, 3);
+								dst[3] = 255;
+							}
+					}
+				}
+				else
+				{
+					for (size_t dy = 0; dy < 4; ++dy)
+						for (size_t dx = 0; dx < 4; ++dx)
+						{
+							const size_t sx = x + dx < width ? x + dx : width - 1;
+							const size_t sy = y + dy < height ? y + dy : height - 1;
+							memcpy(block + (dy * 4 + dx) * 4, pixels + (sy * width + sx) * channels, channels);
+							if (channels == 3) block[(dy * 4 + dx) * 4 + 3] = 255;
+						}
+				}
 				if (format == PixelFormat::DXT3)
 				{
 					for (int i = 0; i < 8; ++i)
@@ -107,7 +132,7 @@ namespace ParaEngine
 					dest += 8;
 				}
 				// stb's color compressor requires constant alpha when alpha=0.
-				if (format != PixelFormat::DXT5)
+				if (channels == 4 && format != PixelFormat::DXT5)
 					for (int i = 0; i < 16; ++i)
 						block[i * 4 + 3] = 255;
 				stb_compress_dxt_block(dest, block, format == PixelFormat::DXT5, highQuality ? STB_DXT_HIGHQUAL : STB_DXT_NORMAL);

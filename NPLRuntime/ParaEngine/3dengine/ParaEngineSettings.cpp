@@ -24,6 +24,9 @@
 #include "renderer/RenderDevice.h"
 #include "NPLRuntime.h"
 #include "util/os_calls.h"
+#ifdef _WIN32
+#include "util/RuntimeCapabilities.h"
+#endif
 #include "SelectionManager.h"
 #include "BufferPicking.h"
 #include "FrameRateController.h"
@@ -280,7 +283,9 @@ void ParaEngineSettings::LoadGameEffectSet(int nSetID)
 	switch (nSetID)
 	{
 	case 1024:
-		CGlobals::GetEffectManager()->SetDefaultEffectMapping(0);
+		// Keep the legacy setting ID. Mapping 0 is normalized to the full
+		// shader set (30), whereas 20 retains the low-cost character path.
+		CGlobals::GetEffectManager()->SetDefaultEffectMapping(20);
 		CGlobals::GetScene()->EnableFullScreenGlow(false);
 		ParaScripting::ParaScene::EnableLighting(false);
 		// A previous high preset may still be drawing a shadow map, even
@@ -1900,6 +1905,22 @@ int ParaEngine::ParaEngineSettings::GetHardwareConcurrency() const
 #endif
 }
 
+#ifdef _WIN32
+ATTRIBUTE_METHOD1(ParaEngineSettings, ProcessArchitecture_s, const char**)
+{
+	*p1 = RuntimeCapabilities::Name(RuntimeCapabilities::Current().process);
+	return S_OK;
+}
+ATTRIBUTE_METHOD1(ParaEngineSettings, HostArchitecture_s, const char**)
+{
+	*p1 = RuntimeCapabilities::Name(RuntimeCapabilities::Current().host, true);
+	return S_OK;
+}
+ATTRIBUTE_METHOD1(ParaEngineSettings, SupportsX64Process_s, bool*) { *p1 = RuntimeCapabilities::Current().supportsX64; return S_OK; }
+ATTRIBUTE_METHOD1(ParaEngineSettings, CpuSupportsSSE42_s, bool*) { *p1 = RuntimeCapabilities::Current().sse42; return S_OK; }
+ATTRIBUTE_METHOD1(ParaEngineSettings, CpuSupportsAVX_s, bool*) { *p1 = RuntimeCapabilities::Current().avx; return S_OK; }
+#endif
+
 int ParaEngineSettings::InstallFields(CAttributeClass* pClass, bool bOverride)
 {
 	IAttributeFields::InstallFields(pClass, bOverride);
@@ -1994,6 +2015,16 @@ int ParaEngineSettings::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("ProcessId", FieldType_Int, NULL, (void*)GetProcessId_s, NULL, NULL, bOverride);
 	pClass->AddField("IsMobilePlatform", FieldType_Bool, NULL, (void*)IsMobilePlatform_s, NULL, NULL, bOverride);
 	pClass->AddField("Is64BitsSystem", FieldType_Bool, NULL, (void*)Is64BitsSystem_s, NULL, NULL, bOverride);
+#ifdef _WIN32
+	pClass->AddField("ProcessArchitecture", FieldType_String, NULL, (void*)ProcessArchitecture_s, NULL, NULL, bOverride);
+	pClass->AddField("HostArchitecture", FieldType_String, NULL, (void*)HostArchitecture_s, NULL, NULL, bOverride);
+	pClass->AddField("SupportsX64Process", FieldType_Bool, NULL, (void*)SupportsX64Process_s, NULL, NULL, bOverride);
+	pClass->AddField("CpuSupportsSSE42", FieldType_Bool, NULL, (void*)CpuSupportsSSE42_s, NULL, NULL, bOverride);
+	pClass->AddField("CpuSupportsAVX", FieldType_Bool, NULL, (void*)CpuSupportsAVX_s, NULL, NULL, bOverride);
+#endif
+#ifndef __EMSCRIPTEN__
+	pClass->AddField("SupportsSafeDownloadResume", FieldType_Bool, NULL, (void*)SupportsSafeDownloadResume_s, NULL, NULL, bOverride);
+#endif
 	pClass->AddField("RecreateRenderer", FieldType_void, (void*)RecreateRenderer_s, NULL, NULL, NULL, bOverride);
 	pClass->AddField("Icon", FieldType_String, (void*)SetIcon_s, (void*)0, NULL, NULL, bOverride);
 	pClass->AddField("LockWindowSize", FieldType_Bool, (void*)SetLockWindowSize_s, NULL, NULL, NULL, bOverride);

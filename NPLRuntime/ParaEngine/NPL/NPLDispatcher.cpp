@@ -122,6 +122,12 @@ NPL::NPLConnection_ptr NPL::CNPLDispatcher::CreateConnection(NPLRuntimeAddress_p
 		{
 			return iter->second;
 		}
+#ifndef __EMSCRIPTEN__
+		// Resolution can fail on the IO thread before we acquire m_mutex.
+		// Do not reinsert a peer already removed by handle_stop().
+		if (m_pServer->IsStopping() || pConnection->GetState() == ConnectionDisconnected)
+			return {};
+#endif
 		m_pending_connection_map[pAddress->GetNID()] = pConnection;
 	}
 	return pConnection;
@@ -197,6 +203,7 @@ void NPL::CNPLDispatcher::Cleanup()
 	ParaEngine::Lock lock_(m_mutex);
 
 	m_active_connection_map.clear();
+	m_pending_connection_map.clear();
 	m_server_address_map.clear();
 }
 

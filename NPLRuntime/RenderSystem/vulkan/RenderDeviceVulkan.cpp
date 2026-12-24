@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <new>
 
 namespace ParaEngine
 {
@@ -159,22 +161,32 @@ namespace ParaEngine
 				outVertexOrIndexCount = primCount;
 				return true;
 			case EPrimitiveType::LINELIST:
+				if (primCount > UINT32_MAX / 2u)
+					return false;
 				outTopo = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
 				outVertexOrIndexCount = primCount * 2u;
 				return true;
 			case EPrimitiveType::LINESTRIP:
+				if (primCount == UINT32_MAX)
+					return false;
 				outTopo = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
 				outVertexOrIndexCount = primCount + 1u;
 				return true;
 			case EPrimitiveType::TRIANGLELIST:
+				if (primCount > UINT32_MAX / 3u)
+					return false;
 				outTopo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 				outVertexOrIndexCount = primCount * 3u;
 				return true;
 			case EPrimitiveType::TRIANGLESTRIP:
+				if (primCount > UINT32_MAX - 2u)
+					return false;
 				outTopo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
 				outVertexOrIndexCount = primCount + 2u;
 				return true;
 			case EPrimitiveType::TRIANGLEFAN:
+				if (primCount > UINT32_MAX - 2u)
+					return false;
 				outTopo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
 				outVertexOrIndexCount = primCount + 2u;
 				return true;
@@ -509,79 +521,26 @@ namespace ParaEngine
 	class VulkanBuffer : public IRHIBuffer
 	{
 	public:
-		VulkanBuffer(
-			RenderDeviceVulkan* owner,
-			uint32_t byteSize,
-			bool isIndexBuffer,
-			ERHIBufferUsage usage,
-			const void* initialData)
-			: m_owner(owner)
-			, m_byteSize(byteSize)
-			, m_allocSize((std::max)(byteSize, 16u))
-			, m_isIndexBuffer(isIndexBuffer)
-			, m_isDynamic(HasFlag(usage, ERHIBufferUsage::Dynamic) || HasFlag(usage, ERHIBufferUsage::Stream))
+		VulkanBuffer(RenderDeviceVulkan* owner, uint32_t byteSize, bool isIndexBuffer,
+			ERHIBufferUsage usage, const void* initialData)
+			: m_owner(owner), m_byteSize(byteSize), m_isIndexBuffer(isIndexBuffer)
+			, m_keepCpuCopy(!HasFlag(usage, ERHIBufferUsage::WriteOnly) ||
+				HasFlag(usage, ERHIBufferUsage::Dynamic) || HasFlag(usage, ERHIBufferUsage::Stream))
 		{
-			if (!owner)
-				return;
-
-			VkFlags vkUsage = (isIndexBuffer ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
+			// Even stream buffers can be drawn after the upload frame retires.
+			// Only the source of each copy belongs to the frame's upload pages.
+			const VkFlags vkUsage = (isIndexBuffer ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
 				| VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-
-			if (m_isDynamic)
-			{
-				if (owner->CreateVkBufferWithMemory(
-					m_allocSize,
-					vkUsage,
-					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-					m_buffer,
-					m_memory))
-				{
-					void* ptr = nullptr;
-					if (owner->GetVK().vkMapMemory(owner->GetVkDevice(), m_memory, 0, m_allocSize, 0, &ptr) == VK_SUCCESS && ptr)
-					{
-						m_persistentCpuPtr = static_cast<uint8_t*>(ptr);
-						if (initialData && byteSize > 0)
-							std::memcpy(m_persistentCpuPtr, initialData, byteSize);
-					}
-					m_activeBuffer = m_buffer;
-					m_activeOffset = 0;
-				}
-			}
-			else
-			{
-				if (owner->CreateVkBufferWithMemory(
-					m_allocSize,
-					vkUsage,
-					VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-					m_buffer,
-					m_memory))
-				{
-					m_activeBuffer = m_buffer;
-					m_activeOffset = 0;
-					if (initialData && byteSize > 0)
-					{
-						if (!HasFlag(usage, ERHIBufferUsage::WriteOnly))
-						{
-							m_cpuShadow.resize(byteSize);
-							std::memcpy(m_cpuShadow.data(), initialData, byteSize);
-						}
-						UploadRegionToDeviceBuffer(0, byteSize, initialData);
-					}
-				}
-			}
+			if (!owner->CreateVkBufferWithMemory(byteSize, vkUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, m_buffer, m_memory))
+				return;
+			m_ready = !initialData || UpdateData(0, byteSize, initialData);
 		}
 
 		virtual ~VulkanBuffer() override
 		{
-			if (m_owner)
-				m_owner->NotifyBufferDestroyed(this);
-			if (m_owner && m_buffer != VK_NULL_HANDLE)
+			m_owner->NotifyBufferDestroyed(this);
+			if (m_buffer)
 			{
-				if (m_persistentCpuPtr && m_memory != VK_NULL_HANDLE)
-				{
-					m_owner->GetVK().vkUnmapMemory(m_owner->GetVkDevice(), m_memory);
-					m_persistentCpuPtr = nullptr;
-				}
 				VulkanDeferredDelete dd;
 				dd.buffer = m_buffer;
 				dd.memory = m_memory;
@@ -592,167 +551,108 @@ namespace ParaEngine
 		virtual uint32_t GetSize() const override { return m_byteSize; }
 		virtual bool IsIndexBuffer() const override { return m_isIndexBuffer; }
 		virtual void* GetNativeHandle() const override { return static_cast<void*>(const_cast<VulkanBuffer*>(this)); }
-
-		VkBuffer GetActiveVkBuffer() const { return m_activeBuffer; }
-		VkDeviceSize GetActiveOffset() const { return m_activeOffset; }
+		VkBuffer GetActiveVkBuffer() const { return m_ready && !m_mapSize ? m_buffer : VK_NULL_HANDLE; }
 
 		virtual void* Map(uint32_t offset, uint32_t size, ERHIMapMode mode) override
 		{
-			if (!m_owner || offset >= m_byteSize)
+			if (!m_owner->CheckDeviceError() || m_mapSize || offset >= m_byteSize ||
+				size > m_byteSize - offset || !EnsureCpuShadow())
 				return nullptr;
 
-			uint32_t actualSize = (size == 0 || offset + size > m_byteSize) ? (m_byteSize - offset) : size;
 			m_mapOffset = offset;
-			m_mapSize = actualSize;
+			m_mapSize = size == 0 ? m_byteSize - offset : size;
 			m_mapMode = mode;
-
-			if (m_isDynamic && mode == ERHIMapMode::WriteDiscard && offset == 0)
-			{
-				void* sliceCpu = nullptr;
-				VkBuffer sliceBuf = VK_NULL_HANDLE;
-				VkDeviceSize sliceOff = 0;
-				if (m_owner->AllocateUpload(m_allocSize, 16, sliceCpu, sliceBuf, sliceOff) && sliceCpu)
-				{
-					m_activeBuffer = sliceBuf;
-					m_activeOffset = sliceOff;
-					m_activeDynamicCpuBase = static_cast<uint8_t*>(sliceCpu);
-					m_mappedDirect = true;
-					return m_activeDynamicCpuBase;
-				}
-			}
-
-			if (m_isDynamic && mode == ERHIMapMode::WriteNoOverwrite)
-			{
-				if (m_activeDynamicCpuBase)
-				{
-					m_mappedDirect = true;
-					return m_activeDynamicCpuBase + offset;
-				}
-				if (m_persistentCpuPtr)
-				{
-					m_activeBuffer = m_buffer;
-					m_activeOffset = 0;
-					m_mappedDirect = true;
-					return m_persistentCpuPtr + offset;
-				}
-			}
-
-			if (m_cpuShadow.size() < m_byteSize)
-				m_cpuShadow.resize(m_byteSize, 0);
-			m_mappedShadow = true;
-			return m_cpuShadow.data() + offset;
+			return m_cpuShadow.get() + offset;
 		}
 
 		virtual void Unmap() override
 		{
-			if (m_mappedDirect)
-			{
-				m_mappedDirect = false;
+			if (!m_mapSize)
 				return;
-			}
-			if (!m_mappedShadow)
-				return;
-			m_mappedShadow = false;
-			if (m_mapMode == ERHIMapMode::Read || m_mapSize == 0)
-				return;
-
-			if (m_isDynamic)
+			if (m_mapMode != ERHIMapMode::Read)
 			{
-				void* sliceCpu = nullptr;
-				VkBuffer sliceBuf = VK_NULL_HANDLE;
-				VkDeviceSize sliceOff = 0;
-				if (m_owner->AllocateUpload(m_allocSize, 16, sliceCpu, sliceBuf, sliceOff) && sliceCpu)
-				{
-					std::memcpy(sliceCpu, m_cpuShadow.data(), m_byteSize);
-					m_activeBuffer = sliceBuf;
-					m_activeOffset = sliceOff;
-					m_activeDynamicCpuBase = static_cast<uint8_t*>(sliceCpu);
-				}
+				// Unmap has no error return. Suppress stale draws on failure and
+				// restore the complete shadow on the next successful write.
+				const uint32_t offset = m_ready ? m_mapOffset : 0;
+				const uint32_t size = m_ready ? m_mapSize : m_byteSize;
+				m_ready = UploadRegionToDeviceBuffer(offset, size, m_cpuShadow.get() + offset);
+				if (!m_ready)
+					OUTPUT_LOG("[ParaRHI-Vulkan] Failed to upload %u mapped buffer bytes.\n", size);
 			}
-			else
-			{
-				UploadRegionToDeviceBuffer(m_mapOffset, m_mapSize, m_cpuShadow.data() + m_mapOffset);
-			}
+			m_mapSize = 0;
 		}
 
 		virtual bool UpdateData(uint32_t offset, uint32_t size, const void* data) override
 		{
-			if (!data || size == 0 || offset + size > m_byteSize)
+			if (!data || !size || m_mapSize || offset >= m_byteSize || size > m_byteSize - offset ||
+				!m_owner->CheckDeviceError() || (m_keepCpuCopy && !EnsureCpuShadow()))
 				return false;
 
-			if (m_isDynamic && offset == 0 && size == m_byteSize)
-			{
-				void* dst = Map(0, size, ERHIMapMode::WriteDiscard);
-				if (!dst)
-					return false;
-				std::memcpy(dst, data, size);
-				Unmap();
-				return true;
-			}
-
-			if (!m_isDynamic)
-			{
-				if (!m_cpuShadow.empty() && m_cpuShadow.size() >= offset + size)
-					std::memcpy(m_cpuShadow.data() + offset, data, size);
-				return UploadRegionToDeviceBuffer(offset, size, data);
-			}
-
-			void* dst = Map(offset, size, ERHIMapMode::Write);
-			if (!dst)
+			if (!m_ready && size != m_byteSize && !UploadRegionToDeviceBuffer(0, m_byteSize, m_cpuShadow.get()))
 				return false;
-			std::memcpy(dst, data, size);
-			Unmap();
+			if (!UploadRegionToDeviceBuffer(offset, size, data))
+				return false;
+			if (m_cpuShadow)
+				std::memcpy(m_cpuShadow.get() + offset, data, size);
+			m_ready = true;
 			return true;
 		}
 
 	private:
+		bool EnsureCpuShadow()
+		{
+			if (!m_cpuShadow)
+				m_cpuShadow.reset(new (std::nothrow) uint8_t[m_byteSize]());
+			return m_cpuShadow != nullptr;
+		}
+
 		bool UploadRegionToDeviceBuffer(uint32_t offset, uint32_t size, const void* data)
 		{
-			if (!m_owner || !m_buffer || !data || size == 0)
-				return false;
-
 			void* upCpu = nullptr;
 			VkBuffer upBuf = VK_NULL_HANDLE;
 			VkDeviceSize upOff = 0;
 			if (!m_owner->AllocateUpload(size, 16, upCpu, upBuf, upOff))
 				return false;
-
-			std::memcpy(upCpu, data, size);
 			VkCommandBuffer cmd = m_owner->EnsureRecording();
 			if (!cmd)
 				return false;
+			std::memcpy(upCpu, data, size);
 			m_owner->EndActiveRenderPass();
 
-			VkBufferCopy copyRegion = { upOff, static_cast<VkDeviceSize>(offset), static_cast<VkDeviceSize>(size) };
-			m_owner->GetVK().vkCmdCopyBuffer(cmd, upBuf, m_buffer, 1, &copyRegion);
+			// Order previous draws and overlapping copies before overwriting
+			// this range, then make the transfer visible to vertex input.
+			const auto& vk = m_owner->GetVK();
+			const VkFlags readAccess = m_isIndexBuffer ? VK_ACCESS_INDEX_READ_BIT : VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+			VkBufferMemoryBarrier barrier = {};
+			barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.buffer = m_buffer;
+			barrier.offset = offset;
+			barrier.size = size;
+			barrier.srcAccessMask = readAccess | VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
 
-			// Memory barrier so subsequent vertex/index reads observe the transfer write
-			m_owner->GetVK().vkCmdPipelineBarrier(
-				cmd,
-				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
-				0,
-				0, nullptr,
-				0, nullptr,
-				0, nullptr);
+			const VkBufferCopy copyRegion = { upOff, offset, size };
+			vk.vkCmdCopyBuffer(cmd, upBuf, m_buffer, 1, &copyRegion);
+
+			barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.dstAccessMask = readAccess;
+			vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
 			return true;
 		}
 
-	private:
 		RenderDeviceVulkan* m_owner;
 		VkBuffer m_buffer = VK_NULL_HANDLE;
 		VkDeviceMemory m_memory = VK_NULL_HANDLE;
-		VkBuffer m_activeBuffer = VK_NULL_HANDLE;
-		VkDeviceSize m_activeOffset = 0;
-		uint8_t* m_persistentCpuPtr = nullptr;
-		uint8_t* m_activeDynamicCpuBase = nullptr;
-		std::vector<uint8_t> m_cpuShadow;
+		std::unique_ptr<uint8_t[]> m_cpuShadow;
 		uint32_t m_byteSize;
-		uint32_t m_allocSize;
 		bool m_isIndexBuffer;
-		bool m_isDynamic;
-		bool m_mappedDirect = false;
-		bool m_mappedShadow = false;
+		bool m_keepCpuCopy;
+		bool m_ready = false;
 		uint32_t m_mapOffset = 0;
 		uint32_t m_mapSize = 0;
 		ERHIMapMode m_mapMode = ERHIMapMode::Write;
@@ -1012,11 +912,13 @@ namespace ParaEngine
 			if (!m_owner || m_slot == UINT32_MAX || !m_issued || m_owner->GetOcclusionQueryPool() == VK_NULL_HANDLE)
 				return false;
 
-			if (flush)
-				m_owner->ExecuteAndSyncGPU();
+			if (!m_owner->CheckDeviceError() || (flush && !m_owner->ExecuteAndSyncGPU()))
+				return false;
 
 			uint64_t count = 0;
-			VkFlags flags = VK_QUERY_RESULT_64_BIT | (flush ? VK_QUERY_RESULT_WAIT_BIT : 0u);
+			// Flush already completed the submitted commands. Never wait indefinitely
+			// for a query which has no result (e.g. an interrupted render pass).
+			VkFlags flags = VK_QUERY_RESULT_64_BIT;
 			VkResult res = m_owner->GetVK().vkGetQueryPoolResults(
 				m_owner->GetVkDevice(),
 				m_owner->GetOcclusionQueryPool(),
@@ -1026,7 +928,7 @@ namespace ParaEngine
 				&count,
 				sizeof(uint64_t),
 				flags);
-			if (res == VK_SUCCESS)
+			if (m_owner->CheckResourceResult(res, "vkGetQueryPoolResults"))
 			{
 				outSamplesPassed = count;
 				return true;
@@ -1453,10 +1355,11 @@ namespace ParaEngine
 		VkFlags usage,
 		VkFlags memProps,
 		VkBuffer& outBuffer,
-		VkDeviceMemory& outMemory) const
+		VkDeviceMemory& outMemory)
 	{
 		outBuffer = VK_NULL_HANDLE;
 		outMemory = VK_NULL_HANDLE;
+		if (!CheckDeviceError()) return false;
 
 		VkBufferCreateInfo bci = {};
 		bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1464,7 +1367,7 @@ namespace ParaEngine
 		bci.usage = usage;
 		bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-		if (m_vk.vkCreateBuffer(m_device, &bci, nullptr, &outBuffer) != VK_SUCCESS || !outBuffer)
+		if (!CheckResourceResult(m_vk.vkCreateBuffer(m_device, &bci, nullptr, &outBuffer), "vkCreateBuffer") || !outBuffer)
 			return false;
 
 		VkMemoryRequirements req = {};
@@ -1483,14 +1386,14 @@ namespace ParaEngine
 		mai.allocationSize = req.size;
 		mai.memoryTypeIndex = memType;
 
-		if (m_vk.vkAllocateMemory(m_device, &mai, nullptr, &outMemory) != VK_SUCCESS || !outMemory)
+		if (!CheckResourceResult(m_vk.vkAllocateMemory(m_device, &mai, nullptr, &outMemory), "vkAllocateMemory") || !outMemory)
 		{
 			m_vk.vkDestroyBuffer(m_device, outBuffer, nullptr);
 			outBuffer = VK_NULL_HANDLE;
 			return false;
 		}
 
-		if (m_vk.vkBindBufferMemory(m_device, outBuffer, outMemory, 0) != VK_SUCCESS)
+		if (!CheckResourceResult(m_vk.vkBindBufferMemory(m_device, outBuffer, outMemory, 0), "vkBindBufferMemory"))
 		{
 			m_vk.vkDestroyBuffer(m_device, outBuffer, nullptr);
 			m_vk.vkFreeMemory(m_device, outMemory, nullptr);
@@ -1506,12 +1409,13 @@ namespace ParaEngine
 		const VkImageCreateInfo& imgInfo,
 		VkFlags memProps,
 		VkImage& outImage,
-		VkDeviceMemory& outMemory) const
+		VkDeviceMemory& outMemory)
 	{
 		outImage = VK_NULL_HANDLE;
 		outMemory = VK_NULL_HANDLE;
+		if (!CheckDeviceError()) return false;
 
-		if (m_vk.vkCreateImage(m_device, &imgInfo, nullptr, &outImage) != VK_SUCCESS || !outImage)
+		if (!CheckResourceResult(m_vk.vkCreateImage(m_device, &imgInfo, nullptr, &outImage), "vkCreateImage") || !outImage)
 			return false;
 
 		VkMemoryRequirements req = {};
@@ -1530,14 +1434,14 @@ namespace ParaEngine
 		mai.allocationSize = req.size;
 		mai.memoryTypeIndex = memType;
 
-		if (m_vk.vkAllocateMemory(m_device, &mai, nullptr, &outMemory) != VK_SUCCESS || !outMemory)
+		if (!CheckResourceResult(m_vk.vkAllocateMemory(m_device, &mai, nullptr, &outMemory), "vkAllocateMemory") || !outMemory)
 		{
 			m_vk.vkDestroyImage(m_device, outImage, nullptr);
 			outImage = VK_NULL_HANDLE;
 			return false;
 		}
 
-		if (m_vk.vkBindImageMemory(m_device, outImage, outMemory, 0) != VK_SUCCESS)
+		if (!CheckResourceResult(m_vk.vkBindImageMemory(m_device, outImage, outMemory, 0), "vkBindImageMemory"))
 		{
 			m_vk.vkDestroyImage(m_device, outImage, nullptr);
 			m_vk.vkFreeMemory(m_device, outMemory, nullptr);
@@ -1606,8 +1510,7 @@ namespace ParaEngine
 		vp.MaxZ = 1.0f;
 		SetViewport(vp);
 
-		ExecuteAndSyncGPU();
-		return true;
+		return ExecuteAndSyncGPU();
 	}
 
 	bool RenderDeviceVulkan::CreateDescriptorLayoutsAndDefaults()
@@ -1677,7 +1580,7 @@ namespace ParaEngine
 		}
 		{
 			void* p = nullptr;
-			if (m_vk.vkMapMemory(m_device, m_zeroUboMemory, 0, 4096, 0, &p) == VK_SUCCESS && p)
+			if (CheckResourceResult(m_vk.vkMapMemory(m_device, m_zeroUboMemory, 0, 4096, 0, &p), "vkMapMemory") && p)
 			{
 				std::memset(p, 0, 4096);
 				m_vk.vkUnmapMemory(m_device, m_zeroUboMemory);
@@ -1702,7 +1605,7 @@ namespace ParaEngine
 		}
 		{
 			void* p = nullptr;
-			if (m_vk.vkMapMemory(m_device, m_defaultAttrMemory, 0, 64, 0, &p) == VK_SUCCESS && p)
+			if (CheckResourceResult(m_vk.vkMapMemory(m_device, m_defaultAttrMemory, 0, 64, 0, &p), "vkMapMemory") && p)
 			{
 				const float defAttr[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 				std::memset(p, 0, 64);
@@ -1855,20 +1758,32 @@ namespace ParaEngine
 
 		m_hasAcquiredSwapImage = false;
 		m_waitAcquireSemPending = false;
+		m_suboptimalSwapchain = false;
 	}
 
 	bool RenderDeviceVulkan::CreateSwapchainAndDefaultDepth(uint32_t width, uint32_t height)
 	{
+		m_swapchainDeferred = false;
 		VkSurfaceCapabilitiesKHR surfCaps = {};
-		if (m_vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_physicalDevice, m_surface, &surfCaps) != VK_SUCCESS)
+		if (!CheckQueueResult(m_vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_physicalDevice, m_surface, &surfCaps), "surface capabilities"))
 			return false;
+		if (!surfCaps.currentExtent.width || !surfCaps.currentExtent.height ||
+			!surfCaps.maxImageExtent.width || !surfCaps.maxImageExtent.height)
+		{
+			// Minimized windows can temporarily have no valid image extent.
+			m_swapchainDeferred = true;
+			return false;
+		}
 
 		uint32_t fmtCount = 0;
-		m_vk.vkGetPhysicalDeviceSurfaceFormatsKHR(m_physicalDevice, m_surface, &fmtCount, nullptr);
-		if (fmtCount == 0)
+		if (!CheckQueueResult(m_vk.vkGetPhysicalDeviceSurfaceFormatsKHR(m_physicalDevice, m_surface, &fmtCount, nullptr),
+			"surface format count") || !fmtCount)
 			return false;
 		std::vector<VkSurfaceFormatKHR> surfFormats(fmtCount);
-		m_vk.vkGetPhysicalDeviceSurfaceFormatsKHR(m_physicalDevice, m_surface, &fmtCount, surfFormats.data());
+		if (!CheckQueueResult(m_vk.vkGetPhysicalDeviceSurfaceFormatsKHR(m_physicalDevice, m_surface, &fmtCount, surfFormats.data()),
+			"surface formats") || !fmtCount)
+			return false;
+		surfFormats.resize(fmtCount);
 
 		VkSurfaceFormatKHR chosenFmt = surfFormats[0];
 		if (fmtCount == 1 && surfFormats[0].format == VK_FORMAT_UNDEFINED)
@@ -1903,10 +1818,14 @@ namespace ParaEngine
 		m_swapColorSpace = chosenFmt.colorSpace;
 
 		uint32_t pmCount = 0;
-		m_vk.vkGetPhysicalDeviceSurfacePresentModesKHR(m_physicalDevice, m_surface, &pmCount, nullptr);
+		if (!CheckQueueResult(m_vk.vkGetPhysicalDeviceSurfacePresentModesKHR(m_physicalDevice, m_surface, &pmCount, nullptr),
+			"present mode count") || !pmCount)
+			return false;
 		std::vector<VkPresentModeKHR> presentModes(pmCount);
-		if (pmCount > 0)
-			m_vk.vkGetPhysicalDeviceSurfacePresentModesKHR(m_physicalDevice, m_surface, &pmCount, presentModes.data());
+		if (!CheckQueueResult(m_vk.vkGetPhysicalDeviceSurfacePresentModesKHR(m_physicalDevice, m_surface, &pmCount, presentModes.data()),
+			"present modes") || !pmCount)
+			return false;
+		presentModes.resize(pmCount);
 
 		VkPresentModeKHR chosenPM = VK_PRESENT_MODE_FIFO_KHR;
 		if (!m_vsyncEnabled)
@@ -1959,15 +1878,26 @@ namespace ParaEngine
 		sci.clipped = VK_TRUE;
 		sci.oldSwapchain = VK_NULL_HANDLE;
 
-		if (m_vk.vkCreateSwapchainKHR(m_device, &sci, nullptr, &m_swapchain) != VK_SUCCESS || !m_swapchain)
+		VkSwapchainKHR chain = VK_NULL_HANDLE;
+		const VkResult created = m_vk.vkCreateSwapchainKHR(m_device, &sci, nullptr, &chain);
+		if (created == VK_ERROR_OUT_OF_DATE_KHR)
+		{
+			m_swapchainDeferred = true;
 			return false;
+		}
+		if (!CheckQueueResult(created, "vkCreateSwapchainKHR") || !chain)
+			return false;
+		m_swapchain = chain;
 
 		uint32_t actualImgs = 0;
-		m_vk.vkGetSwapchainImagesKHR(m_device, m_swapchain, &actualImgs, nullptr);
-		if (actualImgs == 0)
+		if (!CheckQueueResult(m_vk.vkGetSwapchainImagesKHR(m_device, m_swapchain, &actualImgs, nullptr),
+			"swap image count") || !actualImgs)
 			return false;
 		m_swapImages.resize(actualImgs);
-		m_vk.vkGetSwapchainImagesKHR(m_device, m_swapchain, &actualImgs, m_swapImages.data());
+		if (!CheckQueueResult(m_vk.vkGetSwapchainImagesKHR(m_device, m_swapchain, &actualImgs, m_swapImages.data()),
+			"swap images") || !actualImgs)
+			return false;
+		m_swapImages.resize(actualImgs);
 
 		m_swapImageViews.resize(actualImgs, VK_NULL_HANDLE);
 		m_swapViewIds.resize(actualImgs, 0);
@@ -2060,20 +1990,37 @@ namespace ParaEngine
 		return true;
 	}
 
-	bool RenderDeviceVulkan::ResizeSwapChain(uint32_t width, uint32_t height, bool /*isWindowed*/)
+	bool RenderDeviceVulkan::ResizeSwapChain(uint32_t width, uint32_t height, bool /*isWindowed*/, bool forceRebuild)
 	{
+		if (!CheckDeviceError())
+			return false;
 		if (width == 0 || height == 0)
 			return true;
-		if (width == m_backBufferWidth && height == m_backBufferHeight && m_swapchain != VK_NULL_HANDLE)
+		if (!forceRebuild && width == m_backBufferWidth && height == m_backBufferHeight && m_swapchain != VK_NULL_HANDLE)
 			return true;
 
-		if (m_isRecording)
-			ExecuteAndSyncGPU();
-		m_vk.vkDeviceWaitIdle(m_device);
+		// A rejected readback may have acquired an image without recording a
+		// command. Consume its binary semaphore before reusing the frame slot.
+		if (m_waitAcquireSemPending && !EnsureRecording())
+			return false;
+		if (m_isRecording && !ExecuteAndSyncGPU())
+			return false;
+		return RebuildSwapchain(width, height);
+	}
+
+	bool RenderDeviceVulkan::RebuildSwapchain(uint32_t width, uint32_t height)
+	{
+		if (!CheckQueueResult(m_vk.vkDeviceWaitIdle(m_device), "vkDeviceWaitIdle"))
+			return false;
 
 		DestroySwapchainAndDefaultDepth();
 		if (!CreateSwapchainAndDefaultDepth(width, height))
-			return false;
+		{
+			DestroySwapchainAndDefaultDepth();
+			if (m_swapchainDeferred)
+				return false;
+			return CheckQueueResult(VK_ERROR_INITIALIZATION_FAILED, "swapchain rebuild");
+		}
 
 		if (m_usingBackBufferRT)
 		{
@@ -2239,22 +2186,54 @@ namespace ParaEngine
 		}
 	}
 
-	void RenderDeviceVulkan::BeginFrameSlotIfNeeded(uint32_t frameSlot)
+	bool RenderDeviceVulkan::CheckResourceResult(VkResult result, const char* operation)
 	{
+		// Ordinary allocation errors are local. Device loss invalidates every resource.
+		if (result == VK_ERROR_DEVICE_LOST)
+			return CheckQueueResult(result, operation);
+		return result == VK_SUCCESS;
+	}
+
+	bool RenderDeviceVulkan::CheckQueueResult(VkResult result, const char* operation)
+	{
+		if (result == VK_SUCCESS)
+			return true;
+		// Recorded layouts may already differ from GPU state. A failed
+		// submission also leaves a reset fence with no signal operation.
+		// Stop using this device and let the host perform recovery.
+		if (m_queueError == VK_SUCCESS)
+		{
+			m_queueError = result;
+			OUTPUT_LOG("Vulkan: %s failed (VkResult=%d), rendering stopped.\n", operation, int(result));
+		}
+		m_isRecording = false;
+		m_inRenderPass = false;
+		return false;
+	}
+
+	bool RenderDeviceVulkan::BeginFrameSlotIfNeeded(uint32_t frameSlot)
+	{
+		if (!CheckDeviceError())
+			return false;
 		FrameContext& fc = m_frames[frameSlot];
 		if (fc.resetDone)
-			return;
+			return true;
 
-		m_vk.vkWaitForFences(m_device, 1, &fc.inFlightFence, VK_TRUE, UINT64_MAX);
 		if (fc.submitSerial > m_completedSubmitSerial)
+		{
+			if (!CheckQueueResult(m_vk.vkWaitForFences(m_device, 1, &fc.inFlightFence, VK_TRUE, 5000000000ULL), "vkWaitForFences"))
+				return false;
 			m_completedSubmitSerial = fc.submitSerial;
+		}
 
 		ReclaimCompletedResources(m_completedSubmitSerial);
 
-		m_vk.vkResetCommandPool(m_device, fc.cmdPool, 0);
+		if (!CheckQueueResult(m_vk.vkResetCommandPool(m_device, fc.cmdPool, 0), "vkResetCommandPool"))
+			return false;
 
 		for (VkDescriptorPool dp : fc.descriptorPools)
-			m_vk.vkResetDescriptorPool(m_device, dp, 0);
+			if (!CheckQueueResult(m_vk.vkResetDescriptorPool(m_device, dp, 0), "vkResetDescriptorPool"))
+				return false;
 		fc.activePoolIdx = 0;
 
 		if (fc.uploadPages.size() > 1)
@@ -2291,22 +2270,24 @@ namespace ParaEngine
 		}
 
 		fc.resetDone = true;
+		return true;
 	}
 
 	VkCommandBuffer RenderDeviceVulkan::EnsureRecording()
 	{
-		if (!m_device)
+		if (!CheckDeviceError())
 			return VK_NULL_HANDLE;
 		if (m_isRecording)
 			return m_frames[m_frameIndex].cmdBuf;
 
-		BeginFrameSlotIfNeeded(m_frameIndex);
+		if (!BeginFrameSlotIfNeeded(m_frameIndex))
+			return VK_NULL_HANDLE;
 		FrameContext& fc = m_frames[m_frameIndex];
 
 		VkCommandBufferBeginInfo bi = {};
 		bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-		if (m_vk.vkBeginCommandBuffer(fc.cmdBuf, &bi) != VK_SUCCESS)
+		if (!CheckQueueResult(m_vk.vkBeginCommandBuffer(fc.cmdBuf, &bi), "vkBeginCommandBuffer"))
 			return VK_NULL_HANDLE;
 
 		m_isRecording = true;
@@ -2329,84 +2310,100 @@ namespace ParaEngine
 
 	bool RenderDeviceVulkan::EnsureSwapchainImageAcquired()
 	{
+		if (!CheckDeviceError())
+			return false;
+		if (!m_swapchain && (!m_swapchainDeferred || !RebuildSwapchain(m_backBufferWidth, m_backBufferHeight)))
+			return false;
 		if (m_hasAcquiredSwapImage)
 			return true;
-		if (!m_swapchain)
+		if (!BeginFrameSlotIfNeeded(m_frameIndex))
 			return false;
 
-		BeginFrameSlotIfNeeded(m_frameIndex);
-		VkSemaphore acqSem = m_frames[m_frameIndex].imageAvailableSem;
-
-		uint32_t imgIdx = 0;
-		VkResult res = m_vk.vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX, acqSem, VK_NULL_HANDLE, &imgIdx);
-		if (res == VK_ERROR_OUT_OF_DATE_KHR)
+		// A first use of either default attachment acquires the image. On
+		// OUT_OF_DATE the recording can therefore contain uploads/offscreen
+		// work, but cannot reference the swapchain or its depth buffer yet.
+		// Preserve that recording and its transient allocations across retry.
+		for (unsigned attempt = 0; attempt < 2; ++attempt)
 		{
-			if (!ResizeSwapChain(m_backBufferWidth, m_backBufferHeight, true))
+			uint32_t index = 0;
+			const VkResult result = m_vk.vkAcquireNextImageKHR(m_device, m_swapchain, 1000000000ULL,
+				m_frames[m_frameIndex].imageAvailableSem, VK_NULL_HANDLE, &index);
+			if (result == VK_ERROR_OUT_OF_DATE_KHR)
+			{
+				if (attempt || !RebuildSwapchain(m_backBufferWidth, m_backBufferHeight))
+					return false;
+				continue;
+			}
+			if (result == VK_TIMEOUT || result == VK_NOT_READY)
 				return false;
-			BeginFrameSlotIfNeeded(m_frameIndex);
-			res = m_vk.vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX, m_frames[m_frameIndex].imageAvailableSem, VK_NULL_HANDLE, &imgIdx);
-		}
+			if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+				return CheckQueueResult(result, "vkAcquireNextImageKHR");
+			if (index >= m_swapImages.size())
+				return CheckQueueResult(VK_ERROR_INITIALIZATION_FAILED, "invalid swap image index");
 
-		if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
+			m_acquiredImageIndex = index;
+			m_suboptimalSwapchain = result == VK_SUBOPTIMAL_KHR;
+			m_hasAcquiredSwapImage = true;
+			m_waitAcquireSemPending = true;
+			return true;
+		}
+		return false;
+	}
+
+	bool RenderDeviceVulkan::SubmitRecording(VkSemaphore signal)
+	{
+		EndActiveRenderPass();
+		FrameContext& fc = m_frames[m_frameIndex];
+		m_isRecording = false;
+		if (!CheckQueueResult(m_vk.vkEndCommandBuffer(fc.cmdBuf), "vkEndCommandBuffer") ||
+			!CheckQueueResult(m_vk.vkResetFences(m_device, 1, &fc.inFlightFence), "vkResetFences"))
 			return false;
 
-		m_acquiredImageIndex = imgIdx;
-		m_hasAcquiredSwapImage = true;
-		m_waitAcquireSemPending = true;
+		// The acquired image may be used for a blit or readback before drawing.
+		VkFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		VkSubmitInfo si = {};
+		si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		if (m_waitAcquireSemPending)
+		{
+			si.waitSemaphoreCount = 1;
+			si.pWaitSemaphores = &fc.imageAvailableSem;
+			si.pWaitDstStageMask = &waitStage;
+		}
+		si.commandBufferCount = 1;
+		si.pCommandBuffers = &fc.cmdBuf;
+		if (signal)
+		{
+			si.signalSemaphoreCount = 1;
+			si.pSignalSemaphores = &signal;
+		}
+		if (!CheckQueueResult(m_vk.vkQueueSubmit(m_graphicsQueue, 1, &si, fc.inFlightFence), "vkQueueSubmit"))
+			return false;
+
+		m_waitAcquireSemPending = false;
+		fc.submitSerial = m_nextSubmitSerial++;
+		fc.resetDone = false;
+		m_currentVsUboBuf = m_zeroUboBuffer;
+		m_currentVsUboOffset = 0;
+		m_currentVsUboRange = 256;
+		m_currentPsUboBuf = m_zeroUboBuffer;
+		m_currentPsUboOffset = 0;
+		m_currentPsUboRange = 256;
+		m_descriptorsDirty = true;
 		return true;
 	}
 
-	void RenderDeviceVulkan::ExecuteAndSyncGPU()
+	bool RenderDeviceVulkan::ExecuteAndSyncGPU()
 	{
-		if (!m_device || !m_graphicsQueue)
-			return;
-
+		if (!CheckDeviceError() || !m_graphicsQueue)
+			return false;
 		if (m_isRecording)
-		{
-			EndActiveRenderPass();
-			FrameContext& fc = m_frames[m_frameIndex];
-			m_vk.vkEndCommandBuffer(fc.cmdBuf);
-			m_isRecording = false;
+			return SubmitRecording(VK_NULL_HANDLE) && BeginFrameSlotIfNeeded(m_frameIndex);
 
-			m_vk.vkResetFences(m_device, 1, &fc.inFlightFence);
-
-			VkFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-			VkSubmitInfo si = {};
-			si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-			if (m_waitAcquireSemPending)
-			{
-				si.waitSemaphoreCount = 1;
-				si.pWaitSemaphores = &fc.imageAvailableSem;
-				si.pWaitDstStageMask = &waitStage;
-				m_waitAcquireSemPending = false;
-			}
-			si.commandBufferCount = 1;
-			si.pCommandBuffers = &fc.cmdBuf;
-
-			const uint64_t serial = m_nextSubmitSerial++;
-			fc.submitSerial = serial;
-			m_vk.vkQueueSubmit(m_graphicsQueue, 1, &si, fc.inFlightFence);
-			m_vk.vkWaitForFences(m_device, 1, &fc.inFlightFence, VK_TRUE, UINT64_MAX);
-			m_completedSubmitSerial = serial;
-
-			// Advance to next frame slot or mark current slot ready to reset
-			fc.resetDone = false;
-			BeginFrameSlotIfNeeded(m_frameIndex);
-
-			// Reset volatile upload UBO pointers to safe zero UBO so next recording starts cleanly
-			m_currentVsUboBuf = m_zeroUboBuffer;
-			m_currentVsUboOffset = 0;
-			m_currentVsUboRange = 256;
-			m_currentPsUboBuf = m_zeroUboBuffer;
-			m_currentPsUboOffset = 0;
-			m_currentPsUboRange = 256;
-			m_descriptorsDirty = true;
-		}
-		else
-		{
-			m_vk.vkQueueWaitIdle(m_graphicsQueue);
-			ReclaimCompletedResources(m_nextSubmitSerial);
-		}
+		if (!CheckQueueResult(m_vk.vkQueueWaitIdle(m_graphicsQueue), "vkQueueWaitIdle"))
+			return false;
+		m_completedSubmitSerial = m_nextSubmitSerial - 1;
+		ReclaimCompletedResources(m_completedSubmitSerial);
+		return true;
 	}
 
 	bool RenderDeviceVulkan::AllocateUpload(
@@ -2416,18 +2413,22 @@ namespace ParaEngine
 		VkBuffer& outBuffer,
 		VkDeviceSize& outOffset)
 	{
-		if (!m_device || byteSize == 0)
+		outCpuPtr = nullptr;
+		outBuffer = VK_NULL_HANDLE;
+		outOffset = 0;
+		if (!byteSize || !EnsureRecording())
 			return false;
 
-		EnsureRecording();
 		uint64_t minUboAlign = (std::max)(static_cast<uint64_t>(alignment), static_cast<uint64_t>(16));
 		FrameContext& fc = m_frames[m_frameIndex];
 
 		if (!fc.uploadPages.empty())
 		{
 			UploadPage& cur = fc.uploadPages.back();
+			if (!cur.cpuBase || !cur.buffer)
+				return false;
 			uint64_t aligned = AlignUpVkU64(cur.offset, minUboAlign);
-			if (aligned + byteSize <= cur.capacity)
+			if (aligned <= cur.capacity && byteSize <= cur.capacity - aligned)
 			{
 				outCpuPtr = cur.cpuBase + aligned;
 				outBuffer = cur.buffer;
@@ -2439,6 +2440,8 @@ namespace ParaEngine
 
 		uint64_t prevCap = fc.uploadPages.empty() ? (4ULL * 1024ULL * 1024ULL) : (fc.uploadPages.back().capacity * 2ULL);
 		uint64_t newCap = (std::max)(AlignUpVkU64(byteSize, 65536ULL), prevCap);
+		if (newCap > SIZE_MAX)
+			return false;
 
 		UploadPage page;
 		VkFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
@@ -2456,7 +2459,8 @@ namespace ParaEngine
 		}
 
 		void* mapped = nullptr;
-		if (m_vk.vkMapMemory(m_device, page.memory, 0, newCap, 0, &mapped) != VK_SUCCESS || !mapped)
+		const VkResult mapResult = m_vk.vkMapMemory(m_device, page.memory, 0, newCap, 0, &mapped);
+		if (!CheckResourceResult(mapResult, "vkMapMemory(upload)") || !mapped)
 		{
 			m_vk.vkDestroyBuffer(m_device, page.buffer, nullptr);
 			m_vk.vkFreeMemory(m_device, page.memory, nullptr);
@@ -2628,7 +2632,7 @@ namespace ParaEngine
 		rpci.pDependencies = &dep;
 
 		VkRenderPass rp = VK_NULL_HANDLE;
-		if (m_vk.vkCreateRenderPass(m_device, &rpci, nullptr, &rp) != VK_SUCCESS || !rp)
+		if (!CheckResourceResult(m_vk.vkCreateRenderPass(m_device, &rpci, nullptr, &rp), "vkCreateRenderPass") || !rp)
 			return VK_NULL_HANDLE;
 
 		m_renderPassCache.emplace(h, rp);
@@ -2665,7 +2669,7 @@ namespace ParaEngine
 		fbci.layers = 1;
 
 		VkFramebuffer fb = VK_NULL_HANDLE;
-		if (m_vk.vkCreateFramebuffer(m_device, &fbci, nullptr, &fb) != VK_SUCCESS || !fb)
+		if (!CheckResourceResult(m_vk.vkCreateFramebuffer(m_device, &fbci, nullptr, &fb), "vkCreateFramebuffer") || !fb)
 			return VK_NULL_HANDLE;
 
 		FramebufferEntry entry;
@@ -2710,6 +2714,8 @@ namespace ParaEngine
 
 	bool RenderDeviceVulkan::EnsureActiveRenderPass()
 	{
+		if ((m_usingBackBufferRT || (m_hasActiveDepth && m_usingDefaultDepth)) && !EnsureSwapchainImageAcquired())
+			return false;
 		VkCommandBuffer cmd = EnsureRecording();
 		if (!cmd)
 			return false;
@@ -2723,8 +2729,6 @@ namespace ParaEngine
 		uint32_t firstTexAttachment = 0;
 		if (m_usingBackBufferRT)
 		{
-			if (!EnsureSwapchainImageAcquired())
-				return false;
 			if (m_acquiredImageIndex >= m_swapImages.size())
 				return false;
 
@@ -2861,7 +2865,7 @@ namespace ParaEngine
 		dpci.pPoolSizes = sizes;
 
 		VkDescriptorPool pool = VK_NULL_HANDLE;
-		if (m_vk.vkCreateDescriptorPool(m_device, &dpci, nullptr, &pool) != VK_SUCCESS)
+		if (!CheckResourceResult(m_vk.vkCreateDescriptorPool(m_device, &dpci, nullptr, &pool), "vkCreateDescriptorPool"))
 			return VK_NULL_HANDLE;
 		return pool;
 	}
@@ -2881,6 +2885,11 @@ namespace ParaEngine
 			VkResult res = m_vk.vkAllocateDescriptorSets(m_device, &dsai, &set);
 			if (res == VK_SUCCESS && set != VK_NULL_HANDLE)
 				return set;
+			if (res == VK_ERROR_DEVICE_LOST)
+			{
+				CheckQueueResult(res, "vkAllocateDescriptorSets");
+				return VK_NULL_HANDLE;
+			}
 
 			++fc.activePoolIdx;
 		}
@@ -2897,7 +2906,7 @@ namespace ParaEngine
 		dsai.pSetLayouts = &m_setLayout;
 
 		VkDescriptorSet set = VK_NULL_HANDLE;
-		if (m_vk.vkAllocateDescriptorSets(m_device, &dsai, &set) != VK_SUCCESS)
+		if (!CheckResourceResult(m_vk.vkAllocateDescriptorSets(m_device, &dsai, &set), "vkAllocateDescriptorSets"))
 			return VK_NULL_HANDLE;
 		return set;
 	}
@@ -2959,7 +2968,7 @@ namespace ParaEngine
 			sci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 
 		VkSampler smp = VK_NULL_HANDLE;
-		if (m_vk.vkCreateSampler(m_device, &sci, nullptr, &smp) != VK_SUCCESS || !smp)
+		if (!CheckResourceResult(m_vk.vkCreateSampler(m_device, &sci, nullptr, &smp), "vkCreateSampler") || !smp)
 			return VK_NULL_HANDLE;
 
 		m_samplerCache.emplace(h, smp);
@@ -3016,7 +3025,7 @@ namespace ParaEngine
 		for (uint32_t s = 0; s < 4; ++s)
 		{
 			HashCombineVkU32(h, m_streams[s].stride);
-			HashCombineVkU32(h, m_streams[s].frequencyDivider);
+			HashCombineVkU32(h, m_streams[s].perInstance ? 1u : 0u);
 		}
 		HashCombineVkU32(h, static_cast<uint32_t>(vkTopo));
 		HashCombineVkU32(h, alphaBlend | (sepAlpha << 8));
@@ -3072,8 +3081,7 @@ namespace ParaEngine
 			VkVertexInputBindingDescription bd = {};
 			bd.binding = s;
 			bd.stride = m_streams[s].stride;
-			uint32_t freq = m_streams[s].frequencyDivider;
-			bd.inputRate = (s > 0 && freq != 0) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+			bd.inputRate = m_streams[s].perInstance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
 			vBindings.push_back(bd);
 		}
 
@@ -3253,7 +3261,7 @@ namespace ParaEngine
 		gpci.subpass = 0;
 
 		VkPipeline pipeline = VK_NULL_HANDLE;
-		if (m_vk.vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipeline) != VK_SUCCESS || !pipeline)
+		if (!CheckResourceResult(m_vk.vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipeline), "vkCreateGraphicsPipelines") || !pipeline)
 			return VK_NULL_HANDLE;
 
 		m_pipelineCache.emplace(h, pipeline);
@@ -3425,10 +3433,14 @@ namespace ParaEngine
 
 		for (uint32_t s = 0; s < 4; ++s)
 		{
-			if (m_streams[s].buffer && m_streams[s].buffer->GetActiveVkBuffer())
+			if (!m_currentVertexDecl || !m_currentVertexDecl->GetStride(s))
+				continue;
+			if (m_streams[s].buffer)
 			{
 				VkBuffer vb = m_streams[s].buffer->GetActiveVkBuffer();
-				VkDeviceSize off = m_streams[s].buffer->GetActiveOffset() + static_cast<VkDeviceSize>(m_streams[s].offsetInBytes);
+				VkDeviceSize off = m_streams[s].offsetInBytes;
+				if (!vb || off >= m_streams[s].buffer->GetSize())
+					return false;
 				m_vk.vkCmdBindVertexBuffers(cmd, s, 1, &vb, &off);
 			}
 			else
@@ -3465,7 +3477,7 @@ namespace ParaEngine
 
 	bool RenderDeviceVulkan::CheckDeviceError(const char* /*filename*/, const char* /*func*/, int /*nLine*/)
 	{
-		return true;
+		return m_device && m_queueError == VK_SUCCESS;
 	}
 
 	IRHITexture* RenderDeviceVulkan::CreateTexture(
@@ -3717,9 +3729,11 @@ namespace ParaEngine
 
 	IRHIBuffer* RenderDeviceVulkan::CreateBuffer(uint32_t byteSize, bool isIndexBuffer, ERHIBufferUsage usage, const void* initialData)
 	{
-		if (!m_device || byteSize == 0)
+		if (!CheckDeviceError() || byteSize == 0)
 			return nullptr;
-		auto* buf = new VulkanBuffer(this, byteSize, isIndexBuffer, usage, initialData);
+		auto* buf = new (std::nothrow) VulkanBuffer(this, byteSize, isIndexBuffer, usage, initialData);
+		if (!buf)
+			return nullptr;
 		if (!buf->GetActiveVkBuffer())
 		{
 			buf->ReleaseRHIResource();
@@ -3989,6 +4003,8 @@ namespace ParaEngine
 			if (!EnsureSwapchainImageAcquired())
 				return false;
 			srcImg = m_swapImages[m_acquiredImageIndex];
+			srcW = m_backBufferWidth;
+			srcH = m_backBufferHeight;
 			srcLayoutPtr = &m_swapImageLayouts[m_acquiredImageIndex];
 		}
 
@@ -4008,6 +4024,8 @@ namespace ParaEngine
 			if (!EnsureSwapchainImageAcquired())
 				return false;
 			dstImg = m_swapImages[m_acquiredImageIndex];
+			dstW = m_backBufferWidth;
+			dstH = m_backBufferHeight;
 			dstLayoutPtr = &m_swapImageLayouts[m_acquiredImageIndex];
 		}
 
@@ -4073,6 +4091,19 @@ namespace ParaEngine
 		return true;
 	}
 
+	bool RenderDeviceVulkan::FinishReadback(VkBuffer buffer, VkDeviceMemory memory)
+	{
+		if (ExecuteAndSyncGPU())
+			return true;
+		// A failed fence wait does not prove that the GPU has stopped using
+		// the destination. Retain it until device teardown.
+		VulkanDeferredDelete pending;
+		pending.buffer = buffer;
+		pending.memory = memory;
+		DeferDelete(pending);
+		return false;
+	}
+
 	bool RenderDeviceVulkan::ReadPixels(int nLeft, int nTop, int nWidth, int nHeight, void* pDataOut, uint32_t /*nDataFormat*/, uint32_t /*nDataType*/)
 	{
 		if (!m_device || !pDataOut || nWidth <= 0 || nHeight <= 0)
@@ -4098,17 +4129,22 @@ namespace ParaEngine
 				return false;
 			srcImg = m_swapImages[m_acquiredImageIndex];
 			srcFmt = m_swapFormat;
+			fullW = m_backBufferWidth;
+			fullH = m_backBufferHeight;
 			srcLayoutPtr = &m_swapImageLayouts[m_acquiredImageIndex];
 		}
 
 		if (!srcImg || nLeft < 0 || nTop < 0 ||
-			static_cast<uint32_t>(nLeft + nWidth) > fullW ||
-			static_cast<uint32_t>(nTop + nHeight) > fullH)
+			static_cast<uint32_t>(nLeft) + static_cast<uint32_t>(nWidth) > fullW ||
+			static_cast<uint32_t>(nTop) + static_cast<uint32_t>(nHeight) > fullH)
 		{
 			return false;
 		}
 
 		VkDeviceSize rbBytes = static_cast<VkDeviceSize>(nWidth) * static_cast<VkDeviceSize>(nHeight) * 4ULL;
+		VkCommandBuffer cmd = EnsureRecording();
+		if (!cmd)
+			return false;
 		VkBuffer rbBuf = VK_NULL_HANDLE;
 		VkDeviceMemory rbMem = VK_NULL_HANDLE;
 		if (!CreateVkBufferWithMemory(
@@ -4120,7 +4156,6 @@ namespace ParaEngine
 			return false;
 		}
 
-		VkCommandBuffer cmd = EnsureRecording();
 		EndActiveRenderPass();
 
 		VkImageLayout prevLay = *srcLayoutPtr;
@@ -4138,11 +4173,12 @@ namespace ParaEngine
 			: prevLay;
 		TransitionImageLayout(cmd, srcImg, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, *srcLayoutPtr, restoreLay);
 
-		ExecuteAndSyncGPU();
+		if (!FinishReadback(rbBuf, rbMem))
+			return false;
 
 		void* mapped = nullptr;
 		bool ok = false;
-		if (m_vk.vkMapMemory(m_device, rbMem, 0, rbBytes, 0, &mapped) == VK_SUCCESS && mapped)
+		if (CheckResourceResult(m_vk.vkMapMemory(m_device, rbMem, 0, rbBytes, 0, &mapped), "vkMapMemory") && mapped)
 		{
 			const uint8_t* srcBytes = static_cast<const uint8_t*>(mapped);
 			uint8_t* dstBytes = static_cast<uint8_t*>(pDataOut);
@@ -4191,6 +4227,9 @@ namespace ParaEngine
 		uint32_t srcBpp = isR8 ? 1u : 4u;
 		VkDeviceSize rbBytes = static_cast<VkDeviceSize>(w) * static_cast<VkDeviceSize>(h) * srcBpp;
 
+		VkCommandBuffer cmd = EnsureRecording();
+		if (!cmd)
+			return false;
 		VkBuffer rbBuf = VK_NULL_HANDLE;
 		VkDeviceMemory rbMem = VK_NULL_HANDLE;
 		if (!CreateVkBufferWithMemory(
@@ -4202,7 +4241,6 @@ namespace ParaEngine
 			return false;
 		}
 
-		VkCommandBuffer cmd = EnsureRecording();
 		EndActiveRenderPass();
 
 		VkImageLayout prevLay = vkTex->GetLayout();
@@ -4219,11 +4257,12 @@ namespace ParaEngine
 			: prevLay;
 		TransitionImageLayout(cmd, vkTex->GetVkImage(), VK_IMAGE_ASPECT_COLOR_BIT, vkTex->GetMipLevels(), vkTex->GetLayerCount(), vkTex->GetLayoutRef(), restoreLay);
 
-		ExecuteAndSyncGPU();
+		if (!FinishReadback(rbBuf, rbMem))
+			return false;
 
 		void* mapped = nullptr;
 		bool ok = false;
-		if (m_vk.vkMapMemory(m_device, rbMem, 0, rbBytes, 0, &mapped) == VK_SUCCESS && mapped)
+		if (CheckResourceResult(m_vk.vkMapMemory(m_device, rbMem, 0, rbBytes, 0, &mapped), "vkMapMemory") && mapped)
 		{
 			const uint8_t* srcBytes = static_cast<const uint8_t*>(mapped);
 			uint8_t* dstBytes = static_cast<uint8_t*>(pDataOut);
@@ -4266,6 +4305,8 @@ namespace ParaEngine
 		outDepth = 1.0f;
 		if (!m_device || !m_hasActiveDepth)
 			return false;
+		if (m_usingDefaultDepth && !EnsureSwapchainImageAcquired())
+			return false;
 
 		VkImage depthImg = m_usingDefaultDepth ? m_defaultDepthImage : (m_activeDepthTexObj ? m_activeDepthTexObj->GetVkImage() : VK_NULL_HANDLE);
 		VkFormat depthFmt = m_activeDepthFormat;
@@ -4276,6 +4317,9 @@ namespace ParaEngine
 		if (!depthImg || !layPtr || x < 0 || y < 0 || static_cast<uint32_t>(x) >= fullW || static_cast<uint32_t>(y) >= fullH)
 			return false;
 
+		VkCommandBuffer cmd = EnsureRecording();
+		if (!cmd)
+			return false;
 		VkBuffer rbBuf = VK_NULL_HANDLE;
 		VkDeviceMemory rbMem = VK_NULL_HANDLE;
 		if (!CreateVkBufferWithMemory(
@@ -4287,7 +4331,6 @@ namespace ParaEngine
 			return false;
 		}
 
-		VkCommandBuffer cmd = EnsureRecording();
 		EndActiveRenderPass();
 
 		VkImageLayout prevLay = *layPtr;
@@ -4306,11 +4349,12 @@ namespace ParaEngine
 			: prevLay;
 		TransitionImageLayout(cmd, depthImg, fullAspect, 1, 1, *layPtr, restoreLay);
 
-		ExecuteAndSyncGPU();
+		if (!FinishReadback(rbBuf, rbMem))
+			return false;
 
 		void* mapped = nullptr;
 		bool ok = false;
-		if (m_vk.vkMapMemory(m_device, rbMem, 0, 16, 0, &mapped) == VK_SUCCESS && mapped)
+		if (CheckResourceResult(m_vk.vkMapMemory(m_device, rbMem, 0, 16, 0, &mapped), "vkMapMemory") && mapped)
 		{
 			if (depthFmt == VK_FORMAT_D32_SFLOAT || depthFmt == VK_FORMAT_D32_SFLOAT_S8_UINT)
 			{
@@ -4371,49 +4415,70 @@ namespace ParaEngine
 		const void* psConstants,
 		uint32_t psByteSize)
 	{
-		if (!m_device)
+		if (!CheckDeviceError())
 			return false;
 
 		const uint32_t uboAlign = static_cast<uint32_t>((std::max)(
 			static_cast<VkDeviceSize>(16),
 			m_physProps.limits.minUniformBufferOffsetAlignment));
-
-		if (vsConstants && vsByteSize > 0)
+		struct Upload
 		{
-			uint32_t padded = static_cast<uint32_t>(AlignUpVkU64(vsByteSize, 16));
-			void* upCpu = nullptr;
-			VkBuffer upBuf = VK_NULL_HANDLE;
-			VkDeviceSize upOff = 0;
-			if (AllocateUpload(padded, uboAlign, upCpu, upBuf, upOff))
-			{
-				std::memcpy(upCpu, vsConstants, vsByteSize);
-				if (padded > vsByteSize)
-					std::memset(static_cast<uint8_t*>(upCpu) + vsByteSize, 0, padded - vsByteSize);
-				m_currentVsUboBuf = upBuf;
-				m_currentVsUboOffset = upOff;
-				m_currentVsUboRange = padded;
-				m_descriptorsDirty = true;
-			}
-		}
+			VkBuffer buffer = VK_NULL_HANDLE;
+			VkDeviceSize offset = 0;
+			VkDeviceSize range = 0;
+		};
+		auto stage = [&](const void* data, uint32_t bytes, Upload& out) {
+			if (!data || !bytes)
+				return true;
+			out.range = AlignUpVkU64(bytes, 16);
+			void* cpu = nullptr;
+			if (out.range > m_physProps.limits.maxUniformBufferRange ||
+				!AllocateUpload(static_cast<uint32_t>(out.range), uboAlign, cpu, out.buffer, out.offset))
+				return false;
+			std::memcpy(cpu, data, bytes);
+			std::memset(static_cast<uint8_t*>(cpu) + bytes, 0, static_cast<size_t>(out.range - bytes));
+			return true;
+		};
 
-		if (psConstants && psByteSize > 0)
+		// Publish the pair only after both allocations succeed. A failed
+		// pixel upload must not leave a draw using mixed-generation constants.
+		Upload vs, ps;
+		if (!stage(vsConstants, vsByteSize, vs) || !stage(psConstants, psByteSize, ps))
+			return false;
+		if (vs.buffer)
 		{
-			uint32_t padded = static_cast<uint32_t>(AlignUpVkU64(psByteSize, 16));
-			void* upCpu = nullptr;
-			VkBuffer upBuf = VK_NULL_HANDLE;
-			VkDeviceSize upOff = 0;
-			if (AllocateUpload(padded, uboAlign, upCpu, upBuf, upOff))
-			{
-				std::memcpy(upCpu, psConstants, psByteSize);
-				if (padded > psByteSize)
-					std::memset(static_cast<uint8_t*>(upCpu) + psByteSize, 0, padded - psByteSize);
-				m_currentPsUboBuf = upBuf;
-				m_currentPsUboOffset = upOff;
-				m_currentPsUboRange = padded;
-				m_descriptorsDirty = true;
-			}
+			m_currentVsUboBuf = vs.buffer;
+			m_currentVsUboOffset = vs.offset;
+			m_currentVsUboRange = vs.range;
+			m_descriptorsDirty = true;
 		}
+		if (ps.buffer)
+		{
+			m_currentPsUboBuf = ps.buffer;
+			m_currentPsUboOffset = ps.offset;
+			m_currentPsUboRange = ps.range;
+			m_descriptorsDirty = true;
+		}
+		return true;
+	}
 
+	bool RenderDeviceVulkan::ValidateInstanceStreams(uint32_t instanceCount) const
+	{
+		if (instanceCount == 0)
+			return false;
+		for (uint32_t s = 1; s < 4; ++s)
+		{
+			const auto& stream = m_streams[s];
+			if (!stream.perInstance || !m_currentVertexDecl)
+				continue;
+			const uint32_t bytes = m_currentVertexDecl->GetStride(s);
+			if (!bytes)
+				continue;
+			// Distant impostor batches share a buffer and bind at a nonzero offset.
+			const uint64_t end = uint64_t(instanceCount - 1u) * stream.stride + stream.offsetInBytes + bytes;
+			if (!stream.buffer || stream.stride < bytes || end > stream.buffer->GetSize())
+				return false;
+		}
 		return true;
 	}
 
@@ -4424,11 +4489,11 @@ namespace ParaEngine
 		if (!ComputeVkTopologyAndCount(PrimitiveType, PrimitiveCount, vkTopo, vertexCount))
 			return false;
 
-		if (!PrepareForDraw(vkTopo))
+		if (!ValidateInstanceStreams(m_legacyInstanceCount) || !PrepareForDraw(vkTopo))
 			return false;
 
-		m_vk.vkCmdDraw(m_frames[m_frameIndex].cmdBuf, vertexCount, 1, StartVertex, 0);
-		RenderDevice::RecordDraw(PrimitiveType, PrimitiveCount);
+		m_vk.vkCmdDraw(m_frames[m_frameIndex].cmdBuf, vertexCount, m_legacyInstanceCount, StartVertex, 0);
+		RenderDevice::RecordDraw(PrimitiveType, PrimitiveCount, m_legacyInstanceCount);
 		return true;
 	}
 
@@ -4440,7 +4505,7 @@ namespace ParaEngine
 		uint32_t indexStart,
 		uint32_t PrimitiveCount)
 	{
-		return DrawIndexedInstanced(Type, BaseVertexIndex, indexStart, PrimitiveCount, 1);
+		return DrawIndexedInstanced(Type, BaseVertexIndex, indexStart, PrimitiveCount, m_legacyInstanceCount);
 	}
 
 	bool RenderDeviceVulkan::DrawIndexedInstanced(
@@ -4450,12 +4515,14 @@ namespace ParaEngine
 		uint32_t primitiveCount,
 		uint32_t instanceCount)
 	{
-		if (!m_currentIndexBuffer || !m_currentIndexBuffer->GetActiveVkBuffer() || instanceCount == 0)
+		if (!m_currentIndexBuffer || !m_currentIndexBuffer->GetActiveVkBuffer() || !ValidateInstanceStreams(instanceCount))
 			return false;
 
 		VkPrimitiveTopology vkTopo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 		uint32_t indexCount = 0;
 		if (!ComputeVkTopologyAndCount(primitiveType, primitiveCount, vkTopo, indexCount))
+			return false;
+		if (uint64_t(indexStart) + indexCount > m_currentIndexBuffer->GetSize() / sizeof(uint16_t))
 			return false;
 
 		if (!PrepareForDraw(vkTopo))
@@ -4465,7 +4532,7 @@ namespace ParaEngine
 		m_vk.vkCmdBindIndexBuffer(
 			cmd,
 			m_currentIndexBuffer->GetActiveVkBuffer(),
-			m_currentIndexBuffer->GetActiveOffset(),
+			0,
 			VK_INDEX_TYPE_UINT16);
 		m_vk.vkCmdDrawIndexed(cmd, indexCount, instanceCount, indexStart, baseVertexIndex, 0);
 		RenderDevice::RecordDraw(primitiveType, primitiveCount, instanceCount);
@@ -4768,7 +4835,22 @@ namespace ParaEngine
 	{
 		if (streamNumber >= 4)
 			return false;
-		m_streams[streamNumber].frequencyDivider = divider;
+		// Stream 0 encodes the legacy draw count. Only the secondary streams'
+		// input rates affect the pipeline, and passing 1 restores vertex input.
+		if (streamNumber == 0)
+		{
+			const uint32_t count = divider & 0x3fffffffu;
+			if (divider > 1 && ((divider & 0xc0000000u) != 0x40000000u || !count))
+				return false;
+			m_legacyInstanceCount = divider <= 1 ? 1 : count;
+		}
+		else
+		{
+			// This backend does not enable the Vulkan vertex attribute divisor extension.
+			if (divider > 1 && divider != 0x80000001u)
+				return false;
+			m_streams[streamNumber].perInstance = divider == 0x80000001u;
+		}
 		return true;
 	}
 
@@ -4880,6 +4962,8 @@ namespace ParaEngine
 
 	bool RenderDeviceVulkan::BeginScene()
 	{
+		if (!CheckDeviceError())
+			return false;
 		auto* pApp = CGlobals::GetApp();
 		auto* pWin = pApp ? pApp->GetRenderWindow() : nullptr;
 		if (pWin)
@@ -4888,7 +4972,8 @@ namespace ParaEngine
 			uint32_t winH = pWin->GetHeight();
 			if (winW > 0 && winH > 0 && (winW != m_backBufferWidth || winH != m_backBufferHeight))
 			{
-				ResizeSwapChain(winW, winH, true);
+				if (!ResizeSwapChain(winW, winH, true))
+					return false;
 			}
 		}
 
@@ -4906,7 +4991,7 @@ namespace ParaEngine
 
 	bool RenderDeviceVulkan::Present()
 	{
-		if (!m_swapchain || !m_graphicsQueue)
+		if (!m_graphicsQueue)
 			return false;
 
 		if (!EnsureSwapchainImageAcquired())
@@ -4925,31 +5010,8 @@ namespace ParaEngine
 			m_swapImageLayouts[m_acquiredImageIndex],
 			VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
-		FrameContext& fc = m_frames[m_frameIndex];
-		m_vk.vkEndCommandBuffer(fc.cmdBuf);
-		m_isRecording = false;
-
-		m_vk.vkResetFences(m_device, 1, &fc.inFlightFence);
-
-		VkFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 		VkSemaphore sigSem = m_presentSemaphores[m_acquiredImageIndex];
-
-		VkSubmitInfo si = {};
-		si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-		if (m_waitAcquireSemPending)
-		{
-			si.waitSemaphoreCount = 1;
-			si.pWaitSemaphores = &fc.imageAvailableSem;
-			si.pWaitDstStageMask = &waitStage;
-			m_waitAcquireSemPending = false;
-		}
-		si.commandBufferCount = 1;
-		si.pCommandBuffers = &fc.cmdBuf;
-		si.signalSemaphoreCount = 1;
-		si.pSignalSemaphores = &sigSem;
-
-		fc.submitSerial = m_nextSubmitSerial++;
-		if (m_vk.vkQueueSubmit(m_graphicsQueue, 1, &si, fc.inFlightFence) != VK_SUCCESS)
+		if (!SubmitRecording(sigSem))
 			return false;
 
 		VkPresentInfoKHR pi = {};
@@ -4964,22 +5026,11 @@ namespace ParaEngine
 		m_hasAcquiredSwapImage = false;
 
 		m_frameIndex = (m_frameIndex + 1) % FRAME_COUNT;
-		m_frames[m_frameIndex].resetDone = false;
-
-		m_currentVsUboBuf = m_zeroUboBuffer;
-		m_currentVsUboOffset = 0;
-		m_currentVsUboRange = 256;
-		m_currentPsUboBuf = m_zeroUboBuffer;
-		m_currentPsUboOffset = 0;
-		m_currentPsUboRange = 256;
-		m_descriptorsDirty = true;
-
-		if (pres == VK_ERROR_OUT_OF_DATE_KHR)
-		{
-			ResizeSwapChain(m_backBufferWidth, m_backBufferHeight, true);
-			return true;
-		}
-		return (pres == VK_SUCCESS || pres == VK_SUBOPTIMAL_KHR);
+		if (pres != VK_SUCCESS && pres != VK_SUBOPTIMAL_KHR && pres != VK_ERROR_OUT_OF_DATE_KHR)
+			return CheckQueueResult(pres, "vkQueuePresentKHR");
+		if (pres != VK_SUCCESS || m_suboptimalSwapchain)
+			return RebuildSwapchain(m_backBufferWidth, m_backBufferHeight);
+		return true;
 	}
 
 	void RenderDeviceVulkan::Flush()

@@ -14,7 +14,7 @@
 #   ./build_linux.sh picovr [gradle_task]         Build PICO VR OpenXR APK (NPLRuntime/Platform/PicoVR)
 #   ./build_linux.sh ios [framework|device|sim]   Configure/build iOS targets on macOS (Xcode)
 #   ./build_linux.sh run [renderer] [world_pid]   Launch desktop client (default: auto 530)
-#   ./build_linux.sh run-server [script.lua]      Run ParaEngineServer (default: NPLRuntime/tests/helloworld.lua)
+#   ./build_linux.sh run-server [script.lua] [-D|-d] [args...]   Run in foreground (-D) or as a daemon (-d)
 #   ./build_linux.sh test                         Run CTest verification suite
 #   ./build_linux.sh <jobs> [Release|Debug]       Legacy positional syntax for server build
 #   ./build_linux.sh --help                       Show this help message
@@ -112,7 +112,7 @@ Usage:
   ./build_linux.sh picovr [gradle_task]         Build PICO VR OpenXR APK (NPLRuntime/Platform/PicoVR)
   ./build_linux.sh ios [framework|device|sim]   Configure/build iOS targets (macOS + Xcode required)
   ./build_linux.sh run [renderer] [world_pid]   Launch Desktop Client (e.g. './build_linux.sh run auto 530')
-  ./build_linux.sh run-server [script.lua]      Run ParaEngineServer (default: NPLRuntime/tests/helloworld.lua)
+  ./build_linux.sh run-server [script.lua] [-D|-d] [args...]   Run in foreground (-D) or as a daemon (-d)
   ./build_linux.sh test                         Run CTest suite
   ./build_linux.sh <jobs> [Release|Debug]       Legacy positional syntax for server build
 
@@ -267,10 +267,19 @@ case "${1:-}" in
             echo "[build_linux] ERROR: ParaEngineServer binary not found. Run './build_linux.sh server' first." >&2
             exit 1
         fi
-        SCRIPT_PATH="${1:-$REPO_ROOT/NPLRuntime/tests/helloworld.lua}"
+        SCRIPT_PATH=""
+        SERVER_ARGS=()
+        for arg in "$@"; do
+            case "$arg" in
+                bootstrapper=*) SCRIPT_PATH="${arg#bootstrapper=}" ;;
+                -*|*=*) SERVER_ARGS+=("$arg") ;;
+                *) if [ -z "$SCRIPT_PATH" ]; then SCRIPT_PATH="$arg"; else SERVER_ARGS+=("$arg"); fi ;;
+            esac
+        done
+        SCRIPT_PATH="${SCRIPT_PATH:-$REPO_ROOT/NPLRuntime/tests/helloworld.lua}"
         export LD_LIBRARY_PATH="$(dirname "$SERVER_BIN"):${LD_LIBRARY_PATH:-}"
         export DYLD_LIBRARY_PATH="$(dirname "$SERVER_BIN"):${DYLD_LIBRARY_PATH:-}"
-        exec "$SERVER_BIN" bootstrapper="$SCRIPT_PATH"
+        exec "$SERVER_BIN" bootstrapper="$SCRIPT_PATH" "${SERVER_ARGS[@]}"
         ;;
     test)
         shift

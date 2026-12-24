@@ -1,4 +1,5 @@
 #include "ParaFileUtilsWin32.h"
+#include "WindowsStorage.h"
 #include "ParaEngine.h"
 #include <zlib.h>
 #include "UrlLoaders.h"
@@ -18,6 +19,8 @@
 #include <boost/filesystem/path.hpp>
 #include <boost/filesystem/fstream.hpp>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include "ReadFileWin32.h"
 #include "StringHelper.h"
 #ifdef _WIN32
@@ -46,13 +49,16 @@ ParaEngine::FileData CParaFileUtilsWin32::GetDataFromFile(const std::string& fil
 	file.open(fs::path(filename16), ios::in | ios::binary | ios::ate);
 	if (file.is_open())
 	{
-		size_t nSize = (size_t)file.tellg();
-		char* pBuffer = new char[nSize + 1];
-		pBuffer[nSize] = '\0'; // always add an ending '\0' for ease for text parsing. 
-		file.seekg(0, ios::beg);
-		file.read(pBuffer, nSize);
-		file.close();
-		data.SetOwnBuffer(pBuffer, nSize);
+		const std::streamoff length = file.tellg();
+		if (length < 0 || static_cast<uint64_t>(length) >= (std::numeric_limits<size_t>::max)() ||
+			length > (std::numeric_limits<std::streamsize>::max)()) return data;
+		const auto size = static_cast<size_t>(length);
+		std::unique_ptr<char[]> bytes(new char[size + 1]);
+		// Do not publish an incomplete read if a save changed after tellg().
+		if (!file.seekg(0, ios::beg) || !file.read(bytes.get(), static_cast<std::streamsize>(size)))
+			return data;
+		bytes[size] = '\0';
+		data.SetOwnBuffer(bytes.release(), size);
 	}
 	return data;
 }
@@ -72,7 +78,19 @@ const std::string& ParaEngine::CParaFileUtilsWin32::GetWritablePath()
 {
 	if (m_writeAblePath.empty())
 	{
-		m_writeAblePath = GetInitialDirectory();
+		const auto initial = fs::initial_path();
+		wchar_t local[MAX_PATH] = {};
+		if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local)))
+			local[0] = 0;
+		const auto root = WindowsStorage::WritableRoot(initial.wstring(), local);
+		if (root.empty())
+			OutputDebugStringW(L"ParaEngine: cannot write to install or user data directory.\n");
+#if defined(DEFAULT_FILE_ENCODING)
+		m_writeAblePath = root.empty() ? GetInitialDirectory() :
+			std::string(StringHelper::WideCharToMultiByte(root.c_str(), DEFAULT_FILE_ENCODING));
+#else
+		m_writeAblePath = root.empty() ? GetInitialDirectory() : fs::path(root).string();
+#endif
 		std::string sRootDir;
 		CParaFile::ToCanonicalFilePath(sRootDir, m_writeAblePath, false);
 		if (sRootDir.size() > 0 && (sRootDir[sRootDir.size() - 1] != '/' && sRootDir[sRootDir.size() - 1] != '\\'))

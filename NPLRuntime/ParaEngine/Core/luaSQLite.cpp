@@ -31,6 +31,13 @@
 #include "luaSQLite.h"
 #include <stdio.h>
 #include <sqlite3.h>
+#if defined(_WIN32) && !defined(SQLITE_STATICLIB) && !defined(NPLRUNTIME_SERVER)
+#define PE_HAS_PROFILE_FLUSH
+#include <chrono>
+#include <future>
+#include <map>
+#include <mutex>
+#endif
 
 extern "C"
 {
@@ -91,6 +98,10 @@ extern "C"
 using namespace ParaEngine;
 
 
+#ifdef PE_HAS_PROFILE_FLUSH
+struct DB;
+namespace { void AccessProfile(DB* db, bool disable = false, bool close = false); }
+#endif
 struct  DB
 {
 public:
@@ -102,7 +113,13 @@ public:
 	lua_State * 	L;
 	int		key2value_pos;	/* Used by callback wrappers to find the key2value array on the lua stack */
 public:
+	#ifdef PE_HAS_PROFILE_FLUSH
+	bool profile = false;
+#endif
 	inline sqlite3* GetSqlite3() {
+#ifdef PE_HAS_PROFILE_FLUSH
+		if (profile) AccessProfile(this);
+#endif
 		return m_pDBEntity->GetDBHandle();
 		//return pSqlite3;
 	}
@@ -139,6 +156,146 @@ public:
 #endif
 	}
 };
+
+#ifdef PE_HAS_PROFILE_FLUSH
+namespace
+{
+	// CDBManager caches DBEntity by name across NPL states. Only the first
+	// and sole wrapper may lend a connection to a worker. Any alias, script
+	// callback or backup permanently disables lending until it is reopened.
+	struct ProfileFlush
+	{
+		ParaEngine::DBEntity* entity = nullptr;
+		std::future<int> worker;
+		bool eligible = true;
+		bool outstanding = false;
+		int result = -2;
+
+		int Collect(bool wait)
+		{
+			if (worker.valid())
+			{
+				if (!wait && worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+					return 0;
+				result = worker.get();
+			}
+			return result;
+		}
+	};
+
+	std::mutex profileMutex;
+	std::map<DB*, ProfileFlush> profiles;
+
+	bool ProfilePath(const std::string& path)
+	{
+		if (path == "Database/creator_profile.db" || path == "Database\\creator_profile.db") return true;
+		// Isolated test databases. No general-purpose asynchronous SQL API.
+		const auto pos = path.find_last_of("/\\");
+		const size_t start = pos == std::string::npos ? 0 : pos + 1;
+		constexpr size_t prefix = sizeof("TestProfileSave_") - 1;
+		if (path.size() <= start + prefix + 3 || path.compare(start, prefix, "TestProfileSave_") != 0 ||
+			path.compare(path.size() - 3, 3, ".db") != 0) return false;
+		return path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", start + prefix)
+			== path.size() - 3;
+	}
+
+	void AttachProfile(DB* db, ParaEngine::DBEntity* entity)
+	{
+		std::lock_guard<std::mutex> lock(profileMutex);
+		db->m_pDBEntity = entity;
+		try
+		{
+			auto& state = profiles[db];
+			state.entity = entity;
+			db->profile = true;
+			state.eligible = entity->GetRefCount() == 1;
+			for (auto& entry : profiles)
+			{
+				if (entry.first != db && entry.second.entity == entity)
+				{
+					// Finish before handing another wrapper to a different NPL
+					// state. Leave the original owner's completion available.
+					entry.second.Collect(true);
+					entry.second.eligible = state.eligible = false;
+				}
+			}
+		}
+		catch (...) {} // Unavailable bookkeeping leaves the original sync API.
+	}
+
+	void AccessProfile(DB* db, bool disable, bool close)
+	{
+		std::lock_guard<std::mutex> lock(profileMutex);
+		auto it = profiles.find(db);
+		if (it == profiles.end()) return;
+		it->second.Collect(true);
+		if (disable) it->second.eligible = false;
+		if (close) profiles.erase(it);
+	}
+
+	// Old ParaSqlite packages need not export the optional inspection
+	// functions. Resolve them from the exact DLL implementing sqlite3_exec.
+	bool StartProfileFlush(DB* db)
+	{
+#ifdef _DEBUG
+		const auto module = GetModuleHandleW(L"ParaSqlite_d.dll");
+#else
+		const auto module = GetModuleHandleW(L"ParaSqlite.dll");
+#endif
+		if (!module || reinterpret_cast<decltype(&sqlite3_exec)>(GetProcAddress(module, "sqlite3_exec")) != &sqlite3_exec)
+			return false;
+		const auto threadsafe = reinterpret_cast<decltype(&sqlite3_threadsafe)>(GetProcAddress(module, "sqlite3_threadsafe"));
+		const auto mutex = reinterpret_cast<decltype(&sqlite3_db_mutex)>(GetProcAddress(module, "sqlite3_db_mutex"));
+		const auto next = reinterpret_cast<decltype(&sqlite3_next_stmt)>(GetProcAddress(module, "sqlite3_next_stmt"));
+		const auto autocommit = reinterpret_cast<decltype(&sqlite3_get_autocommit)>(GetProcAddress(module, "sqlite3_get_autocommit"));
+		if (!threadsafe || !mutex || !next || !autocommit || !threadsafe()) return false;
+
+		std::lock_guard<std::mutex> lock(profileMutex);
+		auto it = profiles.find(db);
+		if (it == profiles.end()) return false;
+		auto& state = it->second;
+		if (!state.eligible || state.outstanding || state.entity->GetRefCount() != 1) return false;
+		auto* handle = state.entity->GetDBHandle();
+		if (!handle || !mutex(handle) || next(handle, nullptr) || autocommit(handle)) return false;
+		try
+		{
+			// The wrapper keeps its DBEntity reference on the owner. The worker
+			// only borrows the serialized SQLite connection, never an NPL state.
+			state.worker = std::async(std::launch::async, [handle, autocommit]() noexcept {
+				if (sqlite3_exec(handle, "END", nullptr, nullptr, nullptr) == SQLITE_OK) return 1;
+				return autocommit(handle) ? -2 : -1;
+			});
+			state.outstanding = true;
+			return true;
+		}
+		catch (...) { return false; }
+	}
+
+	int PollProfileFlush(DB* db, bool wait)
+	{
+		std::unique_lock<std::mutex> lock(profileMutex, std::defer_lock);
+		if (wait) lock.lock();
+		else if (!lock.try_lock()) return 0;
+		auto it = profiles.find(db);
+		if (it == profiles.end()) return -2;
+		const int result = it->second.Collect(wait);
+		if (result != 0) it->second.outstanding = false;
+		return result;
+	}
+}
+
+FUNC(l_sqlite3_start_profile_flush)
+{
+	lua_pushboolean(L, StartProfileFlush(static_cast<DB*>(lua_touserdata(L, 1))));
+	return 1;
+}
+
+FUNC(l_sqlite3_poll_profile_flush)
+{
+	lua_pushinteger(L, PollProfileFlush(static_cast<DB*>(lua_touserdata(L, 1)), lua_toboolean(L, 2) != 0));
+	return 1;
+}
+#endif
 
 struct Stmt
 {
@@ -274,6 +431,9 @@ static CB_Data * get_named_cb_data(lua_State * L, DB * db, void * table_key, int
 
 static void register_callback(lua_State * L, DB * db, void * cb_key, int callback_pos)
 {
+#ifdef PE_HAS_PROFILE_FLUSH
+	if (db->profile) AccessProfile(db, true);
+#endif
 	push_private_table(L, KEY_KEY2VALUE_TABLE(db));
 	lua_pushlightuserdata(L, cb_key);
 	lua_pushvalue(L, callback_pos);
@@ -536,6 +696,9 @@ FUNC( l_sqlite3_changes )
 FUNC( l_sqlite3_close )
 {
 	DB * db = checkdb(L, 1);
+#ifdef PE_HAS_PROFILE_FLUSH
+	if (db->profile) AccessProfile(db, true, true);
+#endif
 
 	delete_private_value(L, KEY_KEY2VALUE_TABLE(db));
 	delete_private_value(L, KEY_FUNCTION_TABLE(db));
@@ -828,8 +991,11 @@ FUNC( l_sqlite3_open )
 
 		DB * db = new(buffer) DB();
 
-		db->m_pDBEntity = pDBEntity;
-		//db->pSqlite3 = pDBEntity->GetDBHandle();
+#ifdef PE_HAS_PROFILE_FLUSH
+		if (ProfilePath(pDBEntity->GetConnectionString())) AttachProfile(db, pDBEntity);
+		else
+#endif
+			db->m_pDBEntity = pDBEntity;
 	}
 	else
 		lua_pushnil(L);
@@ -1704,6 +1870,10 @@ static int l_sqlite3_backup_init(lua_State *L) {
     sqlite3 *source_db = checkdb_sqlite3(L, 3);
     const char *source_nm = luaL_checkstring(L, 4);
 
+#ifdef PE_HAS_PROFILE_FLUSH
+    if (checkdb(L, 1)->profile) AccessProfile(checkdb(L, 1), true);
+    if (checkdb(L, 3)->profile) AccessProfile(checkdb(L, 3), true);
+#endif
     sqlite3_backup *bu = sqlite3_backup_init(target_db, target_nm, source_db, source_nm);
 
     if (NULL != bu) {
@@ -1832,6 +2002,10 @@ static void d(lua_State * L, d_entry entries[])
 
 
 f_entry api_entries[] = {
+#ifdef PE_HAS_PROFILE_FLUSH
+	{ "start_profile_flush", l_sqlite3_start_profile_flush },
+	{ "poll_profile_flush", l_sqlite3_poll_profile_flush },
+#endif
 	{ "backup_init",	l_sqlite3_backup_init },
 	{ "bind_null",		l_sqlite3_bind_null },
 	{ "bind_text",		l_sqlite3_bind_text },

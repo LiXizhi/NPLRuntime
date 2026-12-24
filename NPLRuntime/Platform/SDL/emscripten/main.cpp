@@ -144,8 +144,42 @@ void mainloop(void* arg)
     if (!app->m_fs_inited) return;
     if (!app->m_inited)
     {
+        // Adapter and device requests can yield to the browser during InitApp.
+        static bool initializing = false;
+        if (initializing) return;
+        initializing = true;
+        if (!app->InitApp(nullptr, app->m_cmdline.c_str()))
+        {
+            emscripten_cancel_main_loop();
+            EM_ASM({
+                // A canvas with a WebGPU context cannot be reused by WebGL.
+                // Only failures after binding require a fresh document.
+                const url = new URL(location.href);
+                if (Module['paraWebGPUCanvasFailed'] && url.searchParams.get('renderer') !== 'webgl') {
+                    // Keep the original encoding. The NPL argument reader uses
+                    // decodeURIComponent, where '+' is a literal plus sign.
+                    const args = url.search.slice(1).split('&').filter(arg =>
+                        arg && !new URLSearchParams(arg).has('renderer'));
+                    args.push('renderer=webgl');
+                    url.search = args.join('&');
+                    console.warn('[ParaRHI-WebGPU] Retrying with WebGL on a fresh canvas.');
+                    location.replace(url.href);
+                    return;
+                }
+                if (Module.HideLoading) Module.HideLoading();
+                const message = document.createElement('div');
+                message.id = 'para-render-error';
+                message.setAttribute('role', 'alert');
+                message.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;background:#202124;color:white;padding:2em';
+                message.textContent = navigator.language.startsWith('zh')
+                    ? '图形初始化失败。请检查浏览器硬件加速和 WebGL 设置后刷新页面。'
+                    : 'Graphics initialization failed. Check browser hardware acceleration and WebGL settings, then reload.';
+                document.body.appendChild(message);
+            });
+            return;
+        }
         app->m_inited = true;
-        app->InitApp(nullptr, app->m_cmdline.c_str());
+        initializing = false;
         EM_ASM({
             if (Module.HideLoading != undefined) Module.HideLoading();
         });
@@ -253,7 +287,8 @@ int main(int argc, char* argv[])
     mc = mc.empty() ? (haqi == 0 ? "true" : "false") : mc;
     sCmdLine = sCmdLine + " mc=\"" + mc + "\"";
 
-    if (!renderer.empty()) sCmdLine = sCmdLine + " renderer=\"" + renderer + "\"";
+    // A WebGL retry must take precedence over a renderer embedded in cmdline.
+    if (!renderer.empty()) sCmdLine = sCmdLine + " --renderer=\"" + renderer + "\"";
     if (!version.empty()) sCmdLine = sCmdLine + " version=\"" + version + "\"";
     if (!username.empty()) sCmdLine = sCmdLine + " username=\"" + username + "\"";
     if (!http_env.empty()) sCmdLine = sCmdLine + " http_env=\"" + http_env + "\"";

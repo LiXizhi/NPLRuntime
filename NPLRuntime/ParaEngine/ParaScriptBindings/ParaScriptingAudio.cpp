@@ -307,11 +307,10 @@ bool ParaScripting::ParaAudio::SaveRecording(const char* szWavePath)
 				{
 					bool bSucceed = false;
 					CParaFile file;
-					if (file.OpenFile(szWavePath, false))
+					if (file.CreateNewFile(szWavePath, false))
 					{
-						file.WriteString(&(data[0]), nSize);
-						file.close();
-						bSucceed = true;
+						const int written = file.WriteString(&(data[0]), nSize);
+						bSucceed = file.CloseChecked() && written == nSize;
 					}
 					return bSucceed;
 				}

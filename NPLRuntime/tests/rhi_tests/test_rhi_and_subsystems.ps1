@@ -14,6 +14,43 @@ if (-not (Test-Path $clientExe)) {
 
 Add-Type -AssemblyName System.Drawing
 
+function Assert-WebGPUSelection {
+    param([string]$Stats, [string]$Log)
+
+    # The WebGPU runtime is optional. An ordinary automatic D3D12 launch
+    # must not pass as proof of a failed WebGPU attempt.
+    if ($Stats -cnotmatch '(?m)^Backend: (WebGPU|D3D12)\r?$') {
+        throw "[webgpu] Unexpected backend in NPL stats: $Stats"
+    }
+    $backend = $Matches[1]
+    if ($Stats -cnotmatch '(?m)^SoftwareAdapter: 0\r?$') {
+        throw "[webgpu] Expected a hardware adapter: $Stats"
+    }
+    $steps = foreach ($line in $Log -split "`n") {
+        if ($line -cmatch 'ParaRHI selection: preferred=(\w+) ') {
+            "preferred=$($Matches[1])"
+        } elseif ($line -cmatch 'ParaRHI attempt: backend=(\w+) adapter=(\w+) result=([\w-]+)') {
+            "$($Matches[1])/$($Matches[2])/$($Matches[3])"
+        } elseif ($line.Contains('[ParaRHI-WebGPU] Startup frame presented')) {
+            'presented'
+        } elseif ($line -cmatch 'ParaRHI initialized backend: (\w+) .*software=(\d+)') {
+            "$($Matches[1])/software=$($Matches[2])"
+        }
+    }
+    $trace = $steps -join ' '
+    $expected = '^preferred=WebGPU WebGPU/hardware/begin '
+    if ($backend -ceq 'WebGPU') {
+        $expected += 'presented WebGPU/hardware/selected WebGPU/software=0$'
+    } else {
+        $expected += 'WebGPU/hardware/(context-failed|device-failed|adapter-mismatch|unidentified|probe-failed) '
+        $expected += 'D3D12/hardware/begin D3D12/hardware/selected D3D12/software=0$'
+    }
+    if ($trace -cnotmatch $expected) {
+        throw "[webgpu] Invalid startup sequence for $backend. Observed $trace"
+    }
+    return $trace
+}
+
 function Compute-PSNR {
     param([string]$PathA, [string]$PathB)
     $bmpA = [System.Drawing.Bitmap]::new($PathA)
@@ -184,7 +221,7 @@ $backends = @(
     @{ Tag = "d3d12_warp"; Renderer = "d3d12";  Extra = "--d3d12-warp"; Expect = "Backend: D3D12 (WARP)"; Subsys = "0" },
     @{ Tag = "vulkan";     Renderer = "vulkan"; Extra = "";             Expect = "Backend: Vulkan";       Subsys = "0" },
     @{ Tag = "opengl";     Renderer = "opengl"; Extra = "";             Expect = "Backend: OpenGL";       Subsys = "0" },
-    @{ Tag = "webgpu_fb";  Renderer = "webgpu"; Extra = "";             Expect = "Backend: D3D12";        Subsys = "0" }
+    @{ Tag = "webgpu";     Renderer = "webgpu"; Extra = "";             Expect = "Backend:";              Subsys = "0" }
 )
 
 $texDir = Join-Path $BinDir "Texture"
@@ -192,7 +229,9 @@ $createdTexDir = -not (Test-Path $texDir)
 $whiteDotPath = Join-Path $texDir "whitedot.png"
 $createdWhiteDot = -not (Test-Path $whiteDotPath)
 
+$webgpuLog = "_ctest_webgpu_$PID.log"
 $staged = @(
+    $webgpuLog,
     "_ctest_harness.lua",
     "_ctest_saved_tex.png",
     "_ctest_tri.obj",
@@ -256,6 +295,9 @@ f 1/1/1 2/2/1 3/3/1
         if ($b.Extra -ne "") {
             $argList += $b.Extra
         }
+        if ($tag -eq "webgpu") {
+            $argList += "logfile=`"$webgpuLog`""
+        }
 
         $proc = Start-Process -FilePath $clientExe -WorkingDirectory $BinDir -ArgumentList $argList -PassThru
         if (-not $proc.WaitForExit(20000)) {
@@ -276,12 +318,16 @@ f 1/1/1 2/2/1 3/3/1
         if (-not (Test-Path $shotFull)) {
             throw "[$tag] Missing screenshot $shotFull"
         }
-        Write-Host "PASS [$tag]: $($b.Expect)"
+        $verified = $b.Expect
+        if ($tag -eq "webgpu") {
+            $verified = Assert-WebGPUSelection -Stats $resText -Log (Get-Content (Join-Path $BinDir $webgpuLog) -Raw)
+        }
+        Write-Host "PASS [$tag]: $verified"
     }
 
     # Verify visual PSNR parity against D3D11 baseline
     $refBmp = Join-Path $BinDir "_ctest_d3d11.bmp"
-    foreach ($cmpTag in @("d3d12", "d3d12_warp", "vulkan", "opengl", "webgpu_fb")) {
+    foreach ($cmpTag in @("d3d12", "d3d12_warp", "vulkan", "opengl", "webgpu")) {
         $cmpBmp = Join-Path $BinDir "_ctest_$cmpTag.bmp"
         $psnr = Compute-PSNR -PathA $refBmp -PathB $cmpBmp
         Write-Host "PSNR [d3d11 vs $cmpTag] = $psnr dB"

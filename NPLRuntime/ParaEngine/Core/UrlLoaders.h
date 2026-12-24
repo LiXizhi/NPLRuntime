@@ -159,6 +159,7 @@ namespace NPL
 namespace ParaEngine
 {
 	class CUrlProcessor;
+	class HttpDownload;
 	class IProcessorWorkerData;
 
 	class AbortController : public std::enable_shared_from_this<AbortController> {
@@ -422,6 +423,9 @@ namespace ParaEngine
 		void SetNeedResumeDownload(bool needResume = false);
 	private:
 		int InvokeCallbackScript(const char* sCode, int nLength);
+#ifndef __EMSCRIPTEN__
+		HttpDownload* m_download = nullptr; // owned by Process for the duration of curl_easy_perform
+#endif
 	public:
 		/** CURLOPT_URL*/
 		string m_url;

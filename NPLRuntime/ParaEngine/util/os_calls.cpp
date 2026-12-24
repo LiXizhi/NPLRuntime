@@ -76,14 +76,12 @@ void* ParaEngine::LoadLibrary(const char *pcDllname, int iMode)
 	if (!(CFileUtils::IsAbsolutePath(sDllName)) && sDllName.find_first_of("/\\"))
 	{
 		string sDllFullpath;
-		if (ParaEngine::ParaEngineSettings::GetSingleton().Is64BitsSystem()) {
-			sDllFullpath = CParaFile::GetAbsolutePath("bin64/" + sDllName, CParaFile::GetCurDirectory(CParaFile::APP_ROOT_DIR));
-			if (!CParaFile::DoesFileExist(sDllFullpath.c_str())) {
-				sDllFullpath = CParaFile::GetAbsolutePath(sDllName, CParaFile::GetCurDirectory(CParaFile::APP_ROOT_DIR));
-			}
-		} else {
+		// A dual-tree developer launcher already lives in bin64. A packaged
+		// root executable must not prefer stale plugins left in that folder.
+		if (CGlobals::GetApp() && sDllName.find_first_of("/\\") == std::string::npos)
+			sDllFullpath = CParaFile::GetAbsolutePath(sDllName, CParaFile::GetCurDirectory(CParaFile::APP_EXECUTABLE_DIR));
+		if (sDllFullpath.empty() || !CParaFile::DoesFileExist(sDllFullpath.c_str()))
 			sDllFullpath = CParaFile::GetAbsolutePath(sDllName, CParaFile::GetCurDirectory(CParaFile::APP_ROOT_DIR));
-		}
 		if (!CParaFile::DoesFileExist(sDllFullpath.c_str()))
 		{
 			sDllFullpath = CParaFile::GetAbsolutePath(sDllName, CParaFile::GetCurDirectory(CParaFile::APP_DEV_DIR));

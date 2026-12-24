@@ -318,8 +318,22 @@ float3 ApplyDistanceFog(float3 color, float depth, float3 cameraEye)
 	return lerp(color, horizon, lerp(haze, haze * (2.0 - haze), rainStrength));
 }
 
+#include "composite_fl93.h"
+
+#ifdef PARA_FL_9_3
+float4 ResolveLite93(float2 uv)
+{
+	float z = tex2D(depthSampler, uv).r;
+	float4 color = LightScene93(uv, sunIntensity);
+	return distantWins(liteFarDepth(uv), z, uv * screenParam, DistantBand) ? tex2D(colorSampler, uv) : color;
+}
+#endif
+
 float4 Composite1PS(VSOutput input):COLOR
 {
+#ifdef PARA_FL_9_3
+	return ResolveLite93(input.texCoord);
+#else
 	float2 texCoord = input.texCoord;
 	float4 color = tex2D(colorSampler, texCoord);
 
@@ -437,11 +451,15 @@ float4 Composite1PS(VSOutput input):COLOR
 	// Put color into gamma space for correct display
 	// color.rgb = pow(color.rgb, (1.0f / 2.2f)); 
 	return float4(color.rgb, 1.0);
+#endif
 }
 
 // without water reflection
 float4 CompositeLitePS(VSOutput input):COLOR
 {
+#ifdef PARA_FL_9_3
+	return ResolveLite93(input.texCoord);
+#else
 	float2 texCoord = input.texCoord;
 	float4 color = tex2D(colorSampler, texCoord);
 	
@@ -487,10 +505,14 @@ float4 CompositeLitePS(VSOutput input):COLOR
 		color.xyz = ApplyDistanceFog(color.xyz, depth, input.CameraEye);
 	}
 	return color;
+#endif
 }
 
 float4 CompositeFXAA(VSOutput input) :COLOR
 {
+#ifdef PARA_FL_9_3
+	return FilterEdges93(input.texCoord);
+#else
 	float4 color = FxaaPixelShader(
 		input.texCoord,							// FxaaFloat2 pos,
 		FxaaFloat4(0.0f, 0.0f, 0.0f, 0.0f),		// FxaaFloat4 fxaaConsolePosPos,
@@ -522,6 +544,7 @@ float4 CompositeFXAA(VSOutput input) :COLOR
 		color.rgb = pow(WaterTransmission(linearColor, path, daylight), 1.0f / 2.2f);
 	}
 	return color;
+#endif
 }
 
 technique Default_Normal

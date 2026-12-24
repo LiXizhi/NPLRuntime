@@ -147,6 +147,20 @@ void ParaEngine::BlockReadWriteLock::BeginWrite(size_t nWriterId, const char* jo
 	}
 }
 
+bool ParaEngine::BlockReadWriteLock::TryBeginWrite(const char* job)
+{
+	std::unique_lock<std::mutex> guard(m_mutex, std::try_to_lock);
+	if (!guard.owns_lock() || m_nWaitingWriters != 0 || !StartWrite(GetCurrentThreadId()))
+		return false;
+	m_writelock_recursive_depth = 1;
+	if (m_trace)
+	{
+		m_trace->writer = {GetCurrentThreadId(), job, GetTimeUS()};
+		m_trace->requested = 0;
+	}
+	return true;
+}
+
 void ParaEngine::BlockReadWriteLock::EndWrite()
 {
 	std::unique_lock<std::mutex> Lock_(m_mutex);

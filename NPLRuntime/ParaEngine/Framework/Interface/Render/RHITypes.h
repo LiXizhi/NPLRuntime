@@ -64,6 +64,8 @@ namespace ParaEngine
 				if (featureLevel >= 300) return 3;
 				return (featureLevel >= 200) ? 2 : 0;
 			case ERHIBackend::D3D12:
+				// The D3D12 context accepts only devices that passed the SM 6.0 query.
+				return 6;
 			case ERHIBackend::Vulkan:
 			case ERHIBackend::Metal:
 			case ERHIBackend::WebGPU:

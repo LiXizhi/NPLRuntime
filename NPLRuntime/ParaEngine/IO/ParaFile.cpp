@@ -7,6 +7,7 @@
 // Notes: 
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include <climits>
 #include <zlib.h>
 #include "UrlLoaders.h"
 #include "AsyncLoader.h"
@@ -18,6 +19,9 @@
 #include "util/StringBuilder.h"
 #include "ParaEngineSettings.h"
 #include "ParaFile.h"
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+#include "NPL/DownloadFileWork.h"
+#endif
 #include "util/CommonFileDialog.h"
 
 /**@def define this to build with a hook on CParaFile::Open(), so that file open activity will be logged by CFileLogger*/
@@ -372,11 +376,8 @@ bool CParaFile::CreateDirectory(const char* filename)
 
 bool CParaFile::CreateNewFile(const char* filename, bool bAutoMakeFilePath)
 {
-#ifdef WIN32
-	// A truncated name could truncate an unrelated file.
 	if (!filename || !*filename || strlen(filename) >= MAX_PARAFILE_LINE_LENGTH)
 		return false;
-#endif
 	string sFile;
 	CParaFile::ToCanonicalFilePath(sFile, filename);
 	if (bAutoMakeFilePath)
@@ -387,23 +388,12 @@ bool CParaFile::CreateNewFile(const char* filename, bool bAutoMakeFilePath)
 		}
 	}
 
-	bool bSuc = OpenFile(sFile.c_str(), false);
-	if (bSuc)
-	{
-		// truncate the file to zero size.
-#ifdef WIN32
-		if (!TrySetFilePointer(0, FILE_BEGIN) || !SetEndOfFile() || !TrySetFilePointer(0, FILE_BEGIN))
-		{
-			close();
-			return false;
-		}
-#else
-		SetFilePointer(0, FILE_BEGIN);
-		SetEndOfFile();
-		SetFilePointer(0, FILE_BEGIN);
-#endif
-	}
-	return bSuc;
+	return OpenFileImpl(sFile.c_str(), DiskFileMode::Truncate, nullptr, false, FILE_ON_DISK);
+}
+
+bool CParaFile::OpenAppendFile(const char* filename)
+{
+	return OpenFileImpl(filename, DiskFileMode::Append, nullptr, false, FILE_ON_DISK);
 }
 
 int CParaFile::OpenAssetFile(const char* filename, bool bDownloadIfNotUpToDate, const char* relativePath)
@@ -784,6 +774,13 @@ bool ParaEngine::CParaFile::OpenFile(CArchive *pArchive, const char* filename, b
 
 bool CParaFile::OpenFile(const char* sfilename, bool bReadyOnly, const char* relativePath, bool bUseCompressed, uint32 dwWhereToOpen)
 {
+	return OpenFileImpl(sfilename, bReadyOnly ? DiskFileMode::Read : DiskFileMode::Update,
+		relativePath, bUseCompressed, bReadyOnly ? dwWhereToOpen : FILE_ON_DISK);
+}
+
+bool CParaFile::OpenFileImpl(const char* sfilename, DiskFileMode mode, const char* relativePath, bool bUseCompressed, uint32 dwWhereToOpen)
+{
+	const bool bReadyOnly = mode == DiskFileMode::Read;
 	if(sfilename == NULL || sfilename[0] == '\0'){
 		m_eof = true;
 		return false;
@@ -845,8 +842,8 @@ bool CParaFile::OpenFile(const char* sfilename, bool bReadyOnly, const char* rel
 			filename[j] = sfilename[i];
 	}
 #ifdef WIN32
-	// Normalize resource lookups before searching both disk and packages.
-	// Never trim a writable filename or use a truncated destination.
+	// Match legacy Windows resource lookups, including names inside packages.
+	// Do not redirect a write to a different file by trimming its name.
 	if (bReadyOnly)
 	{
 		while (j > 0 && filename[j - 1] == ' ')
@@ -854,10 +851,11 @@ bool CParaFile::OpenFile(const char* sfilename, bool bReadyOnly, const char* rel
 		if (j == 0)
 			return false;
 	}
-	else if (sfilename[i] != '\0')
-		return false;
 #endif
 	filename[j] = '\0';
+
+	if (!bReadyOnly && sfilename[i] != '\0')
+		return false;
 
 	/// append the relative path
 	if (relativePath != NULL)
@@ -888,7 +886,7 @@ bool CParaFile::OpenFile(const char* sfilename, bool bReadyOnly, const char* rel
 		}
 	}
 
-	if (m_filename.empty())
+	if (!bReadyOnly || m_filename.empty())
 		m_filename = filename;
 
 	if (CFileReplaceMap::GetSingleton().ReplaceFile(m_filename))
@@ -904,6 +902,9 @@ bool CParaFile::OpenFile(const char* sfilename, bool bReadyOnly, const char* rel
 			/// for ready-only file, we will read everything in to the buffer, and close the file handle
 			if ((dwWhereToOpen & FILE_ON_DISK)>0 && GetDiskFilePriority() >= 0)
 			{
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+				DownloadFileWork::DiskCall io(DownloadFileWork::OpenTarget::Matches(this));
+#endif
 				FileData data = CFileUtils::GetDataFromFile(filename);
 				if (!data.isNull())
 				{
@@ -966,6 +967,9 @@ bool CParaFile::OpenFile(const char* sfilename, bool bReadyOnly, const char* rel
 
 			if (!succ && GetDiskFilePriority()<0 && (dwWhereToOpen & FILE_ON_DISK)>0)
 			{
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+				DownloadFileWork::DiskCall io(DownloadFileWork::OpenTarget::Matches(this));
+#endif
 				FileData data = CFileUtils::GetDataFromFile(filename);
 				if (!data.isNull())
 				{
@@ -1005,8 +1009,10 @@ bool CParaFile::OpenFile(const char* sfilename, bool bReadyOnly, const char* rel
 	}
 	else
 	{
-		// Buffer-only readers must not dereference a disk stream.
-		m_eof = true;
+		m_eof = true; // Buffer-only parsers cannot use a stream handle.
+		m_lastRead = m_lastWrite = false;
+		m_curPos = 0;
+		m_size = 0;
 
 		if (m_filename == "<memory>")
 		{
@@ -1017,17 +1023,23 @@ bool CParaFile::OpenFile(const char* sfilename, bool bReadyOnly, const char* rel
 		}
 		else
 		{
-			FileHandle fileHandle = CFileUtils::OpenFile(filename, true, true);
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+			DownloadFileWork::DiskCall io(DownloadFileWork::OpenTarget::Matches(this));
+#endif
+			FileHandle fileHandle = CFileUtils::OpenFile(filename, mode);
 
 			if (fileHandle.IsValid())
 			{
 				m_handle = fileHandle;
 				m_bDiskFileOpened = true;
 #ifdef WIN32
-				m_lastRead = m_lastWrite = false;
 				m_restoreLastModifiedTimeAfterClose = false;
-				m_curPos = 0;
 #endif
+				if (mode == DiskFileMode::Append && !SetFilePointer(0, FILE_END))
+				{
+					close();
+					return false;
+				}
 				return true;
 			}
 			else
@@ -1051,108 +1063,74 @@ bool CParaFile::SetEndOfFile()
 {
 	if (m_bDiskFileOpened)
 	{
-#ifdef WIN32
 		if (!CFileUtils::SetEndOfFile(m_handle))
 			return false;
 		m_lastRead = m_lastWrite = false;
 		return true;
-#else
-		return CFileUtils::SetEndOfFile(m_handle);
-#endif
 	}
 	else if (m_bMemoryFile)
 	{
 		ToStringBuilder(this)->resize(m_curPos);
+		m_buffer = ToStringBuilder(this)->str();
 		m_size = m_curPos;
 		m_eof = true;
-#ifdef WIN32
-		m_buffer = ToStringBuilder(this)->str();
 		return true;
-#endif
 	}
 	return false;
 }
 
 
-#ifdef WIN32
-void CParaFile::SetFilePointer(int lDistanceToMove, int dwMoveMethod)
-{
-	TrySetFilePointer(lDistanceToMove, dwMoveMethod);
-}
-
-bool CParaFile::TrySetFilePointer(int lDistanceToMove, int dwMoveMethod)
-#else
-void CParaFile::SetFilePointer(int lDistanceToMove, int dwMoveMethod)
-#endif
+bool CParaFile::SetFilePointer(int lDistanceToMove, int dwMoveMethod)
 {
 	if (m_bDiskFileOpened)
 	{
-#ifdef WIN32
 		if (!CFileUtils::SetFilePointer(m_handle, lDistanceToMove, dwMoveMethod))
 			return false;
+		const int pos = CFileUtils::GetFilePosition(m_handle);
+		if (pos < 0)
+			return false;
+		m_curPos = pos;
 		m_lastRead = m_lastWrite = false;
-#else
-		CFileUtils::SetFilePointer(m_handle, lDistanceToMove, dwMoveMethod);
-#endif
-		if (dwMoveMethod == FILE_BEGIN)
-		{
-			m_curPos = lDistanceToMove;
-		}
-		else if (dwMoveMethod == FILE_END)
-		{
-			m_curPos = getPos();
-		}
-		else if (dwMoveMethod == FILE_CURRENT)
-		{
-			m_curPos += lDistanceToMove;
-		}
+		return true;
 	}
 	else if (m_bMemoryFile)
 	{
-		if (dwMoveMethod == FILE_BEGIN)
-		{
-			m_curPos = lDistanceToMove;
-		}
-		else if (dwMoveMethod == FILE_END)
-		{
-			m_curPos = ToStringBuilder(this)->size() - lDistanceToMove;
-		}
-		else if (dwMoveMethod == FILE_CURRENT)
-		{
-			m_curPos += lDistanceToMove;
-		}
+		if (dwMoveMethod != FILE_BEGIN && dwMoveMethod != FILE_CURRENT && dwMoveMethod != FILE_END)
+			return false;
+		const int64 base = dwMoveMethod == FILE_BEGIN ? 0 : dwMoveMethod == FILE_END ? m_size : m_curPos;
+		const int64 pos = base + lDistanceToMove;
+		if (pos < 0 || pos > INT_MAX)
+			return false;
+		m_curPos = static_cast<size_t>(pos);
+		m_eof = m_curPos >= m_size;
+		return true;
 	}
-#ifdef WIN32
-	return m_bDiskFileOpened || m_bMemoryFile;
-#endif
+	return false;
 }
 
 size_t CParaFile::read(void* dest, size_t bytes)
 {
+	if (!dest || bytes == 0)
+		return 0;
 	if (!m_bDiskFileOpened)
 	{
-		if (m_eof) return 0;
-
-		size_t rpos = m_curPos + bytes;
-		if (rpos >= m_size) {
-			bytes = m_size - m_curPos;
+		if (m_eof || m_curPos >= m_size)
+		{
 			m_eof = true;
+			return 0;
 		}
-
-		memcpy(dest, &(m_buffer[m_curPos]), bytes);
-
-		m_curPos = rpos;
-
+		bytes = (std::min)(bytes, m_size - m_curPos);
+		memcpy(dest, m_buffer + m_curPos, bytes);
+		m_curPos += bytes;
+		m_eof = m_curPos == m_size;
 		return bytes;
 	}
 	else
 	{
-#ifdef WIN32
-		if (m_lastWrite && !TrySetFilePointer(0, FILE_CURRENT))
+		if (m_lastWrite && !SetFilePointer(0, FILE_CURRENT))
 			return 0;
 		m_lastRead = true;
-#endif
-		int bytesRead = CFileUtils::ReadBytes(m_handle, dest, bytes);
+		const int bytesRead = CFileUtils::ReadBytes(m_handle, dest, static_cast<int>((std::min)(bytes, size_t(INT_MAX))));
 		m_curPos += bytesRead;
 		return bytesRead;
 	}
@@ -1160,14 +1138,14 @@ size_t CParaFile::read(void* dest, size_t bytes)
 
 int CParaFile::write(const void* src, int bytes)
 {
+	if (!src || bytes <= 0)
+		return 0;
 	if (m_bDiskFileOpened)
 	{
-#ifdef WIN32
-		if (m_lastRead && !TrySetFilePointer(0, FILE_CURRENT))
+		if (m_lastRead && !SetFilePointer(0, FILE_CURRENT))
 			return 0;
 		m_lastWrite = true;
-#endif
-		DWORD bytesWritten = CFileUtils::WriteBytes(m_handle, src, bytes);
+		const int bytesWritten = CFileUtils::WriteBytes(m_handle, src, bytes);
 		m_curPos += bytesWritten;
 		return bytesWritten;
 	}
@@ -1186,6 +1164,8 @@ int CParaFile::write(const void* src, int bytes)
 		}
 		m_size = pBuilder->size();
 		m_buffer = pBuilder->str();
+		m_eof = m_curPos >= m_size;
+		return bytes;
 	}
 	return 0;
 }
@@ -1220,7 +1200,7 @@ bool CParaFile::isEof()
 
 void CParaFile::seek(int offset)
 {
-	if (m_bDiskFileOpened)
+	if (m_bDiskFileOpened || m_bMemoryFile)
 	{
 		SetFilePointer(offset, FILE_BEGIN);
 	}
@@ -1233,7 +1213,7 @@ void CParaFile::seek(int offset)
 
 void CParaFile::seekRelative(int offset)
 {
-	if (! m_bDiskFileOpened)
+	if (!m_bDiskFileOpened && !m_bMemoryFile)
 	{
 		m_curPos += offset;
 		m_eof = (m_curPos >= m_size);
@@ -1246,18 +1226,32 @@ void CParaFile::seekRelative(int offset)
 
 void CParaFile::close()
 {
+	CloseChecked();
+}
+
+bool CParaFile::Flush()
+{
+	if (m_bDiskFileOpened && m_lastRead && !SetFilePointer(0, FILE_CURRENT))
+		return false;
+	return m_bDiskFileOpened ? CFileUtils::FlushFile(m_handle) : m_bMemoryFile;
+}
+
+bool CParaFile::CloseChecked()
+{
+	bool ok = true;
 	if (m_bDiskFileOpened)
 	{
 #ifdef WIN32
-		// Flush the final buffered writes and restore the ZIP timestamps
-		// while the stream still owns the original Windows handle.
+		// Restore after the last buffered write, while the CRT still owns
+		// the original file handle. Always close, even if restoration fails.
 		if (m_restoreLastModifiedTimeAfterClose && m_lastModifiedTime > 0)
-			WriteLastModifiedTime(m_lastModifiedTime);
+			ok = WriteLastModifiedTime(m_lastModifiedTime);
 		m_restoreLastModifiedTimeAfterClose = false;
-		CFileUtils::CloseFile(m_handle);
+		ok = CFileUtils::CloseFile(m_handle) && ok;
 		m_bDiskFileOpened = false;
 #else
-		CFileUtils::CloseFile(m_handle);
+		ok = CFileUtils::CloseFile(m_handle);
+		m_bDiskFileOpened = false;
 		if (m_restoreLastModifiedTimeAfterClose && m_lastModifiedTime > 0)
 		{
 			m_restoreLastModifiedTimeAfterClose = false;
@@ -1274,12 +1268,14 @@ void CParaFile::close()
 	{
 		delete ToStringBuilder(this);
 		m_handle.m_pVoidPtr = NULL;
+		m_bMemoryFile = false;
 	}
 	if (m_bIsOwner && m_buffer)
 		delete[] m_buffer;
 	m_buffer = 0;
 	m_curPos = 0;
 	m_eof = true;
+	return ok;
 }
 
 size_t CParaFile::getSize()
@@ -1288,11 +1284,11 @@ size_t CParaFile::getSize()
 		return m_size;
 	else
 	{
-		int nPos = getPos();
-		SetFilePointer(0, FILE_END);
-		int nSize = getPos();
-		SetFilePointer(nPos, FILE_BEGIN);
-		return nSize;
+		const int nPos = CFileUtils::GetFilePosition(m_handle);
+		if (nPos < 0 || !SetFilePointer(0, FILE_END))
+			return 0;
+		const size_t nSize = m_curPos;
+		return SetFilePointer(nPos, FILE_BEGIN) ? nSize : 0;
 	}
 }
 

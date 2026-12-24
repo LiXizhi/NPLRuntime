@@ -13,6 +13,10 @@
 
 #include "RenderWindowDelegate.h"
 #include "SDL2Application.h"
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+#include <csignal>
+#include <cstdio>
+#endif
 
 using namespace ParaEngine;
 #if defined(WIN32) || defined(_WIN32) || defined(__WIN32__)
@@ -43,12 +47,27 @@ CParaFileUtils* CParaFileUtils::GetInstance()
 
 int main(int argc, char* argv[])
 {
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+	// Pipes used by desktop integrations can close before the writer.
+	std::signal(SIGPIPE, SIG_IGN);
+	size_t forwardFrom = 0;
+#endif
 	std::string sCmdLine;
 	for (int i = 1; i < argc; ++i)
 	{
 		if (argv[i] && argv[i][0] != '\0')
 		{
 			std::string token = argv[i];
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+			// The package supplies startup-only defaults (including its demo
+			// world) before this boundary. Raw invocations forward all argv.
+			if (token == "--forward-args" && !forwardFrom && !sCmdLine.empty() && i + 1 < argc)
+			{
+				forwardFrom = sCmdLine.size() + 1;
+				continue;
+			}
+			token = LinuxDesktopArgument(token);
+#else
 			// Preserve spaces across POSIX argv splitting for key=value or standalone paths
 			if (token.find(' ') != std::string::npos && token.find('"') == std::string::npos)
 			{
@@ -58,13 +77,16 @@ int main(int argc, char* argv[])
 				else
 					token = "\"" + token + "\"";
 			}
+#endif
 			if (!sCmdLine.empty())
 				sCmdLine += " ";
 			sCmdLine += token;
 		}
 	}
 
-	// Single-instance URL protocol (paracraft://) / .p3d forwarding on Linux desktop
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+	// Elect before SDL initialization. A failed send to a busy primary must
+	// never fall through to creating a second renderer.
 	CCommandLineParams cmdParams(sCmdLine.c_str());
 	const char* sSingle = cmdParams.GetAppCommandLineByParam("singleinstance", nullptr);
 	const char* sMulti = cmdParams.GetAppCommandLineByParam("multipleinstance", nullptr);
@@ -74,11 +96,16 @@ int main(int argc, char* argv[])
 		|| sCmdLine.find(".p3d") != std::string::npos;
 	if (!isExplicitMulti && isSingleOrProtocol)
 	{
-		if (CSDL2Application::TryForwardToExistingInstance(sCmdLine))
+		if (forwardFrom >= sCmdLine.size()) return 1;
+		const auto result = CSDL2Application::StartSingleInstance(sCmdLine.substr(forwardFrom));
+		if (result == LinuxInstanceSocket::Result::Forwarded) return 0;
+		if (result == LinuxInstanceSocket::Result::Failed)
 		{
-			return 0;
+			std::fprintf(stderr, "Could not claim or forward to the Linux desktop instance.\n");
+			return 1;
 		}
 	}
+#endif
 
 	CSDL2Application app;
 	if (!app.InitApp(nullptr, sCmdLine.c_str()))

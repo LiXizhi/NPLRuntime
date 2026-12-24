@@ -49,7 +49,16 @@ else()
     # -------------------------------------------------------------------------
     if(NPLRUNTIME_MUJOCO)
         if(MUJOCO_ROOT AND EXISTS "${MUJOCO_ROOT}/include/mujoco/mujoco.h")
-            find_library(_MUJOCO_PREBUILT_LIB NAMES mujoco mujoco310 PATHS "${MUJOCO_ROOT}/lib" "${MUJOCO_ROOT}/bin" NO_DEFAULT_PATH)
+            if(WIN32)
+                # Resolve the same DLL that the installer stages. Windows
+                # binds the API on first use, so no import library is needed.
+                find_file(_MUJOCO_PREBUILT_DLL NAMES mujoco.dll PATHS "${MUJOCO_ROOT}/bin" "${MUJOCO_ROOT}/lib" NO_DEFAULT_PATH NO_CACHE)
+                set(_MUJOCO_PREBUILT_LIB "${_MUJOCO_PREBUILT_DLL}")
+                option(NPLRUNTIME_PREBUILT_MUJOCO_REQUIRES_AVX "The bundled Windows MuJoCo DLL requires AVX" ON)
+                set(NPL_MUJOCO_REQUIRES_AVX ${NPLRUNTIME_PREBUILT_MUJOCO_REQUIRES_AVX})
+            else()
+                find_library(_MUJOCO_PREBUILT_LIB NAMES mujoco mujoco310 PATHS "${MUJOCO_ROOT}/lib" "${MUJOCO_ROOT}/bin" NO_DEFAULT_PATH)
+            endif()
             if(NOT _MUJOCO_PREBUILT_LIB)
                 message(FATAL_ERROR "MUJOCO_ROOT specified (${MUJOCO_ROOT}), but mujoco library was not found under lib/ or bin/")
             endif()
@@ -58,17 +67,6 @@ else()
                 IMPORTED_LOCATION "${_MUJOCO_PREBUILT_LIB}"
                 INTERFACE_INCLUDE_DIRECTORIES "${MUJOCO_ROOT}/include"
             )
-            if(WIN32 AND EXISTS "${MUJOCO_ROOT}/bin/mujoco.dll")
-                set_target_properties(mujoco::mujoco PROPERTIES
-                    IMPORTED_IMPLIB "${_MUJOCO_PREBUILT_LIB}"
-                    IMPORTED_LOCATION "${MUJOCO_ROOT}/bin/mujoco.dll"
-                )
-            elseif(WIN32 AND EXISTS "${MUJOCO_ROOT}/lib/mujoco.dll")
-                set_target_properties(mujoco::mujoco PROPERTIES
-                    IMPORTED_IMPLIB "${_MUJOCO_PREBUILT_LIB}"
-                    IMPORTED_LOCATION "${MUJOCO_ROOT}/lib/mujoco.dll"
-                )
-            endif()
             set(NPL_HAS_DESKTOP_MUJOCO TRUE)
             message(STATUS "Robotics: Using prebuilt MuJoCo from ${MUJOCO_ROOT}")
         elseif(EXISTS "${ROBOT_DEPENDENCY_ROOT}/mujoco-3.10.0/CMakeLists.txt")
@@ -108,6 +106,9 @@ else()
             endif()
 
             add_subdirectory("${ROBOT_DEPENDENCY_ROOT}/mujoco-3.10.0" "${CMAKE_BINARY_DIR}/mujoco-3.10.0" EXCLUDE_FROM_ALL)
+            if(WIN32 AND (MUJOCO_ENABLE_AVX OR MUJOCO_ENABLE_AVX_INTRINSICS))
+                set(NPL_MUJOCO_REQUIRES_AVX ON)
+            endif()
             if(TARGET mujoco)
                 set_target_properties(mujoco PROPERTIES DEBUG_POSTFIX "_d")
                 if(NOT MSVC)
@@ -155,13 +156,21 @@ else()
     # 2. Desktop ONNX Runtime 1.27.1
     # -------------------------------------------------------------------------
     if(NPLRUNTIME_ONNXRUNTIME)
+        if(WIN32)
+            option(NPLRUNTIME_ONNX_REQUIRES_AVX "The bundled Windows ONNX Runtime DLL requires AVX" OFF)
+        endif()
         if(ONNXRUNTIME_ROOT AND (EXISTS "${ONNXRUNTIME_ROOT}/include/onnxruntime_cxx_api.h" OR EXISTS "${ONNXRUNTIME_ROOT}/include/onnxruntime/core/session/onnxruntime_cxx_api.h"))
             if(EXISTS "${ONNXRUNTIME_ROOT}/include/onnxruntime_cxx_api.h")
                 set(_ORT_INC_DIR "${ONNXRUNTIME_ROOT}/include")
             else()
                 set(_ORT_INC_DIR "${ONNXRUNTIME_ROOT}/include/onnxruntime/core/session")
             endif()
-            find_library(_ORT_PREBUILT_LIB NAMES onnxruntime PATHS "${ONNXRUNTIME_ROOT}/lib" "${ONNXRUNTIME_ROOT}/bin" NO_DEFAULT_PATH)
+            if(WIN32)
+                find_file(_ORT_PREBUILT_DLL NAMES onnxruntime.dll PATHS "${ONNXRUNTIME_ROOT}/lib" "${ONNXRUNTIME_ROOT}/bin" NO_DEFAULT_PATH NO_CACHE)
+                set(_ORT_PREBUILT_LIB "${_ORT_PREBUILT_DLL}")
+            else()
+                find_library(_ORT_PREBUILT_LIB NAMES onnxruntime PATHS "${ONNXRUNTIME_ROOT}/lib" "${ONNXRUNTIME_ROOT}/bin" NO_DEFAULT_PATH)
+            endif()
             if(NOT _ORT_PREBUILT_LIB)
                 message(FATAL_ERROR "ONNXRUNTIME_ROOT specified (${ONNXRUNTIME_ROOT}), but onnxruntime library was not found under lib/ or bin/")
             endif()
@@ -170,17 +179,6 @@ else()
                 IMPORTED_LOCATION "${_ORT_PREBUILT_LIB}"
                 INTERFACE_INCLUDE_DIRECTORIES "${_ORT_INC_DIR}"
             )
-            if(WIN32 AND EXISTS "${ONNXRUNTIME_ROOT}/lib/onnxruntime.dll")
-                set_target_properties(onnxruntime::onnxruntime PROPERTIES
-                    IMPORTED_IMPLIB "${_ORT_PREBUILT_LIB}"
-                    IMPORTED_LOCATION "${ONNXRUNTIME_ROOT}/lib/onnxruntime.dll"
-                )
-            elseif(WIN32 AND EXISTS "${ONNXRUNTIME_ROOT}/bin/onnxruntime.dll")
-                set_target_properties(onnxruntime::onnxruntime PROPERTIES
-                    IMPORTED_IMPLIB "${_ORT_PREBUILT_LIB}"
-                    IMPORTED_LOCATION "${ONNXRUNTIME_ROOT}/bin/onnxruntime.dll"
-                )
-            endif()
             set(NPL_HAS_DESKTOP_ONNXRUNTIME TRUE)
             message(STATUS "Robotics: Using prebuilt ONNX Runtime from ${ONNXRUNTIME_ROOT}")
         elseif(EXISTS "${ONNXRUNTIME_SOURCE_ROOT}/tools/ci_build/build.py")

@@ -72,6 +72,25 @@ namespace
 	}
 
 #ifdef _WIN32
+	// A partially compiled effect is still serializable. Pass indices are part of
+	// the contract with the engine and NPL, so validate the extracted layout too.
+	bool HasCompleteLayout(const FxParsedDocument& doc, const FxCompiledEffect& effect)
+	{
+		if (effect.techniques.size() != doc.techniques.size())
+			return false;
+		for (size_t i = 0; i < doc.techniques.size(); ++i)
+		{
+			const auto& expected = doc.techniques[i];
+			const auto& actual = effect.techniques[i];
+			if (actual.name != expected.name || actual.passes.size() != expected.passes.size())
+				return false;
+			for (size_t j = 0; j < expected.passes.size(); ++j)
+				if (actual.passes[j].name != expected.passes[j].name)
+					return false;
+		}
+		return true;
+	}
+
 	bool WriteWindowsResources(const fs::path& rcPath, int count, char** inputs)
 	{
 		const std::vector<EShaderTarget> targets = { EShaderTarget::DXIL_SM60, EShaderTarget::DXBC_SM50,
@@ -79,6 +98,7 @@ namespace
 		std::ostringstream rc;
 		rc << "#include <winres.h>\n";
 		std::set<std::string> resourceNames;
+		bool completeSM6 = count > 0;
 		for (int i = 0; i < count; ++i)
 		{
 			fs::path fx = inputs[i];
@@ -94,14 +114,47 @@ namespace
 			const auto pfx = rcPath.parent_path() / fx.filename().replace_extension(".pfxz");
 			std::vector<uint8_t> bytes;
 			std::string error;
-			if (key.empty() || !CFxCompiler::CompileMultiTargetPFX(expanded, filename, targets, bytes, error)
-				|| !WriteCompressedEffect(pfx, bytes))
+			FxParsedDocument doc;
+			if (key.empty() || !CFxParserV2::Parse(expanded, filename, doc, error)
+				|| !CFxCompiler::CompileMultiTargetPFX(expanded, filename, targets, bytes, error))
 			{
 				std::cerr << "[parafxc] Failed to pack " << fx << ": " << error << "\n";
 				return false;
 			}
+			FxCompiledEffect sm6, sm5, sm4, fl93;
+			if (!CFxCompiler::ExtractTargetFromPFX(bytes.data(), bytes.size(), EShaderTarget::DXBC_SM40_93, fl93) ||
+				!HasCompleteLayout(doc, fl93))
+			{
+				std::cerr << "[parafxc] Incomplete FL 9_3 techniques or passes for " << fx << "\n";
+				return false;
+			}
+			if (!CFxCompiler::ExtractTargetFromPFX(bytes.data(), bytes.size(), EShaderTarget::DXBC_SM50, sm5) ||
+				!CFxCompiler::ExtractTargetFromPFX(bytes.data(), bytes.size(), EShaderTarget::DXBC_SM40, sm4) ||
+				!HasCompleteLayout(doc, sm5) || !HasCompleteLayout(doc, sm4))
+			{
+				std::cerr << "[parafxc] Missing D3D11 fallback for " << fx << "\n";
+				return false;
+			}
+			if (!CFxCompiler::ExtractTargetFromPFX(bytes.data(), bytes.size(), EShaderTarget::DXIL_SM60, sm6) ||
+				!HasCompleteLayout(doc, sm6))
+			{
+				completeSM6 = false;
+				std::cerr << "[parafxc] Incomplete DXIL for " << fx << ", disabling D3D12 in this build\n";
+			}
+			if (!WriteCompressedEffect(pfx, bytes))
+			{
+				std::cerr << "[parafxc] Cannot write " << pfx << "\n";
+				return false;
+			}
 			if (resourceNames.insert(key).second)
 				rc << key << " RCDATA \"" << pfx.generic_string() << "\"\n";
+		}
+		if (completeSM6)
+		{
+			rc << "PARA_SM6_EFFECTS RCDATA BEGIN\n";
+			for (const auto& name : resourceNames)
+				rc << "\"" << name << "\"" << (name == *resourceNames.rbegin() ? "\n" : ",\n");
+			rc << "END\n";
 		}
 		std::ofstream output(rcPath, std::ios::binary);
 		output << rc.str();
@@ -151,6 +204,7 @@ namespace
 
 		std::vector<EShaderTarget> targets;
 #ifdef _WIN32
+		targets.push_back(EShaderTarget::DXBC_SM40_93);
 		targets.push_back(EShaderTarget::DXBC_SM40);
 		targets.push_back(EShaderTarget::DXBC_SM50);
 		targets.push_back(EShaderTarget::DXIL_SM60);
@@ -200,18 +254,20 @@ namespace
 					fileOk = false;
 					failReason += std::string("  [") + TargetName(target) + "] " + compErr + "\n";
 				}
-			}
-
 #ifdef _WIN32
-			{
-				FxCompiledEffect fl93Effect;
-				std::string fl93Err;
-				if (CFxCompiler::CompileParsed(doc, EShaderTarget::DXBC_SM40_93, fl93Effect, fl93Err))
+				else if (target == EShaderTarget::DXBC_SM50)
 				{
-					++fl93CompatibleCount;
+					std::vector<uint8_t> single;
+					FxCompiledEffect wrong;
+					if (!compiled.SerializeToPFX(single) ||
+						CFxCompiler::ExtractTargetFromPFX(single.data(), single.size(), EShaderTarget::DXIL_SM60, wrong))
+					{
+						fileOk = false;
+						failReason += "  [PFX] Expected a single SM5 effect to be rejected as SM6\n";
+					}
 				}
-			}
 #endif
+			}
 
 			if (fileOk)
 			{
@@ -232,6 +288,18 @@ namespace
 							fileOk = false;
 							failReason += std::string("  [PFX Extract ") + TargetName(target) + "] failed\n";
 						}
+#ifdef _WIN32
+						else if (target == EShaderTarget::DXBC_SM40_93)
+						{
+							if (HasCompleteLayout(doc, roundtrip))
+								++fl93CompatibleCount;
+							else
+							{
+								fileOk = false;
+								failReason += "  [FL 9_3] Incomplete techniques or passes\n";
+							}
+						}
+#endif
 					}
 				}
 			}

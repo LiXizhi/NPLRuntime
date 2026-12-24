@@ -45,6 +45,12 @@ using namespace luabind;
 #include "NPLHelper.h"
 #include "ParaScriptingIO.h"
 #include "zlib.h"
+#include <climits>
+#ifdef _WIN32
+#include <atomic>
+#include <memory>
+#include <thread>
+#endif
 
 #include "memdebug.h"
 
@@ -1484,213 +1490,183 @@ namespace ParaScripting
 		return ToJson2(output, false);
 	}
 
+	namespace
+	{
+		// Only snapshot inputs and publish results on the NPL thread. The
+		// same codec implements the synchronous API and detached save work.
+		struct NplCodec
+		{
+			std::string content, result;
+			int windowBits = 15, level = Z_DEFAULT_COMPRESSION;
+			bool decompress = false;
+			const char* error = nullptr;
+
+			bool Read(const object& options, bool decode)
+			{
+				if (type(options) != LUA_TTABLE) return false;
+				decompress = decode;
+				std::string method;
+				NPL::NPLHelper::LuaObjectToString(options["method"], method);
+				NPL::NPLHelper::LuaObjectToString(options["content"], content);
+				if (type(options["windowBits"]) == LUA_TNUMBER)
+					windowBits = object_cast<int>(options["windowBits"]);
+				if (!decompress && type(options["level"]) == LUA_TNUMBER)
+					level = object_cast<int>(options["level"]);
+				if (!decompress && content.empty()) return false;
+				if (method == "gzip")
+				{
+					// Preserve the original gzip offset and raw zlib modes.
+					if (windowBits > INT_MAX - 16 || windowBits < INT_MIN + 16) return false;
+					windowBits += windowBits > 0 ? 16 : -16;
+				}
+				return method == "zlib" || method == "gzip";
+			}
+
+			void Run()
+			{
+				z_stream zs = {};
+				const int init = decompress ? inflateInit2(&zs, windowBits) :
+					deflateInit2(&zs, level, Z_DEFLATED, windowBits, 8, Z_DEFAULT_STRATEGY);
+				if (init != Z_OK)
+				{
+					error = decompress ? "NPL::Decompress inflateInit failed while decompressing." :
+						"NPL::Compress deflateInit failed while compressing.";
+					return;
+				}
+				struct EndStream
+				{
+					z_stream* stream;
+					bool decode;
+					~EndStream() { if (decode) inflateEnd(stream); else deflateEnd(stream); }
+				} endStream{ &zs, decompress };
+
+				zs.next_in = reinterpret_cast<Bytef*>(&content[0]);
+				zs.avail_in = static_cast<uInt>(content.size());
+				char buffer[NPL_ZLIB_CHUNK];
+				int ret;
+				do
+				{
+					zs.next_out = reinterpret_cast<Bytef*>(buffer);
+					zs.avail_out = sizeof(buffer);
+					ret = decompress ? inflate(&zs, Z_NO_FLUSH) : deflate(&zs, Z_FINISH);
+					result.append(buffer, sizeof(buffer) - zs.avail_out);
+				} while (ret == Z_OK);
+				if (ret != Z_STREAM_END)
+					error = decompress ? "NPL::Decompress inflateInit an error occurred that was not EOF" :
+						"NPL::Compress failed an error occurred that was not EOF.";
+			}
+
+			bool Publish(const object& options) const
+			{
+				if (error)
+				{
+					OUTPUT_LOG("warning: %s\n", error);
+					return false;
+				}
+				options["result"] = result;
+				return true;
+			}
+		};
+
+#ifdef _WIN32
+		struct SaveCodecJob
+		{
+			NplCodec codec;
+			std::atomic<bool> done{false};
+			std::thread worker;
+
+			void Run() noexcept
+			{
+				try { codec.Run(); }
+				catch (...) { codec.error = "NPL save codec could not process input."; }
+				std::string().swap(codec.content);
+				done.store(true);
+			}
+
+			~SaveCodecJob() { if (worker.joinable()) worker.join(); }
+		};
+
+		thread_local std::unique_ptr<SaveCodecJob> saveCodec;
+
+		// Root the original table across coroutine switches and collections.
+		// A registry is shared by one VM's coroutines, not other NPL states.
+		// The worker and the thread-local destructor never touch the VM.
+		void SetCodecTable(lua_State* L, const object* options)
+		{
+			lua_pushlightuserdata(L, saveCodec.get());
+			if (options) options->push(L);
+			else lua_pushnil(L);
+			lua_rawset(L, LUA_REGISTRYINDEX);
+		}
+
+		bool OwnsCodec(lua_State* L, const object& options, bool discard)
+		{
+			lua_pushlightuserdata(L, saveCodec.get());
+			lua_rawget(L, LUA_REGISTRYINDEX);
+			bool match = lua_istable(L, -1) != 0;
+			if (match && !discard)
+			{
+				options.push(L);
+				match = lua_rawequal(L, -1, -2) != 0;
+				lua_pop(L, 1);
+			}
+			lua_pop(L, 1);
+			return match;
+		}
+#endif
+	}
+
 	bool CNPL::Compress(const object& output)
 	{
-		if (type(output) == LUA_TTABLE)
-		{
-			std::string sMethod, content, outstring;
-			NPL::NPLHelper::LuaObjectToString(output["method"], sMethod);
-			NPL::NPLHelper::LuaObjectToString(output["content"], content);
-
-			int windowBits = 15;
-			if (type(output["windowBits"]) == LUA_TNUMBER)
-			{
-				windowBits = object_cast<int>(output["windowBits"]);
-			}
-			int compressionlevel = Z_DEFAULT_COMPRESSION;
-			if (type(output["level"]) == LUA_TNUMBER)
-			{
-				compressionlevel = object_cast<int>(output["level"]);
-			}
-
-
-			if (content.empty())
-				return false;
-			if (sMethod == "zlib")
-			{
-				z_stream zs;
-				memset(&zs, 0, sizeof(z_stream));
-
-				if (deflateInit2(&zs, compressionlevel, Z_DEFLATED, windowBits, 8, Z_DEFAULT_STRATEGY) != Z_OK)
-				{
-					OUTPUT_LOG("warning: NPL::Compress deflateInit failed while compressing.\n");
-					return false;
-				}
-
-				zs.next_in = (Bytef*)content.c_str();
-				// set the z_stream's input
-				zs.avail_in = (int)content.size();
-
-				int ret;
-				char outbuffer[NPL_ZLIB_CHUNK];
-				// retrieve the compressed bytes blockwise
-				do {
-					zs.next_out = reinterpret_cast<Bytef*>(outbuffer);
-					zs.avail_out = sizeof(outbuffer);
-
-					ret = deflate(&zs, Z_FINISH);
-
-					if (outstring.size() < zs.total_out) {
-						// append the block to the output string
-						outstring.append(outbuffer,
-							zs.total_out - outstring.size());
-					}
-				} while (ret == Z_OK);
-
-				deflateEnd(&zs);
-
-				if (ret != Z_STREAM_END) {
-					OUTPUT_LOG("warning: NPL::Compress failed an error occurred that was not EOF.\n");
-					return false;
-				}
-				output["result"] = outstring;
-				return true;
-			}
-			else if (sMethod == "gzip")
-			{
-				z_stream zs;
-				memset(&zs, 0, sizeof(z_stream));
-
-				windowBits = (windowBits > 0) ? (windowBits + 16) : (windowBits - 16);
-
-				if (deflateInit2(&zs, compressionlevel, Z_DEFLATED, windowBits, 8, Z_DEFAULT_STRATEGY) != Z_OK)
-				{
-					OUTPUT_LOG("warning: NPL::Compress deflateInit failed while compressing.\n");
-					return false;
-				}
-
-				zs.next_in = (Bytef*)content.c_str();
-				// set the z_stream's input
-				zs.avail_in = (int)content.size();
-
-				int ret;
-				char outbuffer[NPL_ZLIB_CHUNK];
-				// retrieve the compressed bytes blockwise
-				do {
-					zs.next_out = reinterpret_cast<Bytef*>(outbuffer);
-					zs.avail_out = sizeof(outbuffer);
-
-					ret = deflate(&zs, Z_FINISH);
-
-					if (outstring.size() < zs.total_out) {
-						// append the block to the output string
-						outstring.append(outbuffer,
-							zs.total_out - outstring.size());
-					}
-				} while (ret == Z_OK);
-
-				deflateEnd(&zs);
-
-				if (ret != Z_STREAM_END) {
-					OUTPUT_LOG("warning: NPL::Compress failed an error occurred that was not EOF.\n");
-					return false;
-				}
-				output["result"] = outstring;
-				return true;
-			}
-		}
-		return false;
+		NplCodec codec;
+		if (!codec.Read(output, false)) return false;
+		codec.Run();
+		return codec.Publish(output);
 	}
 
 	bool CNPL::Decompress(const object& output)
 	{
-		if (type(output) == LUA_TTABLE)
-		{
-			std::string sMethod, content, outstring;
-			NPL::NPLHelper::LuaObjectToString(output["method"], sMethod);
-			NPL::NPLHelper::LuaObjectToString(output["content"], content);
-
-			int windowBits = 15;
-			if (type(output["windowBits"]) == LUA_TNUMBER)
-			{
-				windowBits = object_cast<int>(output["windowBits"]);
-			}
-
-			if (sMethod == "zlib")
-			{
-				z_stream zs;
-				memset(&zs, 0, sizeof(zs));
-
-				if (inflateInit2(&zs, windowBits) != Z_OK)
-				{
-					OUTPUT_LOG("warning: NPL::Decompress inflateInit failed while decompressing.\n");
-					return false;
-				}
-
-				zs.next_in = (Bytef*)content.c_str();
-				zs.avail_in = (int)content.size();
-
-				int ret;
-				char outbuffer[NPL_ZLIB_CHUNK];
-
-				// get the decompressed bytes blockwise using repeated calls to inflate
-				do {
-					zs.next_out = reinterpret_cast<Bytef*>(outbuffer);
-					zs.avail_out = sizeof(outbuffer);
-
-					ret = inflate(&zs, 0);
-
-					if (outstring.size() < zs.total_out) {
-						outstring.append(outbuffer,
-							zs.total_out - outstring.size());
-					}
-
-				} while (ret == Z_OK);
-
-				inflateEnd(&zs);
-
-				if (ret != Z_STREAM_END) {
-					OUTPUT_LOG("warning: NPL::Decompress inflateInit an error occurred that was not EOF\n");
-					return false;
-				}
-				output["result"] = outstring;
-				return true;
-			}
-			else if (sMethod == "gzip")
-			{
-				z_stream zs;
-				memset(&zs, 0, sizeof(zs));
-
-				windowBits = (windowBits > 0) ? (windowBits + 16) : (windowBits - 16);
-
-				if (inflateInit2(&zs, windowBits) != Z_OK)
-				{
-					OUTPUT_LOG("warning: NPL::Decompress inflateInit failed while decompressing.\n");
-					return false;
-				}
-
-				zs.next_in = (Bytef*)content.c_str();
-				zs.avail_in = (int)content.size();
-
-				int ret;
-				char outbuffer[NPL_ZLIB_CHUNK];
-
-				// get the decompressed bytes blockwise using repeated calls to inflate
-				do {
-					zs.next_out = reinterpret_cast<Bytef*>(outbuffer);
-					zs.avail_out = sizeof(outbuffer);
-
-					ret = inflate(&zs, 0);
-
-					if (outstring.size() < zs.total_out) {
-						outstring.append(outbuffer,
-							zs.total_out - outstring.size());
-					}
-
-				} while (ret == Z_OK);
-
-				inflateEnd(&zs);
-
-				if (ret != Z_STREAM_END) {
-					OUTPUT_LOG("warning: NPL::Decompress inflateInit an error occurred that was not EOF\n");
-					return false;
-				}
-				output["result"] = outstring;
-				return true;
-			}
-		}
-		return false;
+		NplCodec codec;
+		if (!codec.Read(output, true)) return false;
+		codec.Run();
+		return codec.Publish(output);
 	}
+
+#ifdef _WIN32
+	int CNPL::StartSaveCodec(const object& options, bool decompress)
+	{
+		if (saveCodec || !options.is_valid() || type(options) != LUA_TTABLE) return 0;
+		// Keep metatable lookups and their side effects synchronous.
+		auto* L = options.interpreter();
+		options.push(L);
+		const int hasMetatable = lua_getmetatable(L, -1);
+		lua_pop(L, 1 + hasMetatable);
+		if (hasMetatable) return 0;
+		try
+		{
+			auto job = std::make_unique<SaveCodecJob>();
+			if (!job->codec.Read(options, decompress) || saveCodec) return 0;
+			job->worker = std::thread(&SaveCodecJob::Run, job.get());
+			saveCodec = std::move(job);
+		}
+		catch (...) { return 0; }
+		SetCodecTable(L, &options);
+		return 1;
+	}
+
+	int CNPL::PollSaveCodec(const object& options, bool wait)
+	{
+		if (!saveCodec || !options.is_valid()) return -1;
+		auto* L = options.interpreter();
+		const bool discard = wait && type(options) == LUA_TNIL;
+		if (!OwnsCodec(L, options, discard)) return -1;
+		if (!wait && !saveCodec->done.load()) return 0;
+		SetCodecTable(L, nullptr);
+		auto job = std::move(saveCodec);
+		job->worker.join();
+		return !discard && job->codec.Publish(options) ? 1 : -1;
+	}
+#endif
 
 	luabind::object CNPL::GetLuaState(const string& name, const object& output)
 	{

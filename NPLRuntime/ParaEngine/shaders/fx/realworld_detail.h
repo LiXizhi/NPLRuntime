@@ -103,6 +103,22 @@ float3 MeadowMotion(float3 p,float key,float2 uv)
 float4 SpraySample(float2 uv,float kind,float seed)
 {
     float h=1-uv.y;
+#ifdef PARA_FL_9_3
+    // Share one inexpensive silhouette between the surface, normal and
+    // shadow passes. The full set of species exceeds 32 pixel constants.
+    float2 d=uv*2-1;
+    if(kind==22)
+        return float4(lerp(float3(1,.92,.73),float3(.96,.34,.15),seed),step(dot(d,d),.6));
+    if(kind==21 || kind==23)
+        return float4(float3(.61,.87,.55)*(.55+.65*h),step(dot(d,d),.9));
+    float lanes=kind==16 ? 13 : kind==17 ? 3 : 7;
+    float x=uv.x*lanes+.45*h*(seed-.5);
+    float y=h/(.44+.56*frac(floor(x)*.73+seed));
+    float width=kind==17 ? .045 : .26;
+    float stem=step(abs(frac(x)-.5),width*saturate(1-.9*y))*step(y,1);
+    float bloom=kind==17 ? step(abs(y-.9),.09)*step(abs(frac(x)-.5),.14) : 0;
+    return float4(lerp(float3(.63,.74,.39)*(.5+.65*h),float3(1,.82,.32),bloom),max(stem,bloom));
+#else
     if(kind==23)
     {
         // Alternating leaflets share a curved stem. The far tips taper
@@ -166,6 +182,7 @@ float4 SpraySample(float2 uv,float kind,float seed)
         opacity=max(opacity,bloom);
     }
     return float4(pigment,opacity);
+#endif
 }
 
 // A branchlet carries overlapping sub-branches. Color and coverage vary
@@ -174,6 +191,15 @@ float4 LeafSample(float2 uv,float key,float depth)
 {
     float seed=DetailSeed(key);
     float2 v=float2(abs(uv.x*2-1),1-uv.y);
+#ifdef PARA_FL_9_3
+    // Keep the twig and alternating rows in both the color and shadow
+    // passes, leaving enough constants for the wet glass overlay.
+    float row=v.y*(6+2*seed)-v.x+.31*step(.5,uv.x);
+    float span=key>=128 ? 1-v.y : 4*v.y*(1-v.y);
+    float leaf=step(v.x,span)*step(abs(frac(row)-.5),.43-.24*v.x);
+    float twig=step(v.x,.03*(1-v.y));
+    return float4((.64+.56*v.y+.14*seed).xxx,max(leaf,twig));
+#else
     float side=step(.5,uv.x);
     float mask,light;
     float3 tone;
@@ -219,6 +245,7 @@ float4 LeafSample(float2 uv,float key,float depth)
         tone=lerp(float3(.54,.79,.64),float3(1.41,1.22,.77),.68*seed+.32*v.y);
     }
     return float4(lerp(tone*light,float3(.62,.47,.36),twig),step(.5,mask));
+#endif
 }
 float PaneMask(float2 uv,bool storefront)
 {
@@ -270,7 +297,7 @@ float4 WindowPS(WindowVSOut input) : COLOR0
         reflected=lerp(reflected,horizon,(.12+.31*glare)*daylight*saturate(r.y*3));
         alpha+=.078*daylight+.063*edge;
     }
-    [branch] if(light_params.w>.5 && input.cover.z<39)
+    DETAIL_BRANCH if(light_params.w>.5 && input.cover.z<39)
     {
         float shadow=RoofVisibility(input.column,r)*(1-smoothstep(29,39,input.cover.z));
         float3 shade=lerp(float3(.055,.073,.094),float3(.153,.178,.212),daylight);
@@ -288,7 +315,7 @@ float4 WindowPS(WindowVSOut input) : COLOR0
 float3 CutoutPigment(float2 uv,float4 texel,bool frame)
 {
     float3 fallback=frame ? float3(.54,.54,.54) : float3(.44,.44,.44);
-    [branch] if(texel.a<.98 && g_parameter0.w>0)
+    DETAIL_BRANCH if(texel.a<.98 && g_parameter0.w>0)
     {
         float2 a=frame ? float2(.016,.46) : frac(uv+float2(.083,.071));
         float2 b=frame ? float2(.74,.012) : frac(uv-float2(.055,.116));
@@ -300,11 +327,11 @@ float3 CutoutPigment(float2 uv,float4 texel,bool frame)
     }
     return lerp(fallback,texel.rgb,texel.a);
 }
-float4 DetailCutout(BasicBlockVSOut input,float4 texel)
+float4 DetailCutout(BasicBlockVSOut input,float4 texel,bool glassOnly)
 {
     float key=input.detail.w,kind=DetailKind(key);
     float flags=frac(floor(key+.5)/128)*128;
-    if(kind==9)
+    if(!glassOnly && kind==9)
     {
         float4 leaf=LeafSample(input.texcoord,key,input.depth.a);
         if(flags>=32 && flags<64) leaf.rgb=1;
@@ -321,6 +348,7 @@ float4 DetailCutout(BasicBlockVSOut input,float4 texel)
     if(kind==15 || kind==13)
     {
         float3 frame=CutoutPigment(input.sourceUV,texel,true)*lerp(.77,.47,g_parameter0.z);
+#ifndef PARA_FL_9_3
         if(key>=128 && kind==15)
         {
             // The same pack pigment drives the seal, drip edge, stone
@@ -332,6 +360,7 @@ float4 DetailCutout(BasicBlockVSOut input,float4 texel)
             float edge=role>.63 && role<.87 ? .081 : .013;
             frame=lerp(frame,frame*(value+weather*.14)+edge,g_parameter0.z);
         }
+#endif
         return float4(frame,kind==15 ? 1 : PaneMask(input.texcoord,key>=128));
     }
     return texel;
@@ -557,7 +586,7 @@ BlockPSOut DetailSurface(BasicBlockVSOut input)
     bool sprite=kind==11 || IsSpray(kind);
     float seed=DetailSeed(input.detail.w);
     bool roots=kind==1 && seed>.75;
-    [branch] if(wear<=0 && tag<32 && !sprite && kind!=15)
+    DETAIL_BRANCH if(wear<=0 && tag<32 && !sprite && kind!=15)
     {
         o.Color=tex2D(tex0Sampler,input.sourceUV)*input.color;
         o.Normal=float4(n*.5+.5,1);
@@ -567,14 +596,19 @@ BlockPSOut DetailSurface(BasicBlockVSOut input)
     }
     // Read the same live texture and vertex tint as BasicBlockPS. No
     // texture names, file lookups or replacement maps are baked into a mesh.
+#ifdef PARA_FL_9_3
+    // Use the original pack sample instead of procedural surface wear.
+    float3 pigment=tex2D(tex0Sampler,input.sourceUV).rgb;
+#else
     bool turfTile=kind==1 && g_parameter0.w<=-8 && g_parameter0.w>=-128 && (tag<32 || tag>=64);
     float3 pigment=float3(1,1,1);
     [branch] if(!turfTile) pigment=PackColor(input.sourceUV,p,kind,post);
+#endif
     float3 albedo=pigment*input.color.xyz;
     float3 base=tag>=32 && tag<64 ? input.color.xyz : albedo;
     float rough=.82;
     float close=1-smoothstep(10,38,input.depth.a);
-    [branch] if(sprite && kind!=11)
+    DETAIL_BRANCH if(sprite && kind!=11)
     {
         float4 sampleColor=SpraySample(input.texcoord,kind,seed);
         clip(sampleColor.a-.5);
@@ -588,6 +622,7 @@ BlockPSOut DetailSurface(BasicBlockVSOut input)
     }
     else if(kind==11)
         base*=lerp(.39,1.23,1-input.texcoord.y)*(.77+.41*seed);
+#ifndef PARA_FL_9_3
     else if(tag<32 || tag>=64)
     {
         float2 s=uv;
@@ -900,7 +935,8 @@ BlockPSOut DetailSurface(BasicBlockVSOut input)
             base=lerp(base,float3(.98,.70,.13),smoothstep(.478,.498,max(border.x,border.y)));
         }
     }
-    [branch] if(kind==14 && tag<32)
+#endif
+    DETAIL_BRANCH if(kind==14 && tag<32)
     {
         // The card runs bottom to top along x, and across one pane
         // along y. Keep the glowing centre away from the cold frame.

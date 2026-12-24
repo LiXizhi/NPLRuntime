@@ -7,11 +7,54 @@
 #include <cmath>
 #include <cstring>
 
+// Use a private copy of the codec for the scalar reference below.
+#define STB_DXT_STATIC
+#define STB_DXT_IMPLEMENTATION
+#include "third_party/stb_dxt.h"
+
 using namespace ParaEngine;
 
 static void Check(bool passed, const char* message)
 {
 	if (!passed) { std::fprintf(stderr, "%s\n", message); std::exit(1); }
+}
+
+// Independently gather the original clamped pixels, including varying alpha.
+// A round trip through the lossy decoder cannot prove encoded byte identity.
+static void CheckBlockBytes(PixelFormat format, unsigned channels, bool highQuality)
+{
+	const unsigned width = 11, height = 9;
+	std::vector<uint8_t> pixels(width * height * channels);
+	for (size_t i = 0; i < pixels.size(); ++i)
+		pixels[i] = static_cast<uint8_t>(i * 37 + i / 7);
+	const auto source = channels == 3 ? PixelFormat::R8G8B8 : PixelFormat::A8R8G8B8;
+	std::vector<uint8_t> actual, expected;
+	Check(RHISoftwareS3TC::EncodeFromPixels(format, source, pixels.data(), pixels.size(), width, height, actual, highQuality),
+		"mixed-pixel encode failed");
+	for (unsigned y = 0; y < height; y += 4)
+		for (unsigned x = 0; x < width; x += 4)
+		{
+			alignas(unsigned int) uint8_t block[64];
+			for (unsigned i = 0; i < 16; ++i)
+			{
+				const unsigned sx = (std::min)(x + i % 4, width - 1);
+				const unsigned sy = (std::min)(y + i / 4, height - 1);
+				const auto* pixel = pixels.data() + (sy * width + sx) * channels;
+				std::memcpy(block + i * 4, pixel, 3);
+				const uint8_t alpha = channels == 4 ? pixel[3] : 255;
+				block[i * 4 + 3] = format == PixelFormat::DXT5 ? alpha : 255;
+				if (format == PixelFormat::DXT3)
+				{
+					if (i % 2 == 0) expected.push_back(0);
+					expected.back() |= static_cast<uint8_t>(((alpha + 8) / 17) << (4 * (i % 2)));
+				}
+			}
+			uint8_t encoded[16];
+			const bool dxt5 = format == PixelFormat::DXT5;
+			stb_compress_dxt_block(encoded, block, dxt5, highQuality ? STB_DXT_HIGHQUAL : STB_DXT_NORMAL);
+			expected.insert(expected.end(), encoded, encoded + (dxt5 ? 16 : 8));
+		}
+	Check(actual == expected, "compressed bytes differ from scalar block reference");
 }
 
 static void Benchmark()
@@ -53,6 +96,9 @@ int main(int argc, char** argv)
 	if (argc > 1 && std::strcmp(argv[1], "--benchmark") == 0) { Benchmark(); return 0; }
 	for (PixelFormat format : { PixelFormat::DXT1, PixelFormat::DXT3, PixelFormat::DXT5 })
 	{
+		for (unsigned channels : { 3u, 4u })
+			for (bool highQuality : { false, true })
+				CheckBlockBytes(format, channels, highQuality);
 		// Include partial edge blocks and the 1x1/2x2 tail of a DDS mip chain.
 		for (unsigned size : { 1u, 2u, 4u, 7u, 16u })
 		{

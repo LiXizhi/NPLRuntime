@@ -27,6 +27,20 @@
 #include "BipedObject.h"
 #include "BlockMaterialManager.h"
 #include "IO/FileUtils.h"
+#include "IO/WorldSaveTransaction.h"
+#include "IO/WorldFileList.h"
+#include "IO/WorldFileCompare.h"
+#include "AsyncWorldSave.h"
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+#include "IO/AsyncWorldBackup.h"
+#include "RegionSaveSnapshot.h"
+#include "util/ParaTime.h"
+#include "util/StringHelper.h"
+#include <filesystem>
+#include <future>
+#include <thread>
+#include <atomic>
+#endif
 #include "FileManager.h"
 using namespace ParaEngine;
 
@@ -43,6 +57,10 @@ namespace ParaEngine
 		return (((uint64)bx) << 32) + (((uint64)by) << 16) + bz;
 	}
 }
+
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+namespace ParaEngine { namespace AsyncWorldSave { static void Leave(CBlockWorld* world); } }
+#endif
 
 CBlockWorld::CBlockWorld()
 	:m_curChunkIdW(-1), m_activeChunkDim(0), m_lastChunkIdW(-1), m_lastChunkIdW_RegionCache(-1), m_lastViewCheckIdW(0), m_dwBlockRenderMethod(BLOCK_RENDER_FAST_SHADER), m_sunIntensity(1), m_isVisibleChunkDirty(true), m_curRegionIdX(0), m_curRegionIdZ(0),
@@ -103,6 +121,9 @@ CBlockWorld::CBlockWorld()
 
 CBlockWorld::~CBlockWorld()
 {
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+	AsyncWorldSave::Leave(this);
+#endif
 	m_isInWorld = false;
 	SAFE_DELETE(m_pLightGrid);
 	ClearAllBlockTemplates();
@@ -245,7 +266,20 @@ void CBlockWorld::LoadBlockMaterialData()
 	}
 }
 
-void CBlockWorld::SaveBlockMaterialData()
+// Commit metadata only after a complete write and a successful flush on close.
+static bool SaveWorldMetadata(const std::string& name, const std::string& text)
+{
+	const auto match = MatchWorldText(name, text);
+	if (match != WorldFileMatch::Different) return match == WorldFileMatch::Same;
+	const auto staging = name + ".writing";
+	CParaFile file;
+	if (!file.CreateNewFile(staging.c_str(), true)) return false;
+	const auto written = file.WriteString(text);
+	return file.CloseChecked() && written >= 0 && static_cast<size_t>(written) == text.size() &&
+		CParaFile::MoveFile(staging.c_str(), name.c_str());
+}
+
+static std::string BuildBlockMaterialXml()
 {
 	auto mgr = CGlobals::GetBlockMaterialManager();
 #ifdef USE_TINYXML2
@@ -301,27 +335,911 @@ void CBlockWorld::SaveBlockMaterialData()
 		if (materialUV) pNewItem->SetAttribute("MaterialUV", materialUV->GetValueByString());
 		root->LinkEndChild(pNewItem);
 	}
-	std::string fileName = m_worldInfo.GetBlockMaterialFileName(true);
 	std::string sText;
 	sText << doc;
-	CParaFile file;
-	if (file.CreateNewFile(fileName.c_str(), true))
-		file.write(sText.c_str(), sText.size());
+	return sText;
 }
 
-void CBlockWorld::SaveToFile(bool saveToTemp)
+bool CBlockWorld::SaveBlockMaterialData()
 {
-	// SaveBlockTemplateData();
-	SaveBlockMaterialData();
-	if (m_requiresExtendedHeight)
+	return SaveWorldMetadata(m_worldInfo.GetBlockMaterialFileName(true), BuildBlockMaterialXml());
+}
+
+#ifndef NPLRUNTIME_SERVER
+static bool IsPublishedBlockFile(const std::string& name)
+{
+	// .raw.lod is a rebuildable cache. The distant terrain worker may
+	// replace it between enumeration and copying, even during a save.
+	if (name.size() < 4) return false;
+	auto tail = name.substr(name.size() - 4);
+	for (char& ch : tail)
+		if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+	return tail == ".xml" || tail == ".raw";
+}
+
+// Use disk streams for publication. Asset lookup could read the installed
+// copy or touch scene resources on the journal worker.
+static bool CopyBlockFile(const std::string& src, const std::string& dst, int expected)
+{
+	if (expected < 0) return false;
+	auto in = CFileUtils::OpenFile(src.c_str(), DiskFileMode::Read);
+	if (!in.IsValid()) return false;
+	auto out = CFileUtils::OpenFile(dst.c_str(), DiskFileMode::Write);
+	bool ok = out.IsValid();
+	char buffer[32768];
+	for (int remaining = expected; ok && remaining > 0; )
 	{
-		CParaFile marker;
-		if (marker.CreateNewFile((m_worldInfo.GetBlockGameSaveDir(true) + "extended-height.xml").c_str(), true))
-			marker.WriteString("<ExtendedHeight/>");
+		const int n = (std::min)(remaining, static_cast<int>(sizeof(buffer)));
+		ok = CFileUtils::ReadBytes(in, buffer, n) == n && CFileUtils::WriteBytes(out, buffer, n) == n;
+		remaining -= n;
 	}
-	for (std::map<int, BlockRegion*>::iterator iter = m_regionCache.begin(); iter != m_regionCache.end(); iter++)
+	if (ok && CFileUtils::ReadBytes(in, buffer, 1) != 0) ok = false;
+	if (out.IsValid() && !CFileUtils::CloseFile(out)) ok = false;
+	return CFileUtils::CloseFile(in) && ok;
+}
+
+static bool PublishBlockChanges(const std::string& from, const std::string& to, const std::string& workFile = {})
+{
+	// Never promote stale installation-side staging files. Previous quick
+	// saves may include unloaded regions, so the live dirty set is insufficient.
+	const auto lastSaveDir = CFileUtils::GetWritableFullPathForFilename(from);
+	const auto gameSaveDir = CFileUtils::GetWritableFullPathForFilename(to);
+	CSearchResult result;
+	if (!ListWorldFiles(result, lastSaveDir, false)) return false;
+	std::vector<const CFileFindData*> changes;
+	uint64_t required = 0;
+	for (int i = 0; i < result.GetNumOfResult(); ++i)
 	{
-		iter->second->SaveToFile();
+		const auto* item = result.GetItemData(i);
+		if (!item) return false;
+		if (item->IsDirectory() || !IsPublishedBlockFile(item->m_sFileName)) continue;
+		const auto src = lastSaveDir + item->m_sFileName;
+		const auto dst = gameSaveDir + item->m_sFileName;
+		int oldSize = 0;
+		const auto match = MatchWorldFile(dst, src, static_cast<int>(item->m_dwFileSize), oldSize);
+		if (match == WorldFileMatch::Error) return false;
+		if (match == WorldFileMatch::Same) continue;
+		changes.push_back(item);
+		// Allow space for the replacement, before-images and journal records.
+		required += static_cast<uint64_t>(item->m_dwFileSize) + oldSize + 8192;
+		const auto staging = dst + ".writing";
+		if (workFile.empty() && CFileUtils::FileExistRaw(staging.c_str()))
+		{
+			const int staleSize = CFileUtils::GetFileSize(staging.c_str());
+			if (staleSize < 0) return false;
+			required += staleSize;
+		}
+	}
+	if (changes.empty()) return true;
+	const double available = WorldFreeBytes(gameSaveDir);
+	if (available >= 0 && available < static_cast<double>(required))
+	{
+		OUTPUT_LOG("not enough space to publish block world: %.0f required, %.0f available\n",
+			static_cast<double>(required), available);
+		return false;
+	}
+	// The empty-file copy path uses the native filesystem directly, so it
+	// needs the directory even if the very first published file is empty.
+	if (!CFileUtils::MakeDirectoryFromFilePath(gameSaveDir.c_str())) return false;
+	for (const auto* item : changes)
+	{
+		const auto src = lastSaveDir + item->m_sFileName;
+		const auto dst = gameSaveDir + item->m_sFileName;
+		const auto staging = workFile.empty() ? dst + ".writing" : workFile;
+		const bool copied = !workFile.empty() ? CopyBlockFile(src, staging, static_cast<int>(item->m_dwFileSize)) :
+			CParaFile::CopyFile(src.c_str(), staging.c_str(), true);
+		if (!copied ||
+			CFileUtils::GetFileSize(staging.c_str()) != static_cast<int>(item->m_dwFileSize) ||
+			!CParaFile::MoveFile(staging.c_str(), dst.c_str()))
+		{
+			OUTPUT_LOG("failed to publish block world file %s\n", dst.c_str());
+			return false;
+		}
+	}
+	return true;
+}
+#endif
+
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+namespace ParaEngine
+{
+namespace AsyncWorldSave
+{
+	namespace
+	{
+		namespace fs = std::filesystem;
+		constexpr int CancelRequested = -2;
+		constexpr int Ready = 100;
+		constexpr size_t Budget = sizeof(void*) == 4 ? 32u * 1024 * 1024 : 128u * 1024 * 1024;
+
+		struct Item
+		{
+			RegionSaveSnapshot snapshot;
+			fs::path physical;
+			std::string filename;
+		};
+
+		struct Batch;
+		bool PreparePaths(Batch& batch);
+
+		// No world pointers, scripting objects or journal state on this side
+		// of the thread boundary. A worker writes only its own new files.
+		struct Batch
+		{
+			std::map<uint16_t, Item> items;
+			fs::path scratch;
+			std::string rootPath, scratchName, workFile;
+			std::atomic<int> progress{0};
+
+			void RetireSnapshots() noexcept
+			{
+				std::error_code ec;
+				for (auto& entry : items)
+				{
+					auto& path = entry.second.physical;
+					if (path.empty()) continue;
+					fs::remove(path, ec);
+					if (!ec) path.clear();
+				}
+			}
+
+			void Cleanup() noexcept
+			{
+				if (scratch.empty()) return;
+				RetireSnapshots();
+				std::error_code ec;
+				fs::remove(scratch / "publish.writing", ec);
+				fs::remove(scratch, ec);
+				scratch.clear();
+			}
+			~Batch() { Cleanup(); }
+
+			void Run() noexcept
+			{
+				try
+				{
+					if (PreparePaths(*this))
+					{
+						int done = 0, previous = 0;
+						for (auto& entry : items)
+						{
+							auto& item = entry.second;
+							if (progress.load() == CancelRequested || !item.snapshot.Write(item.filename)) break;
+							std::string().swap(item.snapshot.bytes);
+							const int next = (++done * Ready) / static_cast<int>(items.size());
+							if (!progress.compare_exchange_strong(previous, next)) break;
+							if (next == Ready) return;
+							previous = next;
+						}
+					}
+				}
+				catch (...) {}
+				Cleanup();
+				items.clear();
+				progress.store(-1);
+			}
+		};
+
+		// Keep the guard trivially destructible: a singleton world can outlive
+		// the main thread's session during process teardown.
+		thread_local CBlockWorld* currentOwner = nullptr;
+		struct TextFile
+		{
+			std::string path;
+			bool compress, privateXml;
+			std::vector<std::string> parts;
+			size_t total = 0;
+			enum State { Receiving, Complete, Failed } state = Receiving;
+
+			bool Append(const std::string& bytes, bool last)
+			{
+				// Never let a later "last" publish a prefix after a failed part.
+				if (state != Receiving) return false;
+				state = Failed;
+				if (bytes.empty() || bytes.size() > INT_MAX - total) return false;
+				try { parts.emplace_back(bytes); }
+				catch (...) { return false; }
+				total += bytes.size();
+				state = last ? Complete : Receiving;
+				return true;
+			}
+		};
+		using TextFiles = std::vector<TextFile>;
+		struct RawFile
+		{
+			uint16_t key;
+			RegionSaveSnapshot snapshot;
+			std::string prepared;
+		};
+
+		// No region pointers. The worker owns files only between StartWork
+		// and PollWork. The owner then accepts them in region-key order.
+		struct RegionStage
+		{
+			std::vector<RawFile> files;
+			size_t next = 0, accepted = 0, bytes = 0;
+			bool writing = false, published = false, done = false;
+			bool advancing = false, failed = false;
+		};
+
+		struct Session
+		{
+			std::string directory;
+			TextFiles texts;
+			std::shared_ptr<double> size;
+			std::thread writer;
+			// Early failures (lock, backup, serializer) can leave thousands
+			// of private files. Keep their lifetime independent of a retry.
+			std::vector<std::future<void>> retiring;
+			std::shared_ptr<Batch> batch;
+			std::shared_ptr<RegionStage> regions;
+			// Main thread only. Never retain a region address across ticks.
+			std::vector<std::pair<uint16_t, uint64_t>> pending;
+			std::shared_ptr<RegionSaveCursor> cursor;
+			size_t next = 0, remaining = 0;
+			bool armed = false;
+			int consumed = 0;
+
+			~Session()
+			{
+				currentOwner = nullptr;
+				if (writer.joinable())
+				{
+					batch->progress.store(CancelRequested);
+					writer.join();
+				}
+			}
+		};
+
+		// Match the thread-local native save transaction. A cancellation
+		// keeps the joinable handle until its final file has closed.
+		thread_local Session session;
+
+		bool PreparePaths(Batch& batch)
+		{
+			if (!batch.scratch.empty()) return !batch.workFile.empty();
+			const auto& full = batch.rootPath;
+#if defined(_WIN32) && defined(DEFAULT_FILE_ENCODING)
+			fs::path root(StringHelper::MultiByteToWideChar(full.c_str(), DEFAULT_FILE_ENCODING));
+#else
+			fs::path root(full);
+#endif
+			if (root.empty()) return false;
+			root = fs::absolute(root).lexically_normal();
+			if (!root.has_filename()) root = root.parent_path();
+			if (root == root.root_path()) return false;
+			// Keep temporary data out of the world inventory, beside the
+			// transaction directory so the final move stays on the same volume.
+			auto scratch = root.parent_path() / batch.scratchName;
+			fs::create_directories(root.parent_path());
+			if (!fs::create_directory(scratch)) return false;
+			batch.scratch = std::move(scratch);
+			// The single journal worker reuses a private file on the same
+			// volume. Only real destinations need durable before-images.
+			const auto stage = batch.scratch / "publish.writing";
+#if defined(_WIN32) && defined(DEFAULT_FILE_ENCODING)
+			batch.workFile = StringHelper::WideCharToMultiByte(stage.generic_wstring().c_str(), DEFAULT_FILE_ENCODING);
+#else
+			batch.workFile = stage.generic_string();
+#endif
+			if (batch.workFile.empty() || !CParaFile::IsWritablePath(batch.workFile)) return false;
+			for (auto& entry : batch.items)
+			{
+				auto& item = entry.second;
+				item.physical = batch.scratch / (std::to_string(entry.first) + ".raw");
+#if defined(_WIN32) && defined(DEFAULT_FILE_ENCODING)
+				item.filename = StringHelper::WideCharToMultiByte(item.physical.generic_wstring().c_str(), DEFAULT_FILE_ENCODING);
+#else
+				item.filename = item.physical.generic_string();
+#endif
+				if (item.filename.empty() || !CParaFile::IsWritablePath(item.filename)) return false;
+			}
+			return true;
+		}
+	}
+
+	bool Start(CBlockWorld* world)
+	{
+		if (!world || currentOwner || WorldSaveTransaction::Active()) return false;
+		if (session.writer.joinable())
+		{
+			if (session.batch->progress.load() == CancelRequested) return false;
+			session.writer.join();
+			session.batch.reset();
+		}
+		try
+		{
+			session.directory = world->GetWorldInfo().GetWorldDirectory();
+			if (session.directory.empty()) return false;
+			session.pending.clear();
+			session.next = 0;
+			session.remaining = Budget;
+			{
+				Scoped_WriteLock<BlockReadWriteLock> lock(world->GetReadWriteLock(), __func__);
+				// GetRegion is a non-loading lookup in the 64 x 64 region grid.
+				for (int i = 0; i < 64 * 64; ++i)
+				{
+					auto* region = world->GetRegion(i % 64, i / 64);
+					if (!region) continue;
+					if (region->IsLocked()) return false;
+					if (region->IsModified())
+						session.pending.emplace_back(i, region->GetSaveGeneration());
+				}
+			}
+			session.batch = std::make_shared<Batch>();
+			// Resolve per-client settings and allocate the unique name on the
+			// owner. Only the worker creates the folder and maps RAW paths.
+			session.batch->rootPath = CFileUtils::GetWritableFullPathForFilename(session.directory);
+			session.batch->scratchName = ".pe-prep-" + GenerateUniqueIDByTime();
+			if (session.pending.empty()) session.batch->progress.store(Ready);
+			currentOwner = world;
+			session.consumed = 0;
+			return true;
+		}
+		catch (...) { return false; }
+	}
+
+	bool IsCapturing()
+	{
+		return currentOwner && !session.pending.empty();
+	}
+
+	static int CaptureSlice()
+	{
+		using Clock = std::chrono::steady_clock;
+		const auto deadline = Clock::now() + std::chrono::milliseconds(3);
+		auto& batch = *session.batch;
+		if (currentOwner->GetWorldInfo().GetWorldDirectory() != session.directory) return -1;
+		{
+			Scoped_WriteLock<BlockReadWriteLock> lock(currentOwner->GetReadWriteLock(), __func__);
+			while (session.remaining && session.next < session.pending.size())
+			{
+				const auto& entry = session.pending[session.next];
+				const auto key = entry.first;
+				auto* region = currentOwner->GetRegion(key % 64, key / 64);
+				if (!region || region->IsLocked() || !region->IsModified() || region->GetSaveGeneration() != entry.second)
+				{
+					// A modified, reloaded or newly locked region will be checked
+					// again during the main-thread transaction.
+					session.cursor.reset();
+					batch.items.erase(key);
+				}
+				else
+				{
+					auto& snapshot = batch.items[key].snapshot;
+					if (!region->CaptureSaveSnapshot(snapshot, session.cursor, deadline)) return -1;
+					if (session.cursor) break;
+					if (snapshot.bytes.size() > session.remaining)
+					{
+						batch.items.erase(key);
+						session.remaining = 0;
+					}
+					else session.remaining -= snapshot.bytes.size();
+				}
+				++session.next;
+				if (Clock::now() >= deadline) break;
+			}
+		}
+		if (session.remaining && session.next < session.pending.size())
+			return static_cast<int>(session.next * 50 / session.pending.size());
+		session.pending.clear();
+		if (batch.items.empty()) batch.progress.store(Ready);
+		else
+		{
+			session.writer = std::thread(&Batch::Run, &batch);
+		}
+		return 50;
+	}
+
+	int Poll()
+	{
+		if (!currentOwner) return -1;
+		if (IsCapturing())
+		{
+			int result = -1;
+			try { result = CaptureSlice(); }
+			catch (...) {}
+			if (result < 0)
+			{
+				session.pending.clear();
+				session.batch->progress.store(-1);
+			}
+			if (result < 50) return result;
+		}
+		const int progress = session.batch->progress.load();
+		return progress < 0 || progress == Ready ? progress : 50 + progress / 2;
+	}
+
+	bool Arm(CBlockWorld* world)
+	{
+		if (!world || currentOwner != world || session.armed || IsCapturing() || Poll() != Ready ||
+			world->GetWorldInfo().GetWorldDirectory() != session.directory) return false;
+		if (session.writer.joinable()) session.writer.join();
+		session.armed = true;
+		return true;
+	}
+
+	int PreparedCount()
+	{
+		return !IsCapturing() && Poll() == Ready ? static_cast<int>(session.batch->items.size()) : 0;
+	}
+
+	int ConsumedCount()
+	{
+		return currentOwner ? session.consumed : 0;
+	}
+
+	void Release()
+	{
+		if (!currentOwner) return;
+		currentOwner = nullptr;
+		session.armed = false;
+		session.texts.clear();
+		session.size.reset();
+		session.regions.reset();
+		session.pending.clear();
+		session.cursor.reset();
+		const int prior = session.batch->progress.exchange(CancelRequested);
+		if (prior >= 0 && prior < Ready && session.writer.joinable()) return; // worker owns cleanup
+		if (session.writer.joinable()) session.writer.join();
+		auto& retired = session.retiring;
+		for (auto it = retired.begin(); it != retired.end(); )
+		{
+			if (it->wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+				it = retired.erase(it);
+			else ++it;
+		}
+		if (session.batch.use_count() == 1 && !session.batch->scratch.empty() && !session.batch->items.empty())
+		{
+			try
+			{
+				// Only detached paths within this batch's own scratch folder.
+				// Futures are also drained when the owning thread shuts down.
+				retired.emplace_back(std::async(std::launch::async, [batch = session.batch] {
+					batch->Cleanup();
+					batch->items.clear();
+				}));
+			}
+			catch (...) {} // The last reference still runs Batch::~Batch.
+		}
+		session.batch.reset();
+	}
+
+	// Capture before-images while there are no main-thread callbacks. A
+	// region edited since capture will still write the latest bytes at Arm.
+	bool PrepareUndo()
+	{
+		if (!currentOwner || !WorldSaveTransaction::Owns(session.directory) || Poll() != Ready) return false;
+		return WorldSaveTransaction::StartWork([batch = session.batch]() {
+			if (!PreparePaths(*batch)) return false;
+			for (const auto& item : batch->items)
+				if (!WorldSaveTransaction::Protect(item.second.snapshot.filename)) return false;
+			return true;
+		}, false);
+	}
+
+	// Match Encoding.EncodeStr / EncodeHTMLInnerTextWithSpace in a single
+	// scan. NPL supplies bounded fragments without splitting space pairs.
+	std::string EscapeXmlPart(const std::string& text, bool attribute)
+	{
+		std::string out;
+		out.reserve(text.size());
+		size_t start = 0;
+		for (size_t i = 0; i < text.size(); ++i)
+		{
+			const char* replacement = nullptr;
+			switch (text[i])
+			{
+			case '&': replacement = "&amp;"; break;
+			case '<': replacement = "&lt;"; break;
+			case '>': replacement = "&gt;"; break;
+			case '"': if (attribute) replacement = "&quot;"; break;
+			case '\'': if (attribute) replacement = "&apos;"; break;
+			case '\r': if (!attribute) replacement = "&#13;"; break;
+			case '\n': if (!attribute) replacement = "&#10;"; break;
+			case ' ':
+				if (!attribute && i + 1 < text.size() && text[i + 1] == ' ')
+				{
+					++i;
+					replacement = "&#32;";
+				}
+				break;
+			}
+			if (!replacement) continue;
+			out.append(text, start, i - start);
+			out.append(replacement);
+			start = i + 1;
+		}
+		out.append(text, start, text.size() - start);
+		return out;
+	}
+
+	static bool PartsComplete()
+	{
+		return session.texts.empty() || session.texts.back().state == TextFile::Complete;
+	}
+
+	int BeginParts(const std::string& filename, bool compress, bool privateXml)
+	{
+		if (!currentOwner || !session.armed || !WorldSaveTransaction::Active()) return 0;
+		if (!PartsComplete() || !WorldSaveTransaction::Owns(session.directory)) return -1;
+		try
+		{
+			auto path = CFileUtils::GetWritableFullPathForFilename(filename);
+			auto root = CFileUtils::GetWritableFullPathForFilename(session.directory);
+			if (root.empty()) return -1;
+			if (root.back() != '/') root += '/';
+			if (path.compare(0, root.size(), root) != 0) return 0;
+			if (path.find('\\') != std::string::npos) return 0;
+			if (path.find('\0') != std::string::npos || path.find("/../") != std::string::npos ||
+				!CParaFile::IsWritablePath(path)) return -1;
+			// Only the tail can be unfinished. Preserve the order of tag.xml
+			// and revision.xml even when a document spans several frames.
+			session.texts.push_back({std::move(path), compress || privateXml, privateXml, {}});
+		}
+		catch (...) { return -1; }
+		return 1;
+	}
+
+	bool AppendPart(const std::string& bytes, bool last)
+	{
+		if (!currentOwner || !session.armed || PartsComplete() || !WorldSaveTransaction::Owns(session.directory))
+			return false;
+		return session.texts.back().Append(bytes, last);
+	}
+
+	static int EnqueueText(const std::string& filename, const std::string& bytes, bool compress, bool privateXml)
+	{
+		const int result = BeginParts(filename, compress, privateXml);
+		if (result != 1) return result;
+		return session.texts.back().Append(bytes, true) ? 1 : -1;
+	}
+
+	int QueueText(const std::string& filename, const std::string& bytes, bool compress)
+	{
+		return EnqueueText(filename, bytes, compress, false);
+	}
+
+	int QueuePrivateXml(const std::string& filename, const std::string& bytes)
+	{
+		return EnqueueText(filename, bytes, true, true);
+	}
+
+	// Validate without building a second copy of the document in NPL tables.
+	static bool ValidSaveXml(const std::string& xml)
+	{
+		if (xml.find('\0') != std::string::npos) return false;
+#ifdef USE_TINYXML2
+		tinyxml2::XMLDocument doc;
+#else
+		TiXmlDocument doc;
+#endif
+		doc.Parse(xml.c_str());
+		return !doc.Error() && doc.RootElement() != nullptr;
+	}
+
+	static bool WriteTexts(TextFiles& files, const std::string& stage)
+	{
+		for (auto& entry : files)
+		{
+			const auto& name = entry.path;
+			// Assemble on the worker and free the parts before parsing the XML.
+			// Existing single-string callers need no additional copy.
+			std::string bytes;
+			if (entry.parts.size() == 1) bytes.swap(entry.parts.front());
+			else
+			{
+				bytes.reserve(entry.total);
+				for (const auto& part : entry.parts) bytes.append(part);
+			}
+			entry.parts.clear();
+			if (entry.compress)
+			{
+				if (!ValidSaveXml(bytes)) return false;
+				std::string archive;
+				const bool ok = entry.privateXml ? AsyncWorldBackup::EncodePrivateXml(bytes, archive)
+					: AsyncWorldBackup::EncodeXml(bytes, archive);
+				if (!ok || archive.empty() || archive.size() > INT_MAX) return false;
+				bytes.swap(archive);
+			}
+			const auto match = MatchWorldText(name, bytes);
+			if (match == WorldFileMatch::Error) return false;
+			if (match == WorldFileMatch::Same) continue;
+			if (stage.empty() || !CFileUtils::MakeDirectoryFromFilePath(name.c_str())) return false;
+			auto file = CFileUtils::OpenFile(stage.c_str(), DiskFileMode::Write);
+			if (!file.IsValid()) return false;
+			const int n = static_cast<int>(bytes.size());
+			const bool complete = CFileUtils::WriteBytes(file, bytes.data(), n) == n;
+			if (!CFileUtils::CloseFile(file) || !complete) return false;
+			if (entry.compress && MatchWorldText(stage, bytes) != WorldFileMatch::Same) return false;
+			if (!CParaFile::MoveFile(stage.c_str(), name.c_str())) return false;
+		}
+		return true;
+	}
+
+	// All RAW destinations belong to the same .lastsave directory. Use
+	// the journal's MoveFile guard for both prepared and recaptured files.
+	static bool WriteRegions(Batch& batch, RegionStage& stage)
+	{
+		if (!CFileUtils::MakeDirectoryFromFilePath(stage.files.front().snapshot.filename.c_str())) return false;
+		for (auto& file : stage.files)
+		{
+			const bool prepared = !file.prepared.empty();
+			const auto& source = prepared ? file.prepared : batch.workFile;
+			if (!prepared)
+			{
+				if (!file.snapshot.Write(source)) return false;
+				std::string().swap(file.snapshot.bytes);
+			}
+			if (!CParaFile::MoveFile(source.c_str(), file.snapshot.filename.c_str())) return false;
+			if (prepared) batch.items.at(file.key).physical.clear();
+		}
+		stage.published = true;
+		return true;
+	}
+
+	static int AdvanceRegions(CBlockWorld* world, RegionStage& stage)
+	{
+		using Clock = std::chrono::steady_clock;
+		const auto deadline = Clock::now() + std::chrono::milliseconds(3);
+		constexpr size_t count = 64 * 64;
+		if (stage.writing)
+		{
+			if (!stage.published) return -1;
+			// The worker can publish bytes, but only the owner may clear
+			// live dirty bits, cache terrain or invoke NPL callbacks.
+			while (stage.accepted < stage.files.size())
+			{
+				const auto& file = stage.files[stage.accepted];
+				const auto key = file.key;
+				auto* region = world->GetRegion(key % 64, key / 64);
+				if (!region || region->IsLocked() || region->GetSaveGeneration() != file.snapshot.generation)
+					return -1;
+				WorldSaveTransaction::OnRollback([world, key, region] {
+					if (world->GetRegion(key % 64, key / 64) == region) region->SetModified(true);
+				});
+				if (!region->AcceptPublishedSave(file.snapshot) || currentOwner != world ||
+					session.regions.get() != &stage || world->GetRegion(key % 64, key / 64) != region ||
+					region->IsModified()) return -1;
+				if (!file.prepared.empty()) ++session.consumed;
+				++stage.accepted;
+				if (Clock::now() >= deadline) return 0;
+			}
+			stage.files.clear();
+			stage.accepted = stage.bytes = 0;
+			stage.writing = stage.published = false;
+		}
+
+		Scoped_WriteLock<BlockReadWriteLock> lock(world->GetReadWriteLock(), __func__);
+		while (stage.next < count && stage.bytes < Budget)
+		{
+			const auto key = static_cast<uint16_t>(stage.next);
+			auto* region = world->GetRegion(key % 64, key / 64);
+			if (region && region->IsLocked()) return -1;
+			if (session.cursor && (!region || !region->IsModified())) return -1;
+			if (region && region->IsModified())
+			{
+				if (!session.cursor)
+				{
+					stage.files.push_back({key, {}, {}});
+					const auto found = session.batch->items.find(key);
+					if (found != session.batch->items.end() &&
+						found->second.snapshot.generation == region->GetSaveGeneration() &&
+						found->second.snapshot.filename == world->GetWorldInfo().GetBlockRegionFileName(key % 64, key / 64, true))
+					{
+						stage.files.back().snapshot = found->second.snapshot;
+						stage.files.back().prepared = found->second.filename;
+					}
+				}
+				auto& file = stage.files.back();
+				if (file.prepared.empty())
+				{
+					// Later edits and regions beyond the preparation budget
+					// use the same bounded serializer, never a synchronous RAW save.
+					if (!region->CaptureSaveSnapshot(file.snapshot, session.cursor, deadline)) return -1;
+					if (session.cursor) return 0;
+					stage.bytes += file.snapshot.bytes.size();
+				}
+			}
+			++stage.next;
+			if (Clock::now() >= deadline) return 0;
+		}
+		if (stage.files.empty())
+		{
+			// A callback or an intervening edit may have dirtied an earlier
+			// key while the worker owned the journal. Never seal a stale set.
+			for (int i = 0; i < 64 * 64; ++i)
+			{
+				auto* region = world->GetRegion(i % 64, i / 64);
+				if (region && (region->IsLocked() || region->IsModified())) return -1;
+			}
+			stage.done = true;
+			return 1;
+		}
+		stage.writing = true;
+		return WorldSaveTransaction::StartWork([batch = session.batch, regions = session.regions] {
+			try
+			{
+				if (PreparePaths(*batch) && WriteRegions(*batch, *regions))
+				{
+					if (regions->next == 64 * 64) batch->RetireSnapshots();
+					return true;
+				}
+			}
+			catch (...) {}
+			// Failed moves can leave the rest of a large batch on disk.
+			// Do not defer file removal or snapshot disposal to Release.
+			batch->Cleanup();
+			regions->files.clear();
+			return false;
+		}, false) ? 2 : -1;
+	}
+
+	int StepRegions()
+	{
+		if (!currentOwner || !session.armed || !PartsComplete() || !WorldSaveTransaction::Owns(session.directory) ||
+			currentOwner->GetWorldInfo().GetWorldDirectory() != session.directory) return -1;
+		try
+		{
+			if (!session.regions)
+			{
+				session.regions = std::make_shared<RegionStage>();
+				auto& info = currentOwner->GetWorldInfo();
+				if (QueueText(info.GetBlockMaterialFileName(true), BuildBlockMaterialXml(), false) != 1 ||
+					(currentOwner->RequiresExtendedHeight() &&
+						QueueText(info.GetBlockGameSaveDir(true) + "extended-height.xml", "<ExtendedHeight/>", false) != 1))
+				{
+					session.regions->failed = true;
+					return -1;
+				}
+			}
+			// The callback can close the world and release the session.
+			const auto stage = session.regions;
+			if (stage->advancing || stage->failed) return -1;
+			if (stage->done) return 1;
+			stage->advancing = true;
+			const int result = AdvanceRegions(currentOwner, *stage);
+			stage->advancing = false;
+			stage->failed = result < 0;
+			return result;
+		}
+		catch (...)
+		{
+			if (session.regions) session.regions->failed = true;
+			return -1;
+		}
+	}
+
+	bool Publish(bool full)
+	{
+		if (session.regions && !session.regions->done) return false;
+		if (!currentOwner || !session.armed || !PartsComplete() || !WorldSaveTransaction::Owns(session.directory)) return false;
+		const auto from = currentOwner->GetWorldInfo().GetBlockGameSaveDir(true);
+		const auto to = currentOwner->GetWorldInfo().GetBlockGameSaveDir(false);
+		if (full && (from.empty() || to.empty())) return false;
+		session.size = std::make_shared<double>(-1);
+		return WorldSaveTransaction::StartWork([full, from, to, path = session.directory,
+			size = session.size, batch = session.batch, files = std::move(session.texts)]() mutable {
+			if (!PreparePaths(*batch) || !WriteTexts(files, batch->workFile) ||
+				(full && from != to && !PublishBlockChanges(from, to, batch->workFile))) return false;
+			*size = WorldSizeBytes(path);
+			return *size >= 0;
+		}, false);
+	}
+
+	double PublishedSize()
+	{
+		return currentOwner && session.size && !WorldSaveTransaction::WorkPending() ? *session.size : -1;
+	}
+
+	bool Seal()
+	{
+		if (session.regions && !session.regions->done) return false;
+		if (!currentOwner || !session.armed || !PartsComplete() || !WorldSaveTransaction::Owns(session.directory)) return false;
+		return WorldSaveTransaction::StartWork([batch = session.batch, files = std::move(session.texts)]() mutable {
+			const bool ok = WriteTexts(files, batch->workFile);
+			// No more writes can use this scratch folder after the final
+			// batch. Retire unused snapshots and staging files off-thread.
+			batch->Cleanup();
+			return ok;
+		}, true);
+	}
+
+	// The rollback actions refer to live regions. Do not evict them between
+	// the initial clear of the dirty bit and the final durable commit.
+	static bool BlocksUnload(CBlockWorld* world)
+	{
+		return currentOwner == world && session.armed;
+	}
+
+	static void Leave(CBlockWorld* world)
+	{
+		if (currentOwner == world) Release();
+	}
+
+	static bool WriteRegion(CBlockWorld* world, BlockRegion* region)
+	{
+		if (session.armed && currentOwner == world && world->GetWorldInfo().GetWorldDirectory() == session.directory)
+		{
+			// A save callback can itself close the world. Keep the prepared
+			// metadata alive until SavePrepared and its callbacks return.
+			const auto batch = session.batch;
+			const auto it = batch->items.find(region->GetPackedRegionIndex());
+			if (it != batch->items.end())
+			{
+				auto& item = it->second;
+				if (region->GetSaveGeneration() == item.snapshot.generation &&
+					item.snapshot.filename == world->GetWorldInfo().GetBlockRegionFileName(region->GetRegionX(), region->GetRegionZ(), true))
+				{
+					if (!region->SavePrepared(item.snapshot, item.filename)) return false;
+					// SavePrepared moved this file. No need to unlink it at release.
+					item.physical.clear();
+					++session.consumed;
+					return true;
+				}
+			}
+		}
+		// Newly loaded or edited regions always save their latest data.
+		region->SaveToFile();
+		return true;
+	}
+}
+}
+#endif
+
+bool CBlockWorld::SaveToFile(bool saveToTemp)
+{
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+	// An OnSaveBlockRegion callback must not consume a batch a second time.
+	if (AsyncWorldSave::currentOwner == this && AsyncWorldSave::session.regions) return false;
+#endif
+#ifdef PE_HAS_WORLD_SAVE_TRANSACTION
+	// NPL keeps the transaction open through the final revision write.
+	// Standalone callers own just the native block publication.
+	const auto directory = m_worldInfo.GetWorldDirectory();
+	struct LocalSave
+	{
+		bool owner = false;
+		~LocalSave() { if (owner) WorldSaveTransaction::Finish(false); }
+	} save;
+	if (!WorldSaveTransaction::Active())
+	{
+		if (!WorldSaveTransaction::Begin(directory)) return false;
+		save.owner = true;
+	}
+	else if (!WorldSaveTransaction::Owns(directory)) return false;
+#endif
+	// Do not start a new save while a loader or script owns a region.
+	for (const auto& entry : m_regionCache)
+		if (entry.second->IsLocked()) return false;
+	if (!SaveBlockMaterialData()) return false;
+	if (m_requiresExtendedHeight && !SaveWorldMetadata(m_worldInfo.GetBlockGameSaveDir(true) + "extended-height.xml", "<ExtendedHeight/>"))
+		return false;
+	for (auto entry = m_regionCache.begin(); entry != m_regionCache.end(); ++entry)
+	{
+		const auto key = entry->first;
+		auto* region = entry->second;
+		if (!region->IsModified()) continue;
+#ifdef PE_HAS_WORLD_SAVE_TRANSACTION
+		{
+			// SaveToFile clears the dirty bit before the remaining files commit.
+			// Re-resolve by key because a synchronous script callback may unload it.
+			WorldSaveTransaction::OnRollback([this, key, region]()
+			{
+				auto it = m_regionCache.find(key);
+				if (it != m_regionCache.end() && it->second == region) region->SetModified(true);
+			});
+		}
+#endif
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+		if (!AsyncWorldSave::WriteRegion(this, region)) return false;
+#else
+		region->SaveToFile();
+#endif
+		// OnSaveBlockRegion can synchronously unload this region or leave
+		// the world. Reacquire the iterator before checking the dirty bit.
+		entry = m_regionCache.find(key);
+		if (entry == m_regionCache.end() || entry->second != region || region->IsModified()) return false;
 	}
 #ifndef NPLRUNTIME_SERVER
 	if (!saveToTemp)
@@ -330,38 +1248,25 @@ void CBlockWorld::SaveToFile(bool saveToTemp)
 		std::string gameSaveDir = m_worldInfo.GetBlockGameSaveDir(false);
 		if (!lastSaveDir.empty() && !gameSaveDir.empty() && lastSaveDir != gameSaveDir)
 		{
-			CSearchResult result;
-			result.InitSearch(lastSaveDir, 0, 100000, 0);
-			CFileUtils::FindDiskFiles(result, result.GetRootPath(), "*.*", 0);
-			const int nCount = result.GetNumOfResult();
-			for (int i = 0; i < nCount; ++i)
-			{
-				const CFileFindData* pFileDesc = result.GetItemData(i);
-				if (pFileDesc && !pFileDesc->IsDirectory())
-				{
-					const std::string& itemName = pFileDesc->m_sFileName;
-					const size_t len = itemName.size();
-					if (len >= 4)
-					{
-						std::string ext = CParaFile::GetFileExtension(itemName);
-						if (ext == "xml" || ext == "raw" || (len > 8 && itemName.compare(len - 8, 8, ".raw.lod") == 0))
-						{
-							std::string src = lastSaveDir + itemName;
-							std::string dst = gameSaveDir + itemName;
-							const auto staging = dst + ".writing";
-							if (CParaFile::CopyFile(src.c_str(), staging.c_str(), true))
-								CParaFile::MoveFile(staging.c_str(), dst.c_str());
-						}
-					}
-				}
-			}
+			if (!PublishBlockChanges(lastSaveDir, gameSaveDir)) return false;
 		}
 	}
 #endif
+#ifdef PE_HAS_WORLD_SAVE_TRANSACTION
+	if (save.owner)
+	{
+		save.owner = false;
+		return WorldSaveTransaction::Finish(true);
+	}
+#endif
+	return true;
 }
 
 void ParaEngine::CBlockWorld::LeaveWorld()
 {
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+	AsyncWorldSave::Leave(this);
+#endif
 	Scoped_WriteLock<BlockReadWriteLock> Lock_(GetReadWriteLock());
 
 	m_curRegionIdX = 0;
@@ -528,8 +1433,10 @@ BlockRegion* CBlockWorld::CreateGetRegion(uint16_t region_x, uint16_t region_z)
 				Scoped_WriteLock<BlockReadWriteLock> Lock_(GetReadWriteLock());
 				m_pRegions[pRegion->GetPackedRegionIndex()] = pRegion;
 				m_regionCache[pRegion->GetPackedRegionIndex()] = pRegion;
+				// Publish the new region and start its load under the same world
+				// lock. A mesh reader must not win the initial region lock.
+				pRegion->Load();
 			}
-			pRegion->Load();
 		}
 		return pRegion;
 	}
@@ -551,18 +1458,25 @@ void ParaEngine::CBlockWorld::ResetAllLight()
 
 bool ParaEngine::CBlockWorld::UnloadRegion(uint16_t block_x, int32_t block_y, uint16_t block_z, bool bAutoSave /*= true*/)
 {
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+	if (AsyncWorldSave::BlocksUnload(this)) return false;
+#endif
 	uint16_t rx, rz;
 	int16_t ry;
 	BlockRegion* pRegion = GetRegion(block_x, block_y, block_z, rx, ry, rz);
-	if (pRegion) {
+	if (pRegion && pRegion->CanClear()) {
+		const int index = pRegion->GetPackedRegionIndex();
 		UnloadRegion(pRegion, bAutoSave);
-		return true;
+		return m_pRegions[index] == nullptr;
 	}
 	return false;
 }
 
 void CBlockWorld::UnloadRegion(BlockRegion* pRegion, bool bAutoSave)
 {
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+	if (AsyncWorldSave::BlocksUnload(this)) return;
+#endif
 	if (pRegion)
 	{
 		if (m_pRegions[pRegion->GetPackedRegionIndex()] == pRegion)
@@ -2041,7 +2955,7 @@ bool CBlockWorld::UnloadUnusedRegion()
 	for (const auto& entry : m_regionCache)
 	{
 		auto* region = entry.second;
-		if (region->IsLocked() || (!IsRemote() && region->IsModified())) continue;
+		if (!region->CanClear() || (!IsRemote() && region->IsModified())) continue;
 		Uint16x3 center;
 		region->GetCenterBlockWs(&center);
 		const int dist = (std::max)(abs(int(m_curCenterBlockId.x) - center.x), abs(int(m_curCenterBlockId.z) - center.z));
@@ -2113,26 +3027,9 @@ void CBlockWorld::SetSunIntensity(float intensity)
 	if (intensity < 0) intensity = 0;
 	if (intensity > 1) intensity = 1;
 
-	float fDelta = m_sunIntensity - intensity;
-	if (fDelta != 0.f)
-	{
-		m_sunIntensity = intensity;
-
-		if (!IsInBlockWorld())
-		{
-			return;
-		}
-
-		// it will cause all buffer to rebuild, we will only change if light value changed a lot. 
-		if (fDelta > 0.15f && GetBlockRenderMethod() == BLOCK_RENDER_FIXED_FUNCTION)
-		{
-			for (auto* chunk : m_activeChunks)
-			{
-				auto* data = chunk->GetChunk();
-				if (data && data->IsInfluenceBySunLight()) chunk->SetChunkDirty(true);
-			}
-		}
-	}
+	// All live chunk formats keep sunlight separate. TECH_BLOCK applies the
+	// current intensity at draw time, without rebuilding meshes at dusk.
+	m_sunIntensity = intensity;
 }
 
 

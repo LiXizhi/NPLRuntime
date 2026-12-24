@@ -1,6 +1,7 @@
 #include "ParaEngine.h"
 #include "renderer/RenderDevice.h"
 #include "RenderDeviceD3D11.h"
+#include "D3D11Options.h"
 #include "renderer/VertexDeclarationOpenGL.h"
 #include "RHISoftwareS3TC.h"
 
@@ -1126,6 +1127,8 @@ namespace ParaEngine
 		, m_isWarp(isWarp)
 		, m_adapterName(adapterName)
 	{
+		m_deduplicateInput = D3D11Options::Option("PE_D3D11_DEDUP") == 1;
+		m_traceInput = D3D11Options::Option("PE_D3D11_TRACE") == 1;
 		InitCaps();
 
 		// Create 16-byte default attribute fallback vertex buffer [0, 0, 0, 1]
@@ -1326,41 +1329,53 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D11::ResizeSwapChain(uint32_t width, uint32_t height, bool isWindowed)
 	{
-		if (!m_device || !m_context || !m_swapChain)
+		InvalidateInputBindings();
+		if (!m_context || !m_swapChain || !CheckDeviceError())
 			return false;
 
 		if (width == 0) width = 1;
 		if (height == 0) height = 1;
 
+		// Drop non-owning views before releasing the swap-chain resources.
+		// Zero dimensions also force a retry if the requested size is unchanged.
 		m_context->OMSetRenderTargets(0, nullptr, nullptr);
+		NotifyRenderTargetsBound(0, nullptr);
+		for (auto& view : m_activeRTVs) view = nullptr;
+		m_activeRTVCount = 0;
+		m_activeDSV = nullptr;
+		m_activeColorTex0 = m_activeDepthTex = nullptr;
+		m_backBufferWidth = m_backBufferHeight = 0;
+		m_renderTargetWidth = m_renderTargetHeight = 0;
 		m_defaultRTV.Reset();
 		m_backBufferTex.Reset();
 		m_defaultDSV.Reset();
 		m_defaultDepthTex.Reset();
 
-		m_swapChain->SetFullscreenState(isWindowed ? FALSE : TRUE, nullptr);
-		HRESULT hr = m_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
+		auto fail = [&](HRESULT hr, const char* operation) {
+			if (!CheckDeviceLost(hr, operation))
+				OUTPUT_LOG("ERROR: D3D11 %s(%ux%u) failed (hr=0x%08X)\n", operation, width, height, static_cast<unsigned int>(hr));
+			return false;
+		};
+		HRESULT hr = m_swapChain->SetFullscreenState(isWindowed ? FALSE : TRUE, nullptr);
 		if (FAILED(hr))
-		{
-			OUTPUT_LOG("ERROR: IDXGISwapChain::ResizeBuffers(%ux%u) failed (hr=0x%08X)\n", width, height, static_cast<unsigned int>(hr));
-			return false;
-		}
+			return fail(hr, "SetFullscreenState");
+		hr = m_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
+		if (FAILED(hr))
+			return fail(hr, "ResizeBuffers");
 
-		hr = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(m_backBufferTex.GetAddressOf()));
-		if (FAILED(hr) || !m_backBufferTex)
-			return false;
-
-		hr = m_device->CreateRenderTargetView(m_backBufferTex.Get(), nullptr, m_defaultRTV.GetAddressOf());
-		if (FAILED(hr) || !m_defaultRTV)
-			return false;
+		// Do not publish a partial frame if a later allocation fails.
+		ComPtr<ID3D11Texture2D> backBuffer, depth;
+		ComPtr<ID3D11RenderTargetView> rtv;
+		ComPtr<ID3D11DepthStencilView> dsv;
+		hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+		if (FAILED(hr) || !backBuffer)
+			return fail(hr, "GetBuffer");
+		hr = m_device->CreateRenderTargetView(backBuffer.Get(), nullptr, &rtv);
+		if (FAILED(hr) || !rtv)
+			return fail(hr, "CreateRenderTargetView");
 
 		D3D11_TEXTURE2D_DESC bbDesc = {};
-		m_backBufferTex->GetDesc(&bbDesc);
-		m_backBufferWidth = bbDesc.Width;
-		m_backBufferHeight = bbDesc.Height;
-		m_renderTargetWidth = bbDesc.Width;
-		m_renderTargetHeight = bbDesc.Height;
-
+		backBuffer->GetDesc(&bbDesc);
 		D3D11_TEXTURE2D_DESC dsDesc = {};
 		dsDesc.Width = bbDesc.Width;
 		dsDesc.Height = bbDesc.Height;
@@ -1371,14 +1386,19 @@ namespace ParaEngine
 		dsDesc.Usage = D3D11_USAGE_DEFAULT;
 		dsDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
 
-		hr = m_device->CreateTexture2D(&dsDesc, nullptr, m_defaultDepthTex.GetAddressOf());
-		if (FAILED(hr) || !m_defaultDepthTex)
-			return false;
+		hr = m_device->CreateTexture2D(&dsDesc, nullptr, &depth);
+		if (FAILED(hr) || !depth)
+			return fail(hr, "CreateDepthTexture");
+		hr = m_device->CreateDepthStencilView(depth.Get(), nullptr, &dsv);
+		if (FAILED(hr) || !dsv)
+			return fail(hr, "CreateDepthStencilView");
 
-		hr = m_device->CreateDepthStencilView(m_defaultDepthTex.Get(), nullptr, m_defaultDSV.GetAddressOf());
-		if (FAILED(hr) || !m_defaultDSV)
-			return false;
-
+		m_backBufferTex.Swap(backBuffer);
+		m_defaultRTV.Swap(rtv);
+		m_defaultDepthTex.Swap(depth);
+		m_defaultDSV.Swap(dsv);
+		m_backBufferWidth = m_renderTargetWidth = bbDesc.Width;
+		m_backBufferHeight = m_renderTargetHeight = bbDesc.Height;
 		m_activeRTVs[0] = m_defaultRTV.Get();
 		m_activeRTVs[1] = nullptr;
 		m_activeRTVs[2] = nullptr;
@@ -1433,7 +1453,7 @@ namespace ParaEngine
 		const RHIMipData* initialMips,
 		uint32_t initialMipCount)
 	{
-		if (!m_device || width == 0 || height == 0)
+		if (IsDeviceLost() || !m_device || width == 0 || height == 0)
 			return nullptr;
 
 		uint32_t numMips = (mipLevels > 0) ? mipLevels : 1u;
@@ -1626,7 +1646,7 @@ namespace ParaEngine
 
 	IRHIBuffer* RenderDeviceD3D11::CreateBuffer(uint32_t byteSize, bool isIndexBuffer, ERHIBufferUsage usage, const void* initialData)
 	{
-		if (!m_device || byteSize == 0)
+		if (IsDeviceLost() || !m_device || byteSize == 0)
 			return nullptr;
 		auto* buf = new D3D11Buffer(this, m_device.Get(), m_context.Get(), byteSize, isIndexBuffer, usage, initialData);
 		if (!buf->GetD3DBuffer())
@@ -1639,7 +1659,7 @@ namespace ParaEngine
 
 	IRHIRenderTarget* RenderDeviceD3D11::CreateRenderTarget(uint32_t width, uint32_t height, PixelFormat colorFormat, PixelFormat depthFormat, uint32_t colorTargetCount, uint32_t msaaSamples)
 	{
-		if (!m_device || width == 0 || height == 0)
+		if (IsDeviceLost() || !m_device || width == 0 || height == 0)
 			return nullptr;
 		auto* rt = new D3D11RenderTarget(this, m_device.Get(), m_context.Get(), m_featureLevel, width, height, colorFormat, depthFormat, colorTargetCount, msaaSamples);
 		if (!rt->IsValid())
@@ -1652,7 +1672,7 @@ namespace ParaEngine
 
 	IRHIOcclusionQuery* RenderDeviceD3D11::CreateOcclusionQuery()
 	{
-		if (!m_device || !m_context)
+		if (IsDeviceLost() || !m_device || !m_context)
 			return nullptr;
 		return new D3D11OcclusionQuery(m_device.Get(), m_context.Get());
 	}
@@ -1732,7 +1752,7 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D11::SetRenderTargets(uint32_t count, IRHIRenderTarget* const* targets, IRHIRenderTarget* depthStencilOverride)
 	{
-		if (!m_context)
+		if (IsDeviceLost() || !m_context)
 			return false;
 
 		uint32_t effectiveCount = 0;
@@ -1748,6 +1768,8 @@ namespace ParaEngine
 
 		if (effectiveCount == 0)
 		{
+			if (!m_defaultRTV || !m_defaultDSV)
+				return false;
 			m_activeRTVs[0] = m_defaultRTV.Get();
 			m_activeRTVs[1] = nullptr;
 			m_activeRTVs[2] = nullptr;
@@ -1852,7 +1874,7 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D11::BlitRenderTarget(IRHIRenderTarget* src, IRHIRenderTarget* dst, const RECT* srcRect, const RECT* dstRect, bool linearFilter)
 	{
-		if (!m_device || !m_context)
+		if (IsDeviceLost() || !m_device || !m_context)
 			return false;
 
 		auto* srcRT = static_cast<D3D11RenderTarget*>(src);
@@ -2011,6 +2033,7 @@ namespace ParaEngine
 		UINT stride = sizeof(float) * 4;
 		UINT offset = 0;
 		ID3D11Buffer* vb = m_blitVB.Get();
+		InvalidateInputBindings();
 		m_context->IASetInputLayout(m_blitInputLayout.Get());
 		m_context->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
 		m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -2078,7 +2101,7 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D11::DrawIndexedInstanced(EPrimitiveType primitiveType, int baseVertexIndex, uint32_t indexStart, uint32_t primitiveCount, uint32_t instanceCount)
 	{
-		if (!m_context || instanceCount == 0)
+		if (IsDeviceLost() || !m_context || instanceCount == 0)
 			return false;
 
 		D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -2087,7 +2110,7 @@ namespace ParaEngine
 			return false;
 
 		ApplyPipelineStatesBeforeDraw();
-		m_context->IASetPrimitiveTopology(topo);
+		SetTopology(topo);
 		m_context->DrawIndexedInstanced(indexCount, instanceCount, indexStart, baseVertexIndex, 0);
 		RenderDevice::RecordDraw(primitiveType, primitiveCount, instanceCount);
 		return true;
@@ -2096,7 +2119,7 @@ namespace ParaEngine
 	bool RenderDeviceD3D11::ReadDepthPixel(int x, int y, float& outDepth)
 	{
 		outDepth = 1.0f;
-		if (!m_device || !m_context || !m_activeDepthTex || x < 0 || y < 0)
+		if (IsDeviceLost() || !m_device || !m_context || !m_activeDepthTex || x < 0 || y < 0)
 			return false;
 
 		D3D11_TEXTURE2D_DESC dd = {};
@@ -2150,7 +2173,7 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D11::ReadTexturePixels(IRHITexture* texture, void* pDataOut)
 	{
-		if (!m_device || !m_context || !texture || !pDataOut)
+		if (IsDeviceLost() || !m_device || !m_context || !texture || !pDataOut)
 			return false;
 
 		auto* srv = static_cast<ID3D11ShaderResourceView*>(texture->GetNativeHandle());
@@ -2246,7 +2269,7 @@ namespace ParaEngine
 
 	IRHIShaderProgram* RenderDeviceD3D11::CompileShaderProgram(const RHIShaderProgramDesc& desc)
 	{
-		if (!m_device)
+		if (IsDeviceLost() || !m_device)
 			return nullptr;
 		auto* prog = new D3D11ShaderProgram(this, m_device.Get(), desc);
 		if (!prog->IsValid())
@@ -2363,7 +2386,7 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D11::ReadPixels(int nLeft, int nTop, int nWidth, int nHeight, void* pDataOut, uint32_t /*nDataFormat*/, uint32_t /*nDataType*/)
 	{
-		if (!m_device || !m_context || !m_activeColorTex0 || !pDataOut || nWidth <= 0 || nHeight <= 0)
+		if (IsDeviceLost() || !m_device || !m_context || !m_activeColorTex0 || !pDataOut || nWidth <= 0 || nHeight <= 0)
 			return false;
 
 		D3D11_TEXTURE2D_DESC srcDesc = {};
@@ -2923,20 +2946,52 @@ namespace ParaEngine
 				}
 			}
 			ID3D11InputLayout* layout = GetOrCreateInputLayout(m_currentVertexDecl, m_currentProgram);
-			m_context->IASetInputLayout(layout);
-			if (m_featureLevel >= D3D_FEATURE_LEVEL_10_0 && m_defaultAttrVB)
+			if (!SkipInputBinding(layout && m_boundLayout == layout))
+			{
+				m_context->IASetInputLayout(layout);
+				m_boundLayout = layout;
+			}
+			if (m_featureLevel >= D3D_FEATURE_LEVEL_10_0 && m_defaultAttrVB && !SkipInputBinding(m_defaultAttributeBound))
 			{
 				ID3D11Buffer* defVB = m_defaultAttrVB.Get();
 				UINT stride = sizeof(float) * 4;
 				UINT offset = 0;
 				m_context->IASetVertexBuffers(15, 1, &defVB, &stride, &offset);
+				m_defaultAttributeBound = true;
 			}
+		}
+	}
+
+	void RenderDeviceD3D11::InvalidateInputBindings()
+	{
+		m_boundLayout = nullptr;
+		m_boundTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+		m_defaultAttributeBound = false;
+	}
+
+	bool RenderDeviceD3D11::SkipInputBinding(bool unchanged)
+	{
+		const bool skip = m_deduplicateInput && unchanged && !m_nativeExposed.load(std::memory_order_relaxed);
+		if (m_traceInput)
+		{
+			++m_inputStats.requested;
+			if (skip) ++m_inputStats.skipped;
+		}
+		return skip;
+	}
+
+	void RenderDeviceD3D11::SetTopology(D3D11_PRIMITIVE_TOPOLOGY topology)
+	{
+		if (!SkipInputBinding(topology == m_boundTopology))
+		{
+			m_context->IASetPrimitiveTopology(topology);
+			m_boundTopology = topology;
 		}
 	}
 
 	bool RenderDeviceD3D11::DrawPrimitive(EPrimitiveType PrimitiveType, uint32_t StartVertex, uint32_t PrimitiveCount)
 	{
-		if (!m_context || PrimitiveCount == 0)
+		if (IsDeviceLost() || !m_context || PrimitiveCount == 0)
 			return false;
 
 		D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -2945,7 +3000,7 @@ namespace ParaEngine
 			return false;
 
 		ApplyPipelineStatesBeforeDraw();
-		m_context->IASetPrimitiveTopology(topo);
+		SetTopology(topo);
 
 		if (PrimitiveType == EPrimitiveType::TRIANGLEFAN)
 		{
@@ -2978,7 +3033,7 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D11::DrawIndexedPrimitive(EPrimitiveType Type, int BaseVertexIndex, uint32_t /*MinIndex*/, uint32_t /*NumVertices*/, uint32_t indexStart, uint32_t PrimitiveCount)
 	{
-		if (!m_context || PrimitiveCount == 0)
+		if (IsDeviceLost() || !m_context || PrimitiveCount == 0)
 			return false;
 
 		if ((m_streams[0].frequencyDivider & 0x40000000u) != 0)
@@ -2994,7 +3049,7 @@ namespace ParaEngine
 			return false;
 
 		ApplyPipelineStatesBeforeDraw();
-		m_context->IASetPrimitiveTopology(topo);
+		SetTopology(topo);
 		m_context->DrawIndexed(indexCount, indexStart, BaseVertexIndex);
 		RenderDevice::RecordDraw(Type, PrimitiveCount);
 		return true;
@@ -3002,7 +3057,7 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D11::DrawPrimitiveUP(EPrimitiveType PrimitiveType, uint32_t PrimitiveCount, const void* pVertexStreamZeroData, uint32_t VertexStreamZeroStride)
 	{
-		if (!m_context || !pVertexStreamZeroData || VertexStreamZeroStride == 0 || PrimitiveCount == 0)
+		if (IsDeviceLost() || !m_context || !pVertexStreamZeroData || VertexStreamZeroStride == 0 || PrimitiveCount == 0)
 			return false;
 
 		D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -3044,7 +3099,7 @@ namespace ParaEngine
 		m_streams[0].buffer = nullptr;
 
 		ApplyPipelineStatesBeforeDraw();
-		m_context->IASetPrimitiveTopology(topo);
+		SetTopology(topo);
 
 		if (PrimitiveType == EPrimitiveType::TRIANGLEFAN)
 		{
@@ -3085,7 +3140,7 @@ namespace ParaEngine
 		const void* pVertexStreamZeroData,
 		uint32_t VertexStreamZeroStride)
 	{
-		if (!m_context || !pIndexData || !pVertexStreamZeroData || VertexStreamZeroStride == 0 || PrimitiveCount == 0)
+		if (IsDeviceLost() || !m_context || !pIndexData || !pVertexStreamZeroData || VertexStreamZeroStride == 0 || PrimitiveCount == 0)
 			return false;
 
 		D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -3175,7 +3230,7 @@ namespace ParaEngine
 		m_currentIndexBuffer = nullptr;
 
 		ApplyPipelineStatesBeforeDraw();
-		m_context->IASetPrimitiveTopology(topo);
+		SetTopology(topo);
 		m_context->DrawIndexed(indexCount, 0, 0);
 		RenderDevice::RecordDraw(PrimitiveType, PrimitiveCount);
 		return true;
@@ -3344,7 +3399,7 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D11::Clear(bool color, bool depth, bool stencil)
 	{
-		if (!m_context)
+		if (IsDeviceLost() || (!m_activeRTVCount && !m_activeDSV) || !m_context)
 			return false;
 
 		if (color)
@@ -3395,6 +3450,9 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D11::BeginScene()
 	{
+		if (!m_context || !CheckDeviceError())
+			return false;
+		InvalidateInputBindings();
 		auto* pApp = CGlobals::GetApp();
 		auto* pWin = pApp ? pApp->GetRenderWindow() : nullptr;
 		if (pWin)
@@ -3403,40 +3461,30 @@ namespace ParaEngine
 			uint32_t winH = pWin->GetHeight();
 			if (winW > 0 && winH > 0 && (winW != m_backBufferWidth || winH != m_backBufferHeight))
 			{
-				ResizeSwapChain(winW, winH, true);
+				if (!ResizeSwapChain(winW, winH, true))
+					return false;
 			}
 		}
 
 		while (!m_rtSizeStack.empty())
 			m_rtSizeStack.pop();
 
-		if (m_context)
-		{
-			m_activeRTVs[0] = m_defaultRTV.Get();
-			m_activeRTVs[1] = nullptr;
-			m_activeRTVs[2] = nullptr;
-			m_activeRTVs[3] = nullptr;
-			m_activeRTVCount = 1;
-			m_activeDSV = m_defaultDSV.Get();
-			m_activeColorTex0 = m_backBufferTex.Get();
-			m_activeDepthTex = m_defaultDepthTex.Get();
-			UnbindConflictingSRVs(m_activeRTVs, 1, m_activeDSV);
-			m_context->OMSetRenderTargets(1, m_activeRTVs, m_activeDSV);
-			m_srvBindingsDirty = true;
-		}
-		return true;
+		return SetRenderTargets(0, nullptr);
 	}
 
 	bool RenderDeviceD3D11::EndScene()
 	{
-		return true;
+		return m_defaultRTV && !IsDeviceLost();
 	}
 
 	bool RenderDeviceD3D11::Present()
 	{
-		if (!m_swapChain)
+		if (!m_swapChain || !m_defaultRTV || IsDeviceLost())
 			return false;
 		HRESULT hr = m_swapChain->Present(m_vsyncEnabled ? 1 : 0, 0);
+		if (m_traceInput && ++m_traceFrames % 120 == 1)
+			OUTPUT_LOG("ParaRHI D3D11 input: dedup=%d exposed=%d frames=%u requested=%llu skipped=%llu\n",
+				int(m_deduplicateInput), int(m_nativeExposed.load()), m_traceFrames, m_inputStats.requested, m_inputStats.skipped);
 		if (FAILED(hr))
 			CheckDeviceLost(hr, "Present");
 		return SUCCEEDED(hr);
@@ -3444,7 +3492,7 @@ namespace ParaEngine
 
 	void RenderDeviceD3D11::Flush()
 	{
-		if (m_context)
+		if (m_context && !IsDeviceLost())
 			m_context->Flush();
 	}
 }

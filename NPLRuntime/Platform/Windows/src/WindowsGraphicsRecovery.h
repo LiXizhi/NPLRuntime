@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <string>
+#include <string_view>
 
 namespace ParaEngine
 {
@@ -11,6 +12,19 @@ namespace ParaEngine
 	{
 	public:
 		enum class Startup { Default, Trial, SuccessfulTrial, ConfirmedDeviceLoss };
+		// Keep the process restart budget separate from the persistent driver
+		// preference and from configuration appended by VerifyCommandLine.
+		struct Restart
+		{
+			enum class Mode { Normal, Compatibility, OpenGL, Invalid };
+			Mode mode = Mode::Normal;
+			unsigned retries = 0;
+			void Read(std::string_view count, std::string_view recovery);
+			static bool ParseParent(std::string_view value, DWORD& pid, unsigned long long& created);
+			bool Schedule(bool lostD3D11, bool useOpenGL);
+			std::wstring Command(const std::wstring& exe, std::wstring_view args,
+				DWORD parent, unsigned long long creationTime) const;
+		};
 		WindowsGraphicsRecovery() = default;
 		WindowsGraphicsRecovery(const WindowsGraphicsRecovery&) = delete;
 		WindowsGraphicsRecovery& operator=(const WindowsGraphicsRecovery&) = delete;
@@ -18,7 +32,9 @@ namespace ParaEngine
 
 		void Open(const std::wstring& executable);
 		bool IsOpen() const { return m_key != nullptr; }
-		Startup TakeAutomaticStartup();
+		// Pass only a supported fallback from TakeStartupFallback. A further
+		// step down to OpenGL takes priority over older D3D11 preferences.
+		Startup TakeAutomaticStartup(const std::wstring& availableFallback = {});
 		bool IsRunningTrial() const { return m_ownedTrialKey != nullptr; }
 		bool FinishCleanTrial(bool renderedWorld);
 		void RememberDeviceLoss() const;
@@ -40,7 +56,8 @@ namespace ParaEngine
 		// @param reachedWorld false when the player closed the client normally before entering a world.
 		void FinishStartup(bool reachedWorld, const wchar_t* backend);
 		// Device loss or a graphics driver crash after the world loaded. Two on the same drivers trigger the fallback.
-		void RecordGraphicsFault(const wchar_t* backend, const char* diagnostic);
+		// Returns true if the current backend has failed at least twice.
+		bool RecordGraphicsFault(const wchar_t* backend, const char* diagnostic);
 		// Called from the watchdog thread while the main thread does not respond.
 		void ReportHang(unsigned int seconds, bool startup, bool closedByUser);
 

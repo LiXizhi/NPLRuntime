@@ -16,19 +16,47 @@
 #include "INPLAcitvationFile.h"
 #include "IParaEngineApp.h"
 #include "ParaEngineService.h"
+#include "ServiceTiming.h"
+#ifndef WIN32
+#include <csignal>
+#include <atomic>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__linux__) && defined(NPLRUNTIME_SERVER)
+#include <poll.h>
+#include <cerrno>
+#endif
+#endif
 
 using namespace ParaEngine;
 
-/** 300 milliseconds per activation, since we use std::time, the smallest value is 1 second.  */
-#define MAIN_TIMER_DURATION		100
+#define MAIN_TIMER_DURATION 100
+#ifndef WIN32
+namespace
+{
+	static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "Signal handler requires lock-free atomics");
+	std::atomic<bool> stopRequested{false};
+#if defined(__linux__) && defined(NPLRUNTIME_SERVER)
+	int daemonReady = -1;
 
-/** this is only used for termination signal processing. */
-ParaEngine::CParaEngineService * g_current_service_ptr = NULL;
+	bool EnterPressed()
+	{
+		// Never consume redirected input or change the terminal's line mode.
+		// Background process groups must not read the controlling terminal.
+		if (tcgetpgrp(STDIN_FILENO) != getpgrp()) return false;
+		pollfd input{STDIN_FILENO, POLLIN, 0};
+		if (poll(&input, 1, 0) != 1 || !(input.revents & POLLIN)) return false;
+		char key;
+		return read(STDIN_FILENO, &key, 1) == 1 && key == '\n';
+	}
+#endif
+}
+#endif
 
 CParaEngineService::CParaEngineService()
 : m_main_timer(m_main_io_service), m_bQuit(false), m_pParaEngineApp(NULL), m_bAcceptKeyStroke(true)
 {
-	g_current_service_ptr = this;
 }
 
 CParaEngineService::~CParaEngineService()
@@ -55,15 +83,14 @@ class CNPLFile_ServerMainLoop : public NPL::INPLActivationFile
 {
 public:
 
-	CNPLFile_ServerMainLoop(IParaEngineApp* pParaEngineApp):m_pParaEngineApp(pParaEngineApp), m_fElapsedTime(0.f){};
+	CNPLFile_ServerMainLoop(IParaEngineApp* pParaEngineApp):m_pParaEngineApp(pParaEngineApp), m_started(ServiceTiming::Clock::now()){};
 	
 	virtual NPL::NPLReturnCode OnActivate(NPL::INPLRuntimeState* pState){
 		if(m_pParaEngineApp)
 		{
-			m_fElapsedTime += (float)(MAIN_TIMER_DURATION / 1000.f);
 			if(m_pParaEngineApp->GetAppState() != ParaEngine::PEAppState_Exiting)
 			{
-				m_pParaEngineApp->FrameMove(m_fElapsedTime);
+				m_pParaEngineApp->FrameMove(ServiceTiming::Elapsed(m_started, ServiceTiming::Clock::now()));
 			}
 		}
 		return NPL::NPL_OK;
@@ -72,19 +99,31 @@ public:
 protected:
 
 	IParaEngineApp* m_pParaEngineApp;
-	/** number of seconds elapsed since the game engine start. */
-	float m_fElapsedTime;
+	const ServiceTiming::Clock::time_point m_started;
 };
 	
 void CParaEngineService::handle_timeout(const boost::system::error_code& err)
 {
 	if (!err && !m_bQuit && m_pParaEngineApp!=0)
 	{
-		// APP_LOG("heart beat");
+#ifndef WIN32
+		if (stopRequested)
+		{
+			StopService();
+			return;
+		}
+#endif
 
 #ifndef PARAENGINE_MOBILE
 		if(m_bAcceptKeyStroke)
 		{
+#if defined(__linux__) && defined(NPLRUNTIME_SERVER)
+			if (EnterPressed())
+			{
+				StopService();
+				return;
+			}
+#else
 			if(_kbhit())
 			{
 				// key handler only under windows. 
@@ -99,6 +138,7 @@ void CParaEngineService::handle_timeout(const boost::system::error_code& err)
 					return;
 				}
 			}
+#endif
 		}
 #endif
 		if (m_pParaEngineApp->GetAppState() == ParaEngine::PEAppState_Exiting)
@@ -119,97 +159,77 @@ void CParaEngineService::handle_timeout(const boost::system::error_code& err)
 	}
 }
 
-/* signal handler function */
 void CParaEngineService::Signal_Handler(int sig)
 {
 #ifndef WIN32
-	switch(sig)
-	{
-	case SIGTERM:
-		/* finalize the server */
-		if(g_current_service_ptr)
-		{
-			g_current_service_ptr->StopService();
-		}
-		// exit(0);
-		break;
-	}
+	// Logging and Asio cleanup must run on the service loop, not in a signal.
+	if (sig == SIGTERM || sig == SIGINT)
+		stopRequested.store(true, std::memory_order_relaxed);
 #endif
 }
 
-
-
-/*
-When a daemon starts up, it has to do some low-level housework to get itself ready for its real job. This involves a few steps:
-
-Fork off the parent process
-Change file mode mask (umask)
-Open any logs for writing
-Create a unique Session ID (SID)
-Change the current working directory to a safe place
-Close standard file descriptors
-Enter actual daemon code
-*/
 void CParaEngineService::InitDaemon(void)
 {
 #ifndef WIN32
-	int i;
-	pid_t pid, sid;
-
-	if( signal( SIGINT, SIG_IGN ) != SIG_IGN )
-		signal( SIGINT, SIG_IGN );
-	if( signal( SIGKILL, SIG_IGN ) != SIG_IGN )
-		signal( SIGKILL, SIG_IGN );
-
-	/* Fork off the parent process */
-	if ((pid = fork()) == 0)
+#if defined(__linux__) && defined(NPLRUNTIME_SERVER)
+	// The launcher reports success only once the child has entered Run().
+	// EOF before the ready byte means setup or app initialization failed.
+	int startup[2];
+	if (pipe2(startup, O_CLOEXEC) != 0) _exit(EXIT_FAILURE);
+#endif
+	const pid_t pid = fork();
+	if (pid < 0) _exit(EXIT_FAILURE);
+#if defined(__linux__) && defined(NPLRUNTIME_SERVER)
+	if (pid > 0)
 	{
-		/* Fork a child process, sending the daemon into the background loop.*/
-
-		/* By setting the umask to 0, we will have full access to the files generated by the daemon*/
-		umask(0);
-
-		/* Create a new SID for the child process */
-		sid = setsid();
-		if (sid < 0) 
+		close(startup[1]);
+		// A service manager may stop the launcher before it knows the
+		// detached PID. Bound the wait between checking the signal flag
+		// and entering poll, even if the signal arrived just before poll.
+		pollfd child{startup[0], POLLIN, 0};
+		char ready = 0;
+		while (!stopRequested)
 		{
-			/* Log any failure */
-			exit(EXIT_FAILURE);
+			const int rc = poll(&child, 1, 100);
+			if (!rc || (rc < 0 && errno == EINTR)) continue;
+			if (rc < 0) break;
+			if (read(startup[0], &ready, 1) < 0 && errno == EINTR) continue;
+			break;
 		}
-
-		// whether we use root directory or current directory, we will assume current directory. 
-		bool daemon_use_root_dir = false;
-		if(daemon_use_root_dir)
+		close(startup[0]);
+		if (stopRequested)
 		{
-			/* Change the current working directory */
-			if ((chdir("/")) < 0) {
-				/* Log any failure here */
-				exit(EXIT_FAILURE);
-			}
+			kill(pid, SIGTERM);
+			_exit(EXIT_FAILURE);
 		}
-
-		/* Close out the standard file descriptors */
-		close(STDIN_FILENO);
-		close(STDOUT_FILENO);
-		close(STDERR_FILENO);
-
-		/** now entering daemon code, Be as verbose as possible when writing either to the syslog or your own logs. 
-		Debugging a daemon can be quite difficult when there isn't enough information available as to the status of the daemon.*/
-
-		signal(SIGTERM, ParaEngine::CParaEngineService::Signal_Handler); /* software termination signal from kill */
+		_exit(ready == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
 	}
-	else
+	close(startup[0]);
+	daemonReady = startup[1];
+	if (daemonReady <= STDERR_FILENO)
 	{
-		/* Exit parent process */
-		if( signal( SIGINT, SIG_DFL ) != SIG_DFL )
-			signal( SIGINT, SIG_DFL );
-		if( signal( SIGKILL, SIG_DFL ) != SIG_DFL )
-			signal( SIGKILL, SIG_DFL );
-		exit(0);
+		daemonReady = fcntl(startup[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+		if (daemonReady < 0) _exit(EXIT_FAILURE);
+		close(startup[1]);
 	}
+#else
+	if (pid > 0) _exit(EXIT_SUCCESS);
+#endif
+
+	// Preserve stricter restrictions inherited from the service manager.
+	const mode_t inherited = umask(0077);
+	umask(inherited | 0027);
+	if (setsid() < 0) _exit(EXIT_FAILURE);
+
+	// Keep descriptors 0..2 occupied so later log files and sockets cannot
+	// accidentally become stdin/stdout/stderr.
+	const int nullFile = open("/dev/null", O_RDWR);
+	if (nullFile < 0) _exit(EXIT_FAILURE);
+	for (int fd = 0; fd <= STDERR_FILENO; ++fd)
+		if (dup2(nullFile, fd) < 0) _exit(EXIT_FAILURE);
+	if (nullFile > STDERR_FILENO) close(nullFile);
 #endif
 }
-
 
 int CParaEngineService::Run(const char* pCommandLine, IParaEngineApp* pApp)
 {
@@ -253,11 +273,32 @@ int CParaEngineService::Run(const char* pCommandLine, IParaEngineApp* pApp)
 	m_main_timer.expires_after(boost::chrono::milliseconds(50));
 	m_main_timer.async_wait(boost::bind(&CParaEngineService::handle_timeout, this, boost::asio::placeholders::error));
 
-	// start the service now
+#if defined(__linux__) && defined(NPLRUNTIME_SERVER)
+	// The executable installed handlers before creating the app. Do not
+	// clear a request received during startup.
+	if (daemonReady >= 0)
+	{
+		const char ready = stopRequested ? 0 : 1;
+		ssize_t n;
+		do { n = write(daemonReady, &ready, 1); } while (n < 0 && errno == EINTR);
+		close(daemonReady);
+		daemonReady = -1;
+		if (n != 1) stopRequested = true;
+	}
+#elif !defined(WIN32)
+	stopRequested = 0;
+	struct sigaction action = {}, previousTerm = {}, previousInt = {};
+	action.sa_handler = Signal_Handler;
+	sigemptyset(&action.sa_mask);
+	const bool termInstalled = sigaction(SIGTERM, &action, &previousTerm) == 0;
+	const bool intInstalled = sigaction(SIGINT, &action, &previousInt) == 0;
+#endif
 	m_main_io_service.run();
-
-	// stop the service now. 
 	m_pParaEngineApp->FinalCleanup();
+#if !defined(WIN32) && !(defined(__linux__) && defined(NPLRUNTIME_SERVER))
+	if (termInstalled) sigaction(SIGTERM, &previousTerm, nullptr);
+	if (intInstalled) sigaction(SIGINT, &previousInt, nullptr);
+#endif
 
 	if (!bInteractiveMode)
 		printf("Service is stopped             \n");

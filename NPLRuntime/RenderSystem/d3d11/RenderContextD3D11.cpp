@@ -12,6 +12,8 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wrl/client.h>
+#include "D3D11Options.h"
+#include "WindowsAdapterSelection.h"
 
 #include <cstring>
 #include <string>
@@ -37,8 +39,9 @@ namespace ParaEngine
 			int len = ::WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
 			if (len <= 1)
 				return "Direct3D 11 Adapter";
-			std::string out(static_cast<size_t>(len - 1), '\0');
+			std::string out(static_cast<size_t>(len), '\0');
 			::WideCharToMultiByte(CP_UTF8, 0, wstr, -1, &out[0], len, nullptr, nullptr);
+			out.pop_back();
 			return out;
 		}
 
@@ -69,7 +72,7 @@ namespace ParaEngine
 		return new RenderContextD3D11();
 	}
 
-	IRenderDevice* RenderContextD3D11::CreateDevice(const RenderConfiguration& cfg)
+	static IRenderDevice* CreateOnAdapter(const RenderConfiguration& cfg, IDXGIAdapter* selected, LUID* actual = nullptr)
 	{
 		const auto& rt = GetD3D11Runtime();
 		if (!rt.pfnCreateDevice)
@@ -91,7 +94,9 @@ namespace ParaEngine
 			return nullptr;
 		}
 
-		const bool forceWarp = HasCommandLineFlag("--d3d11-warp") || HasCommandLineFlag("-d3d11-warp");
+		const bool forceWarp = cfg.adapterPolicy == ERHIAdapterPolicy::SoftwareOnly ||
+			(cfg.adapterPolicy == ERHIAdapterPolicy::Default &&
+				(HasCommandLineFlag("--d3d11-warp") || HasCommandLineFlag("-d3d11-warp")));
 		const bool forceFL93 = HasCommandLineFlag("--d3d11-fl93") || HasCommandLineFlag("-d3d11-fl93");
 
 		UINT createFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -121,7 +126,7 @@ namespace ParaEngine
 
 		auto tryCreate = [&](D3D_DRIVER_TYPE driverType, UINT flags) -> HRESULT {
 			HRESULT hr = rt.pfnCreateDevice(
-				nullptr,
+				selected,
 				driverType,
 				nullptr,
 				flags,
@@ -136,7 +141,7 @@ namespace ParaEngine
 			if (hr == E_INVALIDARG && !forceFL93 && numLevels > 1)
 			{
 				hr = rt.pfnCreateDevice(
-					nullptr,
+					selected,
 					driverType,
 					nullptr,
 					flags,
@@ -153,15 +158,16 @@ namespace ParaEngine
 		HRESULT hr = E_FAIL;
 		if (!forceWarp)
 		{
-			hr = tryCreate(D3D_DRIVER_TYPE_HARDWARE, createFlags);
+			const auto driverType = selected ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+			hr = tryCreate(driverType, createFlags);
 			if (FAILED(hr) && (createFlags & D3D11_CREATE_DEVICE_DEBUG) != 0)
 			{
 				createFlags &= ~D3D11_CREATE_DEVICE_DEBUG;
-				hr = tryCreate(D3D_DRIVER_TYPE_HARDWARE, createFlags);
+				hr = tryCreate(driverType, createFlags);
 			}
 		}
 
-		if (FAILED(hr) && (forceWarp || cfg.allowSoftwareFallback))
+		if (!selected && FAILED(hr) && (forceWarp || (cfg.adapterPolicy == ERHIAdapterPolicy::Default && cfg.allowSoftwareFallback)))
 		{
 			hr = tryCreate(D3D_DRIVER_TYPE_WARP, createFlags);
 			if (FAILED(hr) && (createFlags & D3D11_CREATE_DEVICE_DEBUG) != 0)
@@ -195,9 +201,30 @@ namespace ParaEngine
 		DXGI_ADAPTER_DESC adapterDesc = {};
 		if (SUCCEEDED(dxgiAdapter->GetDesc(&adapterDesc)))
 		{
+			if (actual)
+				*actual = adapterDesc.AdapterLuid;
 			adapterName = WideToUtf8(adapterDesc.Description);
+			// Some drivers expose the Microsoft Basic Render Driver through the
+			// hardware creation path. Reject it before allocating a swap chain.
+			ComPtr<IDXGIAdapter1> adapter1;
+			DXGI_ADAPTER_DESC1 desc1 = {};
+			const bool softwareFlag = SUCCEEDED(dxgiAdapter.As(&adapter1)) &&
+				SUCCEEDED(adapter1->GetDesc1(&desc1)) && (desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+			if (WindowsAdapterSelection::IsSoftware(adapterDesc.VendorId, adapterDesc.DeviceId, softwareFlag))
+				usingWarp = true;
+			if (usingWarp && cfg.adapterPolicy == ERHIAdapterPolicy::HardwareOnly)
+			{
+				OUTPUT_LOG("ParaRHI: D3D11 software adapter rejected in hardware pass\n");
+				return nullptr;
+			}
 			if (usingWarp && adapterName.find("WARP") == std::string::npos)
 				adapterName += " (WARP)";
+		}
+		else if (cfg.adapterPolicy == ERHIAdapterPolicy::HardwareOnly)
+		{
+			if (selected)
+				return nullptr;
+			adapterName = "Unknown"; // The dispatcher can defer this until after known hardware.
 		}
 
 		ComPtr<IDXGIFactory> dxgiFactory;
@@ -260,10 +287,98 @@ namespace ParaEngine
 			return nullptr;
 		}
 
+		const unsigned requested = D3D11Options::Option("PE_D3D11_FRAME_LATENCY");
+		if (requested || D3D11Options::Option("PE_D3D11_TRACE") == 1)
+		{
+			ComPtr<IDXGIDevice1> queue;
+			UINT before = 0, after = 0;
+			HRESULT result = device.As(&queue);
+			if (SUCCEEDED(result))
+			{
+				result = queue->GetMaximumFrameLatency(&before);
+				if (SUCCEEDED(result) && requested)
+					result = queue->SetMaximumFrameLatency(requested);
+				if (SUCCEEDED(result))
+					result = queue->GetMaximumFrameLatency(&after);
+			}
+			OUTPUT_LOG("ParaRHI D3D11 frame latency: requested=%u before=%u after=%u hr=0x%08X\n",
+				requested, before, after, unsigned(result));
+		}
+		SYSTEM_POWER_STATUS power = {};
+		const int ac = ::GetSystemPowerStatus(&power) ? int(power.ACLineStatus) : 255;
+		OUTPUT_LOG("ParaRHI D3D11 selected: mode=%s luid=%08X:%08X id=%04X:%04X dedicatedMiB=%llu ac=%d\n",
+			usingWarp ? "software" : !selected ? "system" :
+				(D3D11Options::Option("PE_D3D11_PREFER_VRAM") == 1 ? "prefer-vram" : "alternate"),
+			unsigned(adapterDesc.AdapterLuid.HighPart), unsigned(adapterDesc.AdapterLuid.LowPart),
+			adapterDesc.VendorId, adapterDesc.DeviceId,
+			WindowsAdapterSelection::DedicatedBytes(adapterDesc.AdapterLuid, adapterDesc.DedicatedVideoMemory) >> 20, ac);
 		OUTPUT_LOG("ParaRHI: Initialized D3D11 backend (FeatureLevel=0x%04X, Adapter='%s', %ux%u)\n",
 			static_cast<unsigned int>(achievedFL), adapterName.c_str(), width, height);
 
 		return rhiDevice;
+	}
+
+	IRenderDevice* RenderContextD3D11::CreateDevice(const RenderConfiguration& cfg)
+	{
+		if (cfg.adapterPolicy != ERHIAdapterPolicy::HardwareOnly)
+			return CreateOnAdapter(cfg, nullptr);
+
+		using namespace WindowsAdapterSelection;
+		const bool prefer = D3D11Options::Option("PE_D3D11_PREFER_VRAM") == 1;
+		const bool trace = D3D11Options::Option("PE_D3D11_TRACE") == 1;
+		LUID systemLuid = {};
+		IRenderDevice* device = nullptr;
+		if (!prefer)
+		{
+			device = CreateOnAdapter(cfg, nullptr, &systemLuid);
+			if (device && !trace)
+				return device;
+			if (!device)
+				OUTPUT_LOG("ParaRHI D3D11: system hardware failed, trying other hardware adapters\n");
+		}
+
+		static HMODULE dxgi = ::LoadLibraryW(L"dxgi.dll");
+		using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+		auto createFactory = dxgi ? reinterpret_cast<CreateFactory>(::GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+		ComPtr<IDXGIFactory1> factory;
+		if (createFactory && SUCCEEDED(createFactory(IID_PPV_ARGS(&factory))))
+		{
+			std::vector<Candidate> candidates;
+			std::vector<ComPtr<IDXGIAdapter1>> adapters;
+			for (UINT i = 0;; ++i)
+			{
+				ComPtr<IDXGIAdapter1> adapter;
+				if (FAILED(factory->EnumAdapters1(i, &adapter)) || !adapter)
+					break;
+				DXGI_ADAPTER_DESC1 desc = {};
+				if (FAILED(adapter->GetDesc1(&desc)))
+					continue;
+				const bool software = IsSoftware(desc.VendorId, desc.DeviceId,
+					(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0);
+				const auto bytes = DedicatedBytes(desc.AdapterLuid, desc.DedicatedVideoMemory);
+				OUTPUT_LOG("ParaRHI D3D11 candidate: index=%u name='%s' luid=%08X:%08X dedicatedMiB=%llu software=%d\n",
+					i, WideToUtf8(desc.Description).c_str(), unsigned(desc.AdapterLuid.HighPart),
+					unsigned(desc.AdapterLuid.LowPart), bytes >> 20, int(software));
+				// A failure before GetDesc has no reliable identity. In that case
+				// allow an explicit attempt even for the first DXGI adapter.
+				if ((systemLuid.LowPart || systemLuid.HighPart) && desc.AdapterLuid.LowPart == systemLuid.LowPart &&
+					desc.AdapterLuid.HighPart == systemLuid.HighPart)
+					continue;
+				candidates.push_back({ unsigned(adapters.size()), bytes, software });
+				adapters.push_back(adapter);
+			}
+			if (!device)
+				TryHardware(candidates, prefer, [&](unsigned index) {
+					device = CreateOnAdapter(cfg, adapters[index].Get());
+					return device != nullptr;
+				});
+		}
+		if (!device && prefer)
+		{
+			OUTPUT_LOG("ParaRHI D3D11: adapter preference unavailable, retrying system hardware\n");
+			return CreateOnAdapter(cfg, nullptr);
+		}
+		return device;
 	}
 
 	bool RenderContextD3D11::IsDeviceLost(const IRenderDevice* device)

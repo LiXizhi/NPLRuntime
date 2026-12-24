@@ -42,6 +42,7 @@ ray collision		<-> dSpaceCollide2(...);
 #include "ParaWorldAsset.h"
 #include "ParaPhysics.h"
 #include "PhysicsWorld.h"
+#include "util/RuntimeCapabilities.h"
 #include "BipedObject.h"
 
 #include "IParaEngineApp.h"
@@ -2630,18 +2631,22 @@ extern ClassDescriptor* PhysicsJolt_GetClassDesc();
 
 namespace
 {
-	std::string NormalizePhysicsEngineName(const char* raw)
+	const char* JoltCpuRequirements()
 	{
-		if (!raw || !raw[0])
-			return std::string();
-		std::string s(raw);
-		for (char& ch : s)
-			ch = (char)std::tolower((unsigned char)ch);
-		if (s == "jolt" || s == "physicsjolt" || s == "joltphysics")
-			return "jolt";
-		if (s == "bt" || s == "bullet" || s == "physicsbt")
-			return "bt";
-		return std::string();
+#ifdef _WIN32
+		if (RuntimeCapabilities::Current().process == RuntimeCapabilities::Architecture::X64)
+			return "SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT";
+#endif
+		return "SSE4.1 and SSE4.2";
+	}
+
+	bool CanLoadJolt()
+	{
+#ifdef _WIN32
+		return RuntimeCapabilities::CanUseJolt(RuntimeCapabilities::Current());
+#else
+		return true;
+#endif
 	}
 
 #if !defined(PHYSICS_STATICLIB)
@@ -2681,26 +2686,13 @@ const char* CPhysicsWorld::GetPhysicsEngine() const
 {
 	if (m_sPreferredEngine.empty())
 	{
-		std::string resolved;
-		if (CGlobals::GetApp())
-		{
-			const char* cliVal = CGlobals::GetApp()->GetAppCommandLineByParam("physics", nullptr);
-			resolved = NormalizePhysicsEngineName(cliVal);
-		}
-		if (resolved.empty())
-		{
-			const char* envVal = std::getenv("PARAENGINE_PHYSICS");
-			resolved = NormalizePhysicsEngineName(envVal);
-		}
-		if (resolved.empty())
-		{
+		const char* cli = CGlobals::GetApp() ? CGlobals::GetApp()->GetAppCommandLineByParam("physics", nullptr) : nullptr;
 #if defined(NPLRUNTIME_PHYSICS_DEFAULT_BT)
-			resolved = "bt";
+		const bool defaultJolt = false;
 #else
-			resolved = "jolt";
+		const bool defaultJolt = true;
 #endif
-		}
-		m_sPreferredEngine = resolved;
+		m_sPreferredEngine = RuntimeCapabilities::PreferredPhysics(cli, std::getenv("PARAENGINE_PHYSICS"), defaultJolt);
 	}
 	return m_sPreferredEngine.c_str();
 }
@@ -2712,9 +2704,14 @@ const char* CPhysicsWorld::GetActivePhysicsBackendName() const
 
 void CPhysicsWorld::SetPhysicsEngine(const char* sEngine)
 {
-	std::string normalized = NormalizePhysicsEngineName(sEngine);
+	std::string normalized = RuntimeCapabilities::NormalizePhysics(sEngine);
 	if (normalized.empty())
 		return;
+	if (normalized == "jolt" && !CanLoadJolt())
+	{
+		OUTPUT_LOG("physics: Jolt requires %s, requesting Bullet instead\n", JoltCpuRequirements());
+		normalized = "bt";
+	}
 	const bool hadWorld = (m_pPhysicsWorld != nullptr);
 	const std::string activeBackend = hadWorld ? m_pPhysicsWorld->GetBackendName() : std::string();
 	m_sPreferredEngine = normalized;
@@ -2731,47 +2728,32 @@ IParaPhysics* CPhysicsWorld::GetPhysicsInterface()
 	if (m_pPhysicsWorld)
 		return m_pPhysicsWorld;
 
-	const bool wantJolt = (strcmp(GetPhysicsEngine(), "jolt") == 0);
-
+	const bool wantJolt = strcmp(GetPhysicsEngine(), "jolt") == 0;
+	const bool allowJolt = CanLoadJolt();
+	if (!allowJolt)
+		OUTPUT_LOG("physics: skipping Jolt, %s are required\n", JoltCpuRequirements());
+	m_pPhysicsWorld = RuntimeCapabilities::CreatePhysics<IParaPhysics>(wantJolt, allowJolt,
+		[](bool jolt) -> IParaPhysics* {
 #ifdef PHYSICS_STATICLIB
-	ClassDescriptor* pClassDesc = nullptr;
-	if (wantJolt)
-	{
+			ClassDescriptor* desc = nullptr;
 #if defined(PHYSICS_HAS_JOLT)
-		pClassDesc = PhysicsJolt_GetClassDesc();
-#elif defined(PHYSICS_HAS_BT)
-		pClassDesc = PhysicsBT_GetClassDesc();
+			if (jolt)
+				desc = PhysicsJolt_GetClassDesc();
 #endif
-	}
+#if defined(PHYSICS_HAS_BT) || !defined(PHYSICS_HAS_JOLT)
+			if (!jolt)
+				desc = PhysicsBT_GetClassDesc();
+#endif
+			return desc && !strcmp(desc->ClassName(), "IParaPhysics") ? static_cast<IParaPhysics*>(desc->Create()) : nullptr;
+#else
+			return TryCreatePhysicsFromDLL(jolt ? PHYSICS_JOLT_DLL_FILE_PATH : PHYSICS_DLL_FILE_PATH);
+#endif
+		});
+	if (m_pPhysicsWorld)
+		OUTPUT_LOG("physics: requested=%s active=%s\n", GetPhysicsEngine(), m_pPhysicsWorld->GetBackendName());
 	else
 	{
-#if defined(PHYSICS_HAS_BT) || !defined(PHYSICS_HAS_JOLT)
-		pClassDesc = PhysicsBT_GetClassDesc();
-#elif defined(PHYSICS_HAS_JOLT)
-		pClassDesc = PhysicsJolt_GetClassDesc();
-#endif
-	}
-	if (pClassDesc && (strcmp(pClassDesc->ClassName(), "IParaPhysics") == 0))
-	{
-		m_pPhysicsWorld = (IParaPhysics*)pClassDesc->Create();
-		OUTPUT_LOG("physics engine '%s' loaded statically\n", m_pPhysicsWorld ? m_pPhysicsWorld->GetBackendName() : "unknown");
-	}
-#else
-	const char* primaryDll = wantJolt ? PHYSICS_JOLT_DLL_FILE_PATH : PHYSICS_DLL_FILE_PATH;
-	const char* fallbackDll = wantJolt ? PHYSICS_DLL_FILE_PATH : PHYSICS_JOLT_DLL_FILE_PATH;
-	m_pPhysicsWorld = TryCreatePhysicsFromDLL(primaryDll);
-	if (m_pPhysicsWorld == nullptr)
-	{
-		m_pPhysicsWorld = TryCreatePhysicsFromDLL(fallbackDll);
-	}
-	if (m_pPhysicsWorld != nullptr)
-	{
-		OUTPUT_LOG("physics engine '%s' loaded dynamically\n", m_pPhysicsWorld->GetBackendName());
-	}
-#endif
-	if (m_pPhysicsWorld == nullptr)
-	{
-		OUTPUT_LOG("note: no physics engine found, null physics is used \n");
+		OUTPUT_LOG("error: no compatible physics backend (requested=%s), simulation disabled\n", GetPhysicsEngine());
 		m_pPhysicsWorld = new CParaPhysicsImp();
 	}
 	return m_pPhysicsWorld;

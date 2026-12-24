@@ -9,6 +9,7 @@
 #include "ParaEngine.h"
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <sstream>
 #include "ParaWorldAsset.h"
 #include "ParaScriptingPainter.h"
@@ -123,15 +124,51 @@ void ParaScripting::ParaPainter::DrawLineList(const object& lineList, int nLineC
 }
 
 
+namespace
+{
+	// Dense NPL {x,y,z} vertices dominate SVG painting. Read them without
+	// making managed objects for every component. A missing slot can have
+	// an __index handler, so leave that vertex and the tail to the binding.
+	int ReadTrianglePrefix(const object& list, Vector3* dst, int count, int offset)
+	{
+		lua_State* L = list.interpreter();
+		if (!lua_checkstack(L, 5))
+			return 0;
+		const int base = lua_gettop(L);
+		list.push(L);
+		int i = 0;
+		for (; i < count; ++i)
+		{
+			lua_rawgeti(L, base + 1, offset + i + 1);
+			if (!lua_istable(L, -1))
+				break;
+			lua_rawgeti(L, base + 2, 1);
+			lua_rawgeti(L, base + 2, 2);
+			lua_rawgeti(L, base + 2, 3);
+			if (lua_type(L, -3) != LUA_TNUMBER || lua_type(L, -2) != LUA_TNUMBER ||
+				lua_type(L, -1) != LUA_TNUMBER)
+				break;
+			dst[i].x = static_cast<float>(lua_tonumber(L, -3));
+			dst[i].y = static_cast<float>(lua_tonumber(L, -2));
+			dst[i].z = static_cast<float>(lua_tonumber(L, -1));
+			lua_settop(L, base + 1);
+		}
+		lua_settop(L, base);
+		return i;
+	}
+}
+
 void ParaScripting::ParaPainter::DrawTriangleList(const object& triangleList, int nTriangleCount, int nIndexOffset)
 {
 	if (m_pPainter && luabind::type(triangleList) == LUA_TTABLE && nTriangleCount > 0)
 	{
 		static std::vector<Vector3> triangles;
-		int nVerticesCount = nTriangleCount * 3;
+		if (nTriangleCount > INT_MAX / 3 || nIndexOffset > INT_MAX - nTriangleCount * 3)
+			return;
+		const int nVerticesCount = nTriangleCount * 3;
 		triangles.resize(nVerticesCount);
-		
-		for (int i = 0; i < nVerticesCount; ++i)
+		const int first = ReadTrianglePrefix(triangleList, triangles.data(), nVerticesCount, nIndexOffset);
+		for (int i = first; i < nVerticesCount; ++i)
 		{
 			const object& tri = triangleList[nIndexOffset + i + 1]; // lua index start from 1
 			if (luabind::type(tri) == LUA_TTABLE)

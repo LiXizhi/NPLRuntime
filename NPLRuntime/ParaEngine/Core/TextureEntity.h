@@ -1,5 +1,6 @@
 #pragma once
 #include "AssetEntity.h"
+#include <atomic>
 
 namespace ParaEngine
 {
@@ -31,7 +32,15 @@ namespace ParaEngine
 	{
 	private:
 		friend class CTextureProcessor;
+		friend class CTextureLoader;
+		// A queued texture can outlive its sequence array or device objects.
+		std::atomic<unsigned> m_loadGeneration{0};
+		bool m_manifestPending = false;
+		bool m_lockedByLoader = false;
+	protected:
+		void CancelPendingTextureLoads();
 	public:
+		unsigned GetLoadGeneration() const { return m_loadGeneration.load(); }
 		/** default texture to replaced downloading one. */
 		static const std::string DEFAULT_STATIC_TEXTURE;
 

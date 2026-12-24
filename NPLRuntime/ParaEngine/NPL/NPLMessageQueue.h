@@ -318,7 +318,19 @@ namespace NPL
 		CNPLMessageQueue();
 		CNPLMessageQueue(int capacity);
 		~CNPLMessageQueue();
-	public:
+
+		// Test and take under one lock. A concurrent priority insert must
+		// never cause a tick, reset or other activation to run early.
+		bool try_pop_file_watcher(NPLMessage_ptr& msg)
+		{
+			boost_mutex_scoped_lock lock(m_mutex);
+			if (m_container.empty() || !m_container.front() ||
+				m_container.front()->m_type != MSG_TYPE_FILE_WATCHER)
+				return false;
+			msg = m_container.front();
+			m_container.pop_front();
+			return true;
+		}
 
 	};
 }

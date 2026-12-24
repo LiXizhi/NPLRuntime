@@ -43,6 +43,16 @@ python3 installer/linux/build_debs.py \
 
 ## 发布引擎或 NPL 补丁
 
+单实例支持需要同时更新 SDL 和登录脚本。当前启动器默认复用同一用户的主窗口，传 `multipleinstance=true` 可另开窗口。首次从旧底包升级单实例功能时，在 `--binary` 和 `--npl-root` 之外一并列入以下文件。
+
+```sh
+--script script/apps/Aries/Creator/Game/Login/MainLogin.lua \
+--script script/apps/Aries/Creator/Game/Login/UrlProtocolHandler.lua \
+--script Mod/WorldShare/cellar/Common/LoadWorld/CommonLoadWorld.lua
+```
+
+启动器在 `--forward-args` 前放入仅供首次启动的配置。新版 SDL 默认按启动器传入的 `waitforcommandline=true` 等待登录脚本注册监听器。若临时搭配未提供 `CommandLineReady` 的旧脚本排查问题，启动主窗口时传 `waitforcommandline=false`，并在客户端就绪后再试转交。旧脚本不支持新的文件路径处理。
+
 若公共资源和目录结构没有变化，可以在同一份可信底包上指定新的引擎或 NPL 文件。下面示例从上一份测试归档重建 GPU 蒙皮版。路径以两个仓库相邻检出为例。仅更新脚本时去掉 `--binary`，仅更新引擎时去掉 `--npl-root` 和所有 `--script`。
 
 ```sh

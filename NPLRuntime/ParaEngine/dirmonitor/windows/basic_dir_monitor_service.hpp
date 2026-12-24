@@ -29,7 +29,7 @@ namespace asio {
 
 namespace helper {
 
-        void throw_system_error_if(bool condition, const std::string& msg)
+        inline void throw_system_error_if(bool condition, const char* msg)
         {
             if (condition)
             {
@@ -38,29 +38,6 @@ namespace helper {
                 boost::throw_exception(e);
             }
         }
-
-        std::string to_utf8(WCHAR *filename, DWORD length)
-        {
-            int size = WideCharToMultiByte(CP_UTF8, 0, filename, length, NULL, 0, NULL, NULL);
-
-            helper::throw_system_error_if(!size, "boost::asio::basic_dir_monitor_service::to_utf8: WideCharToMultiByte failed");
-
-            char buffer[1024];
-            std::unique_ptr<char[]> dynbuffer;
-            if (size > sizeof(buffer))
-            {
-                dynbuffer = std::make_unique<char[]>(size);
-                size = WideCharToMultiByte(CP_UTF8, 0, filename, length, dynbuffer.get(), size, NULL, NULL);
-            }
-            else
-            {
-                size = WideCharToMultiByte(CP_UTF8, 0, filename, length, buffer, sizeof(buffer), NULL, NULL);
-            }
-
-            helper::throw_system_error_if(!size, "boost::asio::basic_dir_monitor_service::to_utf8: WideCharToMultiByte failed");
-
-            return dynbuffer.get() ? std::string(dynbuffer.get(), size) : std::string(buffer, size);
-        }
 }
 
 template <typename DirMonitorImplementation = dir_monitor_impl>
@@ -68,20 +45,27 @@ class basic_dir_monitor_service
     : public boost::asio::io_context::service
 {
 public:
+    using directory_handle = typename DirMonitorImplementation::windows_handle;
     struct completion_key
     {
-        completion_key(HANDLE h, const std::string &d, std::shared_ptr<DirMonitorImplementation> &i)
+        completion_key(HANDLE h, const std::string &d, std::shared_ptr<DirMonitorImplementation> &i,
+                       const std::shared_ptr<directory_handle>& registration, std::atomic<unsigned>& outstanding)
             : handle(h),
             dirname(d),
-            impl(i)
+            impl(i), owner(registration), pending(outstanding)
         {
+            ++pending;
             ZeroMemory(&overlapped, sizeof(overlapped));
         }
 
+        ~completion_key() { --pending; }
+
         HANDLE handle;
-        std::string dirname;
+        boost::filesystem::path dirname;
         std::weak_ptr<DirMonitorImplementation> impl;
-        char buffer[1024];
+        std::weak_ptr<directory_handle> owner;
+        std::atomic<unsigned>& pending;
+        alignas(DWORD) char buffer[16 * 1024];
         OVERLAPPED overlapped;
     };
 
@@ -89,13 +73,10 @@ public:
 
     explicit basic_dir_monitor_service(boost::asio::io_context &io_context)
         : boost::asio::io_context::service(io_context),
-        last_work_thread_exception_ptr_(nullptr),
         iocp_(init_iocp()),
         run_(true),
         shutdown_done_(false),
-        work_thread_(&boost::asio::basic_dir_monitor_service<DirMonitorImplementation>::work_thread, this),
-        async_monitor_work_(std::make_unique<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>>(async_monitor_io_service_.get_executor())),
-        async_monitor_thread_(&boost::asio::basic_dir_monitor_service<DirMonitorImplementation>::async_monitor_thread_func, this)
+        work_thread_(&boost::asio::basic_dir_monitor_service<DirMonitorImplementation>::work_thread, this)
     {
     }
 
@@ -132,7 +113,8 @@ public:
         // exceptions while handing over a completion key to the I/O completion port module,
         // the ownership has to be *released* at the end of scope so as not to free the memory
         // the OS kernel is using.
-        auto ck_holder = std::make_unique<completion_key>(handle, dirname, impl);
+        auto owner = std::make_shared<directory_handle>(handle);
+        auto ck_holder = std::make_unique<completion_key>(handle, dirname, impl, owner, pending_);
         helper::throw_system_error_if(NULL == CreateIoCompletionPort(ck_holder->handle, iocp_, reinterpret_cast<ULONG_PTR>(ck_holder.get()), 0),
             "boost::asio::basic_dir_monitor_service::add_directory: CreateIoCompletionPort failed");
 
@@ -140,12 +122,10 @@ public:
 		helper::throw_system_error_if(FALSE == ReadDirectoryChangesW(ck_holder->handle, ck_holder->buffer, sizeof(ck_holder->buffer), RECUSRIVE_DIRECTORY_MONITOR, 0x1FF, &bytes_transferred, &ck_holder->overlapped, NULL),
             "boost::asio::basic_dir_monitor_service::add_directory: ReadDirectoryChangesW failed");
 
-        impl->add_directory(dirname, ck_holder->handle);
-
-        // if we come all along here, surviving all possible exceptions, 
-        // the allocated memory has been successfully handed over to the OS, 
-        // and we should let go of the ownership.  
+        // Only the completion port owns the key from here on. The map
+        // owns the handle, so removing a directory cancels the pending read.
         ck_holder.release();
+        impl->add_directory(dirname, owner);
     }
 
     void remove_directory(implementation_type &impl, const std::string &dirname)
@@ -162,68 +142,20 @@ public:
     }
 
     template <typename Handler>
-    class monitor_operation
-    {
-    public:
-        monitor_operation(implementation_type &impl, boost::asio::io_context &io_service, Handler handler)
-            : impl_(impl),
-            io_service_(io_service),
-            work_(io_service.get_executor()),
-            handler_(handler)
-        {
-        }
-
-        void operator()() const
-        {
-            implementation_type impl = impl_.lock();
-            boost::system::error_code ec = boost::asio::error::operation_aborted;
-            dir_monitor_event ev;
-            if (impl)
-                ev = impl->popfront_event(ec);
-            PostAndWait(ec, ev);
-        }
-
-    protected:
-        void PostAndWait(const boost::system::error_code ec, const dir_monitor_event& ev) const
-        {
-            if (ec == boost::asio::error::operation_aborted || this->io_service_.stopped())
-                return;
-
-            struct PostSyncState
-            {
-                boost::mutex mutex;
-                boost::condition_variable cond;
-                bool done = false;
-            };
-
-            auto state = std::make_shared<PostSyncState>();
-            Handler handlerCopy(handler_);
-
-            boost::asio::post(this->io_service_,
-                [state, handlerCopy, ec, ev]() mutable
-                {
-                    handlerCopy(ec, ev);
-                    boost::unique_lock<boost::mutex> lock(state->mutex);
-                    state->done = true;
-                    state->cond.notify_one();
-                }
-            );
-            boost::unique_lock<boost::mutex> lock(state->mutex);
-            while (!state->done && !this->io_service_.stopped())
-                state->cond.wait_for(lock, boost::chrono::milliseconds(20));
-        }
-
-    private:
-        std::weak_ptr<DirMonitorImplementation> impl_;
-        boost::asio::io_context &io_service_;
-        boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_;
-        Handler handler_;
-    };
-
-    template <typename Handler>
     void async_monitor(implementation_type &impl, Handler handler)
     {
-        boost::asio::post(this->async_monitor_io_service_, monitor_operation<Handler>(impl, this->get_io_context(), handler));
+        auto& io = this->get_io_context();
+        std::weak_ptr<DirMonitorImplementation> target = impl;
+        impl->async_popfront_event(
+            [&io, target, work = boost::asio::make_work_guard(io), handler = std::move(handler)]
+            (dir_monitor_event ev) mutable {
+                // Always defer, including when an event was already buffered.
+                // One completion per turn keeps busy directories from starving others.
+                boost::asio::post(io, [target, handler = std::move(handler), ev = std::move(ev)]() mutable {
+                    if (target.lock())
+                        handler(boost::system::error_code(), ev);
+                });
+            });
     }
 
 private:
@@ -237,20 +169,8 @@ private:
         if (shutdown_done_.exchange(true))
             return;
 
-        // The async_monitor thread will finish when async_monitor_work_ is reset as all asynchronous
-        // operations have been aborted and were discarded before (in destroy).
-        async_monitor_work_.reset();
-
-        // Event processing is stopped to discard queued operations.
-        async_monitor_io_service_.stop();
-
-        // The async_monitor thread is joined to make sure the directory monitor service is
-        // destroyed _after_ the thread is finished (not that the thread tries to access
-        // instance properties which don't exist anymore).
-        if (async_monitor_thread_.joinable())
-            async_monitor_thread_.join();
-
-        // The work thread is stopped and joined, too.
+        // Drain cancelled reads before closing the completion port. The
+        // kernel can still own their OVERLAPPED after CloseHandle returns.
         stop_work_thread();
         if (work_thread_.joinable())
             work_thread_.join();
@@ -259,17 +179,6 @@ private:
         {
             CloseHandle(iocp_);
             iocp_ = NULL;
-        }
-    }
-
-    void async_monitor_thread_func()
-    {
-        try
-        {
-            async_monitor_io_service_.run();
-        }
-        catch (...)
-        {
         }
     }
 
@@ -283,7 +192,7 @@ private:
 
     void work_thread()
     {
-        while (running())
+        while (running() || pending_.load() != 0)
         {
             try
             {
@@ -291,10 +200,9 @@ private:
             }
             catch (...)
             {
-                if (!running())
-                    break;
-                last_work_thread_exception_ptr_ = std::current_exception();
-                boost::asio::post(this->get_io_context(), boost::bind(&boost::asio::basic_dir_monitor_service<DirMonitorImplementation>::throw_work_exception_handler, this));
+                // A failure on one directory must not terminate io_context::run()
+                // and silence all the other monitors.
+                OutputDebugStringA("Directory monitor completion failed.\n");
             }
         }
     }
@@ -313,26 +221,26 @@ private:
         // the ownership has to be *released* at the end of scope so as not to free the memory
         // the OS kernel is using.
         std::unique_ptr<completion_key> ck_holder(ck);
-        if (!ok)
+        if (!ok && last_error != ERROR_NOTIFY_ENUM_DIR)
         {
             if (!running() || last_error == ERROR_OPERATION_ABORTED || last_error == ERROR_INVALID_HANDLE || last_error == ERROR_ABANDONED_WAIT_0)
                 return;
             SetLastError(last_error);
             helper::throw_system_error_if(true, "boost::asio::basic_dir_monitor_service::work_thread: GetQueuedCompletionStatus failed");
         }
-        if (!ck_holder || !bytes_transferred)
-            return;
+        if (!ck_holder || !running()) return;
 
-        // If a file handle is closed GetQueuedCompletionStatus() returns and bytes_transferred will be set to 0.
-        // The completion key must be deleted then as it won't be used anymore.
-
-        // We must check if the implementation still exists. If the I/O object is destroyed while a directory event
-        // is detected we have a race condition. Using a weak_ptr and a lock we make sure that we either grab a
-        // shared_ptr first or - if the implementation has already been destroyed - don't do anything at all.
-        implementation_type impl = ck_holder->impl.lock();
-
-        // If the implementation doesn't exist anymore we must delete the completion key as it won't be used anymore.
-        if (impl) 
+        // Pin this registration across parsing and rearming. A removed
+        // handle must never be reused by a later registration's read.
+        auto owner = ck_holder->owner.lock();
+        auto impl = ck_holder->impl.lock();
+        if (!owner || !impl) return;
+        if (!bytes_transferred || last_error == ERROR_NOTIFY_ENUM_DIR)
+        {
+            // Overflow invalidates the changes, not the registration.
+            impl->pushback_event(dir_monitor_event(ck_holder->dirname, dir_monitor_event::recursive_rescan));
+        }
+        else
         {
             DWORD offset = 0;
             PFILE_NOTIFY_INFORMATION fni = nullptr;
@@ -348,18 +256,22 @@ private:
                 case FILE_ACTION_RENAMED_OLD_NAME: type = dir_monitor_event::renamed_old_name; break;
                 case FILE_ACTION_RENAMED_NEW_NAME: type = dir_monitor_event::renamed_new_name; break;
                 }
-				impl->pushback_event(dir_monitor_event(boost::filesystem::path(ck_holder->dirname) / helper::to_utf8(fni->FileName, fni->FileNameLength / sizeof(WCHAR)), type));
+                // FILE_NOTIFY_INFORMATION stores a counted native UTF-16 name,
+                // not a terminated string. Keep it native through dispatch.
+                const WCHAR* first = fni->FileName;
+                dir_monitor_event event;
+                event.type = type;
+                event.path = ck_holder->dirname;
+                event.path.append(first, first + fni->FileNameLength / sizeof(WCHAR));
+                impl->pushback_event(std::move(event));
                 offset += fni->NextEntryOffset;
             } while (fni->NextEntryOffset);
-
-            ZeroMemory(&ck_holder->overlapped, sizeof(ck_holder->overlapped));
-			helper::throw_system_error_if(!ReadDirectoryChangesW(ck_holder->handle, ck_holder->buffer, sizeof(ck_holder->buffer), RECUSRIVE_DIRECTORY_MONITOR, 0x1FF, &bytes_transferred, &ck_holder->overlapped, NULL),
-                "boost::asio::basic_dir_monitor_service::work_thread: ReadDirectoryChangesW failed");
         }
-    
-        // if we come all along here, surviving all possible exceptions, 
-        // the allocated memory has been successfully handed over to the OS, 
-        // and we should let go of the ownership.  
+
+        ZeroMemory(&ck_holder->overlapped, sizeof(ck_holder->overlapped));
+        helper::throw_system_error_if(!ReadDirectoryChangesW(ck_holder->handle, ck_holder->buffer,
+            sizeof(ck_holder->buffer), RECUSRIVE_DIRECTORY_MONITOR, 0x1FF, &bytes_transferred, &ck_holder->overlapped, NULL),
+            "boost::asio::basic_dir_monitor_service::work_thread: ReadDirectoryChangesW failed");
         ck_holder.release();
     }
 
@@ -370,35 +282,25 @@ private:
         return run_;
     }
 
-    void throw_work_exception_handler()
-    {
-        if (last_work_thread_exception_ptr_)
-            std::rethrow_exception(last_work_thread_exception_ptr_);
-    }
-
     void stop_work_thread()
     {
         // Access to run_ is sychronized with running().
         boost::mutex::scoped_lock lock(work_thread_mutex_);
         run_ = false;
 
-        // By setting the third paramter to 0 GetQueuedCompletionStatus() will return with a null pointer as the completion key.
-        // The work thread won't do anything except checking if it should continue to run. As run_ is set to false it will stop.
+        // Wake a blocked worker, which will drain any outstanding cancellation packets.
         if (iocp_ != NULL && iocp_ != INVALID_HANDLE_VALUE)
         {
             PostQueuedCompletionStatus(iocp_, 0, 0, NULL);
         }
     }
 
-    std::exception_ptr last_work_thread_exception_ptr_;
+    std::atomic<unsigned> pending_{0};
     HANDLE iocp_;
     boost::mutex work_thread_mutex_;
     bool run_;
     std::atomic<bool> shutdown_done_;
     boost::thread work_thread_;
-    boost::asio::io_context async_monitor_io_service_;
-    std::unique_ptr<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> async_monitor_work_;
-    boost::thread async_monitor_thread_;
 };
 
 template <typename DirMonitorImplementation>

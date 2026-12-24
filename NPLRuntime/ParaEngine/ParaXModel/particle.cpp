@@ -9,6 +9,7 @@
 #include "ParaXModel.h"
 #include "ParaWorldAsset.h"
 #include "EffectManager.h"
+#include "EffectFileHandles.h"
 #include "SceneObject.h"
 #include "ParaXBone.h"
 #include "particle.h"
@@ -118,6 +119,32 @@ namespace
 		outTangent1.normalise();
 		outTangent2 = outAxis.crossProduct(outTangent1);
 		outTangent2.normalise();
+	}
+
+	// World-space emitters are drawn by the scene's particle pass. Local
+	// emitters draw immediately with the model matrix, but their vertices
+	// are SPRITEVERTEX, not the current character mesh layout.
+	template<class Emitter, class Instance>
+	void DrawLocalEmitter(SceneState* state, Emitter& emitter, Instance* instance)
+	{
+		auto* manager = CGlobals::GetEffectManager();
+		const int previous = manager->GetCurrentTechHandle();
+		if (previous == TECH_PARTICLES)
+		{
+			emitter.drawInstance(instance);
+			return;
+		}
+
+		if (manager->BeginEffect(TECH_PARTICLES, &state->m_pCurrentEffect) && state->m_pCurrentEffect)
+			emitter.drawInstance(instance);
+
+		if (previous == TECH_NONE)
+		{
+			manager->EndEffect();
+			state->m_pCurrentEffect = nullptr;
+		}
+		else if (manager->BeginEffect(previous, &state->m_pCurrentEffect) && !state->IsShadowPass())
+			manager->applyLocalLightingData();
 	}
 
 	void ApplyParticleBlendState(RenderDevicePtr& pd3dDevice, CEffectFile* pEffect, int blendMode)
@@ -722,8 +749,8 @@ void ParticleSystem::draw(SceneState* pSceneState)
 	if (instancePS == NULL)
 		return;
 	instancePS->m_bRender = true;
-	if (!instancePS->m_bUseAbsCord)
-		drawInstance(instancePS);
+	if (!instancePS->m_bUseAbsCord && !instancePS->particles.empty())
+		DrawLocalEmitter(pSceneState, *this, instancePS);
 }
 
 void ParticleSystem::drawAllAbsInstances()
@@ -1566,8 +1593,8 @@ void RibbonEmitter::draw(SceneState* pSceneState)
 	if (!inst)
 		return;
 	inst->m_bRender = true;
-	if (!inst->m_bUseAbsCord)
-		drawInstance(inst);
+	if (!inst->m_bUseAbsCord && inst->segs.size() >= 2)
+		DrawLocalEmitter(pSceneState, *this, inst);
 }
 
 void RibbonEmitter::drawInstance(RibbonInstance* inst)

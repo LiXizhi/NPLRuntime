@@ -10,7 +10,7 @@
 #include "ParaEngine.h"
 #include "EffectManager.h"
 #include "ParaWorldAsset.h"
-#include "ParaXModel/ParaXBone.h"
+#include "ParaXModel/SoftwareSkinning.h"
 #include "SceneObject.h"
 
 #include "SortedFaceGroups.h"
@@ -343,46 +343,11 @@ void ParaEngine::CSortedFaceGroups::Render()
 									}
 								}
 
-								for(int i=0;i<nNumLockedVertice;++i)
+								SoftwareSkinning::FillFaceVertices(facegroup, nNumFinishedVertice, nNumLockedVertice, vb_vertices);
+								if (enableTexStripEffect)
 								{
-									
-									vb_vertices[i].n = facegroup.m_facegroup->m_normals[i];
-									vb_vertices[i].uv = facegroup.m_facegroup->m_UVs[i];
-									
-									if(facegroup.m_facegroup->m_bSkinningAni)
-									{
-										Vector3 vertexPos;
-										vertexPos.x = facegroup.m_facegroup->m_vertices[i].x;
-										vertexPos.y = facegroup.m_facegroup->m_vertices[i].y;
-										vertexPos.z = facegroup.m_facegroup->m_vertices[i].z;
-
-										uint32 packedBoneIdx = facegroup.m_facegroup->m_boneIndices[i];
-										uint32 packedWeights = facegroup.m_facegroup->m_vertexWeights[i];
-										
-										float weight = packedWeights % 256 * (1/255.0f);
-										int boneIdx = packedBoneIdx % 256;
-										Vector3 v = (vertexPos * facegroup.m_bones[boneIdx].mat) * weight;
-										for (int b=1; b<4; b++)
-										{
-											weight = ((packedWeights >> (b*8)) % 256) * (1/255.0f);
-											if(weight < 0.00001f)
-												break;
-
-											boneIdx = (packedBoneIdx >> (b*8)) % 256;
-											v += (vertexPos * facegroup.m_bones[boneIdx].mat) * weight;
-										}
-										vb_vertices[i].p = v;
-									}
-									else
-										vb_vertices[i].p = facegroup.m_facegroup->m_vertices[i];
-
-
-									if(enableTexStripEffect)
-									{
-										Vector2 uv = facegroup.m_facegroup->m_UVs[i];
-										uv.y = a * fabs(uv.y) + b;
-										vb_vertices[i].uv = uv;
-									}
+									for (int i = 0; i < nNumLockedVertice; ++i)
+										vb_vertices[i].uv.y = a * fabs(vb_vertices[i].uv.y) + b;
 								}
 
 								pBufEntity->Unlock();

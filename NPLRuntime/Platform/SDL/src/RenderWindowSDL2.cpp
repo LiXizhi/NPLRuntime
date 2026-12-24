@@ -9,6 +9,8 @@
 #include "IParaWebXR.h"
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
 #include "LinuxDesktop.h"
+#include "EventClasses.h"
+#include "EventsCenter.h"
 #include "2dengine/GUIMouseVirtual.h"
 #include "ParaImage.h"
 #include "ParaFile.h"
@@ -614,17 +616,41 @@ namespace ParaEngine
 				SDL_StopTextInput();
 		}
 #endif
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		bool closeNotified = false;
+#endif
 		while (SDL_PollEvent(&sdl_event))
 		{
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
 			if (sdl_event.type == SDL_KEYDOWN || sdl_event.type == SDL_KEYUP)
 				m_isNumLockEnabled = (sdl_event.key.keysym.mod & KMOD_NUM) != 0;
 #endif
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+			if (sdl_event.type == SDL_QUIT || (sdl_event.type == SDL_WINDOWEVENT &&
+				sdl_event.window.event == SDL_WINDOWEVENT_CLOSE && m_sdl2_window &&
+				sdl_event.window.windowID == SDL_GetWindowID(m_sdl2_window)))
+			{
+				auto* app = CGlobals::GetApp();
+				if (LinuxCloseRequested(!app || app->IsWindowClosingAllowed(), closeNotified, [] {
+					if (auto* center = CGlobals::GetEventsCenter())
+					{
+						SystemEvent event(SystemEvent::SYS_WM_CLOSE, "msg={type=\"WM_CLOSE\"};");
+						center->FireEvent(event);
+					}
+				}))
+				{
+					m_IsQuit = true;
+					return;
+				}
+				continue;
+			}
+#else
 			if (sdl_event.type == SDL_QUIT)
 			{
 				m_IsQuit = true;
 				return;
 			}
+#endif
 			else if (m_paused)
 			{
 				continue;

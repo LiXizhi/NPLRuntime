@@ -94,10 +94,16 @@ namespace ParaEngine
 		/** prepare all device objects. */
 		bool PrepareAllSurfaces();
 
+		// Optional D3D12 render-thread hint. Zero releases an unused reservation.
+		void ReserveShadowMap(int size);
+		int ReservedShadowMapSize() const;
+
 		/** add a shadow caster point. */
 		void AddShadowCasterPoint(const CShapeAABB& aabb);
 	private:
 		static int g_nShadowMapTexelSizeLevel;
+		void ReleaseActiveSurfaces();
+		IRHIRenderTarget* m_reservedShadowMap = nullptr;
 		IRHIRenderTarget* m_rhiSMRenderTarget = nullptr;
 		IRHIRenderTarget* m_rhiBlurHRenderTarget = nullptr;
 		IRHIRenderTarget* m_rhiBlurVRenderTarget = nullptr;

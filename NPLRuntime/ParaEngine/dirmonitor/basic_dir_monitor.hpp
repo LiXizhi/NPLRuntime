@@ -91,6 +91,14 @@ public:
         return this->get_service().monitor(this->get_implementation(), ec);
     }
 
+#ifdef _WIN32
+    // Consume only an already buffered event. Never wait for the directory.
+    bool try_monitor(dir_monitor_event& ev)
+    {
+        return this->get_implementation()->try_popfront_event(ev);
+    }
+#endif
+
     template <typename Handler>
     void async_monitor(Handler handler)
     {

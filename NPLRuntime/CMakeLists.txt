@@ -347,9 +347,9 @@ option(NPLRUNTIME_PHYSICS_JOLT "Build Jolt Physics (PhysicsJolt) plugin when NPL
 set(NPLRUNTIME_PHYSICS_DEFAULT "jolt" CACHE STRING "Default physics engine backend: 'jolt' (Jolt Physics) or 'bt' (Bullet)")
 option(NPLRUNTIME_BUILD_TESTS "Enable ParaRHI and NPLRuntime CTest verification suite" ON)
 
-# Linux prebuilt archives are x86-64. The ARM64 host and engine must agree
-# on the target dependencies, including Boost and the NPL runtime.
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NPLRUNTIME_SERVER
+# Linux prebuilt archives are x86-64. Both desktop and headless ARM64
+# builds need the same target Boost, OpenSSL, JPEG and NPL runtime.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux"
     AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AARCH64|ARM64)$")
     set(NPL_LINUX_ARM64_CLIENT TRUE)
 endif()
@@ -392,6 +392,11 @@ if (NPLRUNTIME_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/rhi_tes
 		add_test(NAME frame_pacing_unit COMMAND FramePacingTest)
 		add_executable(LinuxDesktopTest tests/LinuxDesktopTest.cpp)
 		target_include_directories(LinuxDesktopTest PRIVATE Platform/SDL/src ParaEngine)
+		if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+			find_package(Boost REQUIRED COMPONENTS filesystem)
+			find_package(Threads REQUIRED)
+			target_link_libraries(LinuxDesktopTest PRIVATE Boost::filesystem Threads::Threads)
+		endif()
 		add_test(NAME linux_desktop_unit COMMAND LinuxDesktopTest)
 		add_executable(AdaptiveCharacterBudgetTest tests/AdaptiveCharacterBudgetTest.cpp)
 		target_include_directories(AdaptiveCharacterBudgetTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ParaEngine)

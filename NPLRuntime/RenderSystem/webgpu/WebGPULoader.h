@@ -1,5 +1,7 @@
 #pragma once
 #include "webgpu_c_api.h"
+#include <atomic>
+#include <memory>
 
 namespace ParaEngine
 {
@@ -8,9 +10,10 @@ namespace ParaEngine
 		void* moduleHandle = nullptr;
 
 #if !defined(__EMSCRIPTEN__)
+		// Request callbacks and the device keep their userdata until release.
+		std::shared_ptr<std::atomic<bool>> deviceError;
 		WGPUInstance (WGPU_CALL* wgpuCreateInstance)(const WGPUInstanceDescriptor* descriptor) = nullptr;
 		void (WGPU_CALL* wgpuInstanceRelease)(WGPUInstance instance) = nullptr;
-		void (WGPU_CALL* wgpuInstanceProcessEvents)(WGPUInstance instance) = nullptr;
 		WGPUSurface (WGPU_CALL* wgpuInstanceCreateSurface)(WGPUInstance instance, const WGPUSurfaceDescriptor* descriptor) = nullptr;
 		void (WGPU_CALL* wgpuInstanceRequestAdapter)(WGPUInstance instance, const WGPURequestAdapterOptions* options, WGPURequestAdapterCallback callback, void* userdata) = nullptr;
 
@@ -19,19 +22,19 @@ namespace ParaEngine
 		void (WGPU_CALL* wgpuSurfaceUnconfigure)(WGPUSurface surface) = nullptr;
 		void (WGPU_CALL* wgpuSurfaceGetCurrentTexture)(WGPUSurface surface, WGPUSurfaceTexture* surfaceTexture) = nullptr;
 		void (WGPU_CALL* wgpuSurfacePresent)(WGPUSurface surface) = nullptr;
-		WGPUTextureFormat (WGPU_CALL* wgpuSurfaceGetPreferredFormat)(WGPUSurface surface, WGPUAdapter adapter) = nullptr;
+		void (WGPU_CALL* wgpuSurfaceGetCapabilities)(WGPUSurface surface, WGPUAdapter adapter, WGPUSurfaceCapabilities* capabilities) = nullptr;
+		void (WGPU_CALL* wgpuSurfaceCapabilitiesFreeMembers)(WGPUSurfaceCapabilities capabilities) = nullptr;
 
 		void (WGPU_CALL* wgpuAdapterRelease)(WGPUAdapter adapter) = nullptr;
 		WGPUBool (WGPU_CALL* wgpuAdapterHasFeature)(WGPUAdapter adapter, WGPUFeatureName feature) = nullptr;
-		void (WGPU_CALL* wgpuAdapterGetProperties)(WGPUAdapter adapter, WGPUAdapterProperties* properties) = nullptr;
+		void (WGPU_CALL* wgpuAdapterGetInfo)(WGPUAdapter adapter, WGPUAdapterInfo* info) = nullptr;
+		void (WGPU_CALL* wgpuAdapterInfoFreeMembers)(WGPUAdapterInfo info) = nullptr;
 		void (WGPU_CALL* wgpuAdapterRequestDevice)(WGPUAdapter adapter, const WGPUDeviceDescriptor* descriptor, WGPURequestDeviceCallback callback, void* userdata) = nullptr;
 
 		void (WGPU_CALL* wgpuDeviceRelease)(WGPUDevice device) = nullptr;
 		void (WGPU_CALL* wgpuDeviceDestroy)(WGPUDevice device) = nullptr;
-		void (WGPU_CALL* wgpuDeviceTick)(WGPUDevice device) = nullptr;
 		WGPUBool (WGPU_CALL* wgpuDevicePoll)(WGPUDevice device, WGPUBool wait, const void* wrappedSubmissionIndex) = nullptr;
 		WGPUBool (WGPU_CALL* wgpuDeviceHasFeature)(WGPUDevice device, WGPUFeatureName feature) = nullptr;
-		void (WGPU_CALL* wgpuDeviceSetUncapturedErrorCallback)(WGPUDevice device, WGPUErrorCallback callback, void* userdata) = nullptr;
 		WGPUQueue (WGPU_CALL* wgpuDeviceGetQueue)(WGPUDevice device) = nullptr;
 
 		WGPUBuffer (WGPU_CALL* wgpuDeviceCreateBuffer)(WGPUDevice device, const WGPUBufferDescriptor* descriptor) = nullptr;

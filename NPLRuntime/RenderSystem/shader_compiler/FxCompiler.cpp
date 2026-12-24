@@ -36,6 +36,58 @@ namespace ParaEngine
 	{
 		std::mutex g_hlsl2glslMutex;
 
+		// Check both the PFX label and the compiled stages. Older packs could
+		// contain SM4 under a level_9_3 label or SM5 under a DXIL label.
+		bool MatchesD3DTarget(const FxCompiledEffect& effect, EShaderTarget target)
+		{
+			const char* suffix = nullptr;
+			switch (target)
+			{
+			case EShaderTarget::DXIL_SM60: suffix = "_6_0"; break;
+			case EShaderTarget::DXBC_SM50: suffix = "_5_0"; break;
+			case EShaderTarget::DXBC_SM40: suffix = "_4_0"; break;
+			case EShaderTarget::DXBC_SM40_93: suffix = "_4_0_level_9_3"; break;
+			default: return true;
+			}
+			auto matches = [&](const FxCompiledStage& stage, const char* prefix) {
+				if (!stage.valid) return true; // state-only or explicitly unbound
+				if (stage.target != target || stage.profile != std::string(prefix) + suffix)
+					return false;
+				const auto& code = stage.bytecode;
+				if (code.size() < 32 || std::memcmp(code.data(), "DXBC", 4) != 0) return false;
+				auto word = [&](size_t offset) {
+					uint32_t value;
+					std::memcpy(&value, code.data() + offset, sizeof(value));
+					return value;
+				};
+				const auto chunks = word(28);
+				if (word(24) != code.size() || chunks > (code.size() - 32) / 4) return false;
+				bool dxil = false, level93 = false, dxbc = false;
+				const uint32_t version = (prefix[0] == 'v' ? 0x10000u : 0u) | ((suffix[1] - '0') << 4);
+				for (size_t i = 0; i < chunks; ++i)
+				{
+					const size_t offset = word(32 + i * 4);
+					if (offset > code.size() - 8 || word(offset + 4) > code.size() - offset - 8) return false;
+					const auto chunk = code.data() + offset;
+					const bool il = std::memcmp(chunk, "DXIL", 4) == 0;
+					const bool tokenized = std::memcmp(chunk, "SHDR", 4) == 0 || std::memcmp(chunk, "SHEX", 4) == 0;
+					// Both program headers encode the stage and major/minor model in word zero.
+					if ((il || tokenized) && (word(offset + 4) < 4 || word(offset + 8) != version))
+						return false;
+					dxil |= il;
+					level93 |= std::memcmp(chunk, "Aon9", 4) == 0;
+					dxbc |= tokenized;
+				}
+				return target == EShaderTarget::DXIL_SM60 ? dxil :
+					dxbc && !dxil && (target != EShaderTarget::DXBC_SM40_93 || level93);
+			};
+			if (effect.target != target || effect.techniques.empty()) return false;
+			for (const auto& tech : effect.techniques)
+				for (const auto& pass : tech.passes)
+					if (!matches(pass.vs, "vs") || !matches(pass.ps, "ps")) return false;
+			return true;
+		}
+
 		// Binary serialization helpers
 		void WriteU8(std::vector<uint8_t>& b, uint8_t v) { b.push_back(v); }
 		void WriteU16(std::vector<uint8_t>& b, uint16_t v)
@@ -603,25 +655,6 @@ namespace ParaEngine
 				&codeBlob,
 				&errBlob);
 
-			// If level_9_3 fails on an SM3/SM4 shader (e.g. >8 instructions/samplers), retry vs_4_0/ps_4_0 automatically
-			if (FAILED(hr) && target == EShaderTarget::DXBC_SM40_93)
-			{
-				if (errBlob) { errBlob->Release(); errBlob = nullptr; }
-				targetProfile = isVertex ? "vs_4_0" : "ps_4_0";
-				hr = d3dc.pfnCompile(
-					hlslSource.data(),
-					hlslSource.size(),
-					sourceName.c_str(),
-					nullptr,
-					nullptr,
-					entryPoint.c_str(),
-					targetProfile,
-					flags,
-					0,
-					&codeBlob,
-					&errBlob);
-			}
-
 			if (FAILED(hr) || !codeBlob)
 			{
 				if (errBlob)
@@ -814,7 +847,6 @@ namespace ParaEngine
 
 		bool CompileStageDXIL(
 			const std::string& dxcSource,
-			const std::string& fallbackD3dSource,
 			const std::string& sourceName,
 			const std::string& entryPoint,
 			bool isVertex,
@@ -829,8 +861,8 @@ namespace ParaEngine
 			auto& dxc = GetDxcCompiler();
 			if (!dxc.pfnCreateInstance)
 			{
-				// Graceful runtime fallback to SM 5.0 DXBC (natively supported by D3D12) when dxcompiler.dll is absent
-				return CompileStageDXBC(fallbackD3dSource, sourceName, entryPoint, isVertex, EShaderTarget::DXBC_SM50, outStage, outError, outSigParams);
+				outError = "DXIL requires dxcompiler.dll";
+				return false;
 			}
 
 			IDxcUtils* utils = nullptr;
@@ -840,7 +872,8 @@ namespace ParaEngine
 			{
 				if (utils) utils->Release();
 				if (compiler) compiler->Release();
-				return CompileStageDXBC(fallbackD3dSource, sourceName, entryPoint, isVertex, EShaderTarget::DXBC_SM50, outStage, outError, outSigParams);
+				outError = "DXC initialization failed";
+				return false;
 			}
 
 			std::wstring wEntry = Utf8ToWide(entryPoint);
@@ -927,7 +960,6 @@ namespace ParaEngine
 			size_t sz = objBlob->GetBufferSize();
 
 			// Retail D3D12 devices reject unsigned DXIL containers (digest bytes [4..19] all zero when dxil.dll is unavailable).
-			// Automatically fall back to signed SM 5.0 DXBC, which D3D12 executes natively on all Windows 10/11 systems.
 			bool isSignedDxil = false;
 			if (sz >= 20)
 			{
@@ -946,7 +978,8 @@ namespace ParaEngine
 				result->Release();
 				compiler->Release();
 				utils->Release();
-				return CompileStageDXBC(fallbackD3dSource, sourceName, entryPoint, isVertex, EShaderTarget::DXBC_SM50, outStage, outError, outSigParams);
+				outError = "Unsigned DXIL, check dxil.dll";
+				return false;
 			}
 
 			outStage.valid = true;
@@ -2051,6 +2084,40 @@ namespace ParaEngine
 		g_effectCache.store(cache);
 	}
 
+	// This stores translated source, never GL program binaries. Driver compilation
+	// and linking still happen in the active context on every load.
+	static bool UseGLSLCache(EShaderTarget target)
+	{
+		if (target != EShaderTarget::GLSL_120 && target != EShaderTarget::GLSL_330)
+			return false;
+		char value[2] = {};
+		return GetEnvironmentVariableA("PE_GL_SHADER_CACHE", value, sizeof(value)) == 1 && value[0] == '1';
+	}
+
+	static bool MatchesCacheTarget(const FxCompiledEffect& effect, EShaderTarget target)
+	{
+		if (target != EShaderTarget::GLSL_120 && target != EShaderTarget::GLSL_330)
+			return MatchesD3DTarget(effect, target);
+		if (effect.target != target || effect.techniques.empty()) return false;
+		const auto matches = [target](const FxCompiledStage& stage, const char* profile) {
+			const auto& code = stage.bytecode;
+			if (!stage.valid) return code.empty() && stage.profile.empty();
+			return stage.target == target && stage.profile == profile && !stage.entryPoint.empty() &&
+				code.size() > 1 && code.back() == 0 && !std::memchr(code.data(), 0, code.size() - 1);
+		};
+		bool hasShader = false;
+		for (const auto& tech : effect.techniques)
+		{
+			if (tech.passes.empty()) return false;
+			for (const auto& pass : tech.passes)
+			{
+				if (!matches(pass.vs, "glsl_vs") || !matches(pass.ps, "glsl_ps")) return false;
+				hasShader |= pass.vs.valid || pass.ps.valid;
+			}
+		}
+		return hasShader;
+	}
+
 	// Keep one entry per source/target. The expanded-source SHA-256 is stored with
 	// the PFX so editing any nested include invalidates just its dependents.
 	static bool ReadCachedEffect(const CFxCompiler::WindowsEffectCacheIO& cache, const std::string& key,
@@ -2066,7 +2133,7 @@ namespace ParaEngine
 			crc32(0, bytes.data(), static_cast<uInt>(payloadSize + fingerprint.size())) != checksum)
 			return false;
 		FxCompiledEffect cached;
-		if (!cached.DeserializeFromPFX(bytes.data(), payloadSize) || cached.target != target || cached.techniques.empty())
+		if (!cached.DeserializeFromPFX(bytes.data(), payloadSize) || !MatchesCacheTarget(cached, target))
 			return false;
 		effect = std::move(cached);
 		return true;
@@ -2075,11 +2142,7 @@ namespace ParaEngine
 	static void WriteCachedEffect(const CFxCompiler::WindowsEffectCacheIO& cache, const std::string& key,
 		const std::string& fingerprint, const FxCompiledEffect& effect)
 	{
-		// DXC can temporarily fall back to DXBC. Don't pin that result to a DXIL key.
-		for (const auto& tech : effect.techniques)
-			for (const auto& pass : tech.passes)
-				if ((pass.vs.valid && pass.vs.target != effect.target) || (pass.ps.valid && pass.ps.target != effect.target))
-					return;
+		if (!MatchesCacheTarget(effect, effect.target)) return;
 
 		std::vector<uint8_t> bytes;
 		if (!effect.SerializeToPFX(bytes))
@@ -2100,12 +2163,13 @@ namespace ParaEngine
 	{
 		FxParsedDocument doc;
 #ifdef _WIN32
-		if (target == EShaderTarget::DXIL_SM60 || target == EShaderTarget::DXBC_SM50 ||
+		const bool cacheGLSL = UseGLSLCache(target) && !sourceName.empty() && g_effectCache.load();
+		if (cacheGLSL || target == EShaderTarget::DXIL_SM60 || target == EShaderTarget::DXBC_SM50 ||
 			target == EShaderTarget::DXBC_SM40 || target == EShaderTarget::DXBC_SM40_93)
 		{
 			const auto expanded = CFxParserV2::ResolveIncludes(rawSource, sourceName, includeResolver);
 			const auto fingerprint = WindowsEffectResourceName(expanded);
-			if (!fingerprint.empty() && LoadWindowsEffect(fingerprint, target, outEffect))
+			if (!cacheGLSL && !fingerprint.empty() && LoadWindowsEffect(fingerprint, target, outEffect))
 			{
 				outEffect.sourceName = sourceName;
 				outError.clear();
@@ -2118,6 +2182,8 @@ namespace ParaEngine
 				key = WindowsEffectResourceName(sourceName);
 				if (!key.empty())
 				{
+					// Version the translator separately from the existing D3D entries.
+					if (cacheGLSL) key = "GLSL1_" + key;
 					// Bump the version when changing compiler flags or the cache format.
 					key += "_" + std::to_string(static_cast<int>(target)) + "_v1.pfxc";
 					if (ReadCachedEffect(*cache, key, fingerprint, target, outEffect))
@@ -2258,7 +2324,7 @@ namespace ParaEngine
 					std::vector<StageSigParam> vsSig, psSig;
 					if (!vsEntry.empty())
 					{
-						if (!CompileStageDXIL(dxcSource, d3dSource, doc.sourceName, vsEntry, true, compPass.vs, techErr, &vsSig))
+						if (!CompileStageDXIL(dxcSource, doc.sourceName, vsEntry, true, compPass.vs, techErr, &vsSig))
 						{
 							techOk = false;
 							break;
@@ -2266,7 +2332,7 @@ namespace ParaEngine
 					}
 					if (!psEntry.empty())
 					{
-						if (!CompileStageDXIL(dxcSource, d3dSource, doc.sourceName, psEntry, false, compPass.ps, techErr, &psSig))
+						if (!CompileStageDXIL(dxcSource, doc.sourceName, psEntry, false, compPass.ps, techErr, &psSig))
 						{
 							techOk = false;
 							break;
@@ -2275,11 +2341,10 @@ namespace ParaEngine
 					if (!vsEntry.empty() && !psEntry.empty() && NeedsPsLinkageWrapper(vsSig, psSig))
 					{
 						const uint32_t uid = linkWrapperUid++;
-						std::string wrapEntryDxc, wrapHlslDxc, wrapEntryD3d, wrapHlslD3d, wrapErr;
+						std::string wrapEntryDxc, wrapHlslDxc, wrapErr;
 						FxCompiledStage linkedPs;
 						if (BuildPsLinkageWrapper(dxcSource, psEntry, vsSig, psSig, uid, wrapEntryDxc, wrapHlslDxc) &&
-							BuildPsLinkageWrapper(d3dSource, psEntry, vsSig, psSig, uid, wrapEntryD3d, wrapHlslD3d) &&
-							CompileStageDXIL(dxcSource + wrapHlslDxc, d3dSource + wrapHlslD3d, doc.sourceName, wrapEntryDxc, false, linkedPs, wrapErr))
+							CompileStageDXIL(dxcSource + wrapHlslDxc, doc.sourceName, wrapEntryDxc, false, linkedPs, wrapErr))
 						{
 							compPass.ps = std::move(linkedPs);
 						}
@@ -2381,6 +2446,11 @@ namespace ParaEngine
 			outError = firstTechError.empty() ? ("No valid techniques compiled for " + doc.sourceName) : firstTechError;
 			return false;
 		}
+		if (!MatchesD3DTarget(outEffect, target))
+		{
+			outError = "Compiled shader stage does not match the requested D3D target";
+			return false;
+		}
 		return true;
 	}
 
@@ -2444,7 +2514,7 @@ namespace ParaEngine
 
 		// Single-target PFXE chunk
 		if (std::memcmp(ptr, "PFXE", 4) == 0)
-			return outEffect.DeserializeFromPFX(pfxData, pfxSize);
+			return outEffect.DeserializeFromPFX(pfxData, pfxSize) && MatchesD3DTarget(outEffect, preferredTarget);
 
 		// Multi-target PFX1 container
 		if (std::memcmp(ptr, "PFX1", 4) != 0)
@@ -2467,15 +2537,10 @@ namespace ParaEngine
 
 			EShaderTarget entryTarget = static_cast<EShaderTarget>(tgt);
 			if (entryTarget == preferredTarget)
-				return outEffect.DeserializeFromPFX(r.ptr + r.pos, chunkLen);
+				return outEffect.DeserializeFromPFX(r.ptr + r.pos, chunkLen) && MatchesD3DTarget(outEffect, preferredTarget);
 
-			// Compatible DXBC / DXIL / GLSL family fallback
+			// D3D target levels are not interchangeable. Keep GLSL family fallback.
 			bool familyMatch = false;
-			if ((preferredTarget == EShaderTarget::DXBC_SM50 || preferredTarget == EShaderTarget::DXBC_SM40 || preferredTarget == EShaderTarget::DXBC_SM40_93) &&
-				(entryTarget == EShaderTarget::DXBC_SM50 || entryTarget == EShaderTarget::DXBC_SM40 || entryTarget == EShaderTarget::DXBC_SM40_93))
-				familyMatch = true;
-			if (preferredTarget == EShaderTarget::DXIL_SM60 && entryTarget == EShaderTarget::DXBC_SM50)
-				familyMatch = true;
 			if ((preferredTarget == EShaderTarget::GLSL_330 || preferredTarget == EShaderTarget::GLSL_120) &&
 				(entryTarget == EShaderTarget::GLSL_330 || entryTarget == EShaderTarget::GLSL_120))
 				familyMatch = true;

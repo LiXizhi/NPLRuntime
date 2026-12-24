@@ -3,6 +3,7 @@ add_library(RenderSystemD3D12
     RenderContextD3D12.cpp
     RenderDeviceD3D12.h
     RenderDeviceD3D12.cpp
+    D3D12HdrPipeline.h
     BlockSkyD3D12.cpp
 )
 

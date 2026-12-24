@@ -9,6 +9,11 @@
 #include "ParaEngine.h"
 #include "AssetManifest.h"
 #include "ContentLoaderTexture.h"
+#include "AsyncLoader.h"
+#include "PreparedTextureImage.h"
+#include "IO/DeviceWorkBudget.h"
+#include "RHISoftwareS3TC.h"
+#include <new>
 
 using namespace ParaEngine;
 
@@ -16,8 +21,11 @@ ParaEngine::CTextureLoader::CTextureLoader(asset_ptr<TextureEntity>& pAsset, con
 	:m_pData(NULL), m_cBytes(0), m_ppTexture(NULL), m_dwTextureFormat(PixelFormat::Unknown), m_nMipLevels(D3DX_DEFAULT), m_dwColorKey(0)
 {
 	m_asset = pAsset;
-	if (sFileName)
+	m_loadGeneration = m_asset.get() ? m_asset->GetLoadGeneration() : 0;
+	if (sFileName && *sFileName)
 		m_sFileName = sFileName;
+	else if (m_asset.get())
+		m_sFileName = m_asset->GetLocalFileName();
 }
 
 ParaEngine::CTextureLoader::~CTextureLoader()
@@ -25,17 +33,34 @@ ParaEngine::CTextureLoader::~CTextureLoader()
 
 }
 
+void ParaEngine::CTextureLoader::Enqueue(CAsyncLoader& queue, IRenderDevice* device, bool manifestRetry)
+{
+	auto request = MakeRequest(device, manifestRetry);
+	queue.AddWorkItem(request);
+}
+
+ResourceRequest_ptr ParaEngine::CTextureLoader::MakeRequest(IRenderDevice* device, bool manifestRetry)
+{
+	ResourceRequest_ptr request(new ResourceRequest());
+	auto* processor = new CTextureProcessor(m_asset);
+	processor->m_loadGeneration = m_loadGeneration;
+	processor->m_manifestRetry = manifestRetry;
+	processor->m_dwTextureFormat = m_dwTextureFormat;
+	processor->m_nMipLevels = m_nMipLevels;
+	processor->m_pDevice = device;
+	processor->m_ppTexture = m_ppTexture;
+	processor->m_dwColorKey = m_dwColorKey;
+	request->m_pDataLoader = this;
+	request->m_pDataProcessor = processor;
+	request->m_bCopy = request->m_bLock = request->m_bError = false;
+	if (!manifestRetry && m_ppTexture)
+		*m_ppTexture = nullptr;
+	return request;
+}
+
 const char* ParaEngine::CTextureLoader::GetFileName()
 {
-	if (!m_sFileName.empty())
-	{
-		return m_sFileName.c_str();
-	}
-	else if (m_asset.get() != 0)
-	{
-		return m_asset->GetLocalFileName().c_str();
-	}
-	return NULL;
+	return m_sFileName.c_str();
 }
 
 const char* ParaEngine::CTextureLoader::GetKeyName()
@@ -64,62 +89,49 @@ HRESULT ParaEngine::CTextureLoader::CleanUp()
 	return S_OK;
 }
 
-class STextureCallBackData
-{
-public:
-	STextureCallBackData(TextureEntity * pAsset_) :pAsset(pAsset_),
-		m_ppTexture(NULL), m_dwTextureFormat(PixelFormat::Unknown), m_nMipLevels(D3DX_DEFAULT), m_dwColorKey(0) {}
-
-	// The manifest callback can outlive both the loader and the current world.
-	asset_ptr<TextureEntity> pAsset;
-
-	/// the format of the texture, default to D3DFMT_UNKNOWN
-	PixelFormat m_dwTextureFormat;
-	///  Mip levels, default to D3DX_DEFAULT
-	UINT m_nMipLevels;
-	// the color key(default to 0):  Color value to replace with transparent black, or 0 to disable the color key. This is always a 32-bit ARGB color, 
-	// independent of the source image format. Alpha is significant and should usually be set to FF for opaque color keys. 
-	// Thus, for opaque black, the value would be equal to 0xFF000000. COLOR_XRGB(0,0,0)
-	Color m_dwColorKey;
-
-	/// if this is NULL, the m_asset->m_pTexture is sued. 
-	void** m_ppTexture;
-
-	std::string m_sFileName;
-
-	void operator()(int nResult, AssetFileEntry* pAssetFileEntry)
-	{
-		if (nResult == 0)
-		{
-			pAsset->SetState(AssetEntity::ASSET_STATE_NORMAL);
-			
-			// this fixed a bug, where E_PENDING will make async loaded texture invalid, we will make them valid again when downloaded. 
-			if (!pAsset->m_bIsValid)
-				pAsset->m_bIsValid = true;
-			
-			//pAsset->m_bIsInitialized = false;
-			//pAsset->InitDeviceObjects();
-
-			// this fixed a bug for texture sequence
-			pAsset->CreateTextureFromFile_Async(NULL, NULL, m_sFileName.c_str(), m_ppTexture, m_dwTextureFormat, m_nMipLevels, m_dwColorKey);
-		}
-	}
-};
-
 HRESULT ParaEngine::CTextureLoader::Destroy()
 {
-	if (m_pAssetFileEntry)
+	if (m_loadFailed && m_asset.get() && m_asset->GetLoadGeneration() == m_loadGeneration &&
+		(m_asset->SurfaceType != TextureEntity::TextureSequence || m_sFileName.empty() || m_sFileName == m_asset->GetLocalFileName()))
+		m_asset->SetState(AssetEntity::ASSET_STATE_FAILED_TO_LOAD);
+	if (m_pAssetFileEntry && m_asset->GetLoadGeneration() == m_loadGeneration)
 	{
+		if (m_asset->GetState() == AssetEntity::ASSET_STATE_NORMAL)
+			m_asset->m_manifestPending = true;
 		m_asset->SetState(AssetEntity::ASSET_STATE_SYNC_START);
 
-		STextureCallBackData pData(m_asset.get());
-		pData.m_dwTextureFormat = m_dwTextureFormat;
-		pData.m_nMipLevels = m_nMipLevels;
-		pData.m_ppTexture = m_ppTexture;
-		pData.m_dwColorKey = m_dwColorKey;
-		pData.m_sFileName = m_sFileName;
-
-		return m_pAssetFileEntry->SyncFile_Async(pData);
+		// Build both non-atomic asset references on the device thread. The
+		// signal can be copied on a URL worker, so only share a request handle.
+		auto* retry = new CTextureLoader(m_asset, m_sFileName.c_str());
+		retry->m_loadGeneration = m_loadGeneration;
+		retry->m_dwTextureFormat = m_dwTextureFormat;
+		retry->m_nMipLevels = m_nMipLevels;
+		retry->m_ppTexture = m_ppTexture;
+		retry->m_dwColorKey = m_dwColorKey;
+		auto pending = std::make_shared<ResourceRequest_ptr>(retry->MakeRequest(nullptr, true));
+		const HRESULT hr = m_pAssetFileEntry->SyncFile_Async([pending](int result, AssetFileEntry*) {
+			auto& request = *pending;
+			if (!request)
+				return;
+			// Even failure goes through device cleanup. AddWorkItem moves
+			// the last request handle into the queue without touching the slot.
+			if (result != 0)
+			{
+				static_cast<CTextureLoader*>(request->m_pDataLoader)->m_loadFailed = true;
+				request->m_bError = true;
+				request->m_last_error_code = E_FAIL;
+			}
+			CAsyncLoader::GetSingleton().AddWorkItem(request);
+		});
+		if (FAILED(hr) && hr != E_PENDING)
+		{
+			// Interrupted downloads can leave the slot registered without
+			// scheduling a callback. Release its references on this thread.
+			pending->reset();
+			m_asset->m_manifestPending = false;
+			m_asset->SetState(AssetEntity::ASSET_STATE_FAILED_TO_LOAD);
+		}
+		return hr;
 	}
 	CleanUp();
 	return S_OK;
@@ -127,10 +139,12 @@ HRESULT ParaEngine::CTextureLoader::Destroy()
 
 HRESULT ParaEngine::CTextureLoader::Load()
 {
+	if (m_asset.get() && m_asset->GetLoadGeneration() != m_loadGeneration)
+		return S_OK;
 	// let us only get raw compressed data from local zip file. and let the worker thread to decompress it. 
 	if (m_asset.get() != 0)
 	{
-		const std::string& sTextureFileName = m_sFileName.empty() ? m_asset->GetLocalFileName() : m_sFileName;
+		const std::string& sTextureFileName = m_sFileName;
 
 		AssetFileEntry* pEntry = CAssetManifest::GetSingleton().GetFile(sTextureFileName);
 		if (pEntry)
@@ -154,9 +168,7 @@ HRESULT ParaEngine::CTextureLoader::Load()
 			// if no entry in the manifest, we will load locally in the normal way. 
 			return S_OK;
 		}
-		// for texture sequence, we will not set it to failed to load unless it is the last texture.
-		if(m_asset->SurfaceType != TextureEntity::TextureSequence || sTextureFileName == m_asset->GetLocalFileName())
-			m_asset->SetState(AssetEntity::ASSET_STATE_FAILED_TO_LOAD);
+		m_loadFailed = true;
 	}
 	return E_FAIL;
 }
@@ -170,6 +182,17 @@ ParaEngine::CTextureProcessor::CTextureProcessor(asset_ptr<TextureEntity>& pAsse
 	:m_cBytes(0), m_pData(NULL), m_pDevice(NULL), m_ppTexture(NULL), m_dwTextureFormat(PixelFormat::Unknown), m_nMipLevels(D3DX_DEFAULT), m_dwColorKey(0)
 {
 	m_asset = pAsset;
+	m_loadGeneration = m_asset.get() ? m_asset->GetLoadGeneration() : 0;
+#ifndef USE_NULL_RENDERER
+	if (TexturePreparation::Enabled() && m_asset.get())
+	{
+		// Avoid encoding a full BC copy that a lossless override or this
+		// device cannot use. The actual upload rechecks both conditions.
+		auto* device = CGlobals::GetRenderDevice();
+		m_allowBlocks = device && device->GetCaps().supportsBCCompression &&
+			TexturePreparation::ResolveTextureFormat(*m_asset.get(), PixelFormat::Unknown) == PixelFormat::Unknown;
+	}
+#endif
 }
 
 ParaEngine::CTextureProcessor::~CTextureProcessor()
@@ -184,11 +207,23 @@ bool ParaEngine::CTextureProcessor::PopulateTexture()
 
 HRESULT ParaEngine::CTextureProcessor::LockDeviceObject()
 {
-	if (m_asset.get() != 0 && m_asset->Lock())
-	{
+	if (!IsCurrent())
 		return S_OK;
+	if (m_manifestRetry)
+	{
+		m_asset->m_manifestPending = false;
+		m_asset->SetState(AssetEntity::ASSET_STATE_NORMAL);
+		m_asset->m_bIsValid = true;
 	}
-	return E_FAIL;
+	m_locked = m_asset->Lock();
+	if (m_locked)
+		m_asset->m_lockedByLoader = true;
+	return m_locked ? S_OK : E_FAIL;
+}
+
+bool ParaEngine::CTextureProcessor::IsCurrent() const
+{
+	return m_asset.get() && m_asset->GetLoadGeneration() == m_loadGeneration;
 }
 
 IRenderDevice* ParaEngine::CTextureProcessor::GetRenderDevice()
@@ -198,32 +233,182 @@ IRenderDevice* ParaEngine::CTextureProcessor::GetRenderDevice()
 
 HRESULT ParaEngine::CTextureProcessor::UnLockDeviceObject()
 {
-	if (m_asset.get() != 0 && m_pData && m_cBytes>0)
+	// Deletion/recreation retires the lock and any sequence output pointers.
+	// In particular an old request must never unlock the next generation.
+	if (!IsCurrent())
+		return S_OK;
+	HRESULT hr = E_FAIL;
+	if ((m_prepared || (m_pData && m_cBytes > 0)) && GetRenderDevice())
 	{
-		if (GetRenderDevice() == 0)
-			return E_FAIL;
-		m_asset->LoadFromMemory(m_pData, m_cBytes, m_nMipLevels, m_dwTextureFormat, m_ppTexture);
-		// Please note that for TextureEntity::TextureSequence, the texture may be locked multiple times. 
-		m_asset->UnLock();
+		// Time the actual device-thread call separately from queue residence
+		// and worker decode. No asset names or file paths in performance logs.
+		const bool trace = DeviceWork::TraceEnabled() && (m_prepared ||
+			TexturePreparation::PngReservation(reinterpret_cast<const unsigned char*>(m_pData), m_cBytes));
+		const auto start = trace ? DeviceWork::NowUs() : 0;
+		if (m_prepared)
+			hr = m_asset->LoadFromImage(m_prepared.get(), m_nMipLevels, m_dwTextureFormat, m_ppTexture) ? S_OK : E_FAIL;
+		else
+			hr = m_asset->LoadFromMemory(m_pData, m_cBytes, m_nMipLevels, m_dwTextureFormat, m_ppTexture);
+		if (trace)
+		{
+			const auto end = DeviceWork::NowUs();
+			OUTPUT_LOG("AsyncTextureDevice endUs=%lld prepared=%d loadUs=%lld success=%d\n",
+				static_cast<long long>(end), int(m_prepared != nullptr), static_cast<long long>(end - start), int(SUCCEEDED(hr)));
+		}
 	}
-	return S_OK;
+	if (m_locked)
+	{
+		m_asset->UnLock();
+		m_asset->m_lockedByLoader = false;
+		m_locked = false;
+	}
+	if (FAILED(hr))
+		m_resourceError = true;
+	return hr;
 }
 
 HRESULT ParaEngine::CTextureProcessor::CleanUp()
 {
+	m_prepared.reset();
+	if (m_locked && IsCurrent())
+	{
+		m_asset->UnLock();
+		m_asset->m_lockedByLoader = false;
+	}
+	m_locked = false;
 	return S_OK;
 }
 
 HRESULT ParaEngine::CTextureProcessor::Destroy()
 {
+	if ((m_resourceError || m_invalidPayload) && IsCurrent())
+	{
+		// A rejected static texture must not remain pending forever.
+		// E_PENDING has already moved the asset to SYNC_START in the loader.
+		if (m_invalidPayload || (m_asset->SurfaceType == TextureEntity::StaticTexture &&
+			m_asset->GetState() == AssetEntity::ASSET_STATE_NORMAL))
+		{
+			m_asset->m_manifestPending = false;
+			m_asset->SetState(AssetEntity::ASSET_STATE_FAILED_TO_LOAD);
+		}
+		m_asset->m_bIsValid = false;
+	}
 	CleanUp();
 	return S_OK;
 }
 
+PreparedTextureImage::Result ParaEngine::PreparedTextureImage::Prepare(const unsigned char* data, std::size_t size, PixelFormat requested, bool allowBlocks)
+{
+	if (!initWithImageData(data, size, true))
+		return Result::Invalid;
+
+	const auto width = static_cast<unsigned>(getWidth()), height = static_cast<unsigned>(getHeight());
+	const PixelFormat source = getRenderFormat();
+	if (source == PixelFormat::A8R8G8B8)
+	{
+		const std::size_t length = std::size_t(width) * height * 4;
+		if (std::size_t(getDataLen()) != length)
+			return Result::Invalid;
+		for (std::size_t i = 3; i < length; i += 4)
+			if (getData()[i] != 255) { hasAlpha = true; break; }
+	}
+	if ((allowBlocks || RHISoftwareS3TC::IsS3TCFormat(requested)) && width % 4 == 0 && height % 4 == 0 &&
+		(source == PixelFormat::R8G8B8 || source == PixelFormat::A8R8G8B8))
+	{
+		const bool automatic = requested == PixelFormat::Unknown || requested == PixelFormat::COUNT;
+		const auto target = automatic ? (hasAlpha ? PixelFormat::DXT5 : PixelFormat::DXT1) : requested;
+		try
+		{
+			if (RHISoftwareS3TC::IsS3TCFormat(target) &&
+				RHISoftwareS3TC::EncodeFromPixels(target, source, getData(), getDataLen(), width, height, blocks))
+				blockFormat = target;
+		}
+		catch (const std::bad_alloc&)
+		{
+			// Retain the decoded source for automatic format selection.
+			// Never retry a failed allocation on the device thread.
+			if (!automatic)
+				return Result::Invalid;
+			blockAllocationFailed = true;
+		}
+	}
+	// Preserve decoded pixels for a format/device change, but give back
+	// unused RGB and DXT1 headroom as soon as the active worker is done.
+	EndProcessing(std::size_t(getDataLen()) + blocks.capacity());
+	return Result::Ready;
+}
+
+bool ParaEngine::CTextureProcessor::DeferLargePng(CAsyncLoader& queue, void* data, int size)
+{
+#ifndef USE_NULL_RENDERER
+	if (size > 0 && IsCurrent() && dynamic_cast<TextureEntityOpenGL*>(m_asset.get()) &&
+		TexturePreparation::PngReservation(static_cast<const unsigned char*>(data), size))
+	{
+		m_pData = static_cast<char*>(data);
+		m_cBytes = size;
+		m_deferredQueue = &queue;
+	}
+#endif
+	return IsDeferred();
+}
+
 HRESULT ParaEngine::CTextureProcessor::Process(void* pData, int cBytes)
 {
-	m_pData = (char*)pData;
+	m_pData = static_cast<char*>(pData);
 	m_cBytes = cBytes;
+#ifndef USE_NULL_RENDERER
+	if (!TexturePreparation::Enabled() || cBytes <= 0 || !IsCurrent() ||
+		!dynamic_cast<TextureEntityOpenGL*>(m_asset.get()))
+		return S_OK;
+	auto& queue = m_deferredQueue ? *m_deferredQueue : CAsyncLoader::GetSingleton();
+	if (queue.interruption_requested())
+		return S_OK;
+	const auto* source = static_cast<const unsigned char*>(pData);
+	const auto requested = TexturePreparation::PngReservation(source, cBytes);
+	if (!requested)
+		return S_OK;
+	std::unique_ptr<PreparedTextureImage> image(new (std::nothrow) PreparedTextureImage());
+	if (!image)
+	{
+#ifdef E_OUTOFMEMORY
+		return E_OUTOFMEMORY;
+#else
+		return E_FAIL;
+#endif
+	}
+#ifndef EMSCRIPTEN_SINGLE_THREAD
+	if (m_deferredQueue)
+	{
+		if (!image->WaitForSpace(requested, [this] {
+			return !IsCurrent() || m_deferredQueue->interruption_requested();
+		}))
+			return S_OK;
+	}
+	else
+#endif
+	if (!image->Begin(requested))
+		return S_OK; // Synchronous callers cannot wait for the device queue.
+
+	const auto start = DeviceWork::TraceEnabled() ? DeviceWork::NowUs() : 0;
+	if (image->Prepare(source, cBytes, m_dwTextureFormat, m_allowBlocks) == PreparedTextureImage::Result::Invalid)
+	{
+		// Never repeat a failed decode on the device thread.
+		m_pData = nullptr;
+		m_cBytes = 0;
+		m_invalidPayload = true;
+		return E_FAIL;
+	}
+	if (IsCurrent())
+	{
+		if (DeviceWork::TraceEnabled())
+			OUTPUT_LOG("AsyncTexture width=%d height=%d blocks=%u reserved=%u prepareUs=%lld\n",
+				int(image->getWidth()), int(image->getHeight()), unsigned(image->blocks.size()),
+				unsigned(TexturePreparation::Reservation::PendingBytes()), static_cast<long long>(DeviceWork::NowUs() - start));
+		m_prepared = std::move(image);
+		m_pData = nullptr;
+		m_cBytes = 0;
+	}
+#endif
 	return S_OK;
 }
 
@@ -234,10 +419,8 @@ HRESULT ParaEngine::CTextureProcessor::CopyToResource()
 
 void ParaEngine::CTextureProcessor::SetResourceError()
 {
-	if (m_asset.get() != 0)
-	{
-		m_asset->m_bIsValid = false;
-	}
+	// Called by I/O as well as render threads. Publish only in Destroy().
+	m_resourceError = true;
 }
 
 

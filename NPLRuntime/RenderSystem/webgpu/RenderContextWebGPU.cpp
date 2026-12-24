@@ -1,6 +1,7 @@
 #include "ParaEngine.h"
 #include "RenderContextWebGPU.h"
 #include "RenderDeviceWebGPU.h"
+#include "WebGPURequest.h"
 #include "Framework/Interface/Render/IRenderWindow.h"
 
 #if defined(_WIN32)
@@ -8,6 +9,8 @@
 #endif
 
 #include <cstring>
+#include <algorithm>
+#include <cctype>
 #include <string>
 #include <vector>
 
@@ -31,16 +34,32 @@ namespace ParaEngine
 			std::string message;
 		};
 
+#if defined(__EMSCRIPTEN__) && defined(EM_JS_DEPS)
+		// The browser bindings call getContext directly. A missing canvas or a browser
+		// exception must leave the registry free to try WebGL on this page.
+		EM_JS_DEPS(paraWgpuSurface, "wgpuInstanceCreateSurface");
+		EM_JS(WGPUSurface, TryCreateCanvasSurface, (WGPUInstance instance, const WGPUSurfaceDescriptor* desc), {
+			try {
+				return _wgpuInstanceCreateSurface(instance, desc);
+			} catch (error) {
+				console.warn("[ParaRHI-WebGPU] Canvas context unavailable", error);
+				return 0;
+			}
+		});
+
+#endif
+
 #if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
 		// Older browsers expose WebGPU but reject the D3DCOLOR vertex format.
 		// It has no adapter feature flag, so test it before WebGPU claims the canvas.
 		EM_ASYNC_JS(int, CanRenderPackedVertexColors, (WGPUDevice device), {
-			const gpu = WebGPU.getJsObject(device);
+			let timer;
 			try {
+				const gpu = WebGPU.getJsObject(device);
 				const module = gpu.createShaderModule({
 					code: "@vertex fn vs(@location(0) color: vec4<f32>) -> @builtin(position) vec4<f32> { return color; }"
 				});
-				await gpu.createRenderPipelineAsync({
+				const pipeline = gpu.createRenderPipelineAsync({
 					layout: "auto",
 					vertex: {
 						module: module, entryPoint: "vs",
@@ -48,35 +67,107 @@ namespace ParaEngine
 					},
 					depthStencil: {format: "depth24plus", depthWriteEnabled: true, depthCompare: "always"}
 				});
+				await Promise.race([
+					gpu.lost.then(info => { throw new Error("Device lost: " + info.reason); }),
+					pipeline,
+					new Promise((_, reject) => {
+						timer = setTimeout(() => reject(new Error("Pipeline timeout")), 5000);
+					})
+				]);
 				return 1;
 			} catch (error) {
-				console.warn("[ParaRHI-WebGPU] Packed vertex color pipeline unavailable:", error.message);
+				console.warn("[ParaRHI-WebGPU] Packed vertex color pipeline unavailable", error);
+				return 0;
+			} finally {
+				clearTimeout(timer);
+			}
+		});
+
+#endif
+
+#if defined(__EMSCRIPTEN__)
+		EM_JS(int, BeginCanvasValidation, (WGPUDevice device), {
+			try {
+				const gpu = WebGPU.getJsObject ? WebGPU.getJsObject(device) : WebGPU.mgrDevice.get(device);
+				gpu.pushErrorScope('validation');
+				return 1;
+			} catch (error) {
+				console.warn("[ParaRHI-WebGPU] Canvas validation unavailable", error);
 				return 0;
 			}
 		});
 
-		void OnAdapterRequested(WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView message, void* userdata1, void* /*userdata2*/)
+		// Validation is asynchronous. Only yield after the first canvas command
+		// buffer has been submitted and its presentation texture released.
+		EM_ASYNC_JS(int, CheckCanvasSubmission, (WGPUDevice device), {
+			let timer;
+			try {
+				const gpu = WebGPU.getJsObject ? WebGPU.getJsObject(device) : WebGPU.mgrDevice.get(device);
+				const [error] = await Promise.race([
+					gpu.lost.then(info => { throw new Error("Device lost: " + info.reason); }),
+					Promise.all([gpu.popErrorScope(), gpu.queue.onSubmittedWorkDone()]),
+					new Promise((_, reject) => {
+						timer = setTimeout(() => reject(new Error("Canvas submission timeout")), 5000);
+					})
+				]);
+				if (error) throw error;
+				return 1;
+			} catch (error) {
+				console.warn("[ParaRHI-WebGPU] Canvas submission failed", error);
+				return 0;
+			} finally {
+				clearTimeout(timer);
+			}
+		});
+
+#endif
+
+#if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
+		void OnAdapterRequested(WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView message, void* userdata, void* /*userdata2*/)
+#else
+		void WGPU_CALL OnAdapterRequested(WGPURequestAdapterStatus status, WGPUAdapter adapter, const char* message, void* userdata)
+#endif
 		{
-			auto* st = static_cast<AdapterReqState*>(userdata1);
+			auto* st = WebGPURequest<AdapterReqState>::Resolve(userdata);
 			if (!st)
+			{
+#if defined(__EMSCRIPTEN__)
+				if (adapter)
+					::wgpuAdapterRelease(adapter);
+#endif
 				return;
+			}
 			st->status = status;
 			st->adapter = adapter;
 			st->message = ParaWgpuStringViewToStd(message);
 			st->done = true;
 		}
 
-		void OnDeviceRequested(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void* userdata1, void* /*userdata2*/)
+#if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
+		void OnDeviceRequested(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void* userdata, void* /*userdata2*/)
+#else
+		void WGPU_CALL OnDeviceRequested(WGPURequestDeviceStatus status, WGPUDevice device, const char* message, void* userdata)
+#endif
 		{
-			auto* st = static_cast<DeviceReqState*>(userdata1);
+			auto* st = WebGPURequest<DeviceReqState>::Resolve(userdata);
 			if (!st)
+			{
+#if defined(__EMSCRIPTEN__)
+				if (device)
+				{
+					::wgpuDeviceDestroy(device);
+					::wgpuDeviceRelease(device);
+				}
+#endif
 				return;
+			}
 			st->status = status;
 			st->device = device;
 			st->message = ParaWgpuStringViewToStd(message);
 			st->done = true;
 		}
 
+#if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
 		void OnUncapturedWebGPUError(WGPUDevice const* /*device*/, WGPUErrorType type, WGPUStringView message, void* /*userdata1*/, void* /*userdata2*/)
 		{
 			const std::string msg = ParaWgpuStringViewToStd(message);
@@ -85,32 +176,12 @@ namespace ParaEngine
 				msg.empty() ? "(no message)" : msg.c_str());
 		}
 #else
-		void WGPU_CALL OnAdapterRequested(WGPURequestAdapterStatus status, WGPUAdapter adapter, const char* message, void* userdata)
+		void WGPU_CALL OnUncapturedWebGPUError(WGPUErrorType type, const char* message, void* userdata)
 		{
-			auto* st = static_cast<AdapterReqState*>(userdata);
-			if (!st)
-				return;
-			st->status = status;
-			st->adapter = adapter;
-			if (message)
-				st->message = message;
-			st->done = true;
-		}
-
-		void WGPU_CALL OnDeviceRequested(WGPURequestDeviceStatus status, WGPUDevice device, const char* message, void* userdata)
-		{
-			auto* st = static_cast<DeviceReqState*>(userdata);
-			if (!st)
-				return;
-			st->status = status;
-			st->device = device;
-			if (message)
-				st->message = message;
-			st->done = true;
-		}
-
-		void WGPU_CALL OnUncapturedWebGPUError(WGPUErrorType type, const char* message, void* /*userdata*/)
-		{
+#if !defined(__EMSCRIPTEN__)
+			if (userdata)
+				static_cast<std::atomic<bool>*>(userdata)->store(true);
+#endif
 			OUTPUT_LOG("[ParaRHI-WebGPU] Uncaptured error (type=%u): %s\n",
 				static_cast<unsigned>(type),
 				message ? message : "(no message)");
@@ -181,24 +252,23 @@ namespace ParaEngine
 		adapterOpts.compatibleSurface = surface;
 		adapterOpts.powerPreference = WGPUPowerPreference_HighPerformance;
 
-		AdapterReqState adapterReq;
+		WebGPURequest<AdapterReqState> adapterReq;
 #if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
 		WGPURequestAdapterCallbackInfo adapterCbInfo = {};
 		adapterCbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
 		adapterCbInfo.callback = &OnAdapterRequested;
-		adapterCbInfo.userdata1 = &adapterReq;
+		adapterCbInfo.userdata1 = adapterReq.UserData();
 		PARA_WGPU_CALL(wgpu, wgpuInstanceRequestAdapter, instance, &adapterOpts, adapterCbInfo);
 #else
-		PARA_WGPU_CALL(wgpu, wgpuInstanceRequestAdapter, instance, &adapterOpts, &OnAdapterRequested, &adapterReq);
+		PARA_WGPU_CALL(wgpu, wgpuInstanceRequestAdapter, instance, &adapterOpts, &OnAdapterRequested, adapterReq.UserData());
 #endif
-		for (int spin = 0; !adapterReq.done && spin < 5000; ++spin)
-		{
-			wgpu.WaitAsync(instance, nullptr);
-		}
+		adapterReq.Wait(wgpu, instance, nullptr, 5000);
 
 		if (!adapterReq.done || adapterReq.status != WGPURequestAdapterStatus_Success || !adapterReq.adapter)
 		{
-			OUTPUT_LOG("[ParaRHI-WebGPU] wgpuInstanceRequestAdapter failed: %s\n", adapterReq.message.c_str());
+			OUTPUT_LOG("[ParaRHI-WebGPU] wgpuInstanceRequestAdapter failed: %s\n", adapterReq.done ? adapterReq.message.c_str() : "timeout");
+			if (adapterReq.adapter)
+				PARA_WGPU_CALL(wgpu, wgpuAdapterRelease, adapterReq.adapter);
 			if (surface)
 				PARA_WGPU_CALL(wgpu, wgpuSurfaceRelease, surface);
 			PARA_WGPU_CALL(wgpu, wgpuInstanceRelease, instance);
@@ -224,14 +294,45 @@ namespace ParaEngine
 		}
 
 		std::string adapterName = "WebGPU Adapter";
+		bool isSoftwareAdapter = false;
 #if !defined(__EMSCRIPTEN__)
-		if (PARA_WGPU_HAS(wgpu, wgpuAdapterGetProperties))
+		// Explicitly initialize Unknown: the zero value denotes a discrete GPU.
+		constexpr uint32_t discreteGPU = 0, integratedGPU = 1, cpu = 2, unknown = 3;
+		uint32_t adapterType = unknown;
 		{
-			WGPUAdapterProperties props = {};
-			PARA_WGPU_CALL(wgpu, wgpuAdapterGetProperties, adapter, &props);
-			if (props.name && props.name[0] != '\0')
-				adapterName = props.name;
+			WGPUAdapterInfo info = {};
+			info.adapterType = unknown;
+			wgpu.wgpuAdapterGetInfo(adapter, &info);
+			if (info.device && info.device[0] != '\0')
+				adapterName = info.device;
+			adapterType = info.adapterType;
+			if (info.vendorID == 0x1414 && info.deviceID == 0x008C)
+				adapterType = cpu;
+			OUTPUT_LOG("[ParaRHI-WebGPU] Adapter %s, vendor=0x%04x device=0x%04x backend=%u type=%u\n",
+				adapterName.c_str(), info.vendorID, info.deviceID, info.backendType, adapterType);
+			wgpu.wgpuAdapterInfoFreeMembers(info);
 		}
+		std::string lowerName = adapterName;
+		std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
+			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (lowerName.find("swiftshader") != std::string::npos || lowerName.find("llvmpipe") != std::string::npos ||
+			lowerName.find("softpipe") != std::string::npos || lowerName.find("basic render") != std::string::npos ||
+			lowerName.find("warp") != std::string::npos)
+			adapterType = cpu;
+		isSoftwareAdapter = adapterType == cpu;
+		if (cfg.adapterPolicy == ERHIAdapterPolicy::HardwareOnly && isSoftwareAdapter)
+		{
+			OUTPUT_LOG("ParaRHI: WebGPU software adapter rejected in hardware pass\n");
+			PARA_WGPU_CALL(wgpu, wgpuAdapterRelease, adapter);
+			if (surface)
+				PARA_WGPU_CALL(wgpu, wgpuSurfaceRelease, surface);
+			PARA_WGPU_CALL(wgpu, wgpuInstanceRelease, instance);
+			wgpu.Unload();
+			return nullptr;
+		}
+		if (cfg.adapterPolicy == ERHIAdapterPolicy::HardwareOnly &&
+			adapterType != discreteGPU && adapterType != integratedGPU)
+			adapterName = "Unknown"; // Defer until all identified hardware paths have failed.
 #else
 		adapterName = "Browser WebGPU (WGSL 1.0)";
 #endif
@@ -243,26 +344,33 @@ namespace ParaEngine
 		devDesc.defaultQueue.label = ParaWgpuLabel("ParaEngineWebGPUQueue");
 #if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
 		devDesc.uncapturedErrorCallbackInfo.callback = &OnUncapturedWebGPUError;
+#elif !defined(__EMSCRIPTEN__)
+		wgpu.deviceError = std::make_shared<std::atomic<bool>>(false);
+		devDesc.uncapturedErrorCallbackInfo.callback = &OnUncapturedWebGPUError;
+		devDesc.uncapturedErrorCallbackInfo.userdata = wgpu.deviceError.get();
+		devDesc.deviceLostCallback = [](uint32_t, const char* message, void* userdata) {
+			OnUncapturedWebGPUError(WGPUErrorType_DeviceLost, message, userdata);
+		};
+		devDesc.deviceLostUserdata = wgpu.deviceError.get();
 #endif
 
-		DeviceReqState devReq;
+		WebGPURequest<DeviceReqState> devReq;
 #if defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
 		WGPURequestDeviceCallbackInfo devCbInfo = {};
 		devCbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
 		devCbInfo.callback = &OnDeviceRequested;
-		devCbInfo.userdata1 = &devReq;
+		devCbInfo.userdata1 = devReq.UserData();
 		PARA_WGPU_CALL(wgpu, wgpuAdapterRequestDevice, adapter, &devDesc, devCbInfo);
 #else
-		PARA_WGPU_CALL(wgpu, wgpuAdapterRequestDevice, adapter, &devDesc, &OnDeviceRequested, &devReq);
+		PARA_WGPU_CALL(wgpu, wgpuAdapterRequestDevice, adapter, &devDesc, &OnDeviceRequested, devReq.UserData());
 #endif
-		for (int spin = 0; !devReq.done && spin < 5000; ++spin)
-		{
-			wgpu.WaitAsync(instance, nullptr);
-		}
+		devReq.Wait(wgpu, instance, nullptr, 5000);
 
 		if (!devReq.done || devReq.status != WGPURequestDeviceStatus_Success || !devReq.device)
 		{
-			OUTPUT_LOG("[ParaRHI-WebGPU] wgpuAdapterRequestDevice failed: %s\n", devReq.message.c_str());
+			OUTPUT_LOG("[ParaRHI-WebGPU] wgpuAdapterRequestDevice failed: %s\n", devReq.done ? devReq.message.c_str() : "timeout");
+			if (devReq.device)
+				PARA_WGPU_CALL(wgpu, wgpuDeviceRelease, devReq.device);
 			PARA_WGPU_CALL(wgpu, wgpuAdapterRelease, adapter);
 			if (surface)
 				PARA_WGPU_CALL(wgpu, wgpuSurfaceRelease, surface);
@@ -282,7 +390,7 @@ namespace ParaEngine
 			wgpu.Unload();
 			return nullptr;
 		}
-#else
+#elif defined(__EMSCRIPTEN__)
 		if (PARA_WGPU_HAS(wgpu, wgpuDeviceSetUncapturedErrorCallback))
 		{
 			PARA_WGPU_CALL(wgpu, wgpuDeviceSetUncapturedErrorCallback, device, &OnUncapturedWebGPUError, nullptr);
@@ -317,7 +425,11 @@ namespace ParaEngine
 		WGPUSurfaceDescriptor surfDesc = {};
 		surfDesc.nextInChain = &canvasDesc.chain;
 		surfDesc.label = ParaWgpuLabel("ParaEngineCanvasSurface");
+#if defined(EM_JS_DEPS)
+		surface = TryCreateCanvasSurface(instance, &surfDesc);
+#else
 		surface = PARA_WGPU_CALL(wgpu, wgpuInstanceCreateSurface, instance, &surfDesc);
+#endif
 		if (!surface)
 		{
 			OUTPUT_LOG("[ParaRHI-WebGPU] Failed to create WGPUSurface.\n");
@@ -348,7 +460,7 @@ namespace ParaEngine
 			}
 		}
 		PARA_WGPU_CALL(wgpu, wgpuSurfaceCapabilitiesFreeMembers, surfCaps);
-#else
+#elif defined(__EMSCRIPTEN__)
 		if (PARA_WGPU_HAS(wgpu, wgpuSurfaceGetPreferredFormat))
 		{
 			WGPUTextureFormat pref = PARA_WGPU_CALL(wgpu, wgpuSurfaceGetPreferredFormat, surface, adapter);
@@ -380,9 +492,23 @@ namespace ParaEngine
 			surfFmt,
 			supportsBC,
 			supportsFloat32Filterable,
-			adapterName);
-		if (!rhiDev->Initialize(initW, initH, vsync))
+			adapterName,
+			isSoftwareAdapter);
+#if defined(__EMSCRIPTEN__)
+		bool initialized = false;
+		if (BeginCanvasValidation(device))
 		{
+			const bool submitted = rhiDev->Initialize(initW, initH, vsync);
+			initialized = CheckCanvasSubmission(device) && submitted;
+		}
+#else
+		const bool initialized = rhiDev->Initialize(initW, initH, vsync);
+#endif
+		if (!initialized)
+		{
+#if defined(__EMSCRIPTEN__)
+			EM_ASM({ Module['paraWebGPUCanvasFailed'] = true; });
+#endif
 			delete rhiDev;
 			return nullptr;
 		}

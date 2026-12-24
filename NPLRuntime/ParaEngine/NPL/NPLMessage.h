@@ -23,6 +23,10 @@ namespace NPL
 		MSG_TYPE_TICK,
 		/// load without activation
 		MSG_TYPE_FILE_LOAD,
+		/// Normal activation, also eligible for the Windows pre-wait dispatch.
+		MSG_TYPE_FILE_WATCHER,
+		/// File download callback. Same dispatch and FIFO rules as a normal activation.
+		MSG_TYPE_DOWNLOAD_CALLBACK,
 	};
 
 	/** an NPL message in the message queue.

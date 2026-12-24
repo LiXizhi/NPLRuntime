@@ -95,6 +95,9 @@ VS_OUTPUT VS_Quad(float3 Position : POSITION,
     return OUT;
 }
 
+// FL 9_3 has only eight interpolators. Pass the centre UV and use the
+// nine per-pass offsets and weights supplied by CGlowEffect instead.
+#ifndef PARA_FL_9_3
 VS_OUTPUT_BLUR VS_Quad_Vertical_9tap(float3 Position : POSITION, 
 			float3 TexCoord : TEXCOORD0)
 {
@@ -134,6 +137,16 @@ VS_OUTPUT_BLUR VS_Quad_Horizontal_9tap(float3 Position : POSITION,
     OUT.TexCoord8 = float4(Coord.x - TexelIncrement * 4, Coord.y, TexCoord.z, 1);
     return OUT;
 }
+#else
+VS_OUTPUT VS_Quad_Vertical_9tap(float3 Position : POSITION, float2 TexCoord : TEXCOORD0)
+{
+    return VS_GlowSource(Position, TexCoord);
+}
+VS_OUTPUT VS_Quad_Horizontal_9tap(float3 Position : POSITION, float2 TexCoord : TEXCOORD0)
+{
+    return VS_GlowSource(Position, TexCoord);
+}
+#endif
 
 VS_OUTPUT_BLUR VS_Quad_Vertical_5tap(float3 Position : POSITION, 
 			float3 TexCoord : TEXCOORD0)
@@ -230,6 +243,7 @@ float4 ps_main(VS_OUTPUT IN):COLOR
 
 #define WT9_NORMALIZE (WT9_0+2.0*(WT9_1+WT9_2+WT9_3+WT9_4))
 
+#ifndef PARA_FL_9_3
 float4 PS_Blur_Horizontal_9tap(VS_OUTPUT_BLUR IN) : COLOR
 {   
     float4 OutCol = tex2D(GlowSamp1, IN.TexCoord0) * (WT9_1/WT9_NORMALIZE);
@@ -258,6 +272,11 @@ float4 PS_Blur_Vertical_9tap(VS_OUTPUT_BLUR IN) : COLOR
     //return float4(Glowness.xyz*OutCol.xyz, Glowness.w);
 	return float4(Glowness.xyz,1);
 } 
+
+#else
+float4 PS_Blur_Horizontal_9tap(VS_OUTPUT IN) : COLOR { return ps_main(IN); }
+float4 PS_Blur_Vertical_9tap(VS_OUTPUT IN) : COLOR { return ps_main(IN); }
+#endif
 
 // Relative filter weights indexed by distance from "home" texel
 //    This set for 5-texel sampling

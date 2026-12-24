@@ -3,8 +3,10 @@
 #include "Core/MainLoopBase.h"
 #include "Render/IRenderContext.h"
 #include "WindowsGraphicsRecovery.h"
+#include "WindowsFramePacing.h"
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace ParaEngine
 {
@@ -98,26 +100,26 @@ namespace ParaEngine
 		virtual bool IsRotateScreen() override;
 
 	private:
+		bool CheckGraphicsDeviceLost(bool probe);
 		bool HandleGraphicsDeviceLost();
+		bool m_deviceLossHandled = false;
 		bool InitCommandLineParams() override;
 		void LoadAndApplySettings();
 		bool UpdateScreenDevice();
 		bool UpdateViewPort();
 		void ApplyFullscreenWindowStyle(HWND hWnd, bool bFullscreen);
 		void handle_mainloop_timer(const boost::system::error_code& err);
-#ifdef _WIN64
 		bool ScheduleFrameAt(std::chrono::steady_clock::time_point deadline);
+		WindowsFramePacing::Timer<> m_frameTimer;
+		WindowsFramePacing::ClickPacing m_clickPacing;
+#ifdef _WIN64
 		void UpdateFrameThreadPriority(bool foreground);
 		bool m_frameThreadPriorityRaised = false;
-		using KernelHandle = std::unique_ptr<void, decltype(&::CloseHandle)>;
-		KernelHandle m_frameTimer{nullptr, &::CloseHandle};
-		KernelHandle m_frameStop{::CreateEventW(nullptr, TRUE, FALSE, nullptr), &::CloseHandle};
 #endif
 		void StartWatchdog();
 		void FinishStartup(bool reachedWorld);
 		std::wstring m_launchDirectory;
-		std::wstring m_restartRenderer;
-		std::wstring m_restartArguments;
+		WindowsGraphicsRecovery::Restart m_restart;
 		bool m_restartGame = false;
 		bool m_recoveryStartupFailed = false;
 		bool m_trialRenderedWorld = false;
@@ -150,6 +152,7 @@ namespace ParaEngine
 
 		bool m_bUpdateScreenDevice;
 		bool m_bSizeChanged;
+		bool m_deviceResetPending = false;
 		bool m_bModeChanged;
 		bool m_bAllowWindowClosing;
 		bool m_bHasNewConfig;
@@ -157,7 +160,7 @@ namespace ParaEngine
 		bool m_bPassiveRendering;
 		bool m_bAutoLowerFrameRateWhenNotFocused;
 		bool m_bToggleSoundWhenNotFocused;
-		float m_fSavedRefreshInterval;
+		std::optional<float> m_fSavedRefreshInterval;
 
 		WINDOWPLACEMENT m_wpPrev;
 		LONG_PTR m_savedWindowStyle;

@@ -87,6 +87,12 @@ void lj_dispatch_init_hotcount(global_State *g)
 #define DISPMODE_INS	0x04	/* Override instruction dispatch. */
 #define DISPMODE_CALL	0x08	/* Override call dispatch. */
 #define DISPMODE_RET	0x10	/* Override return dispatch. */
+#define DISPMODE_NPL	0x20	/* Non-hotcounting dispatch for an NPL slice. */
+
+#if defined(_MSC_VER) && defined(LUA_BUILD_AS_DLL) && LJ_TARGET_X86ORX64
+#define NPL_RESUME_SLICE
+static void npl_slice_hook(lua_State *L, lua_Debug *ar);
+#endif
 
 /* Update dispatch table depending on various flags. */
 void lj_dispatch_update(global_State *g)
@@ -101,13 +107,16 @@ void lj_dispatch_update(global_State *g)
   mode |= (g->hookmask & (LUA_MASKLINE|LUA_MASKCOUNT)) ? DISPMODE_INS : 0;
   mode |= (g->hookmask & LUA_MASKCALL) ? DISPMODE_CALL : 0;
   mode |= (g->hookmask & LUA_MASKRET) ? DISPMODE_RET : 0;
+#ifdef NPL_RESUME_SLICE
+  if (g->hookf == npl_slice_hook) mode |= DISPMODE_NPL;
+#endif
   if (oldmode != mode) {  /* Mode changed? */
     ASMFunction *disp = G2GG(g)->dispatch;
     ASMFunction f_forl, f_iterl, f_loop, f_funcf, f_funcv;
     g->dispatchmode = mode;
 
-    /* Hotcount if JIT is on, but not while recording. */
-    if ((mode & (DISPMODE_JIT|DISPMODE_REC)) == DISPMODE_JIT) {
+    /* Leave the engine's JIT flags and global hot counters intact. */
+    if ((mode & (DISPMODE_JIT|DISPMODE_REC|DISPMODE_NPL)) == DISPMODE_JIT) {
       f_forl = makeasmfunc(lj_bc_ofs[BC_FORL]);
       f_iterl = makeasmfunc(lj_bc_ofs[BC_ITERL]);
       f_loop = makeasmfunc(lj_bc_ofs[BC_LOOP]);
@@ -338,6 +347,109 @@ LUA_API int lua_gethookcount(lua_State *L)
 {
   return (int)G(L)->hookcstart;
 }
+
+#ifdef NPL_RESUME_SLICE
+/* Optional Windows NPL entry point. The caller retains the coroutine and
+** supplies a non-throwing clock predicate which must not re-enter the VM.
+** Hook ownership, like lua_resume itself, is serialized on the VM thread.
+*/
+typedef struct NPLSlice {
+  lua_State *target;
+  int (*expired)(void *);
+  void *user;
+  int interrupted;
+} NPLSlice;
+
+static __declspec(thread) NPLSlice *npl_slice;
+
+/* A VM pcall/xpcall keeps its state on the NPL stack. Unlike lua_pcall,
+** these fast functions have no native frame to unwind across a yield.
+** Match the layouts in vm_x86.dasc and leave FRAME_PCALLH (hook), native
+** re-entry, metamethod continuations and error handlers alone.
+*/
+static int npl_slice_stack(lua_State *L, int native)
+{
+  cTValue *frame = L->base-1, *bot = tvref(L->stack);
+  while (frame > bot) {
+    if (frame_gc(frame)->gch.gct != ~LJ_TFUNC ||
+	(native ? !iscfunc(frame_func(frame)) : !isluafunc(frame_func(frame))))
+      return 0;
+    native = 0;  /* Only the current API call can be native. */
+    while (frame_typep(frame) == FRAME_PCALL) {
+      int delta = frame_delta(frame);  /* xpcall also stores the handler. */
+      if ((delta != 1 && delta != 2) || frame-bot <= delta) return 0;
+      frame -= delta;
+      if (frame_gc(frame)->gch.gct != ~LJ_TFUNC ||
+	  frame_func(frame)->c.ffid != (delta == 1 ? FF_pcall : FF_xpcall))
+	return 0;
+    }
+    if (!frame_islua(frame) && !frame_isvarg(frame))
+      return frame_typep(frame) == FRAME_CP && frame_prevd(frame) == bot;
+    frame = frame_prev(frame);
+  }
+  return 0;
+}
+
+static void npl_slice_hook(lua_State *L, lua_Debug *ar)
+{
+  NPLSlice *s = npl_slice;
+  if (s && L == s->target && !L->status && ar->event == LUA_HOOKCOUNT &&
+      cframe_canyield(L->cframe) && !(G(L)->hookmask & (HOOK_GC|HOOK_VMEVENT)) &&
+      s->expired(s->user) && npl_slice_stack(L, 0)) {
+    s->interrupted = 1;
+    lua_yield(L, 0);
+  }
+}
+
+/* Ask from a direct C API entry before queuing work. The function must
+** return to its NPL caller, which yields and receives the worker result. */
+LUA_API int lua_npl_canslicecall(lua_State *L)
+{
+  NPLSlice *s = npl_slice;
+  return s && L == s->target && !L->status && cframe_canyield(L->cframe) &&
+    G(L)->hookf == npl_slice_hook && !hook_active(G(L)) &&
+    !(G(L)->hookmask & (HOOK_GC|HOOK_VMEVENT)) && npl_slice_stack(L, 1);
+}
+
+LUA_API int lua_npl_resumeslice(lua_State *L, int nargs,
+				int (*expired)(void *), void *user, int *preempted)
+{
+  global_State *g = G(L);
+  NPLSlice slice;
+  int status;
+  if (preempted) *preempted = 0;
+  if (!expired || !preempted || npl_slice || g->hookf || g->hookmask ||
+      L == mainthread(g) || L->cframe || L->status > LUA_YIELD)
+    return lua_resume(L, nargs);
+  if (L->status == 0) {
+    if (L->top-L->base != nargs+1 || !tvisfunc(L->base) ||
+	!isluafunc(funcV(L->base))) return lua_resume(L, nargs);
+    /* Drop only the callback's existing traces and those of its lexical
+    ** children. FLUSH preserves each prototype's original JIT policy. */
+    luaJIT_setmode(L, 1, LUAJIT_MODE_ALLFUNC|LUAJIT_MODE_FLUSH);
+  } else {
+    cTValue *cont = L->base-1;
+    /* The scheduler consumes the result of a cooperative checkpoint before
+    ** resuming it. Other native continuations keep normal resume semantics. */
+    if (nargs || L->top != L->base ||
+	!(frame_iscont(cont) ? frame_contf(cont) == lj_cont_hook :
+	  frame_gc(cont)->gch.gct == ~LJ_TFUNC &&
+	  frame_func(cont)->c.ffid == FF_coroutine_yield))
+      return lua_resume(L, nargs);
+  }
+  slice.target = L;
+  slice.expired = expired;
+  slice.user = user;
+  slice.interrupted = 0;
+  npl_slice = &slice;
+  lua_sethook(L, npl_slice_hook, LUA_MASKCOUNT, 4096);
+  status = lua_resume(L, nargs);
+  if (g->hookf == npl_slice_hook) lua_sethook(L, NULL, 0, 0);
+  npl_slice = NULL;
+  *preempted = status == LUA_YIELD && slice.interrupted;
+  return status;
+}
+#endif
 
 /* Call a hook. */
 static void callhook(lua_State *L, int event, BCLine line)

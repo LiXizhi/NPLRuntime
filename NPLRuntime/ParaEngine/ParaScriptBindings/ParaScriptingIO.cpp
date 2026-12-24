@@ -9,6 +9,7 @@
 #include "ParaEngine.h"
 #include "FileManager.h"
 #include "FileUtils.h"
+#include "NPL/DownloadFileWork.h"
 #include "ZipArchive.h"
 #include "ZipWriter.h"
 #include "ParaWorldAsset.h"
@@ -22,6 +23,11 @@
 #include "TextureEntity.h"
 #include "util/StringHelper.h"
 #include "NPLWriter.h"
+#ifdef _WIN32
+#include "NPLRuntime.h"
+#include <chrono>
+#include <cstdlib>
+#endif
 #include "NPLHelper.h"
 
 #include <cmath>
@@ -67,7 +73,9 @@ namespace ParaEngine
 	extern time_t FileTimeToTimet(const FILETIME& ft);
 }
 
-static ParaEngine::CParaFile* g_curFile = NULL;
+// Fast file bindings must keep the calling thread's selection when an
+// updater worker opens a file for verification.
+static thread_local ParaEngine::CParaFile* g_curFile = NULL;
 
 namespace ParaScripting
 {
@@ -95,6 +103,7 @@ namespace ParaScripting
 			if (!CParaFile::IsWritablePath(dest))
 				return false;
 		}
+		// CopyFile may resolve an asset through the manifest. Keep the world lock.
 		return CParaFile::CopyFile(src, dest, bOverride);
 	}
 
@@ -120,7 +129,7 @@ namespace ParaScripting
 			return false;
 
 		g_currentIOfile.close();
-		return g_currentIOfile.OpenFile(filename, false);
+		return g_currentIOfile.OpenAppendFile(filename);
 	}
 
 	bool ParaIO::OpenFile(const char* filename)
@@ -320,7 +329,8 @@ namespace ParaScripting
 			if (mode[1] != 'w')
 			{
 				file.m_pFile.reset(new CParaFile());
-				// 'r', if we have opened an read only file, we will first look in asset manifest.
+				// Resolve the manifest under the lock. Only this file's disk read may yield.
+				DownloadFileWork::OpenTarget target(file.m_pFile.get());
 				file.m_pFile->OpenAssetFile(filename);
 				if (file.m_pFile->isEof())
 				{
@@ -331,16 +341,8 @@ namespace ParaScripting
 			{
 				// read/write and file pointer at head.
 				file.m_pFile.reset(new CParaFile());
-				if (file.m_pFile->OpenFile(filename, false))
-				{
-#ifdef WIN32
-					if (!file.m_pFile->TrySetFilePointer(0, FILE_BEGIN))
-						file.m_pFile.reset();
-#else
-					file.m_pFile->SetFilePointer(0, FILE_BEGIN);
-#endif
-				}
-				else
+				DownloadFileWork::OpenTarget target(file.m_pFile.get());
+				if (!file.m_pFile->OpenFile(filename, false))
 				{
 					file.m_pFile.reset();
 				}
@@ -350,19 +352,8 @@ namespace ParaScripting
 		else if (mode[0] == 'w')
 		{
 			file.m_pFile.reset(new CParaFile());
-			if (file.m_pFile->OpenFile(filename, false))
-			{
-#ifdef WIN32
-				if (!file.m_pFile->TrySetFilePointer(0, FILE_BEGIN) ||
-					!file.m_pFile->SetEndOfFile() || !file.m_pFile->TrySetFilePointer(0, FILE_BEGIN))
-					file.m_pFile.reset();
-#else
-				file.m_pFile->SetFilePointer(0, FILE_BEGIN);
-				file.m_pFile->SetEndOfFile();
-				file.m_pFile->SetFilePointer(0, FILE_BEGIN);
-#endif
-			}
-			else
+			DownloadFileWork::OpenTarget target(file.m_pFile.get());
+			if (!file.m_pFile->CreateNewFile(filename, false))
 			{
 				file.m_pFile.reset();
 			}
@@ -371,16 +362,8 @@ namespace ParaScripting
 		{
 			// append to the end of file
 			file.m_pFile.reset(new CParaFile());
-			if (file.m_pFile->OpenFile(filename, false))
-			{
-#ifdef WIN32
-				if (!file.m_pFile->TrySetFilePointer(0, FILE_END))
-					file.m_pFile.reset();
-#else
-				file.m_pFile->SetFilePointer(0, FILE_END);
-#endif
-			}
-			else
+			DownloadFileWork::OpenTarget target(file.m_pFile.get());
+			if (!file.m_pFile->OpenAppendFile(filename))
 			{
 				file.m_pFile.reset();
 			}
@@ -895,6 +878,7 @@ namespace ParaScripting
 	{
 		if (sFilePattern != 0)
 		{
+			DownloadFileWork::DiskCall io;
 			return CParaFile::DeleteFile(sFilePattern);
 		}
 		return 0;
@@ -922,6 +906,7 @@ namespace ParaScripting
 				OUTPUT_LOG("security alert: some one is telling the engine to move a file from %s which is not allowed\r\n", sSrcPath.c_str());
 				return false;
 			}
+			DownloadFileWork::DiskCall io;
 			return CParaFile::MoveFile(src, dest);
 		}
 		return false;
@@ -1026,7 +1011,7 @@ namespace ParaScripting
 #if defined(PARAENGINE_MOBILE) || defined(__EMSCRIPTEN__)
 		return ParaFileSystemWatcher();
 #else
-		return ParaFileSystemWatcher(CFileSystemWatcherService::GetInstance()->GetDirWatcher(filename).get());
+		return ParaFileSystemWatcher(CFileSystemWatcherService::GetInstance()->GetDirWatcher(filename));
 #endif
 	}
 
@@ -1160,9 +1145,14 @@ namespace ParaScripting
 		close();
 	}
 
-	void ParaFileObject::close()
+	bool ParaFileObject::close()
 	{
+		if (m_pFile && m_pFile.unique() && m_pFile.get() == g_curFile)
+			g_curFile = nullptr;
+		DownloadFileWork::DiskCall io(m_pFile && m_pFile.unique() && m_pFile->IsDiskFileOpened());
+		const bool ok = !m_pFile || !m_pFile.unique() || m_pFile->CloseChecked();
 		m_pFile.reset();
+		return ok;
 	}
 
 	void ParaFileObject::writeline(const char* str)
@@ -1174,18 +1164,35 @@ namespace ParaScripting
 		}
 	}
 
-	void ParaFileObject::WriteString(const char* str)
+	int ParaFileObject::WriteString(const char* str)
 	{
-		if (IsValid())
-		{
-			m_pFile->WriteString(str);
-		}
+		DownloadFileWork::DiskCall io(IsValid() && m_pFile->IsDiskFileOpened());
+		return IsValid() ? m_pFile->WriteString(str) : 0;
 	}
 
 	const char* ParaFileObject::readline()
 	{
 		if (IsValid())
 		{
+			if (m_pFile->IsDiskFileOpened())
+			{
+				// Writable streams have no backing buffer. Match GetNextLine's
+				// blank/comment skipping without dereferencing getPointer().
+				m_sTempBuffer.clear();
+				char c;
+				while (m_pFile->read(&c, 1) == 1)
+				{
+					if (c != '\r' && c != '\n')
+					{
+						m_sTempBuffer += c;
+						continue;
+					}
+					if (!m_sTempBuffer.empty() && m_sTempBuffer.compare(0, 2, "--") != 0)
+						return m_sTempBuffer.c_str();
+					m_sTempBuffer.clear();
+				}
+				return m_sTempBuffer.empty() || m_sTempBuffer.compare(0, 2, "--") == 0 ? nullptr : m_sTempBuffer.c_str();
+			}
 			if (m_pFile->isEof())
 				return NULL;
 			else
@@ -1260,20 +1267,20 @@ namespace ParaScripting
 		if (IsValid())
 		{
 			int nSize = (int)m_pFile->getSize();
-			if (nCount < 0)
+			if (fromPos < 0 || fromPos >= nSize)
+				return m_sTempBuffer;
+			if (nCount < 0 || nCount > nSize - fromPos)
 				nCount = nSize - fromPos;
 			if (nCount > 0)
 			{
-				m_sTempBuffer.resize(nCount);
 				int nOldPos = m_pFile->getPos();
+				if (nOldPos < 0)
+					return m_sTempBuffer;
 				m_pFile->seek(fromPos);
-#ifdef WIN32
-				const auto bytes = m_pFile->read(&m_sTempBuffer[0], nCount);
-				if (m_pFile->IsDiskFileOpened())
-					m_sTempBuffer.resize(bytes);
-#else
-				m_pFile->read((char*)(&(m_sTempBuffer[0])), nCount);
-#endif
+				if (m_pFile->getPos() != static_cast<size_t>(fromPos))
+					return m_sTempBuffer;
+				m_sTempBuffer.resize(nCount);
+				m_sTempBuffer.resize(m_pFile->read(&m_sTempBuffer[0], nCount));
 				m_pFile->seek(nOldPos);
 			}
 		}
@@ -1288,10 +1295,8 @@ namespace ParaScripting
 			int fromPos = (int)m_pFile->getPos();
 
 			int nSize = (int)m_pFile->getSize();
-#ifdef WIN32
 			if (fromPos < 0 || fromPos >= nSize)
 				return object(L, "");
-#endif
 			if (nCount < 0)
 				nCount = nSize - fromPos;
 			else if (nCount > nSize - fromPos)
@@ -1301,16 +1306,13 @@ namespace ParaScripting
 
 			if (nCount > 0)
 			{
-#ifdef WIN32
 				if (m_pFile->IsDiskFileOpened())
 				{
-					// Update streams have no memory buffer, even for existing files.
 					m_sTempBuffer.resize(nCount);
-					const auto bytes = m_pFile->read(&m_sTempBuffer[0], nCount);
+					const size_t bytes = m_pFile->read(&m_sTempBuffer[0], nCount);
 					lua_pushlstring(L, m_sTempBuffer.data(), bytes);
 				}
 				else
-#endif
 				{
 					m_pFile->seek(fromPos + nCount);
 					lua_pushlstring(L, m_pFile->getBuffer() + fromPos, nCount);
@@ -1324,17 +1326,15 @@ namespace ParaScripting
 		return object(L, "");
 	}
 
-	void ParaFileObject::WriteString2(const char* buffer, int nSize)
+	int ParaFileObject::WriteString2(const char* buffer, int nSize)
 	{
 		return write(buffer, nSize);
 	}
 
-	void ParaFileObject::write(const char* buffer, int nSize)
+	int ParaFileObject::write(const char* buffer, int nSize)
 	{
-		if (IsValid())
-		{
-			m_pFile->write(buffer, nSize);
-		}
+		DownloadFileWork::DiskCall io(IsValid() && m_pFile->IsDiskFileOpened());
+		return IsValid() ? m_pFile->write(buffer, nSize) : 0;
 	}
 
 	void ParaFileObject::seek(int offset)
@@ -1362,12 +1362,9 @@ namespace ParaScripting
 		return 0;
 	}
 
-	void ParaFileObject::SetFilePointer(int lDistanceToMove, int dwMoveMethod)
+	bool ParaFileObject::SetFilePointer(int lDistanceToMove, int dwMoveMethod)
 	{
-		if (IsValid())
-		{
-			m_pFile->SetFilePointer(lDistanceToMove, dwMoveMethod);
-		}
+		return IsValid() && m_pFile->SetFilePointer(lDistanceToMove, dwMoveMethod);
 	}
 
 	bool ParaFileObject::SetEndOfFile()
@@ -1376,7 +1373,7 @@ namespace ParaScripting
 		{
 			return m_pFile->SetEndOfFile();
 		}
-		return true;
+		return false;
 	}
 
 	int ParaFileObject::WriteBytes(int nSize, const object& input)
@@ -1411,11 +1408,8 @@ namespace ParaScripting
 			}
 			data.resize(nSize);
 
-			nSize = (int)m_pFile->read(&(data[0]), nSize);
-#ifdef WIN32
-			if (m_pFile->IsDiskFileOpened())
-				data.resize(nSize);
-#endif
+			nSize = nSize > 0 ? (int)m_pFile->read(&data[0], nSize) : 0;
+			data.resize(nSize);
 
 			if (type(output) == LUA_TTABLE)
 			{
@@ -1445,8 +1439,7 @@ namespace ParaScripting
 		if (IsValid())
 		{
 			float data;
-			m_pFile->read(&data, 4);
-			return data;
+			return m_pFile->read(&data, sizeof(data)) == sizeof(data) ? data : 0;
 		}
 		return 0.f;
 	}
@@ -1473,8 +1466,7 @@ namespace ParaScripting
 		if (IsValid())
 		{
 			uint16 data;
-			m_pFile->read(&data, 2);
-			return data;
+			return m_pFile->read(&data, sizeof(data)) == sizeof(data) ? data : 0;
 		}
 		return 0;
 	}
@@ -1492,8 +1484,7 @@ namespace ParaScripting
 		if (IsValid())
 		{
 			double data;
-			m_pFile->read(&data, 8);
-			return data;
+			return m_pFile->read(&data, sizeof(data)) == sizeof(data) ? data : 0;
 		}
 		return 0;
 	}
@@ -1521,8 +1512,7 @@ namespace ParaScripting
 		if (IsValid())
 		{
 			int32 data;
-			m_pFile->read(&data, 4);
-			return data;
+			return m_pFile->read(&data, sizeof(data)) == sizeof(data) ? data : 0;
 		}
 		return 0;
 	}
@@ -1540,8 +1530,7 @@ namespace ParaScripting
 		if (IsValid())
 		{
 			unsigned short data;
-			m_pFile->read(&data, 2);
-			return data;
+			return m_pFile->read(&data, sizeof(data)) == sizeof(data) ? data : 0;
 		}
 		return 0;
 	}
@@ -1559,8 +1548,7 @@ namespace ParaScripting
 		if (IsValid())
 		{
 			char data;
-			m_pFile->read(&data, 1);
-			return data;
+			return m_pFile->read(&data, sizeof(data)) == sizeof(data) ? data : 0;
 		}
 		return 0;
 	}
@@ -1579,8 +1567,7 @@ namespace ParaScripting
 		if (IsValid())
 		{
 			unsigned char data;
-			m_pFile->read(&data, 1);
-			return data;
+			return m_pFile->read(&data, sizeof(data)) == sizeof(data) ? data : 0;
 		}
 		return 0;
 	}
@@ -1599,8 +1586,7 @@ namespace ParaScripting
 		if (IsValid())
 		{
 			int16 data;
-			m_pFile->read(&data, 2);
-			return data;
+			return m_pFile->read(&data, sizeof(data)) == sizeof(data) ? data : 0;
 		}
 		return 0;
 	}
@@ -1619,8 +1605,7 @@ namespace ParaScripting
 		if (IsValid())
 		{
 			uint32 data;
-			m_pFile->read(&data, 4);
-			return data;
+			return m_pFile->read(&data, sizeof(data)) == sizeof(data) ? data : 0;
 		}
 		return 0;
 	}
@@ -1645,36 +1630,33 @@ namespace ParaScripting
 	{
 		if (IsValid())
 		{
-			unsigned long nSrcSize = (m_nByteCount > 0 && (m_nFromByte + m_nByteCount) <= (int)m_pFile->getSize()) ? m_nByteCount : ((int)m_pFile->getSize() - m_nFromByte);
-			if (nSrcSize == 0)
+			const int size = GetFileSize();
+			if (m_nFromByte < 0 || m_nFromByte >= size)
 			{
 				return CGlobals::GetString(0).c_str();
 			}
+			const int remaining = size - m_nFromByte;
+			const int nSrcSize = m_nByteCount > 0 && m_nByteCount < remaining ? m_nByteCount : remaining;
 			int nBufferSize = CyoEncode::Base64EncodeGetLength(nSrcSize);
 			const int MAX_BINARY_DATA_SIZE = 1024000;
-			if (nBufferSize < MAX_BINARY_DATA_SIZE)
+			if (nBufferSize > 0 && nBufferSize < MAX_BINARY_DATA_SIZE)
 			{
-#ifdef WIN32
-				std::string diskBytes;
+				std::string bytes;
+				const char* source = m_pFile->getBuffer();
 				if (m_pFile->IsDiskFileOpened())
 				{
-					if (m_nFromByte < 0 || nSrcSize > MAX_BINARY_DATA_SIZE)
+					bytes = GetText2(m_nFromByte, nSrcSize);
+					if (bytes.size() != static_cast<size_t>(nSrcSize))
 						return nullptr;
-					diskBytes = GetText2(m_nFromByte, nSrcSize);
-					if (diskBytes.size() != nSrcSize)
-						return nullptr;
+					source = bytes.data();
 				}
-#endif
+				else
+					source += m_nFromByte;
 				if ((int)m_sTempBuffer.size() < (nBufferSize + 10))
 				{
 					m_sTempBuffer.resize(nBufferSize + 10);
 				}
 
-#ifdef WIN32
-				const char* source = m_pFile->IsDiskFileOpened() ? diskBytes.data() : m_pFile->getBuffer() + m_nFromByte;
-#else
-				const char* source = m_pFile->getBuffer() + m_nFromByte;
-#endif
 				int filledsize = (int)CyoEncode::Base64Encode(&(m_sTempBuffer[0]), source, nSrcSize);
 				if (filledsize >= 0 && filledsize < (int)m_sTempBuffer.size())
 				{
@@ -1694,7 +1676,7 @@ namespace ParaScripting
 			}
 			else
 			{
-				OUTPUT_LOG("warning: the result of ParaFileObject::GetBase64StringEx is longer than the maximum of %s bytes\n", MAX_BINARY_DATA_SIZE);
+				OUTPUT_LOG("warning: the result of ParaFileObject::GetBase64StringEx is longer than the maximum of %d bytes\n", MAX_BINARY_DATA_SIZE);
 			}
 		}
 		return NULL;
@@ -1769,6 +1751,14 @@ namespace ParaScripting
 		}
 		else
 			return -1;
+	}
+
+	bool ParaZipWriter::CloseVerified()
+	{
+		if (!m_writer) return false;
+		const bool ok = m_writer->CloseVerified();
+		m_writer.reset();
+		return ok;
 	}
 
 	bool ParaZipWriter::IsValid()
@@ -2162,10 +2152,11 @@ namespace ParaScripting
 	void ParaFileSystemWatcher::AddDirectory(const char* filename)
 	{
 #if !defined(PARAENGINE_MOBILE) && !defined(__EMSCRIPTEN__)
-		if (m_watcher && filename)
+		auto watcher = m_watcher.lock();
+		if (watcher && filename)
 		{
 			std::string sFilename = ParaIO::ConvertPathFromUTF8ToAnsci(filename);
-			m_watcher->add_directory(sFilename.c_str());
+			watcher->add_directory(sFilename.c_str());
 		}
 #endif
 	}
@@ -2173,10 +2164,11 @@ namespace ParaScripting
 	void ParaFileSystemWatcher::RemoveDirectory(const char* filename)
 	{
 #if !defined(PARAENGINE_MOBILE) && !defined(__EMSCRIPTEN__)
-		if (m_watcher && filename)
+		auto watcher = m_watcher.lock();
+		if (watcher && filename)
 		{
 			std::string sFilename = ParaIO::ConvertPathFromUTF8ToAnsci(filename);
-			m_watcher->remove_directory(sFilename.c_str());
+			watcher->remove_directory(sFilename.c_str());
 		}
 #endif
 	}
@@ -2189,6 +2181,17 @@ namespace ParaScripting
 
 		void operator()(const ParaEngine::CFileSystemWatcher::DirMonitorEvent& event)
 		{
+#ifdef _WIN32
+			static const bool trace = [] {
+				const char* flag = std::getenv("PE_FILE_WATCHER_TRACE");
+				return flag && flag[0] == '1' && flag[1] == 0;
+			}();
+			auto nowMs = [] {
+				return std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now().time_since_epoch()).count();
+			};
+			const double ready = trace ? nowMs() : 0;
+#endif
 			NPL::CNPLWriter writer;
 			writer.WriteName("msg");
 			writer.BeginTable();
@@ -2197,20 +2200,36 @@ namespace ParaScripting
 			writer.WriteValue((int)event.type);
 			writer.WriteName("dirname");
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-			auto sParentDir = event.path.parent_path().generic_string() + "/";
-			writer.WriteValue(ParaEngine::StringHelper::WideCharToMultiByte(ParaEngine::StringHelper::AnsiToWideChar(sParentDir.c_str()), DEFAULT_FILE_ENCODING));
+			// Windows notifications already carry native wide paths. Converting
+			// through the system ANSI code page also loses some file names.
+			auto parent = event.path.parent_path().generic_wstring();
+			parent += L'/';
+			writer.WriteValue(ParaEngine::StringHelper::WideCharToMultiByte(parent.c_str(), DEFAULT_FILE_ENCODING));
 			writer.WriteName("filename");
-			writer.WriteValue(ParaEngine::StringHelper::WideCharToMultiByte(ParaEngine::StringHelper::AnsiToWideChar(event.path.filename().generic_string().c_str()), DEFAULT_FILE_ENCODING));
+			writer.WriteValue(ParaEngine::StringHelper::WideCharToMultiByte(event.path.filename().c_str(), DEFAULT_FILE_ENCODING));
 #else
 			writer.WriteValue(event.path.parent_path().generic_string() + "/");
 			writer.WriteName("filename");
 			writer.WriteValue(event.path.filename().generic_string());
 #endif
 
+#ifdef _WIN32
+			if (trace)
+			{
+				writer.WriteName("watchReadyMs");
+				writer.WriteValue(ready);
+				writer.WriteName("watchQueuedMs");
+				writer.WriteValue(nowMs());
+			}
+#endif
 			writer.EndTable();
 			writer.WriteParamDelimiter();
 
+#ifdef _WIN32
+			ParaEngine::CGlobals::GetNPLRuntime()->QueueFileWatcherEvent(writer.ToString() + m_sCallbackScript);
+#else
 			ParaEngine::CGlobals::GetAISim()->AddNPLCommand(writer.ToString() + m_sCallbackScript);
+#endif
 		}
 	private:
 		std::string m_sCallbackScript;
@@ -2219,13 +2238,14 @@ namespace ParaScripting
 	void ParaFileSystemWatcher::AddCallback(const char* sCallbackScript)
 	{
 #if !defined(PARAENGINE_MOBILE) && !defined(__EMSCRIPTEN__)
-		if (m_watcher && sCallbackScript)
-			m_watcher->AddEventCallback(FileSystemWatcher_NPLCallback(sCallbackScript));
+		auto watcher = m_watcher.lock();
+		if (watcher && sCallbackScript)
+			watcher->AddEventCallback(FileSystemWatcher_NPLCallback(sCallbackScript));
 #endif
 	}
 
 
-	ParaFileSystemWatcher::ParaFileSystemWatcher() : m_watcher(NULL)
+	ParaFileSystemWatcher::ParaFileSystemWatcher() : m_watcher()
 	{
 
 	}
@@ -2236,7 +2256,7 @@ namespace ParaScripting
 
 	}
 #else
-	ParaFileSystemWatcher::ParaFileSystemWatcher(CFileSystemWatcher* watcher) : m_watcher(watcher)
+	ParaFileSystemWatcher::ParaFileSystemWatcher(const CFileSystemWatcherPtr& watcher) : m_watcher(watcher)
 	{
 
 	}

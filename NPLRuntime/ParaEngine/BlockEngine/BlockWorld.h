@@ -284,9 +284,10 @@ namespace ParaEngine
 
 		void LoadBlockTemplateData();
 
-		void SaveBlockMaterialData();
+		bool SaveBlockMaterialData();
+		bool RequiresExtendedHeight() const { return m_requiresExtendedHeight; }
 		void LoadBlockMaterialData();
-		void SaveToFile(bool saveToTemp);
+		bool SaveToFile(bool saveToTemp);
 		virtual void CacheDistantRegion(BlockRegion&, const std::string&) {}
 
 		/** return world info*/

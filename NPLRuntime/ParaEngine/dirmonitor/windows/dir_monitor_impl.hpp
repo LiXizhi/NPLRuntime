@@ -7,7 +7,9 @@
 #pragma once
 
 #include <boost/core/noncopyable.hpp>
-#include <boost/ptr_container/ptr_unordered_map.hpp>
+#include <functional>
+#include <memory>
+#include <unordered_map>
 #include <boost/thread.hpp>
 #include <string>
 #include <deque>
@@ -42,9 +44,9 @@ public:
     {
     }
 
-    void add_directory(std::string dirname, HANDLE handle)
+    void add_directory(const std::string& dirname, const std::shared_ptr<windows_handle>& handle)
     {
-        dirs_.insert(dirname, new windows_handle(handle));
+        dirs_.emplace(dirname, handle);
     }
 
     void remove_directory(const std::string &dirname)
@@ -56,6 +58,8 @@ public:
     {
         boost::unique_lock<boost::mutex> lock(events_mutex_);
         run_ = false;
+        pending_.clear();
+        dirs_.clear();
         events_cond_.notify_all();
     }
 
@@ -77,18 +81,53 @@ public:
         return ev;
     }
 
+    // Waiters belong to this monitor only. Posting a completion never
+    // waits for an event or for the user's handler to run.
+    using waiter = std::function<void(dir_monitor_event)>;
+
+    void async_popfront_event(waiter deliver)
+    {
+        boost::unique_lock<boost::mutex> lock(events_mutex_);
+        if (!run_) return;
+        if (events_.empty())
+        {
+            pending_.push_back(std::move(deliver));
+            return;
+        }
+        auto ev = std::move(events_.front());
+        events_.pop_front();
+        lock.unlock();
+        deliver(std::move(ev));
+    }
+
+    bool try_popfront_event(dir_monitor_event& ev)
+    {
+        boost::unique_lock<boost::mutex> lock(events_mutex_);
+        if (!run_ || events_.empty()) return false;
+        ev = std::move(events_.front());
+        events_.pop_front();
+        return true;
+    }
+
     void pushback_event(dir_monitor_event ev)
     {
         boost::unique_lock<boost::mutex> lock(events_mutex_);
-        if (run_)
+        if (!run_) return;
+        if (pending_.empty())
         {
-            events_.push_back(ev);
-            events_cond_.notify_all();
+            events_.push_back(std::move(ev));
+            events_cond_.notify_one();
+            return;
         }
+        auto deliver = std::move(pending_.front());
+        pending_.pop_front();
+        lock.unlock();
+        deliver(std::move(ev));
     }
 
 private:
-    boost::ptr_unordered_map<std::string, windows_handle> dirs_;
+    std::unordered_map<std::string, std::shared_ptr<windows_handle>> dirs_;
+    std::deque<waiter> pending_;
     boost::mutex events_mutex_;
     boost::condition_variable events_cond_;
     bool run_;

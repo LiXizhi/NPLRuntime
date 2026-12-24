@@ -1,8 +1,8 @@
 #pragma once
 //-----------------------------------------------------------------------------
 // webgpu_c_api.h
-// Standalone W3C WebGPU C API (webgpu.h) declarations for desktop dynamic
-// loading (Dawn / wgpu-native) + direct <webgpu/webgpu.h> inclusion under
+// Desktop ABI matches wgpu-native v22.1.0.5 (webgpu-headers 043af6c7).
+// Keep in sync with the loader's version check. The browser uses its own SDK
 // Emscripten (-sUSE_WEBGPU=1). Zero external SDK required on Desktop.
 //-----------------------------------------------------------------------------
 
@@ -14,6 +14,9 @@
 #include <emscripten/emscripten.h>
 #include <emscripten/html5.h>
 #include <webgpu/webgpu.h>
+#ifndef WGPU_CALL
+#define WGPU_CALL
+#endif
 #if defined(WGPU_STRING_VIEW_INIT) && !defined(WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER)
 #define WGPUINTERNAL_HAVE_EMDAWNWEBGPU_HEADER 1
 #endif
@@ -164,17 +167,17 @@ typedef enum WGPUTextureFormat
 {
 	WGPUTextureFormat_Undefined = 0x00000000,
 	WGPUTextureFormat_R8Unorm = 0x00000001,
-	WGPUTextureFormat_RG8Unorm = 0x00000005,
-	WGPUTextureFormat_R16Float = 0x0000000B,
+	WGPUTextureFormat_R16Float = 0x00000007,
+	WGPUTextureFormat_RG8Unorm = 0x00000008,
 	WGPUTextureFormat_R32Float = 0x0000000C,
 	WGPUTextureFormat_RG16Float = 0x00000011,
 	WGPUTextureFormat_RGBA8Unorm = 0x00000012,
 	WGPUTextureFormat_RGBA8UnormSrgb = 0x00000013,
 	WGPUTextureFormat_BGRA8Unorm = 0x00000017,
 	WGPUTextureFormat_BGRA8UnormSrgb = 0x00000018,
-	WGPUTextureFormat_RG32Float = 0x0000001C,
-	WGPUTextureFormat_RGBA16Float = 0x00000021,
-	WGPUTextureFormat_RGBA32Float = 0x00000022,
+	WGPUTextureFormat_RG32Float = 0x0000001D,
+	WGPUTextureFormat_RGBA16Float = 0x00000022,
+	WGPUTextureFormat_RGBA32Float = 0x00000023,
 	WGPUTextureFormat_Depth16Unorm = 0x00000027,
 	WGPUTextureFormat_Depth24Plus = 0x00000028,
 	WGPUTextureFormat_Depth24PlusStencil8 = 0x00000029,
@@ -401,8 +404,6 @@ typedef enum WGPUVertexFormat
 	WGPUVertexFormat_Sint32x2 = 0x0000001C,
 	WGPUVertexFormat_Sint32x3 = 0x0000001D,
 	WGPUVertexFormat_Sint32x4 = 0x0000001E,
-	WGPUVertexFormat_Unorm10_10_10_2 = 0x0000001F,
-	WGPUVertexFormat_Unorm8x4BGRA = 0x00000020,
 	WGPUVertexFormat_Force32 = 0x7FFFFFFF
 } WGPUVertexFormat;
 
@@ -578,6 +579,13 @@ typedef struct WGPUQueueDescriptor
 typedef void (*WGPUErrorCallback)(WGPUErrorType type, const char* message, void* userdata);
 typedef void (*WGPUDeviceLostCallback)(uint32_t reason, const char* message, void* userdata);
 
+typedef struct WGPUUncapturedErrorCallbackInfo
+{
+	const WGPUChainedStruct* nextInChain;
+	WGPUErrorCallback callback;
+	void* userdata;
+} WGPUUncapturedErrorCallbackInfo;
+
 typedef struct WGPUDeviceDescriptor
 {
 	const WGPUChainedStruct* nextInChain;
@@ -588,6 +596,7 @@ typedef struct WGPUDeviceDescriptor
 	WGPUQueueDescriptor defaultQueue;
 	WGPUDeviceLostCallback deviceLostCallback;
 	void* deviceLostUserdata;
+	WGPUUncapturedErrorCallbackInfo uncapturedErrorCallbackInfo;
 } WGPUDeviceDescriptor;
 
 typedef struct WGPUSurfaceConfiguration
@@ -774,6 +783,8 @@ typedef struct WGPUShaderModuleDescriptor
 {
 	const WGPUChainedStruct* nextInChain;
 	const char* label;
+	size_t hintCount;
+	const void* hints;
 } WGPUShaderModuleDescriptor;
 
 typedef struct WGPUConstantEntry
@@ -948,18 +959,30 @@ typedef struct WGPUQuerySetDescriptor
 	uint32_t count;
 } WGPUQuerySetDescriptor;
 
-typedef struct WGPUAdapterProperties
+typedef struct WGPUAdapterInfo
 {
 	WGPUChainedStructOut* nextInChain;
-	uint32_t vendorID;
-	const char* vendorName;
+	const char* vendor;
 	const char* architecture;
-	uint32_t deviceID;
-	const char* name;
-	const char* driverDescription;
-	uint32_t adapterType;
+	const char* device;
+	const char* description;
 	uint32_t backendType;
-} WGPUAdapterProperties;
+	uint32_t adapterType;
+	uint32_t vendorID;
+	uint32_t deviceID;
+} WGPUAdapterInfo;
+
+typedef struct WGPUSurfaceCapabilities
+{
+	WGPUChainedStructOut* nextInChain;
+	WGPUTextureUsageFlags usages;
+	size_t formatCount;
+	const WGPUTextureFormat* formats;
+	size_t presentModeCount;
+	const WGPUPresentMode* presentModes;
+	size_t alphaModeCount;
+	const WGPUCompositeAlphaMode* alphaModes;
+} WGPUSurfaceCapabilities;
 
 typedef void (*WGPURequestAdapterCallback)(WGPURequestAdapterStatus status, WGPUAdapter adapter, const char* message, void* userdata);
 typedef void (*WGPURequestDeviceCallback)(WGPURequestDeviceStatus status, WGPUDevice device, const char* message, void* userdata);

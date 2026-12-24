@@ -8,6 +8,15 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include "BlockRegion.h"
+#include "RegionSaveSnapshot.h"
+#include <climits>
+#include <new>
+#ifdef _WIN32
+#include "util/StringHelper.h"
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <atomic>
 #include "BlockWorld.h"
 #include "util/StringBuilder.h"
@@ -40,8 +49,14 @@ namespace ParaEngine
 		return generation.fetch_add(1, std::memory_order_relaxed);
 	}
 
+	static uint64_t NextSaveGeneration()
+	{
+		static std::atomic<uint64_t> generation{1};
+		return generation.fetch_add(1, std::memory_order_relaxed);
+	}
+
 	BlockRegion::BlockRegion(int16_t regionX, int16_t regionZ, CBlockWorld* pBlockWorld)
-		:m_bIsModified(false), m_pBlockWorld(pBlockWorld), m_bIsLocked(false), m_nEventAsyncLoadWorldFinished(0), m_nChunksLoaded(0), m_nTotalBytes(0)
+		:m_bIsModified(false), m_saveGeneration(NextSaveGeneration()), m_pBlockWorld(pBlockWorld), m_bIsLocked(false), m_nEventAsyncLoadWorldFinished(0), m_nChunksLoaded(0), m_nTotalBytes(0)
 	{
 		m_sectionCacheGeneration = NextSectionCacheGeneration();
 		m_regionX = regionX;
@@ -235,7 +250,7 @@ namespace ParaEngine
 	void BlockRegion::LoadBlockAsync(uint16_t x_rs, int32_t y_rs, uint16_t z_rs, uint16_t blockId, uint32_t userData)
 	{
 		if (!m_pBlockWorld->IsBuildableY(y_rs)) return;
-		if (IsLocked())
+		if (IsRegionWriteOwner() && !m_loading && !m_nEventAsyncLoadWorldFinished)
 		{
 			auto chunkId = CalcPackedChunkID(x_rs, y_rs, z_rs);
 			BlockChunk* pChunk = GetChunk(chunkId, true);
@@ -1134,47 +1149,185 @@ namespace ParaEngine
 		}
 	}
 
+	// Both paths write identical RAW headers and payloads. Every write
+	// must be checked, including the header of an uncompressed region.
+	template<class Sink>
+	static bool WriteRegionData(const char* bytes, size_t size, bool extended, const Sink& write)
+	{
+		if (!bytes || !size || size > INT_MAX) return false;
+		const uint32_t magic = 0x626c6f64;
+		const uint16_t version = extended ? 0x0101 : 0x0100;
+		const auto rawSize = static_cast<uint32_t>(size);
+		std::unique_ptr<Bytef[]> compressed;
+		uint32_t compressedSize = 0;
+		if (size > 1024)
+		{
+			uLongf capacity = compressBound(rawSize);
+			if (capacity > INT_MAX) return false;
+			compressed.reset(new (std::nothrow) Bytef[capacity]);
+			if (!compressed || compress2(compressed.get(), &capacity, reinterpret_cast<const Bytef*>(bytes),
+				rawSize, Z_DEFAULT_COMPRESSION) != Z_OK) return false;
+			compressedSize = static_cast<uint32_t>(capacity);
+		}
+		return write(&magic, sizeof(magic)) && write(&version, sizeof(version)) &&
+			write(&rawSize, sizeof(rawSize)) && write(&compressedSize, sizeof(compressedSize)) &&
+			(compressedSize ? write(compressed.get(), compressedSize) : write(bytes, rawSize));
+	}
+
+	bool RegionSaveSnapshot::Write(const std::string& physicalTempPath) const
+	{
+		// No engine file manager, live scene, or main-thread transaction
+		// on this worker. The private file is published only after close.
+		if (physicalTempPath.empty() || bytes.empty()) return false;
+#ifdef _WIN32
+#ifdef DEFAULT_FILE_ENCODING
+		const auto* path = StringHelper::MultiByteToWideChar(physicalTempPath.c_str(), DEFAULT_FILE_ENCODING);
+		HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
+		HANDLE file = CreateFileA(physicalTempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+#endif
+		if (file == INVALID_HANDLE_VALUE) return false;
+		const bool written = WriteRegionData(bytes.data(), bytes.size(), extended, [file](const void* data, uint32_t n) {
+			DWORD count = 0;
+			return ::WriteFile(file, data, n, &count, nullptr) && count == n;
+		});
+		return CloseHandle(file) && written;
+#else
+		const int fd = ::open(physicalTempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+		if (fd < 0) return false;
+		const bool written = WriteRegionData(bytes.data(), bytes.size(), extended, [fd](const void* data, uint32_t n) {
+			return ::write(fd, data, n) == static_cast<ssize_t>(n);
+		});
+		return ::close(fd) == 0 && written;
+#endif
+	}
+
+	// No region or chunk pointers survive across frames. Even if the dirty
+	// generation is unchanged, the underlying chunk map may have rehashed.
+	struct RegionSaveCursor
+	{
+		using Clock = std::chrono::steady_clock;
+		Clock::time_point deadline = (Clock::time_point::max)();
+		CParaFile memFile;
+		std::vector<uint32_t> keys;
+		std::vector<std::pair<uint32_t, uint64_t>> lightRecords;
+		std::unordered_map<uint32_t, std::unordered_map<uint32_t, std::vector<uint16_t>>> materials;
+		size_t nextMaterial = 0, nextLight = 0, nextChunk = 0;
+		uint32_t materialBytes = 0;
+		bool extended = false, header = false, materialSizeWritten = false, chunks = false, done = false;
+
+		bool BudgetExpired() const
+		{
+			return deadline != (Clock::time_point::max)() && Clock::now() >= deadline;
+		}
+	};
+
+	bool BlockRegion::CaptureSaveSnapshot(RegionSaveSnapshot& out, std::shared_ptr<RegionSaveCursor>& cursor,
+		std::chrono::steady_clock::time_point deadline)
+	{
+		if (IsLocked()) return false;
+		Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
+		if (IsLocked() || !IsModified()) return false;
+		if (!cursor)
+		{
+			cursor = std::make_shared<RegionSaveCursor>();
+			out.generation = GetSaveGeneration();
+		}
+		if (out.generation != GetSaveGeneration()) return false;
+		cursor->deadline = deadline;
+		if (!SerializeForSave(*cursor)) return false;
+		if (!cursor->done) return true;
+		const auto* builder = static_cast<StringBuilder*>(cursor->memFile.GetHandlePtr());
+		if (!builder || builder->empty() || builder->size() > INT_MAX) return false;
+		// A memory file uses the NPL pool, so detach its bytes on this thread.
+		out.bytes.reserve(builder->size());
+		while (out.bytes.size() < builder->size())
+		{
+			const size_t pos = out.bytes.size();
+			out.bytes.append(builder->c_str() + pos, (std::min)(builder->size() - pos, size_t(256 * 1024)));
+			if (cursor->BudgetExpired()) return true;
+		}
+		out.filename = m_pBlockWorld->GetWorldInfo().GetBlockRegionFileName(m_regionX, m_regionZ, true);
+		out.extended = cursor->extended;
+		cursor.reset();
+		return true;
+	}
+
+	bool BlockRegion::SavePrepared(const RegionSaveSnapshot& snapshot, const std::string& physicalTempPath)
+	{
+		if (IsLocked()) return false;
+		Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
+		if (IsLocked() || !IsModified() || snapshot.generation != GetSaveGeneration() ||
+			snapshot.filename != m_pBlockWorld->GetWorldInfo().GetBlockRegionFileName(m_regionX, m_regionZ, true))
+			return false;
+		if (!CParaFile::MakeDirectoryFromFilePath(snapshot.filename.c_str())) return false;
+		return PublishSave(physicalTempPath, snapshot.filename, snapshot.extended);
+	}
+
+	bool BlockRegion::PublishSave(const std::string& staging, const std::string& filename, bool extended)
+	{
+		if (!CParaFile::MoveFile(staging.c_str(), filename.c_str())) return false;
+		CompleteSave(filename, extended);
+		return true;
+	}
+
+	bool BlockRegion::AcceptPublishedSave(const RegionSaveSnapshot& snapshot)
+	{
+		Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
+		if (IsLocked() || !IsModified() || snapshot.generation != GetSaveGeneration() ||
+			snapshot.filename != m_pBlockWorld->GetWorldInfo().GetBlockRegionFileName(m_regionX, m_regionZ, true))
+			return false;
+		CompleteSave(snapshot.filename, snapshot.extended);
+		return true;
+	}
+
+	void BlockRegion::CompleteSave(const std::string& filename, bool extended)
+	{
+		m_extendedFormat = extended;
+		SetModified(false);
+		m_pBlockWorld->CacheDistantRegion(*this, filename);
+		GetBlockWorld()->OnSaveBlockRegion(m_regionX, m_regionZ);
+	}
+
 	void BlockRegion::SaveToFile(const char* sFilename)
 	{
-		if (IsLocked())
-			return;
+		if (IsLocked()) return;
 		Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
+		if (IsLocked() || !IsModified()) return;
+		const std::string filename = sFilename ? sFilename :
+			m_pBlockWorld->GetWorldInfo().GetBlockRegionFileName(m_regionX, m_regionZ, true);
+		const std::string staging = filename + ".writing";
+		CParaFile file;
+		RegionSaveCursor cursor;
+		if (!file.CreateNewFile(staging.c_str(), true) || !SerializeForSave(cursor)) return;
+		const auto* builder = static_cast<StringBuilder*>(cursor.memFile.GetHandlePtr());
+		const bool written = WriteRegionData(builder->c_str(), builder->size(), cursor.extended, [&file](const void* data, uint32_t n) {
+			return file.write(data, static_cast<int>(n)) == static_cast<int>(n);
+		});
+		cursor.memFile.close();
+		if (file.CloseChecked() && written) PublishSave(staging, filename, cursor.extended);
+	}
 
-		if (!IsModified())
-			return;
-
-		std::string fileName = m_pBlockWorld->GetWorldInfo().GetBlockRegionFileName(m_regionX, m_regionZ, true);
-		if (sFilename != 0 && sFilename[0] != '\0')
+	bool BlockRegion::SerializeForSave(RegionSaveCursor& cursor)
+	{
+		if (cursor.done) return true;
+		auto& memFile = cursor.memFile;
+		auto& extended = cursor.extended;
+		const uint32_t dataItemSize = sizeof(std::pair<uint16_t, uint16_t>);
+		StringBuilder strBuilder(1024);
+		if (!cursor.header)
 		{
-			fileName = sFilename;
-		}
-
-		CParaFile cfile, memFile;
-
-		const std::string stagingFile = fileName + ".writing";
-		if (cfile.CreateNewFile(stagingFile.c_str(), true) && memFile.OpenFile("<memory>", false))
-		{
-			//'b'<<24 + 'l'<<16 + 'o'<<8 + 'c' + 1;
-			uint32_t fileTypeId = 0x626c6f63 + 1;
-			cfile.WriteDWORD(fileTypeId);
-
-			//version 1.00
-			const bool extended = m_extendedFormat || std::any_of(m_chunks.begin(), m_chunks.end(), [](const std::pair<const uint32_t, BlockChunk*>& entry) {
-				return entry.first >= (16u << 10);
-			});
-			uint16_t version = extended ? 0x0101 : 0x0100;
-			cfile.WriteWORD(version);
-
+			if (!memFile.OpenFile("<memory>", false)) return false;
+			cursor.keys.reserve(m_chunks.size());
+			extended = m_extendedFormat;
+			for (const auto& entry : m_chunks)
+			{
+				cursor.keys.push_back(entry.first);
+				extended |= entry.first >= (16u << 10);
+			}
 			uint32_t regionId = (m_regionX << 16) + m_regionZ;
 			memFile.WriteDWORD(regionId);
 
-			std::vector<std::pair<uint16_t, uint16_t>> blockData;
-			std::vector<std::pair<uint16_t, uint16_t>> blockMetaData;
-			std::vector<uint8_t> blockLightMapData;
-			std::map<uint16_t, std::vector<uint16_t> > blockIDToIndex;
-
-			StringBuilder strBuilder(1024);
-			uint32_t dataItemSize = sizeof(std::pair<uint16_t, uint16_t>);
 			DWORD data_mask = 0;
 			data_mask |= ChunkDataMask_HasCustomData;
 			memFile.WriteDWORD(dataItemSize | data_mask);
@@ -1206,68 +1359,70 @@ namespace ParaEngine
 				memFile.WriteEncodedUInt((int)GetTag().size());
 				memFile.write(GetTag().c_str(), (int)GetTag().size());
 			}
+			memFile.WriteEncodedUInt(extended ? ChunkCustomDataType_ExtendedMaterials : ChunkCustomDataType_Materials);
+			cursor.header = true;
+		}
+		// The length precedes the material records in both RAW formats.
+		// Group by section across ticks, then emit and release one at a time.
+		if (!cursor.materialSizeWritten)
+		{
+			const size_t indexBytes = extended ? sizeof(uint32_t) : sizeof(uint16_t);
+			while (cursor.nextMaterial < cursor.keys.size())
 			{
-				memFile.WriteEncodedUInt(extended ? ChunkCustomDataType_ExtendedMaterials : ChunkCustomDataType_Materials);
-				const size_t indexBytes = extended ? sizeof(uint32_t) : sizeof(uint16_t);
-
-				uint32_t totalSize = 0;
-				std::unordered_map<uint32_t, std::shared_ptr<std::unordered_map<uint32_t, std::shared_ptr<std::vector<uint16_t>>>>> chunkMaterialKeyMap;
-				for (const auto& entry : m_chunks)
+				if (cursor.BudgetExpired()) return true;
+				const auto key = cursor.keys[cursor.nextMaterial++];
+				auto it = m_chunks.find(key);
+				if (it == m_chunks.end()) return false;
+				const auto& materials = it->second->m_materialsKeyIdMap;
+				if (materials.empty()) continue;
+				auto& grouped = cursor.materials[key];
+				cursor.materialBytes += indexBytes + sizeof(uint32_t);
+				for (const auto& material : materials)
 				{
-					BlockChunk* pChunk = entry.second;
-					if (pChunk->m_materialsKeyIdMap.empty()) continue;
-					std::shared_ptr<std::unordered_map<uint32_t, std::shared_ptr<std::vector<uint16_t>>>> materialKeyMap = std::make_shared<std::unordered_map<uint32_t, std::shared_ptr<std::vector<uint16_t>>>>();
-					chunkMaterialKeyMap.insert(std::make_pair(entry.first, materialKeyMap));
-					totalSize += indexBytes + sizeof(uint32_t);  // chunk index size + chunk list length size
-					for (const auto& it : pChunk->m_materialsKeyIdMap)
-					{
-						uint16_t materialKey = (uint16_t)(it.first);
-						uint32_t materialId = (uint32_t)(it.second);
-						const auto keyListIt = materialKeyMap->find(materialId);
-						std::shared_ptr<std::vector<uint16_t>> keyList = nullptr;
-						if (keyListIt == materialKeyMap->end())
-						{
-							keyList = std::make_shared<std::vector<uint16_t>>();
-							materialKeyMap->insert(std::make_pair(materialId, keyList));
-							totalSize += sizeof(uint32_t) + sizeof(uint32_t); // material id size + key list length size
-						}	
-						else
-						{
-							keyList = keyListIt->second;
-						}
-						keyList->push_back(materialKey);
-						totalSize += sizeof(uint16_t);  // material key size;
-					}
-				}
-				memFile.WriteEncodedUInt(totalSize);
-				for (const auto& chunkMaterialKeyIt : chunkMaterialKeyMap)
-				{
-					int32_t chunkIndex = chunkMaterialKeyIt.first;
-					const auto& materialKeyMap = chunkMaterialKeyIt.second;
-					uint32_t chunkSize = materialKeyMap->size();
-					if (extended) memFile.WriteDWORD(chunkIndex);
-					else memFile.WriteWORD(static_cast<uint16_t>(chunkIndex));
-					memFile.write(&chunkSize, sizeof(uint32_t));
-					for (const auto& materialKeyIt : (*materialKeyMap))
-					{
-						uint32_t materialId = materialKeyIt.first;
-						const auto keyList = materialKeyIt.second;
-						uint32_t keyListSize = keyList->size();
-						memFile.write(&materialId, sizeof(uint32_t));
-						memFile.write(&keyListSize, sizeof(uint32_t));
-						memFile.write(keyList->data(), keyListSize * sizeof(uint16_t));
-					}
+					auto& keys = grouped[static_cast<uint32_t>(material.second)];
+					if (keys.empty()) cursor.materialBytes += 2 * sizeof(uint32_t);
+					keys.push_back(static_cast<uint16_t>(material.first));
+					cursor.materialBytes += sizeof(uint16_t);
 				}
 			}
-			LightInputs lightInputs;
+			memFile.WriteEncodedUInt(cursor.materialBytes);
+			cursor.materialSizeWritten = true;
+		}
+		while (!cursor.materials.empty())
+		{
+			if (cursor.BudgetExpired()) return true;
+			auto section = cursor.materials.begin();
+			if (extended) memFile.WriteDWORD(section->first);
+			else memFile.WriteWORD(static_cast<uint16_t>(section->first));
+			memFile.WriteDWORD(static_cast<uint32_t>(section->second.size()));
+			for (const auto& material : section->second)
+			{
+				memFile.WriteDWORD(material.first);
+				memFile.WriteDWORD(static_cast<uint32_t>(material.second.size()));
+				memFile.write(material.second.data(), material.second.size() * sizeof(uint16_t));
+			}
+			cursor.materials.erase(section);
+		}
+
+		// Geometry cache entries hold chunk pointers. Limit their lifetime
+		// to one locked slice even when a neighboring region is unloaded.
+		LightInputs lightInputs;
+		if (!cursor.chunks)
+		{
 			if (!extended && m_pBlockWorld->IsSaveLightMap())
 			{
 				// Legacy readers skip length-prefixed region records. Keep their
 				// original voxel and per-section lightmap representation intact.
-				std::vector<std::pair<uint32_t, uint64_t>> records;
-				for (const auto& entry : m_chunks)
-					if (entry.second->IsLightingInitialized())
-						records.emplace_back(entry.first, GetLightInputHash(*entry.second, lightInputs));
+				auto& records = cursor.lightRecords;
+				while (cursor.nextLight < cursor.keys.size())
+				{
+					if (cursor.BudgetExpired()) return true;
+					const auto key = cursor.keys[cursor.nextLight++];
+					auto it = m_chunks.find(key);
+					if (it == m_chunks.end()) return false;
+					if (it->second->IsLightingInitialized())
+						records.emplace_back(key, GetLightInputHash(*it->second, lightInputs));
+				}
 				memFile.WriteEncodedUInt(ChunkCustomDataType_LightInputs);
 				memFile.WriteEncodedUInt(records.size() * 12);
 				for (const auto& record : records)
@@ -1278,14 +1433,22 @@ namespace ParaEngine
 				}
 			}
 			memFile.WriteEncodedUInt(ChunkCustomDataType_ChunksData);
-
-			for (const auto& entry : m_chunks)
+			cursor.chunks = true;
+		}
+		{
+			std::vector<std::pair<uint16_t, uint16_t>> blockData;
+			std::vector<std::pair<uint16_t, uint16_t>> blockMetaData;
+			std::vector<uint8_t> blockLightMapData;
+			std::map<uint16_t, std::vector<uint16_t> > blockIDToIndex;
+			while (cursor.nextChunk < cursor.keys.size())
 			{
-				BlockChunk * pChunk = entry.second;
-				if (!pChunk)
-					continue;
+				if (cursor.BudgetExpired()) return true;
 				// first 32bits stores chunkid and data mask
-				DWORD dwChunkID = entry.first;
+				DWORD dwChunkID = cursor.keys[cursor.nextChunk++];
+				auto it = m_chunks.find(dwChunkID);
+				if (it == m_chunks.end()) return false;
+				BlockChunk* pChunk = it->second;
+				if (!pChunk) continue;
 				// any bitwise field of ChunkDataMask
 				DWORD dwChunkDataMask = 0;
 
@@ -1463,79 +1626,9 @@ namespace ParaEngine
 					memFile.write(pBlockData, blockMetaData.size() * dataItemSize);
 				}
 			}
-			auto pStringBuilder = static_cast<StringBuilder*>(memFile.GetHandlePtr());
-
-			bool written = false;
-			// save compressed data
-			do
-			{
-				auto uncompressedSize = pStringBuilder->size();
-
-				// 
-				if (uncompressedSize > 1024)
-				{
-					char* compressedData = new char[compressBound(uncompressedSize)];
-					size_t compressedSize = 0;
-
-					z_stream stream;
-					stream.next_in = (Bytef*)pStringBuilder->str();
-					stream.avail_in = (uInt)uncompressedSize;
-
-					stream.next_out = (Bytef*)compressedData;
-					stream.avail_out = (uInt)compressBound(uncompressedSize);
-
-					stream.zalloc = (alloc_func)0;
-					stream.zfree = (free_func)0;
-					stream.opaque = (voidpf)0;
-
-					int err = deflateInit(&stream, Z_DEFAULT_COMPRESSION);
-					if (err != Z_OK)
-					{
-						OUTPUT_LOG("could not compress data");
-						delete[] compressedData;
-						break;
-					}
-
-					err = deflate(&stream, Z_FINISH);
-					if (err != Z_STREAM_END)
-					{
-						deflateEnd(&stream);
-
-						OUTPUT_LOG("could not compress data");
-						delete[] compressedData;
-						break;
-					}
-					compressedSize = stream.total_out;
-					deflateEnd(&stream);
-
-					cfile.WriteDWORD(uncompressedSize); // uncompressedSize
-					cfile.WriteDWORD(compressedSize); // compressedSize;
-					written = cfile.write(compressedData, compressedSize) == compressedSize;
-
-					delete[] compressedData;
-				}
-				else // so small, write uncompressed data
-				{
-					cfile.WriteDWORD(uncompressedSize); // uncompressedSize
-					cfile.WriteDWORD(0); // compressedSize;
-					written = cfile.write(pStringBuilder->str(), pStringBuilder->size()) == pStringBuilder->size();
-				}
-
-
-			} while (false);
-
-
-			cfile.close();
-			memFile.close();
-
-			if (written && CParaFile::MoveFile(stagingFile.c_str(), fileName.c_str()))
-			{
-				m_extendedFormat = extended;
-				SetModified(false);
-				m_pBlockWorld->CacheDistantRegion(*this, fileName);
-				GetBlockWorld()->OnSaveBlockRegion(m_regionX, m_regionZ);
-			}
 		}
+		cursor.done = true;
+		return true;
 	}
 
 	void BlockRegion::ParserFile(CParaFile* pFile)
@@ -1909,6 +2002,24 @@ namespace ParaEngine
 		}
 	}
 
+	bool BlockRegion::TryLoadFromFile(const char* filename)
+	{
+		// Legacy callers can already own a script batch. Never borrow a
+		// different thread's lock or overwrite a pending completion.
+		if (IsRegionWriteOwner())
+		{
+			if (m_loading || m_nEventAsyncLoadWorldFinished) return false;
+			LoadFromFile(filename);
+			return true;
+		}
+		if (!CanClear()) return false;
+		Scoped_WriteLock<BlockReadWriteLock> worldLock(m_pBlockWorld->GetReadWriteLock(), __func__);
+		Scoped_WriteLock<BlockReadWriteLock> regionLock(m_readWriteLock, std::try_to_lock, __func__);
+		if (!regionLock.locked() || !CanClear()) return false;
+		LoadFromFile(filename);
+		return true;
+	}
+
 	void BlockRegion::LoadFromFile(const char* sFilename)
 	{
 		m_cacheLoadedSurface = !sFilename || !*sFilename;
@@ -1980,17 +2091,27 @@ namespace ParaEngine
 
 	void BlockRegion::DeleteAllBlocks()
 	{
-		while (IsLocked())
+		m_lastClearSucceeded = false;
+		// Async loads complete on a later frame. Blocking the main thread
+		// here prevents that frame, especially while the world lock is held.
+		if (!CanClear())
 		{
-			SLEEP(10);
+			OUTPUT_LOG("Region clear deferred (%d,%d), locked=%d pending=%d\n",
+				m_regionX, m_regionZ, int(IsLocked()), int(m_nEventAsyncLoadWorldFinished.load()));
+			return;
 		}
-				
+		Scoped_WriteLock<BlockReadWriteLock> worldLock(m_pBlockWorld->GetReadWriteLock(), __func__);
+		Scoped_WriteLock<BlockReadWriteLock> regionLock(m_readWriteLock, std::try_to_lock, __func__);
+		if (!regionLock.locked() || !CanClear()) return;
+
 		for (auto& entry : m_chunks)
 		{
 			delete entry.second;
 		}
 		m_sectionCacheGeneration = NextSectionCacheGeneration();
 		m_chunks.clear();
+		// A pending snapshot of this dirty region still contains the old blocks.
+		if (IsModified()) SetModified();
 		m_savedLightInputs.clear();
 		m_occupiedRows.clear();
 		for (auto& sections : m_columnSections) sections.clear();
@@ -2015,6 +2136,7 @@ namespace ParaEngine
 		}
 		//  clear all active chunks
 		m_pBlockWorld->ClearBlockRenderCache();
+		m_lastClearSucceeded = true;
 	}
 
 	void BlockRegion::SetChunkColumnTimeStamp(uint16_t x_rs, uint16_t z_rs, uint16_t nTimeStamp)
@@ -2024,6 +2146,7 @@ namespace ParaEngine
 		{
 			int nOldValue = m_chunkTimestamp[nIndex];
 			m_chunkTimestamp[nIndex] = (unsigned char)nTimeStamp;
+			if (nOldValue != m_chunkTimestamp[nIndex] && IsModified()) SetModified();
 
 			if (nOldValue == 0 && nTimeStamp > 0)
 			{
@@ -2061,6 +2184,8 @@ namespace ParaEngine
 
 	void BlockRegion::SetModified(bool bModified)
 	{
+		if (bModified)
+			m_saveGeneration.store(NextSaveGeneration(), std::memory_order_relaxed);
 		m_bIsModified = bModified;
 	}
 
@@ -2434,7 +2559,7 @@ namespace ParaEngine
 
 	void BlockRegion::Load()
 	{
-		if (GetBlockWorld() && !IsLocked())
+		if (GetBlockWorld() && CanClear())
 		{
 			if (GetBlockWorld()->OnBeforeLoadBlockRegion(GetRegionX(), GetRegionZ()) != 0)
 				return;
@@ -2445,15 +2570,22 @@ namespace ParaEngine
 				if (GetBlockWorld()->IsUseAsyncLoadWorld() && !GetBlockWorld()->IsServerWorld())
 				{
 					OUTPUT_LOG("Block loading region %d %d in Async mode\n", m_regionX, m_regionZ);
-					m_bIsLocked = true;
-					m_thread = std::thread(std::bind(&BlockRegion::LoadWorldThreadFunc, this));
+					// Serialize the handoff to the loader with script writes and clears.
+					Scoped_WriteLock<BlockReadWriteLock> regionLock(m_readWriteLock, std::try_to_lock, __func__);
+					if (!regionLock.locked() || !CanClear()) return;
+					m_loading = true;
+					try {
+						m_thread = std::thread(&BlockRegion::LoadWorldThreadFunc, this);
+					}
+					catch (const std::system_error&) {
+						m_nEventAsyncLoadWorldFinished = 2;
+					}
 				}
 				else
 				{
 					OUTPUT_LOG("Block loading region %d %d in sync mode\n", m_regionX, m_regionZ);
 					Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
-					LoadFromFile();
-					OnLoadWorldFinished();
+					if (TryLoadFromFile(nullptr)) OnLoadWorldFinished();
 				}
 			}
 			else
@@ -2474,7 +2606,13 @@ namespace ParaEngine
 
 	void BlockRegion::LoadWorldThreadFunc()
 	{
-		LoadFromFile();
+		try {
+			LoadFromFile();
+		}
+		catch (...) {
+			OUTPUT_LOG("Region load failed (%d,%d)\n", m_regionX, m_regionZ);
+			m_nEventAsyncLoadWorldFinished = 2;
+		}
 	}
 
 	void BlockRegion::OnFrameMove()
@@ -2551,20 +2689,23 @@ namespace ParaEngine
 
 	void BlockRegion::OnLoadWorldFinished()
 	{
-		if (m_nEventAsyncLoadWorldFinished != 0)
+		if (m_nEventAsyncLoadWorldFinished > 0)
 		{
+			// A synchronous NPL load can finish while its caller still owns a
+			// region write lock. Finishing a load must never release that lock.
+			if (m_thread.joinable()) m_thread.join();
 			Scoped_WriteLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
+			// Keep clears and new imports out of callbacks until lighting and
+			// terrain generation finish. Normal terrain APIs need IsLocked() false.
+			const int result = m_nEventAsyncLoadWorldFinished.exchange(-1);
+			m_loading = false;
+			const bool suspend = !m_pBlockWorld->IsLightUpdateSuspended();
+			if (suspend) m_pBlockWorld->SuspendLightUpdate();
 
-			// unlock this region, since it is now fully loaded. 
-			m_bIsLocked = false;
-
-			m_pBlockWorld->SuspendLightUpdate();
-
-			if (m_nEventAsyncLoadWorldFinished == 1)
+			if (result == 1)
 			{
 				if (m_cacheLoadedSurface) m_pBlockWorld->CacheDistantRegion(*this, {});
 				m_cacheLoadedSurface = false;
-				m_nEventAsyncLoadWorldFinished = 0;
 				int nSize = m_chunkTimestamp.size();
 				for (int i = 0; i < nSize; ++i)
 				{
@@ -2576,13 +2717,11 @@ namespace ParaEngine
 					}
 				}
 			}
-			else if (m_nEventAsyncLoadWorldFinished == 2)
+			else if (result == 2)
 			{
-				m_nEventAsyncLoadWorldFinished = 0;
 				// region file not created before, we will need to call full generator
 				m_pBlockWorld->OnGenerateTerrain(m_regionX, m_regionZ);
 			}
-			m_nEventAsyncLoadWorldFinished = 0;
 
 			ValidateSavedLighting();
 			for (unsigned column = 0; column < m_columnSections.size(); ++column)
@@ -2594,7 +2733,7 @@ namespace ParaEngine
 				}))
 					m_pBlockWorld->GetLightGrid().SetColumnPreloaded(m_regionX * 32 + (column & 31), m_regionZ * 32 + (column >> 5));
 			}
-			m_pBlockWorld->ResumeLightUpdate();
+			if (suspend) m_pBlockWorld->ResumeLightUpdate();
 
 			Int16x3 minChunkId = m_minChunkId_ws;
 			Int16x3 maxChunkId = m_maxChunkId_ws;
@@ -2614,6 +2753,7 @@ namespace ParaEngine
 			{
 				m_pBlockWorld->SetVisibleChunkDirty(true);
 			}
+			m_nEventAsyncLoadWorldFinished = 0;
 			m_pBlockWorld->OnLoadBlockRegion(GetRegionX(), GetRegionZ());
 		}
 	}
@@ -2689,19 +2829,27 @@ namespace ParaEngine
 
 	bool BlockRegion::IsLocked()
 	{
-		return m_bIsLocked;
+		return m_bIsLocked || m_loading;
 	}
 
 	void BlockRegion::SetLocked(bool bLocked)
 	{
 		if (bLocked)
 		{
-			BeginWrite();
-			m_bIsLocked = bLocked;
+			if (!CanClear() || !m_readWriteLock.TryBeginWrite(__func__)) return;
+			if (!CanClear())
+			{
+				EndWrite();
+				return;
+			}
+			m_bIsLocked = true;
 		}
-		else
+		else if (IsRegionWriteOwner())
 		{
-			m_bIsLocked = bLocked;
+			// LoadBlockAsync writes directly to chunks during a script-owned
+			// batch. Invalidate earlier snapshots without dirtying clean loads.
+			if (IsModified()) SetModified();
+			m_bIsLocked = false;
 			EndWrite();
 		}
 	}
@@ -2738,6 +2886,7 @@ namespace ParaEngine
 
 	void BlockRegion::SetTag(const std::string& sTag)
 	{
+		if (m_sTag != sTag && IsModified()) SetModified();
 		m_sTag = sTag;
 	}
 
@@ -2752,7 +2901,9 @@ namespace ParaEngine
 		pClass->AddField("SaveToFile", FieldType_String, (void*)SaveToFile_s, (void*)0, NULL, NULL, bOverride);
 		pClass->AddField("LoadFromFile", FieldType_String, (void*)LoadFromFile_s, (void*)0, NULL, NULL, bOverride);
 		pClass->AddField("Tag", FieldType_String, (void*)SetTag_s, (void*)GetTag_s, NULL, NULL, bOverride);
+		pClass->AddField("LastClearSucceeded", FieldType_Bool, NULL, (void*)LastClearSucceeded_s, NULL, "", bOverride);
 		pClass->AddField("DeleteAllBlocks", FieldType_void, (void*)DeleteAllBlocks_s, NULL, NULL, "", bOverride);
+		pClass->AddField("IsRegionWriteOwner", FieldType_Bool, NULL, (void*)IsRegionWriteOwner_s, NULL, "", bOverride);
 		pClass->AddField("IsLocked", FieldType_Bool, (void*)SetLocked_s, (void*)IsLocked_s, NULL, NULL, bOverride);
 		pClass->AddField("ClearAllLight", FieldType_void, (void*)ClearAllLight_s, NULL, NULL, "", bOverride);
 		pClass->AddField("RefreshLightChunkColumns", FieldType_Vector3, (void*)RefreshLightChunkColumns_s, (void*)0, NULL, NULL, bOverride);

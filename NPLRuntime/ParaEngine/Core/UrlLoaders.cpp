@@ -12,6 +12,10 @@
 #include "NPLRuntime.h"
 #include "UrlLoaders.h"
 #include "AsyncLoader.h"
+#include <climits>
+#ifndef __EMSCRIPTEN__
+#include "HttpDownload.h"
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include <cctype>
@@ -538,7 +542,8 @@ HRESULT ParaEngine::CUrlProcessor::Process(void* pData, int cBytes)
 			m_fetch_response_data.shrink_to_fit();
 		}
 	}
-	m_returnCode = (m_responseCode > 0) ? CURLE_OK : CURLE_COULDNT_CONNECT;
+	if (m_returnCode != CURLE_WRITE_ERROR)
+		m_returnCode = (m_responseCode > 0) ? CURLE_OK : CURLE_COULDNT_CONNECT;
 	return S_OK;
 
 #else
@@ -560,11 +565,38 @@ HRESULT ParaEngine::CUrlProcessor::Process(void* pData, int cBytes)
 	{
 		UpdateTime();
 
-		SetCurlEasyOpt(curl);
-
-		m_returnCode = curl_easy_perform(curl);
-
-		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &m_responseCode);
+		std::unique_ptr<HttpDownload> download;
+		if (m_needResumeDownload && !m_sSaveToFileName.empty() && !IsEnableDataStreaming() &&
+			HttpDownload::IsHttp(m_url))
+		{
+			download = std::make_unique<HttpDownload>(m_url, m_sSaveToFileName);
+			m_download = download.get();
+			if (download->Ready()) download->LoadPrefix();
+		}
+		for (int attempt = 0; attempt < 2; ++attempt)
+		{
+			m_nBytesReceived = m_lastDownloadSize = download ? download->Offset() : 0;
+			SetCurlEasyOpt(curl);
+			if (download && (!download->Ready() || !download->Configure(curl, m_pHttpHeaders)))
+			{
+				m_returnCode = CURLE_WRITE_ERROR;
+				break;
+			}
+			m_returnCode = curl_easy_perform(curl);
+			curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &m_responseCode);
+			if (!download) break;
+			if (attempt == 0 && !IsAborted() && download->RetryFull(m_responseCode))
+			{
+				curl_easy_reset(curl);
+				continue;
+			}
+			m_returnCode = download->Finish(IsAborted() ? CURLE_ABORTED_BY_CALLBACK : m_returnCode, m_responseCode);
+			m_lastDownloadSize = download->Offset();
+			m_nBytesReceived = download->Written();
+			m_nTotalBytes = download->Expected() >= 0 ? download->Expected() : m_nBytesReceived;
+			break;
+		}
+		m_download = nullptr;
 		m_nStatus = CUrlProcessor::URL_REQUEST_COMPLETED;
 
 		// SLEEP(2000);
@@ -684,19 +716,6 @@ void ParaEngine::CUrlProcessor::SetCurlEasyOpt(CURL* handle)
 	m_header.clear();
 	m_nLastProgressTime = 0;
 	curl_easy_setopt(handle, CURLOPT_URL, m_url.c_str());
-
-	m_lastDownloadSize = 0;
-	if (m_needResumeDownload && !m_sSaveToFileName.empty() && CParaFile::DoesFileExist(m_sSaveToFileName.c_str()))
-	{
-		CParaFile tempFile(m_sSaveToFileName.c_str());
-		m_lastDownloadSize = (long)tempFile.getSize();
-		m_nBytesReceived = m_lastDownloadSize;
-		tempFile.close();
-		if (m_lastDownloadSize > 0)
-		{
-			curl_easy_setopt(handle, CURLOPT_RESUME_FROM, m_lastDownloadSize);
-		}
-	}
 
 	bool bIsSMTP = false;
 	bool bIsCustomRequest = false;
@@ -898,11 +917,10 @@ size_t ParaEngine::CUrlProcessor::CUrl_read_email_payload(void *ptr, size_t size
 size_t ParaEngine::CUrlProcessor::write_data_callback(void *buffer, size_t size, size_t nmemb)
 {
 	UpdateTime();
-	int nByteCount = (int)size*(int)nmemb;
+	if (IsAborted() || (size && nmemb > INT_MAX / size)) return 0;
+	int nByteCount = (int)(size * nmemb);
 	if (nByteCount > 0)
 	{
-		AddBytesReceived(nByteCount);
-
 		if (m_sSaveToFileName.empty())
 		{
 			// save to memory if no disk file name is provided
@@ -910,35 +928,32 @@ size_t ParaEngine::CUrlProcessor::write_data_callback(void *buffer, size_t size,
 			m_data.resize(nOldSize + nByteCount);
 			memcpy(&(m_data[nOldSize]), buffer, nByteCount);
 		}
+#ifndef __EMSCRIPTEN__
+		else if (m_download)
+		{
+			if (!m_download->Write(buffer, nByteCount)) return 0;
+			if (m_lastDownloadSize != m_download->Offset())
+				m_nBytesReceived = m_lastDownloadSize = m_download->Offset();
+		}
+#endif
 		else
 		{
-			if (m_pFile == 0)
+			if (!m_pFile)
 			{
-				if (m_needResumeDownload && CParaFile::DoesFileExist(m_sSaveToFileName.c_str()))
+				m_pFile = new CParaFile();
+				if (!m_pFile->CreateNewFile(m_sSaveToFileName.c_str(), true))
 				{
-					m_pFile = new CParaFile();
-					bool bSuc = m_pFile->OpenFile(m_sSaveToFileName.c_str(), false);
-					if (bSuc)
-					{
-						size_t len = m_pFile->getSize();
-						m_pFile->seek(len);
-					}
-					else
-					{
-						OUTPUT_LOG("warning: Failed open seek file %s\n", m_sSaveToFileName.c_str());
-					}
-				}
-				else
-				{
-					m_pFile = new CParaFile();
-					if (!m_pFile->CreateNewFile(m_sSaveToFileName.c_str(), true))
-					{
-						OUTPUT_LOG("warning: Failed create new file %s\n", m_sSaveToFileName.c_str());
-					}
+					m_returnCode = CURLE_WRITE_ERROR;
+					return 0;
 				}
 			}
-			m_pFile->write((const char*)buffer, (int)nByteCount);
+			if (m_pFile->write((const char*)buffer, nByteCount) != nByteCount)
+			{
+				m_returnCode = CURLE_WRITE_ERROR;
+				return 0;
+			}
 		}
+		AddBytesReceived(nByteCount);
 		if (IsEnableDataStreaming())
 		{
 			if (!m_sNPLCallback.empty())
@@ -994,6 +1009,7 @@ int ParaEngine::CUrlProcessor::CUrl_progress_callback(void *clientp, double dlto
 	if (clientp)
 	{
 		CUrlProcessor* pUrlProcessor = (CUrlProcessor*)clientp;
+		if (pUrlProcessor->IsAborted()) return -1;
 		if (pUrlProcessor->IsEnableProgressUpdate())
 			return pUrlProcessor->progress_callback(dltotal, dlnow, ultotal, ulnow);
 	}
@@ -1002,6 +1018,11 @@ int ParaEngine::CUrlProcessor::CUrl_progress_callback(void *clientp, double dlto
 
 int ParaEngine::CUrlProcessor::progress_callback(double dltotal, double dlnow, double ultotal, double ulnow)
 {
+#ifndef __EMSCRIPTEN__
+	// Wait for validation before advertising a prefix. A 200 response to Range
+	// starts at zero, and discarded 206/416 bodies make no progress.
+	if (m_download && !m_download->HasBody()) return 0;
+#endif
 	if (m_needResumeDownload && dltotal <= 0)
 	{
 		return 0;
@@ -1050,9 +1071,13 @@ int ParaEngine::CUrlProcessor::progress_callback(double dltotal, double dlnow, d
 size_t ParaEngine::CUrlProcessor::write_header_callback(void *buffer, size_t size, size_t nmemb)
 {
 	UpdateTime();
+	if (size && nmemb > INT_MAX / size) return 0;
 	int nByteCount = (int)size*(int)nmemb;
 	if (nByteCount > 0)
 	{
+#ifndef __EMSCRIPTEN__
+		if (m_download) m_download->Header(std::string_view((const char*)buffer, nByteCount));
+#endif
 		int nOldSize = (int)m_header.size();
 		m_header.resize(nOldSize + nByteCount);
 		memcpy(&(m_header[nOldSize]), buffer, nByteCount);
@@ -1084,7 +1109,7 @@ void ParaEngine::CUrlProcessor::CompleteTask()
 	CAsyncLoader::GetSingleton().RemovePendingRequest(m_url.c_str());
 	if (m_pFile)
 	{
-		m_pFile->close();
+		if (!m_pFile->CloseChecked()) m_returnCode = CURLE_WRITE_ERROR;
 		SAFE_DELETE(m_pFile);
 	}
 
@@ -1120,7 +1145,8 @@ void ParaEngine::CUrlProcessor::CompleteTask()
 			// if a disk file name is specified, we shall also insert following field info to the message struct. 
 			// {DownloadState=""|"complete"|"terminated", totalFileSize=number, currentFileSize=number, PercentDone=number}
 			writer.WriteName("DownloadState");
-			if ((m_responseCode == 200 || (m_needResumeDownload && m_responseCode == 206)) && m_returnCode == CURLE_OK)
+			const bool complete = (m_responseCode == 200 || (m_needResumeDownload && m_responseCode == 206)) && m_returnCode == CURLE_OK;
+			if (complete)
 			{
 				writer.WriteValue("complete");
 				string sTmp = string("NPL.AsyncDownload Completed:") + m_url + "\n";
@@ -1133,11 +1159,11 @@ void ParaEngine::CUrlProcessor::CompleteTask()
 				CAsyncLoader::GetSingleton().log(sTmp);
 			}
 			writer.WriteName("totalFileSize");
-			writer.WriteValue(m_nBytesReceived);
+			writer.WriteValue(m_nTotalBytes > 0 ? m_nTotalBytes : m_nBytesReceived);
 			writer.WriteName("currentFileSize");
 			writer.WriteValue(m_nBytesReceived);
 			writer.WriteName("PercentDone");
-			writer.WriteValue(100);
+			writer.WriteValue(complete ? 100 : 0);
 			writer.WriteName("resumeFrom");
 			writer.WriteValue((int)m_lastDownloadSize);
 		}
@@ -1336,7 +1362,17 @@ int ParaEngine::CUrlProcessor::InvokeCallbackScript(const char* sCode, int nLeng
 		NPL::NPLRuntimeState_ptr pState = CGlobals::GetNPLRuntime()->GetRuntimeState(m_sNPLStateName);
 		if (pState)
 		{
-			// thread safe
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+			// Keep the normal local FIFO. Only mark file callbacks, never
+			// generic web requests, synchronous callbacks or arbitrary scripts.
+			if (!m_sSaveToFileName.empty() && sCode && nLength > 0)
+			{
+				NPL::NPLMessage_ptr message(new NPL::NPLMessage());
+				message->m_type = NPL::MSG_TYPE_DOWNLOAD_CALLBACK;
+				message->m_code.append(sCode, nLength);
+				return pState->Activate_async(message);
+			}
+#endif
 			return pState->activate(NULL, sCode, nLength);
 		}
 	}

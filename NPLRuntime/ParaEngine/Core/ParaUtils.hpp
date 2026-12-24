@@ -9,7 +9,7 @@
 //-----------------------------------------------------------------------------
 #include "PEtypes.h"
 
-#ifdef WIN32
+#ifdef _WIN32
 #include <time.h>
 #else
 // linux implementation
@@ -30,67 +30,24 @@ namespace ParaEngine
 			return (GetTimeUS()/1000);
 		}
 
-		/** get time in nano seconds. this ensures that time is always forward. */
+		/** Get time in microseconds. */
 		static int64 GetTimeUS()
 		{
+#ifdef _WIN32
+			// QPC is synchronized across processors on supported Windows systems.
+			// Reading the clock must not move the caller or reset its affinity.
+			static const int64 frequency = []() {
+				LARGE_INTEGER value;
+				QueryPerformanceFrequency(&value);
+				return value.QuadPart;
+			}();
+			LARGE_INTEGER counter;
+			QueryPerformanceCounter(&counter);
+			const int64 seconds = counter.QuadPart / frequency;
+			const int64 remainder = counter.QuadPart % frequency;
+			return seconds * 1000000 + remainder * 1000000 / frequency;
+#else
 			static bool initialized=false;
-			static int queryCount=0;
-#ifdef WIN32
-			// win32 implementation
-			static DWORD g_ProcMask;
-			static DWORD g_SysMask;
-			static HANDLE g_Thread;
-			static LARGE_INTEGER g_yo;
-
-			// Win32
-			if ( initialized == false)
-			{
-				initialized = true;
-				// Save the current process
-				HANDLE mProc = GetCurrentProcess();
-
-				// Get the current Affinity
-#if _MSC_VER >= 1400 && defined (_M_X64)
-				GetProcessAffinityMask(mProc, (PDWORD_PTR)&g_ProcMask, (PDWORD_PTR)&g_SysMask);
-#else
-				GetProcessAffinityMask(mProc, &g_ProcMask, &g_SysMask);
-#endif
-				g_Thread = GetCurrentThread();
-
-				QueryPerformanceFrequency( &g_yo );
-			}
-
-			int64 curTime;
-			static int64 lastQueryVal=(int64)0;
-			//	static unsigned long lastTickCountVal = GetTickCount();
-
-			LARGE_INTEGER PerfVal;
-
-			// Set affinity to the first core
-			SetThreadAffinityMask(g_Thread, 1);
-
-			// Docs: On a multiprocessor computer, it should not matter which processor is called.
-			// However, g_you can get different results on different processors due to bugs in the basic input/output system (BIOS) or the hardware abstraction layer (HAL). To specify processor affinity for a thread, use the SetThreadAffinityMask function.
-			// Query the timer
-			QueryPerformanceCounter( &PerfVal );
-
-			// Reset affinity
-			SetThreadAffinityMask(g_Thread, g_ProcMask);
-
-
-			int64 quotient, remainder;
-			quotient=((PerfVal.QuadPart) / g_yo.QuadPart);
-			remainder=((PerfVal.QuadPart) % g_yo.QuadPart);
-			curTime = (int64) quotient*(int64)1000000 + (remainder*(int64)1000000 / g_yo.QuadPart);
-
-			// 08/26/08 - With the below workaround, the time seems to jump forward regardless.
-			// Just make sure the time doesn't go backwards
-			if (curTime < lastQueryVal)
-				return lastQueryVal;
-			lastQueryVal=curTime;
-
-			return curTime;
-#else
 			static timeval tp;
 			static int64 initialTime;
 

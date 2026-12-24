@@ -1,0 +1,1380 @@
+#include "ParaEngine.h"
+#include "IO/FileUtils.h"
+#include "Core/ParaEngineAppBase.h"
+#include "Core/ParaWorldAsset.h"
+#include "BlockEngine/BlockWorld.h"
+#include "BlockEngine/BlockRegion.h"
+#include "BlockEngine/AsyncWorldSave.h"
+#include "BlockEngine/RegionSaveSnapshot.h"
+#include "WindowsStorage.h"
+#include "IO/WindowsLongPath.h"
+#include "IO/FileManager.h"
+#include "IO/FileSearchResult.h"
+#include "IO/ParaFile.h"
+#include "IO/WorldSaveTransaction.h"
+#include "IO/WorldFileList.h"
+#include "IO/ZipWriter.h"
+#include "util/Log.h"
+#include "StringHelper.h"
+extern "C" {
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+}
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+using namespace ParaEngine;
+namespace disk = std::filesystem;
+
+static void Check(bool ok, const char* message)
+{
+	if (!ok) throw std::runtime_error(message);
+}
+
+static void CheckNplSaveSlices()
+{
+	// The export is optional on older runtimes. Use the same DLL as the test.
+	using Resume = int (*)(lua_State*, int, int (*)(void*), void*, int*);
+	auto runtime = GetModuleHandleW(L"lua.dll");
+	if (!runtime) runtime = GetModuleHandleW(L"lua_d.dll");
+	const auto resume = runtime ? reinterpret_cast<Resume>(GetProcAddress(runtime, "lua_npl_resumeslice")) : nullptr;
+	if (!resume)
+	{
+		std::puts("SKIP NPL save callback slices (optional runtime export unavailable)");
+		return;
+	}
+	std::unique_ptr<lua_State, decltype(&lua_close)> owner(luaL_newstate(), &lua_close);
+	auto* L = owner.get();
+	Check(L != nullptr, "create NPL test state");
+	luaL_openlibs(L);
+	using CanSlice = int (*)(lua_State*);
+	static const auto canSlice = reinterpret_cast<CanSlice>(GetProcAddress(runtime, "lua_npl_canslicecall"));
+	Check(canSlice && !canSlice(L), "native work only in sliced callbacks");
+	lua_pushcfunction(L, +[](lua_State* state) {
+		lua_pushboolean(state, canSlice(state));
+		return 1;
+	});
+	lua_setglobal(L, "canSlice");
+	lua_pushcfunction(L, +[](lua_State* state) {
+		if (lua_pcall(state, 0, 1, 0)) return lua_error(state);
+		return 1;
+	});
+	lua_setglobal(L, "nativeProtected");
+	auto script = [L](const char* program) {
+		auto* thread = lua_newthread(L); // Keep the coroutine rooted across slices.
+		Check(luaL_loadstring(thread, program) == 0, "compile NPL callback");
+		return thread;
+	};
+	// Expire on every budget check, independently of machine speed.
+	auto expired = +[](void*) { return 1; };
+	int slices = 0;
+	auto drain = [&](lua_State* thread, int nargs = 0) {
+		slices = 0;
+		for (;;)
+		{
+			int interrupted = -1;
+			const int status = resume(thread, nargs, expired, nullptr, &interrupted);
+			Check(!lua_gethook(L) && !lua_gethookmask(L), "release NPL hook between resumes");
+			if (interrupted == 0) return status;
+			Check(interrupted == 1 && status == LUA_YIELD && lua_gettop(thread) == 0 && ++slices < 128,
+				"bounded NPL slices without visible results");
+			nargs = 0;
+		}
+	};
+	Check(luaL_dostring(L, R"(
+		enabled = jit.status()
+		local sum = 0
+		for i = 1, 20000 do sum = sum + i end
+		util = package.loaded["jit.util"]
+		trace = enabled and util and util.traceinfo(1)
+		function listener(n, warm)
+			local s = 0
+			for i = 1, n do s = s + i end
+			if not warm then coroutine.yield(17) end
+			for i = 1, n do s = s + i end
+			return s
+		end
+		listener(20000, true)
+	)") == 0, "warm NPL callback and unrelated JIT code");
+	auto* task = lua_newthread(L);
+	lua_getglobal(task, "listener");
+	lua_pushinteger(task, 20000);
+	Check(drain(task, 1) == LUA_YIELD && slices > 1 && lua_gettop(task) == 1 && lua_tointeger(task, 1) == 17,
+		"distinguish cooperative yield from automatic slices");
+	lua_pop(task, 1);
+	Check(drain(task) == 0 && slices > 1 && lua_tointeger(task, 1) == 400020000,
+		"resume automatic slices after cooperative yield without replay");
+	Check(luaL_dostring(L, "assert(jit.status() == enabled and (not trace or util.traceinfo(1)))") == 0,
+		"preserve JIT state and unrelated compiled code");
+
+	auto* failure = script("local n=0 for i=1,20000 do n=n+i end error('slice failure', 0)");
+	Check(drain(failure) == LUA_ERRRUN && slices > 1 && lua_isstring(failure, -1) &&
+		std::string(lua_tostring(failure, -1)) == "slice failure", "propagate NPL error after suspension");
+	auto* protectedTask = script(R"(
+		assert(canSlice())
+		local calls = 0
+		local ok, inner, sum, missing, tag = pcall(function()
+			return xpcall(function(name, ...)
+				calls = calls + 1
+				assert(canSlice())
+				local total = 0
+				for i = 1, 20000 do total = total + i end
+				coroutine.yield(total)
+				for i = 1, 20000 do total = total + i end
+				assert(canSlice())
+				return total, nil, name
+			end, debug.traceback, 'test')
+		end)
+		assert(ok and inner and sum == 400020000 and missing == nil and tag == 'test' and calls == 1)
+	)");
+	Check(drain(protectedTask) == LUA_YIELD && slices > 1 && lua_tointeger(protectedTask, 1) == 200010000,
+		"automatic and cooperative slices inside nested pcall and xpcall");
+	lua_pop(protectedTask, 1);
+	Check(drain(protectedTask) == 0 && slices > 1, "resume protected call and preserve its results");
+	auto* caught = script(R"(
+		local marker, total = {}, 0
+		local ok, err = pcall(function()
+			for i = 1, 20000 do total = total + i end
+			error(marker)
+		end)
+		assert(not ok and err == marker and total == 200010000 and canSlice())
+	)");
+	Check(drain(caught) == 0 && slices > 1, "preserve error object after a sliced pcall");
+	auto* handler = script(R"(
+		local ok, value = xpcall(function() error('expected', 0) end, function(err)
+			assert(not canSlice() and err == 'expected')
+			local n = 0
+			for i = 1, 20000 do n = n + i end
+			return n
+		end)
+		assert(not ok and value == 200010000 and canSlice())
+	)");
+	Check(drain(handler) == 0 && slices == 0, "never suspend xpcall error handling");
+	auto* nested = script(R"(
+		local function busy()
+			assert(not canSlice())
+			local n = 0
+			for i = 1, 20000 do n = n + i end
+			return n
+		end
+		local ok, value = coroutine.resume(coroutine.create(busy))
+		assert(ok and value == 200010000)
+		assert(nativeProtected(busy) == 200010000)
+		table.sort({2, 1}, function(a, b)
+			local success, total = pcall(busy)
+			assert(success and total == 200010000)
+			return a < b
+		end)
+		assert(setmetatable({}, {__index = busy}).key == 200010000)
+	)");
+	Check(drain(nested) == 0 && slices == 0, "avoid nested, native, lua_pcall and metamethod stacks");
+	auto* debug = script("local n=0 for i=1,20000 do n=n+i end return n");
+	auto hook = +[](lua_State*, lua_Debug*) {};
+	lua_sethook(L, hook, LUA_MASKCOUNT, 100);
+	int interrupted = -1;
+	Check(resume(debug, 0, expired, nullptr, &interrupted) == 0 && interrupted == 0 &&
+		lua_gethook(L) == hook && lua_gethookmask(L) == LUA_MASKCOUNT && lua_gethookcount(L) == 100,
+		"leave an existing debugger hook intact");
+	lua_sethook(L, nullptr, 0, 0);
+	auto* replacement = script("debug.sethook(function() end, '', 200) assert(not canSlice())");
+	Check(resume(replacement, 0, expired, nullptr, &interrupted) == 0 && !interrupted &&
+		lua_gethook(L) && lua_gethookcount(L) == 200, "keep debugger installed by NPL callback");
+	lua_sethook(L, nullptr, 0, 0);
+	Check(luaL_dostring(L, "jit.off()") == 0 && drain(script("for i=1,20000 do end")) == 0 && slices > 1 &&
+		luaL_dostring(L, "assert(not jit.status())") == 0, "respect explicitly disabled JIT");
+	std::puts("PASS NPL save callback slices");
+}
+
+static std::string Path(const disk::path& path)
+{
+#ifdef DEFAULT_FILE_ENCODING
+	return StringHelper::WideCharToMultiByte(path.generic_wstring().c_str(), DEFAULT_FILE_ENCODING);
+#else
+	return path.generic_string();
+#endif
+}
+
+static void Put(const disk::path& path, const char* bytes)
+{
+	disk::create_directories(path.parent_path());
+	std::ofstream output(path, std::ios::binary);
+	output << bytes;
+	output.close();
+	Check(output.good(), "cannot create storage fixture");
+}
+
+static void CheckExactDeletes(const disk::path& profile)
+{
+	// The download callback removes one cache entry, even if another
+	// download in a child directory uses exactly the same name.
+	const auto root = profile / "temp/delete-one";
+	Check(disk::create_directories(root), "create isolated deletion fixture");
+	const auto file = root / "Sample.bin";
+	const auto nested = root / "child/Sample.bin";
+	const auto other = root / "Other.bin";
+	const auto keep = root / "Sample.txt";
+	Put(file, "cache");
+	Put(nested, "nested");
+	Put(other, "other");
+	Put(keep, "keep");
+	Check(CParaFile::DeleteFile("temp/delete-one/sample.bin") == 1 && !disk::exists(file) &&
+		disk::exists(nested) && disk::exists(other) && disk::exists(keep), "Win32 exact file lookup, current level only");
+	Check(CParaFile::DeleteFile(Path(file)) == 0 && disk::exists(nested),
+		"missing absolute file must not match a descendant");
+#ifdef DEFAULT_FILE_ENCODING
+	const auto unicode = root / L"\u4e16\u754c-\U0001f30d.bin";
+	Put(unicode, "unicode");
+	Check(CParaFile::DeleteFile(Path(unicode)) == 1 && !disk::exists(unicode), "delete exact Unicode path");
+#endif
+	const auto locked = root / "locked.bin";
+	Put(locked, "locked");
+	Check(SetFileAttributesW(locked.c_str(), FILE_ATTRIBUTE_READONLY), "mark read-only fixture");
+	Check(CParaFile::DeleteFile("temp/delete-one/locked.bin") == 0 && disk::exists(locked), "preserve read-only file");
+	Check(CParaFile::DeleteFile("temp/delete-one/*.BIN") == 1 && disk::exists(nested) &&
+		!disk::exists(other) && disk::exists(locked) && disk::exists(keep), "Win32 wildcard matches current level only");
+	Check(SetFileAttributesW(locked.c_str(), FILE_ATTRIBUTE_NORMAL), "reset read-only fixture");
+	Check(CParaFile::DeleteFile("temp/delete-one/child") == 0 && disk::exists(nested), "directory needs a trailing separator");
+	Check(CParaFile::DeleteFile("temp/delete-one/child/") == 1 && !disk::exists(nested.parent_path()) &&
+		disk::exists(keep), "explicit directory deletion");
+}
+
+static void CheckWindowsPaths(const disk::path& app, const disk::path& data)
+{
+	Check(CParaFile::GetCurDirectory(CParaFile::APP_DATABASE_DIR) == Path(app) + "/Database/", "database spelling");
+	const auto dev = app.parent_path() / "dev";
+	Put(dev / "script/sample.npl", "dev");
+	CParaFile::SetDevDirectory(Path(dev));
+	CParaFileInfo info;
+	const bool found = CParaFile::GetFileInfo("script/sample.npl", info);
+	CParaFile::SetDevDirectory("");
+	Check(found && info.m_sFullpath == Path(dev / "script/sample.npl") && info.m_dwFileAttributes != 0,
+		"development file metadata and resolved path");
+
+	const auto search = [](const std::string& root, const char* name) {
+		CSearchResult entries;
+		entries.InitSearch(root);
+		CFileUtils::FindDiskFiles(entries, entries.GetRootPath(), "*.probe", 0);
+		Check(entries.GetNumOfResult() == 1 && entries.GetItem(0) == std::string(name), ("relative result from " + root).c_str());
+	};
+	Put(app / "script/check.probe", "installed");
+	Put(data / "temp/scan/user.probe", "user");
+	search("./script/", "check.probe");
+	search("script", "check.probe");
+	search("script\\", "check.probe");
+	search(Path(app) + "/script/../script/", "check.probe");
+	search("./temp/scan/", "user.probe");
+	const auto deep = data / "temp" / std::string(140, 'x') / std::string(120, 'y');
+	Put(disk::path(WindowsLongPath(deep.wstring())) / "deep.probe", "long");
+	search(Path(deep) + "/./", "deep.probe");
+}
+
+static void CheckWindowsArchive(const disk::path& data)
+{
+	const auto path = Path(data / "timestamp.zip");
+	const auto src = data / "temp/stamp.dat";
+	Put(src, "stamp");
+	CZipWriter zip;
+	zip.InitNewZip(path.c_str());
+	zip.ZipAdd("win32-lookup.dat", Path(src).c_str());
+	Check(zip.CloseVerified(), "create Windows lookup archive");
+	auto* manager = CFileManager::GetInstance();
+	Check(manager->OpenArchive(path), "mount Windows lookup archive");
+	CParaFile entry;
+	const bool opened = entry.OpenFile("win32-lookup.dat  ") && entry.getSize() == 5;
+	entry.close();
+	manager->CloseArchive(path);
+	Check(opened, "trailing spaces in a package file lookup");
+
+	// DOS local time: 2020-01-02 03:04:06. Check before reading the file.
+	const DWORD stamp = (40u << 25) | (1u << 21) | (2u << 16) | (3u << 11) | (4u << 5) | 3u;
+	CParaFile target;
+	Check(target.CreateNewFile("temp/extracted.dat") && target.WriteString("stamp", 5) == 5 &&
+		target.WriteLastModifiedTime(stamp) && target.CloseChecked(), "apply archive time");
+	WIN32_FILE_ATTRIBUTE_DATA info{};
+	Check(GetFileAttributesExW((data / "temp/extracted.dat").c_str(), GetFileExInfoStandard, &info) &&
+		CompareFileTime(&info.ftCreationTime, &info.ftLastWriteTime) == 0 &&
+		CompareFileTime(&info.ftLastAccessTime, &info.ftLastWriteTime) == 0, "restore all three archive times");
+	SYSTEMTIME utc{};
+	Check(FileTimeToSystemTime(&info.ftLastWriteTime, &utc) && utc.wYear == 2020, "archive timestamp retained after close");
+}
+
+static void Run(const disk::path& fixture)
+{
+	CheckNplSaveSlices();
+	const auto app = fixture / "installation";
+	const auto data = fixture / "profile";
+	disk::create_directory(app);
+	disk::create_directory(data);
+	disk::current_path(app);
+	CFileUtils::SetWritablePath(Path(data));
+
+	const char* world = "worlds/Test/save.txt";
+	Put(app / world, "factory");
+	Put(app / "worlds/Test/original.txt", "legacy");
+	Check(CFileUtils::GetStringFromFile(world) == "factory", "installation fallback");
+	auto writer = CFileUtils::OpenFile(world, DiskFileMode::Write);
+	Check(writer.m_pFile && CFileUtils::WriteBytes(writer, "user", 4) == 4 && CFileUtils::CloseFile(writer), "relative save");
+	std::string actual;
+	Check(CFileUtils::FileExist2(world, &actual) && actual == Path(data / world), "FileExist2 user priority");
+	Check(CFileUtils::GetStringFromFile(world) == "user", "relative read after save");
+	Check(CFileUtils::GetStringFromFile("./WoRlDs\\Test//./save.txt") == "user", "case and slashes");
+	Check(CFileUtils::GetStringFromFile(Path(app / world)) == "factory", "explicit installation file unchanged");
+	Check(CFileUtils::GetFullPathForFilename(world) == Path(data / world), "absolute user path");
+	CParaFileInfo info;
+	Check(CFileUtils::GetFileInfo(world, info) && info.m_dwFileSize == 4 && info.m_sFullpath == actual, "file information");
+	Check(CFileUtils::GetFileSize(world) == 4, "disk size");
+	auto reader = CFileUtils::OpenFile(world, DiskFileMode::Read);
+	char bytes[5] = {};
+	Check(reader.m_pFile && CFileUtils::ReadBytes(reader, bytes, 4) == 4 && CFileUtils::CloseFile(reader) &&
+		std::string(bytes) == "user", "stream read");
+
+	for (const char* name : { "config/preferences.xml", "temp/cache.dat", "database/save.db", "userdata/file.txt", "log.txt" })
+	{
+		Put(data / name, "user");
+		Check(CFileUtils::FileExist(name) && !CFileUtils::FileExistRaw(name), "relative and raw probes");
+		Check(CFileUtils::GetStringFromFile(name) == "user", name);
+	}
+	for (const char* name : { "config/windows-update.xml", "script/load.lua", "shaders/effect.fx",
+		"worlds/Test/bad.DLL", "temp/load.lua", "config/override.hlsl", "bin64/PhysicsBT.dll" })
+	{
+		Put(app / name, "installed");
+		Put(data / name, "shadow");
+		Check(CFileUtils::GetStringFromFile(name) == "installed", name);
+	}
+	Check(CFileUtils::GetStringFromFile("CONFIG\\./Windows-Update.XML") == "installed", "installer policy aliases");
+	Check(!CFileUtils::FileExist("worlds/../config/preferences.xml"), "parent traversal");
+	Check(!CFileUtils::FileExist("worlds/.. /config/preferences.xml"), "Win32 parent alias");
+	Check(!CFileUtils::FileExist("config/preferences.xml::$DATA"), "alternate streams");
+
+	Put(data / "worlds/Test/new.txt", "new");
+	CSearchResult result;
+	result.InitSearch("worlds/Test/");
+	CFileUtils::FindDiskFiles(result, result.GetRootPath(), "*.txt", 0);
+	Check(result.GetNumOfResult() == 3, "merged search with duplicate suppression");
+	for (int i = 0; i < result.GetNumOfResult(); ++i)
+	{
+		const auto& name = result.GetItem(i);
+		const auto text = CFileUtils::GetStringFromFile(result.GetRootPath() + name);
+		Check((name == "save.txt" && text == "user" && result.GetItemData(i)->m_dwFileSize == 4) ||
+			(name == "new.txt" && text == "new") || (name == "original.txt" && text == "legacy"), "merged search read");
+	}
+	Check(!ListWorldFiles(result, "worlds/Test", true) && !result.GetNumOfResult(), "reject unreadable overlay source");
+	disk::remove(data / "worlds/Test/bad.DLL");
+	Check(ListWorldFiles(result, "worlds/Test", true) && result.GetNumOfResult() == 4, "strict merged world scan");
+	Check(WorldSizeBytes("worlds/Test") == 4 + 6 + 3 + 9, "streamed size with shadowed installed files");
+	Check(WorldSizeBytes(Path(data / "worlds/Test")) == 7, "physical size");
+	Check(WorldSizeBytes(Path(data / "absent")) < 0, "scan failure is not an empty world");
+	Check(WorldFreeBytes("worlds/Test/not-yet-created/deeper/") > 0 &&
+		WorldFreeBytes(Path(data / "worlds/Test/new.txt")) < 0 && WorldFreeBytes("") < 0, "volume space for new directory");
+	const auto raw = data / "worlds/Test/blockWorld.lastsave";
+	Put(raw / "0_0.raw", "data");
+	Put(raw / "1_0.region.xml", "region");
+	Put(raw / "0_0.raw.lod.scratch.writing", "in progress");
+	Check(!ListWorldFiles(result, Path(raw), false, 1) && !result.GetNumOfResult(), "reject truncated publication");
+	Check(ListWorldFiles(result, Path(raw), false, 2) && result.GetNumOfResult() == 2, "accept exact scan limit");
+	Check(!ListWorldFiles(result, Path(data / "missing"), false), "missing publication root");
+	Check(!ListWorldFiles(result, Path(raw / "0_0.raw"), false), "invalid publication root");
+	// Archive lookups can consult the asset manager when a source disappears.
+	CParaEngineAppBase application;
+	CheckExactDeletes(data);
+	CheckWindowsPaths(app, data);
+	CParaWorldAsset assets;
+	CheckWindowsArchive(data);
+	for (bool missing : {false, true})
+	{
+		CZipWriter backup;
+		backup.InitNewZip(Path(data / "snapshot.writing").c_str());
+		backup.ZipAdd("Test/blockWorld.lastsave/0_0.raw", Path(raw / "0_0.raw").c_str());
+		backup.ZipAdd("Test/region.xml", Path(raw / (missing ? "absent.xml" : "1_0.region.xml")).c_str());
+		Check(backup.CloseVerified() == !missing, "verify ZIP data, not just entry count");
+	}
+	CZipWriter broken;
+	broken.InitNewZip(Path(raw).c_str());
+	broken.ZipAdd("file", Path(raw / "0_0.raw").c_str());
+	Check(!broken.CloseVerified(), "unwritable ZIP destination");
+	result.InitSearch("config/");
+	CFileUtils::FindDiskFiles(result, result.GetRootPath(), "*.xml", 0);
+	Check(result.GetNumOfResult() == 2, "configuration enumeration");
+	for (int i = 0; i < result.GetNumOfResult(); ++i)
+		if (result.GetItem(i) == "windows-update.xml")
+			Check(result.GetItemData(i)->m_dwFileSize == 9, "user policy metadata shadowed installation");
+	CFileUtils::SetWritablePath(Path(app));
+	Check(CFileUtils::GetStringFromFile(world) == "factory", "switch back to installation");
+}
+
+static std::string ReadBytes(const char* path)
+{
+	auto data = CFileUtils::GetDataFromFile(path);
+	Check(!data.isNull(), path);
+	return std::string(reinterpret_cast<const char*>(data.GetBytes()), data.GetSize());
+}
+
+static constexpr auto world = "worlds/Test/";
+static constexpr auto dataFile = "worlds/Test/blockWorld/0_0.raw";
+static constexpr auto staging = "worlds/Test/blockWorld.lastsave/0_0.raw";
+static constexpr auto tagFile = "worlds/Test/tag.xml";
+static constexpr auto tagWriting = "worlds/Test/tag.xml.writing";
+static constexpr auto revisionFile = "worlds/Test/revision.xml";
+static constexpr auto installedOnly = "worlds/Test/blockWorld.lastsave/stale.raw";
+static constexpr auto newFile = "worlds/Test/blockWorld/5_6.raw";
+
+static void WriteFileBytes(const char* path, const std::string& bytes)
+{
+	CParaFile file;
+	Check(file.CreateNewFile(path) && file.WriteString(bytes) == static_cast<int>(bytes.size()) &&
+		file.CloseChecked(), path);
+}
+
+static void ModifyMetadata()
+{
+	// A tag can be replaced twice in one save. Rollback needs its first pre-image.
+	for (const char* text : {"intermediate", "partial"})
+	{
+		WriteFileBytes(tagWriting, text);
+		Check(CParaFile::MoveFile(tagWriting, tagFile), "replace tag");
+	}
+	Check(CFileUtils::DeleteFile(revisionFile), "delete revision");
+	Check(CParaFile::CopyFile(staging, newFile, true), "create new region");
+	WriteFileBytes(installedOnly, "temporary user copy");
+	Check(ReadBytes(tagFile) == "partial" && !CFileUtils::FileExist(revisionFile) &&
+		ReadBytes(newFile) == ReadBytes(staging) && ReadBytes(installedOnly) == "temporary user copy",
+		"expected partial overwrite, deletion and newly created files");
+}
+
+static void CheckRestoredFiles(const disk::path& profile)
+{
+	Check(ReadBytes(tagFile) == "committed" && ReadBytes(revisionFile) == "3", "restore metadata and deleted revision");
+	Check(!disk::exists(profile / tagWriting) && !disk::exists(profile / newFile), "remove uncommitted files");
+	Check(!disk::exists(profile / installedOnly) && ReadBytes(installedOnly) == "stale",
+		"remove user copy to reveal installed data");
+}
+
+static void CheckJournalIntegrity(const disk::path& profile)
+{
+	const auto journal = profile / "worlds/.pe-save-Test.v1";
+	const auto pending = journal / "pending";
+	const auto oldTag = pending / "old/tag.xml";
+	const auto marker = pending / "added/blockWorld/5_6.raw";
+	const auto index = pending / "index";
+	const auto head = pending / "head";
+	const auto spare = profile / "journal-fixture-copy";
+
+	Check(WorldSaveTransaction::Begin(world), "start corrupt journal test");
+	WriteFileBytes(revisionFile, "4");
+	WriteFileBytes(newFile, "created");
+	WriteFileBytes(tagFile, "updated");
+	auto unchanged = [&] {
+		Check(ReadBytes(revisionFile) == "4" && ReadBytes(newFile) == "created" &&
+			ReadBytes(tagFile) == "updated" && disk::exists(pending / "old/revision.xml"),
+			"invalid journal must not restore any target or consume a record");
+	};
+	// The corrupted record is last, after a replacement and a creation.
+	Put(oldTag, "trunc");
+	Check(!WorldSaveTransaction::Finish(false), "reject truncated before-image");
+	unchanged();
+	Put(oldTag, "corrupted"); // same length as "committed"
+	Check(!WorldSaveTransaction::Recover(world) && !WorldSaveTransaction::Begin(world),
+		"reject changed bytes, including when starting a subsequent save");
+	unchanged();
+	Put(oldTag, "committed");
+	for (const auto& record : {oldTag, marker, index, head})
+	{
+		disk::rename(record, spare);
+		Check(!WorldSaveTransaction::Recover(world), "reject missing image, marker or manifest");
+		unchanged();
+		disk::rename(spare, record);
+	}
+	for (const auto& file : {index, head})
+	{
+		disk::copy_file(file, spare);
+		disk::resize_file(file, disk::file_size(file) - 1);
+		Check(!WorldSaveTransaction::Recover(world), "reject torn journal metadata");
+		unchanged();
+		disk::rename(spare, file);
+	}
+	const auto extra = pending / "added/unexpected.xml";
+	Put(extra, "");
+	Check(!WorldSaveTransaction::Recover(world), "reject unrecorded marker");
+	unchanged();
+	disk::remove(extra);
+	Check(WorldSaveTransaction::Recover(world) && !disk::exists(pending), "retry after repairing journal");
+	CheckRestoredFiles(profile);
+
+	// A crash can leave an unpublished row after the last complete index.
+	Check(WorldSaveTransaction::Begin(world), "start unpublished tail test");
+	WriteFileBytes(tagFile, "changed");
+	Put(pending / "draft", "interrupted");
+	std::ofstream(index, std::ios::binary | std::ios::app) << "torn";
+	Check(WorldSaveTransaction::Finish(false), "recover prior complete records despite interrupted append");
+	CheckRestoredFiles(profile);
+
+	// The head may already be published while the final backup is still
+	// staged. Its live target was never touched.
+	Check(WorldSaveTransaction::Begin(world), "start unpublished image test");
+	WriteFileBytes(tagFile, "changed");
+	Check(WorldSaveTransaction::Protect(revisionFile), "prepare last image");
+	disk::rename(pending / "old/revision.xml", pending / "draft");
+	Check(WorldSaveTransaction::Finish(false), "recover prepared image before publication");
+	CheckRestoredFiles(profile);
+
+	// Old pending records have no integrity information. Do not silently
+	// promote them. A leftover committed directory is cleanup-only.
+	Put(oldTag, "legacy");
+	Check(!WorldSaveTransaction::Recover(world) && disk::exists(oldTag), "preserve unverifiable legacy journal");
+	CheckRestoredFiles(profile);
+	disk::rename(pending, journal / "done");
+	Check(WorldSaveTransaction::Recover(world) && !disk::exists(journal / "done"), "clean legacy committed journal");
+	CheckRestoredFiles(profile);
+}
+
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+static void MeasureRollbackCallbacks(const char* dir)
+{
+	using Tx = WorldSaveTransaction;
+	using Clock = std::chrono::steady_clock;
+	const auto owner = std::this_thread::get_id();
+	constexpr int count = 65536;
+	for (bool wait : {true, false})
+	{
+		// Model the region-cache lookup and dirty-bit update with a fixed
+		// permutation. Do not include setup, disk replay or idle polls.
+		std::map<int, bool> dirty;
+		for (int i = 0; i < count; ++i) dirty.emplace(i, false);
+		Check(Tx::Begin(dir), "begin callback measurement");
+		int visited = 0;
+		bool ordered = true;
+		Clock::time_point firstCallback;
+		for (int i = 0; i < count; ++i)
+		{
+			Tx::OnRollback([&, i] {
+				if (i == 0) firstCallback = Clock::now();
+				const int key = (i * 25173 + 13849) & (count - 1);
+				const auto entry = dirty.find(key);
+				if (visited != i || std::this_thread::get_id() != owner ||
+					entry == dirty.end() || entry->second) ordered = false;
+				else entry->second = true;
+				++visited;
+			});
+		}
+		Check(Tx::StartRollback(), "start callback measurement");
+		int batches = 0;
+		double peak = 0, total = 0;
+		int result;
+		do
+		{
+			const int before = visited;
+			const auto start = Clock::now();
+			result = Tx::PollWork(wait);
+			const auto end = Clock::now();
+			if (visited > before)
+			{
+				const double ms = std::chrono::duration<double, std::milli>(end - (before ? start : firstCallback)).count();
+				++batches;
+				total += ms;
+				if (ms > peak) peak = ms;
+			}
+			else if (result == 0) Sleep(1);
+			if (result == 0)
+				Check(!wait && Tx::Active() && Tx::WorkPending() && !Tx::Owns(dir), "retain callback ownership");
+		} while (result == 0);
+		Check(result == 1 && visited == count && ordered && !Tx::Active() && !Tx::WorkPending() &&
+			(wait ? batches == 1 : batches > 1), "each dirty bit restored once in order on the owner");
+		std::printf("WORLD_SAVE_ROLLBACK mode=%s callbacks=%d batches=%d peak_ms=%.3f total_ms=%.3f\n",
+			wait ? "drain" : "sliced", visited, batches, peak, total);
+	}
+}
+
+static void CheckAsyncJournal(const disk::path& profile)
+{
+	using Tx = WorldSaveTransaction;
+	const char* dir = "worlds/AsyncJournal/";
+	const char* tag = "worlds/AsyncJournal/tag.xml";
+	// A single locked output must fail a grouped flush. The other files
+	// must all be recoverable even when their own flushes succeeded.
+	for (bool fail : {true, false})
+	{
+		Check(Tx::Begin(dir), "start grouped flush");
+		for (int i = 0; i < 8; ++i)
+		{
+			auto name = std::string(dir) + std::to_string(i) + ".xml";
+			Put(profile / name, "old");
+			Check(Tx::Protect(name), "protect grouped output");
+			Put(profile / name, "new");
+		}
+		HANDLE held = INVALID_HANDLE_VALUE;
+		if (fail)
+		{
+			held = CreateFileW((profile / dir / "4.xml").c_str(), GENERIC_READ, FILE_SHARE_READ,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			Check(held != INVALID_HANDLE_VALUE, "lock for grouped flush");
+		}
+		Check(Tx::StartWork({}, true), "start grouped seal");
+		const int result = Tx::PollWork(true);
+		if (fail)
+		{
+			CloseHandle(held);
+			Check(result == -1 && Tx::StartRollback() && Tx::PollWork(true) == 1, "recover grouped flush failure");
+		}
+		else Check(result == 1, "grouped flush succeeded");
+		for (int i = 0; i < 8; ++i)
+			Check(ReadBytes((std::string(dir) + std::to_string(i) + ".xml").c_str()) == (fail ? "old" : "new"),
+				"all grouped output bytes");
+	}
+	Put(profile / tag, "original");
+	const auto owner = std::this_thread::get_id();
+	int rollbacks = 0;
+	std::thread::id restored;
+	auto rollback = [&] { ++rollbacks; restored = std::this_thread::get_id(); };
+	auto guarded = [&] {
+		return Tx::Active() && !Tx::Owns(dir) && !Tx::Begin(dir) && !Tx::Finish(true) &&
+			!Tx::Protect("worlds/ASYNCJOURNAL/./tag.xml") && !CFileUtils::DeleteFile(tag) &&
+			Tx::Protect("worlds/AsyncJournal2/tag.xml") && Tx::Protect("temp/settings.xml");
+	};
+	Check(Tx::StartBegin(dir) && Tx::WorkPending() && guarded() && !Tx::StartBegin(dir) &&
+		!Tx::Recover(dir) && !Tx::Pause(true) && !Tx::StartWork({}, true) && !Tx::StartRollback() &&
+		Tx::PollWork(true) == -1, "pending begin is guarded until accepted by its owner");
+	bool blocked = false;
+	std::thread contender([&] {
+		const auto alias = Path(profile / "worlds/ASYNCJOURNAL");
+		blocked = !Tx::Recover(alias) && !Tx::Begin(alias) && !Tx::StartBegin(alias) &&
+			Tx::PollBegin(true) == -1 && !CFileUtils::DeleteFile(tag) && Tx::Protect("temp/settings.xml");
+	});
+	contender.join();
+	Check(blocked && Tx::PollBegin(true) == 1 && !Tx::WorkPending() && Tx::PollBegin(false) == -1 &&
+		Tx::Owns(dir) && Tx::Pause(true), "accept one async begin and pause before backup");
+	Check(guarded() && !Tx::StartWork({}, true) && !Tx::StartRollback() && Tx::Pause(false) && Tx::Owns(dir),
+		"paused world write guard");
+	Tx::OnRollback(rollback);
+	// Keep the handoff open deterministically without relying on disk speed.
+	std::promise<void> release;
+	auto gate = release.get_future().share();
+	Check(Tx::StartWork([=] {
+		if (gate.wait_for(std::chrono::seconds(10)) != std::future_status::ready) return false;
+		if (std::this_thread::get_id() == owner || !Tx::Owns(dir) || Tx::Finish(false)) return false;
+		WriteFileBytes(tag, "staged");
+		return true;
+	}, false), "start journal work");
+	const bool protectedWorld = Tx::WorkPending() && Tx::PollBegin(false) == -1 && Tx::PollWork(false) == 0 && guarded() &&
+		!Tx::Pause(false) && !Tx::StartWork({}, true) && !Tx::StartRollback();
+	release.set_value();
+	Check(Tx::PollWork(true) == 1 && protectedWorld && !Tx::WorkPending() && Tx::Owns(dir) &&
+		ReadBytes(tag) == "staged", "handoff guards and owner resume");
+	Check(Tx::Finish(false) && rollbacks == 1 && restored == owner && ReadBytes(tag) == "original",
+		"cancel after successful staging");
+
+	for (bool raise : {false, true})
+	{
+		Check(Tx::Begin(dir), "begin failing worker");
+		Tx::OnRollback(rollback);
+		const int before = rollbacks;
+		Check(Tx::StartWork([=] {
+			WriteFileBytes(tag, "partial");
+			if (raise) throw std::runtime_error("injected worker failure");
+			return false;
+		}, raise), "dispatch failing worker");
+		Check(Tx::PollWork(true) == -1 && Tx::Owns(dir) && rollbacks == before && ReadBytes(tag) == "partial",
+			"failed work must return the journal to the owner");
+		Check(Tx::StartRollback() && Tx::WorkPending() && guarded() && !Tx::StartRollback() &&
+			rollbacks == before, "failed worker permits one rollback with the original lock");
+		const auto started = GetTickCount64();
+		int status;
+		while ((status = Tx::PollWork(false)) == 0)
+		{
+			Check(GetTickCount64() - started < 20000 && rollbacks == before, "async rollback timeout");
+			Sleep(1);
+		}
+		Check(status == 1 && !Tx::Active() && !Tx::WorkPending() && Tx::PollWork(true) == -1 &&
+			rollbacks == before + 1 && restored == owner && ReadBytes(tag) == "original",
+			"failed worker restores on disk and returns callbacks to the original thread once");
+	}
+
+	Check(Tx::Begin(dir), "begin failed async flush");
+	WriteFileBytes(tag, "unsealed");
+	HANDLE lock = CreateFileW((profile / tag).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	Check(lock != INVALID_HANDLE_VALUE, "lock pending async data");
+	const bool denied = Tx::StartWork({}, true) && Tx::PollWork(true) == -1;
+	CloseHandle(lock);
+	Check(denied && Tx::StartRollback() && Tx::PollWork(true) == 1 && !Tx::Active() &&
+		ReadBytes(tag) == "original", "failed async seal can be rolled back");
+
+	Check(Tx::Begin(dir), "begin interrupted async rollback");
+	WriteFileBytes(tag, "blocked");
+	bool guardedCallback = false;
+	Tx::OnRollback([&] {
+		guardedCallback = guarded() && !Tx::StartRollback() && Tx::PollWork(false) == -1 && Tx::PollWork(true) == -1;
+		throw std::runtime_error("injected rollback callback failure");
+	});
+	int resumed = 0;
+	for (int i = 0; i < 32768; ++i) Tx::OnRollback([&] { ++resumed; });
+	Tx::OnRollback(rollback);
+	lock = CreateFileW((profile / tag).c_str(), GENERIC_READ, FILE_SHARE_READ,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	Check(lock != INVALID_HANDLE_VALUE, "hold replacement target open");
+	Check(Tx::StartRollback(), "start failed replay with many callbacks");
+	const auto replayStart = GetTickCount64();
+	while (!resumed)
+	{
+		Check(Tx::PollWork(false) == 0 && GetTickCount64() - replayStart < 20000, "wait for first callback batch");
+		if (!resumed) Sleep(1);
+	}
+	const bool suspended = resumed < 32768 && rollbacks == 3 && guarded() && Tx::WorkPending() &&
+		!Tx::Recover(dir) && !Tx::StartRollback() && !Tx::Pause(false);
+	const bool pending = Tx::PollWork(true) == -1 && resumed == 32768 && !Tx::Active() &&
+		!Tx::WorkPending() && !Tx::StartRollback() && Tx::PollWork(true) == -1;
+	const bool failedBegin = Tx::StartBegin(dir) && Tx::PollBegin(true) == -1 &&
+		!Tx::WorkPending() && !Tx::Active() && !Tx::Finish(false);
+	CloseHandle(lock);
+	Check(suspended && pending && failedBegin && guardedCallback && rollbacks == 4 && restored == owner && ReadBytes(tag) == "blocked",
+		"blocked replay terminates and runs remaining callbacks under guard");
+	Check(Tx::StartBegin(dir), "retry async begin after releasing the locked target");
+	const auto beginStart = GetTickCount64();
+	int beginResult;
+	while ((beginResult = Tx::PollBegin(false)) == 0)
+	{
+		Check(GetTickCount64() - beginStart < 20000, "async begin timeout");
+		Sleep(1);
+	}
+	Check(beginResult == 1 && Tx::Owns(dir) && ReadBytes(tag) == "original" && rollbacks == 4,
+		"async begin replays the preserved record without repeating callbacks");
+	WriteFileBytes(tag, "reopened");
+	Check(Tx::Finish(false) && ReadBytes(tag) == "original", "new journal captures the recovered file again");
+
+	bool dispatched = false;
+	std::thread abandoned([&] { dispatched = Tx::StartBegin(dir); });
+	abandoned.join();
+	const auto exitStart = GetTickCount64();
+	while (Tx::Active())
+	{
+		Check(GetTickCount64() - exitStart < 20000, "abandoned begin timeout");
+		Sleep(1);
+	}
+	Check(dispatched && Tx::Recover(dir), "owner exit releases an uncollected begin for recovery");
+
+	Check(Tx::Begin(dir), "begin async commit");
+	Tx::OnRollback(rollback);
+	Check(Tx::StartWork([=] { WriteFileBytes(tag, "published"); return true; }, true), "dispatch async seal");
+	const auto start = GetTickCount64();
+	int result;
+	while ((result = Tx::PollWork(false)) == 0)
+	{
+		Check(GetTickCount64() - start < 20000, "async commit timeout");
+		Sleep(1);
+	}
+	Check(result == 1 && !Tx::Active() && !Tx::WorkPending() && rollbacks == 4 &&
+		Tx::Recover(dir) && ReadBytes(tag) == "published", "successful async seal persists and releases the lock");
+	MeasureRollbackCallbacks(dir);
+}
+
+class AsyncSaveTestWorld : public CBlockWorld
+{
+public:
+	BlockRegion region;
+	std::vector<std::unique_ptr<BlockRegion>> extra;
+	const std::thread::id owner = std::this_thread::get_id();
+	int cached = 0;
+	bool ownerOnly = true;
+
+	void CacheDistantRegion(BlockRegion& saved, const std::string& raw) override
+	{
+		if (raw.empty()) return;
+		ownerOnly = ownerOnly && std::this_thread::get_id() == owner && !saved.IsModified();
+		++cached;
+	}
+
+	void AddRegions(int count)
+	{
+		m_requiresExtendedHeight = true;
+		for (int i = 1; i < count; ++i)
+		{
+			extra.emplace_back(std::make_unique<BlockRegion>(i % 64, i / 64, this));
+			m_pRegions[i] = m_regionCache[i] = extra.back().get();
+		}
+	}
+	AsyncSaveTestWorld() : region(0, 0, this)
+	{
+		GetWorldInfo().ResetWorldName("worlds/AsyncTest/worldconfig.txt");
+		m_pRegions[0] = &region;
+		m_regionCache[0] = &region;
+	}
+	~AsyncSaveTestWorld()
+	{
+		AsyncWorldSave::Release();
+		m_regionCache.clear();
+		m_pRegions[0] = nullptr;
+	}
+};
+
+static void WaitForSnapshot()
+{
+	int percent = 0;
+	const auto start = GetTickCount64();
+	while (percent < 100)
+	{
+		const int next = AsyncWorldSave::Poll();
+		Check(next >= percent && next <= 100, "snapshot failed or progress went backwards");
+		Check(GetTickCount64() - start < 20000, "snapshot timeout");
+		percent = next;
+		if (percent < 100) Sleep(1);
+	}
+}
+
+static void CheckRegionBatches(const disk::path& profile)
+{
+	using Tx = WorldSaveTransaction;
+	using Clock = std::chrono::steady_clock;
+	AsyncSaveTestWorld blocks;
+	constexpr int count = 64;
+	const char* dir = "worlds/RawBatches/";
+	auto& info = blocks.GetWorldInfo();
+	info.ResetWorldName("worlds/RawBatches/worldconfig.txt");
+	disk::create_directories(profile / info.GetBlockGameSaveDir(true));
+	blocks.AddRegions(count);
+	const auto material = profile / info.GetBlockMaterialFileName(true);
+	const auto height = profile / info.GetBlockGameSaveDir(true) / "extended-height.xml";
+	auto raw = [&](int i) { return info.GetBlockRegionFileName(i, 0, true); };
+	for (int i = 0; i < count; ++i)
+	{
+		auto* region = blocks.GetRegion(i, 0);
+		region->SetChunkColumnTimeStamp(0, 0, i + 1);
+		region->SetModified(true);
+	}
+	auto prepare = [&](bool precapture = false) {
+		blocks.cached = 0;
+		Check(AsyncWorldSave::Start(&blocks), "prepare RAW batch");
+		WaitForSnapshot();
+		Check(AsyncWorldSave::PreparedCount() == count && AsyncWorldSave::Arm(&blocks) && Tx::Begin(dir), "arm RAW batch");
+		if (precapture) Check(AsyncWorldSave::PrepareUndo() && Tx::PollWork(true) == 1, "prepare all RAW before-images");
+	};
+	auto rollback = [&] {
+		Check(Tx::StartRollback() && Tx::PollWork(true) == 1, "restore RAW batch");
+		AsyncWorldSave::Release();
+		for (int i = 0; i < count; ++i)
+			Check(blocks.GetRegion(i, 0)->IsModified() && !disk::exists(profile / raw(i)), "restore RAW and dirty bit");
+		Check(!disk::exists(material) && !disk::exists(height), "restore native metadata");
+	};
+	// Cancel after preparation but before publishing any files. A retry
+	// may use the same world immediately while old scratch files retire.
+	prepare();
+	const auto parent = (profile / dir).parent_path().parent_path();
+	disk::path abandoned;
+	for (const auto& file : disk::directory_iterator(parent))
+		if (file.path().filename().string().find(".pe-prep-") == 0 && disk::exists(file.path() / "63.raw"))
+			abandoned = file.path();
+	Check(!abandoned.empty(), "find unpublished RAW batch");
+	rollback();
+	std::vector<std::string> expected;
+	for (bool deferred : {false, true})
+	{
+		prepare(true); // Compare publication alone with identical prepared journals.
+		double peak = 0, total = 0;
+		int calls = 0, workers = 0;
+		const auto start = Clock::now();
+		auto measure = [&](auto call) {
+			const auto before = Clock::now();
+			const auto result = call();
+			const double ms = std::chrono::duration<double, std::milli>(Clock::now() - before).count();
+			total += ms;
+			if (ms > peak) peak = ms;
+			++calls;
+			return result;
+		};
+		if (!deferred)
+			Check(measure([&] { return blocks.SaveToFile(true); }), "synchronous prepared RAW baseline");
+		else
+		{
+			for (;;)
+			{
+				const int step = measure(AsyncWorldSave::StepRegions);
+				Check(step >= 0, "step prepared RAW batch");
+				if (step == 1) break;
+				if (step == 2)
+				{
+					++workers;
+					Check(!AsyncWorldSave::Publish(false) && Tx::PollWork(true) == 1 &&
+						blocks.region.IsModified() && !blocks.cached, "worker must not update live regions");
+				}
+				else Check(Tx::Pause(true) && Tx::Pause(false), "suspend RAW owner slice");
+			}
+			Check(workers == 1 && !disk::exists(material) && !disk::exists(height), "one RAW batch and deferred headers");
+			Check(measure([] { return AsyncWorldSave::Publish(false); }) && Tx::PollWork(true) == 1, "write native headers");
+		}
+		const double wall = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+		Check(AsyncWorldSave::ConsumedCount() == count && blocks.cached == count && blocks.ownerOnly &&
+			disk::exists(material) && disk::exists(height), "accept RAW once on the owner and publish both headers");
+		for (int i = 0; i < count; ++i)
+		{
+			const auto bytes = ReadBytes(raw(i).c_str());
+			if (!deferred) expected.push_back(bytes);
+			Check(!blocks.GetRegion(i, 0)->IsModified() && bytes.size() > 14 && bytes == expected[i], "RAW bytes match");
+		}
+		std::printf("WORLD_SAVE_RAW mode=%s regions=%d calls=%d peak_ms=%.3f owner_ms=%.3f wall_ms=%.3f\n",
+			deferred ? "worker" : "synchronous", count, calls, peak, total, wall);
+		rollback();
+	}
+	prepare();
+	blocks.region.SetChunkColumnTimeStamp(0, 0, 81);
+	int step;
+	while ((step = AsyncWorldSave::StepRegions()) == 0) {}
+	Check(step == 2 && Tx::PollWork(true) == 1, "recapture edited RAW on worker path");
+	BlockRegion decoded(0, 0, &blocks);
+	Check(BlockRegion::LoadFromFile_s(&decoded, raw(0).c_str()) == S_OK && decoded.GetChunkColumnTimeStamp(0, 0) == 81,
+		"latest edit is present in the published RAW");
+	// The last region changes after its move, before the owner accepts it.
+	blocks.GetRegion(count - 1, 0)->SetChunkColumnTimeStamp(0, 0, 82);
+	while ((step = AsyncWorldSave::StepRegions()) == 0) {}
+	Check(step == -1 && !AsyncWorldSave::Publish(false) && !AsyncWorldSave::Seal() &&
+		blocks.GetRegion(count - 1, 0)->IsModified(), "stale receipt cannot clear a new edit or seal");
+	rollback();
+
+	for (int i = 0; i < 500 && disk::exists(abandoned); ++i)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	Check(!disk::exists(abandoned), "remove unconsumed scratch files after early rollback");
+
+	// Fail the second move after the first RAW was already replaced.
+	Put(profile / raw(1), "previous");
+	prepare();
+	HANDLE lock = CreateFileW((profile / raw(1)).c_str(), GENERIC_READ, FILE_SHARE_READ,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	Check(lock != INVALID_HANDLE_VALUE, "lock second RAW");
+	while ((step = AsyncWorldSave::StepRegions()) == 0) {}
+	const int outcome = step == 2 ? Tx::PollWork(true) : 0;
+	CloseHandle(lock);
+	Check(outcome == -1 && !blocks.cached && disk::exists(profile / raw(0)) &&
+		!AsyncWorldSave::Publish(false) && Tx::StartRollback() && Tx::PollWork(true) == 1,
+		"failed RAW move rolls back the partial batch without touching live regions");
+	AsyncWorldSave::Release();
+	Check(!disk::exists(profile / raw(0)) && ReadBytes(raw(1).c_str()) == "previous" && blocks.region.IsModified(),
+		"partial batch restored previous files and retained edits");
+}
+
+static void CheckAsyncSave(const disk::path& profile)
+{
+	Check(AsyncWorldSave::EscapeXmlPart("a  b   c    d\r\n\t<&>\"'", false) ==
+		"a &#32;b &#32; c &#32; &#32;d&#13;&#10;\t&lt;&amp;&gt;\"'", "text escaping");
+	Check(AsyncWorldSave::EscapeXmlPart("\r\n\t  <&>\"'", true) ==
+		"\r\n\t  &lt;&amp;&gt;&quot;&apos;", "attribute escaping");
+	CheckAsyncJournal(profile);
+	CheckRegionBatches(profile);
+	AsyncSaveTestWorld blocks;
+	auto& region = blocks.region;
+	const char* dir = "worlds/AsyncTest/";
+	const char* file = "worlds/AsyncTest/blockWorld.lastsave/0_0.raw";
+	disk::create_directories(profile / dir / "blockWorld.lastsave");
+	region.SetChunkColumnTimeStamp(0, 0, 19);
+	region.SetModified(true);
+	Check(AsyncWorldSave::Start(&blocks) && !AsyncWorldSave::Start(&blocks), "exclusive snapshot");
+	Check(AsyncWorldSave::IsCapturing() && !AsyncWorldSave::Arm(&blocks) &&
+		AsyncWorldSave::PreparedCount() == 0 && AsyncWorldSave::IsCapturing(), "defer capture until poll");
+	AsyncWorldSave::Release();
+	Check(!AsyncWorldSave::IsCapturing() && AsyncWorldSave::Poll() == -1 && region.IsModified() &&
+		!disk::exists(profile / file), "cancel queued capture without publishing");
+	Check(AsyncWorldSave::Start(&blocks) && AsyncWorldSave::IsCapturing(), "restart after capture cancellation");
+	WaitForSnapshot();
+	Check(!AsyncWorldSave::IsCapturing() && region.IsModified() && !disk::exists(profile / file),
+		"prepare does not publish or clear dirty state");
+	Check(AsyncWorldSave::PreparedCount() == 1 && AsyncWorldSave::Arm(&blocks), "prepared region");
+	Check(WorldSaveTransaction::Begin(dir) && blocks.SaveToFile(true), "quick publish in outer transaction");
+	Check(AsyncWorldSave::ConsumedCount() == 1 && disk::exists(profile / file), "consumed prepared bytes");
+	Check(WorldSaveTransaction::Finish(false), "rollback prepared save");
+	AsyncWorldSave::Release();
+	Check(region.IsModified() && !disk::exists(profile / file), "rollback retains edits");
+
+	const auto lod = profile / dir / "blockWorld.lastsave/0_0.raw.lod";
+	Put(lod, "transient worker cache");
+	Check(AsyncWorldSave::Start(&blocks), "retry snapshot");
+	WaitForSnapshot();
+	Check(AsyncWorldSave::Arm(&blocks) && WorldSaveTransaction::Begin(dir), "start async publish");
+	Check(AsyncWorldSave::PrepareUndo() && WorldSaveTransaction::PollWork(true) == 1, "prepare region undo");
+	Check(blocks.SaveToFile(true) && !blocks.UnloadRegion(0, 0, 0, false), "retain region until seal");
+	const char* metadata = "worlds/AsyncTest/blockWorld.lastsave/extra.xml";
+	const auto xml = "<state>" + std::string(65536, 'x') + "</state>";
+	Check(AsyncWorldSave::QueueText(metadata, xml, true) == 1 && !disk::exists(profile / metadata),
+		"defer compressed metadata");
+	const char* privateFile = "worlds/AsyncTest/blockWorld.lastsave/private.xml";
+	Check(AsyncWorldSave::QueuePrivateXml(privateFile, xml) == 1 && !disk::exists(profile / privateFile),
+		"defer private metadata");
+	const char* zippedParts = "worlds/AsyncTest/compressed-parts.xml";
+	const char* privateParts = "worlds/AsyncTest/private-parts.xml";
+	const char* plainParts = "worlds/AsyncTest/plain-parts.xml";
+	Check(!AsyncWorldSave::AppendPart(xml, true) && WorldSaveTransaction::Pause(true) &&
+		AsyncWorldSave::BeginParts(plainParts, false, false) == -1 && WorldSaveTransaction::Pause(false),
+		"reject orphan parts and paused begins");
+	auto queueParts = [&](const char* name, bool compress, bool privateXml) {
+		Check(AsyncWorldSave::BeginParts(name, compress, privateXml) == 1 &&
+			AsyncWorldSave::AppendPart(xml.substr(0, 3), false), "start a split XML tag");
+		Check(WorldSaveTransaction::Pause(true) && !AsyncWorldSave::AppendPart("unexpected", true) &&
+			WorldSaveTransaction::Pause(false), "reject paused appends without disturbing the save");
+		Check(AsyncWorldSave::BeginParts(name, false, false) == -1 &&
+			AsyncWorldSave::QueueText(name, "interleaved", false) == -1 &&
+			!AsyncWorldSave::Publish(true) && !AsyncWorldSave::Seal() && !disk::exists(profile / name),
+			"no interleaving or publication of unfinished parts");
+		Check(AsyncWorldSave::AppendPart(xml.substr(3, 32768), false) &&
+			AsyncWorldSave::AppendPart(xml.substr(32771), true) && !disk::exists(profile / name),
+			"defer completed parts to the worker");
+	};
+	queueParts(zippedParts, true, false);
+	queueParts(privateParts, true, true);
+	queueParts(plainParts, false, false);
+	Check(AsyncWorldSave::Publish(true) && WorldSaveTransaction::PollWork(true) == 1 &&
+		AsyncWorldSave::PublishedSize() > 0, "publish and measure on worker");
+	const auto zipped = ReadBytes(metadata);
+	Check(zipped.size() > 4 && zipped.substr(0, 2) == "PK" && zipped == ReadBytes("worlds/AsyncTest/blockWorld/extra.xml"),
+		"metadata published before seal");
+	const auto encoded = ReadBytes(privateFile);
+	Check(!encoded.empty() && encoded != xml && encoded != zipped &&
+		encoded == ReadBytes("worlds/AsyncTest/blockWorld/private.xml"), "private XML published before seal");
+	Check(ReadBytes(zippedParts) == zipped && ReadBytes(privateParts) == encoded && ReadBytes(plainParts) == xml,
+		"split XML matches single-string writes in all formats");
+	const char* version = "worlds/AsyncTest/revision.xml";
+	Check(AsyncWorldSave::QueueText(version, "12", false) == 1 && !disk::exists(profile / version) &&
+		AsyncWorldSave::Seal() && WorldSaveTransaction::PollWork(true) == 1 &&
+		!WorldSaveTransaction::Active() && ReadBytes(version) == "12", "seal revision after metadata");
+	Check(!region.IsModified() && AsyncWorldSave::ConsumedCount() == 1, "dirty cleared only after publication");
+	AsyncWorldSave::Release();
+	Check(AsyncWorldSave::Start(&blocks) && AsyncWorldSave::Arm(&blocks) && WorldSaveTransaction::Begin(dir),
+		"start failed parts save without dirty regions");
+	Check(AsyncWorldSave::BeginParts(plainParts, false, false) == 1 &&
+		AsyncWorldSave::AppendPart("prefix", false) && !AsyncWorldSave::AppendPart("", false) &&
+		!AsyncWorldSave::AppendPart("suffix", true) && !AsyncWorldSave::Publish(false) && !AsyncWorldSave::Seal(),
+		"failed part invalidates the entire document");
+	Check(WorldSaveTransaction::Finish(false) && ReadBytes(plainParts) == xml, "failed parts preserve previous bytes");
+	AsyncWorldSave::Release();
+	Check(disk::exists(lod) && !disk::exists(profile / dir / "blockWorld/0_0.raw.lod"), "worker cache excluded from publication");
+	const auto original = ReadBytes(file);
+	Check(original == ReadBytes("worlds/AsyncTest/blockWorld/0_0.raw"), "full and staged match");
+	BlockRegion loaded(0, 0, &blocks);
+	Check(BlockRegion::LoadFromFile_s(&loaded, file) == S_OK && loaded.GetChunkColumnTimeStamp(0, 0) == 19,
+		"prepared RAW round trip");
+	region.SetChunkColumnTimeStamp(0, 0, 21);
+	region.SetModified(true);
+	Check(AsyncWorldSave::Start(&blocks), "start before concurrent edit");
+	const auto captured = region.GetSaveGeneration();
+	region.SetChunkColumnTimeStamp(0, 0, 22);
+	Check(captured != region.GetSaveGeneration(), "timestamp invalidates snapshot");
+	const auto beforeLoad = region.GetSaveGeneration();
+	region.SetLocked(true);
+	region.LoadBlockAsync(0, 1, 0, 0, 0);
+	region.SetLocked(false);
+	Check(beforeLoad != region.GetSaveGeneration(), "script chunk batch invalidates snapshot");
+	WaitForSnapshot();
+	Check(ReadBytes(file) == original && AsyncWorldSave::Arm(&blocks) && blocks.SaveToFile(true),
+		"latest edit publish");
+	Check(AsyncWorldSave::PreparedCount() == 0 && AsyncWorldSave::ConsumedCount() == 0,
+		"edit before first slice skips stale capture");
+	AsyncWorldSave::Release();
+	BlockRegion latest(0, 0, &blocks);
+	Check(BlockRegion::LoadFromFile_s(&latest, file) == S_OK && latest.GetChunkColumnTimeStamp(0, 0) == 22,
+		"edit during preparation retained");
+	const auto final = ReadBytes(file);
+	region.SetChunkColumnTimeStamp(0, 0, 23);
+	region.SetModified(true);
+	Check(AsyncWorldSave::Start(&blocks), "start cancelled save");
+	AsyncWorldSave::Release();
+	Check(!AsyncWorldSave::Arm(&blocks) && region.IsModified() && ReadBytes(file) == final, "cancel without publication");
+
+	// Force a slice boundary independently of machine speed. An edit while
+	// suspended must invalidate the cursor, and a fresh retry must encode
+	// the same RAW payload as an uninterrupted capture.
+	using Clock = std::chrono::steady_clock;
+	const auto expired = (Clock::time_point::min)();
+	const auto unlimited = (Clock::time_point::max)();
+	std::shared_ptr<RegionSaveCursor> cursor;
+	RegionSaveSnapshot abandoned, sliced, uninterrupted;
+	Check(region.CaptureSaveSnapshot(abandoned, cursor, expired) && cursor, "pause region serialization");
+	region.SetChunkColumnTimeStamp(0, 0, 24);
+	Check(!region.CaptureSaveSnapshot(abandoned, cursor, unlimited), "reject stale partial snapshot");
+	cursor.reset();
+	Check(region.CaptureSaveSnapshot(sliced, cursor, expired) && cursor &&
+		region.CaptureSaveSnapshot(sliced, cursor, unlimited) && !cursor, "restart and resume a single region");
+	Check(region.CaptureSaveSnapshot(uninterrupted, cursor, unlimited) && !cursor &&
+		!sliced.bytes.empty() && sliced.bytes == uninterrupted.bytes && sliced.generation == uninterrupted.generation &&
+		region.IsModified() && ReadBytes(file) == final, "sliced RAW matches uninterrupted capture without publication");
+}
+#endif
+
+static void CheckIncrementalPublish(CBlockWorld& blocks, const disk::path& profile)
+{
+	const auto stage = (profile / staging).parent_path();
+	const auto full = (profile / dataFile).parent_path();
+	const auto old = profile / "worlds/.pe-save-Test.v1/pending/old/blockWorld";
+	const auto name = [](int index) { return "increment-" + std::to_string(index) + ".xml"; };
+	for (int i = 0; i < 128; ++i)
+	{
+		Put(stage / name(i), i == 0 ? "" : "same");
+		Put(full / name(i), i == 0 ? "" : "same");
+	}
+	// A quick save can change a region before the next full save. A size
+	// and timestamp match alone cannot establish that it was published.
+	Put(stage / name(93), "edit");
+	disk::last_write_time(stage / name(93), disk::last_write_time(full / name(93)));
+	HANDLE lock = CreateFileW((profile / dataFile).c_str(), GENERIC_READ, FILE_SHARE_READ,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	Check(lock != INVALID_HANDLE_VALUE, "lock unchanged file");
+	Check(WorldSaveTransaction::Begin(world), "incremental transaction");
+	const bool ok = blocks.SaveToFile(false);
+	CloseHandle(lock);
+	Check(ok && ReadBytes(Path(full / name(93)).c_str()) == "edit", "same length, new contents");
+	Check(!disk::exists(old / "0_0.raw") && disk::exists(old / name(93)), "skip unchanged region undo image");
+	for (int i = 0; i < 128; ++i)
+		Check(disk::exists(old / name(i)) == (i == 93), "only one of 128 files journaled");
+	Check(WorldSaveTransaction::Finish(true), "publish pending quick save");
+	Check(WorldSaveTransaction::Begin(world) && blocks.SaveToFile(false), "repeat full publish");
+	Check(!disk::exists(old), "unchanged publish created undo copies");
+	Check(WorldSaveTransaction::Finish(true), "finish repeat publish");
+	for (int i = 0; i < 128; ++i)
+	{
+		disk::remove(stage / name(i));
+		disk::remove(full / name(i));
+	}
+}
+
+static void CheckDurabilityFailures(const disk::path& profile)
+{
+	const auto pending = profile / "worlds/.pe-save-Test.v1/pending";
+	Check(WorldSaveTransaction::Begin(world), "begin journal barrier failure");
+	HANDLE lock = CreateFileW((pending / "index").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	Check(lock != INVALID_HANDLE_VALUE, "deny index update");
+	const bool captured = WorldSaveTransaction::Protect(tagFile);
+	CloseHandle(lock);
+	Check(!captured && !WorldSaveTransaction::Finish(true), "no mutation after journal failure");
+	Check(WorldSaveTransaction::Recover(world), "recover after index failure");
+	CheckRestoredFiles(profile);
+
+	Check(WorldSaveTransaction::Begin(world), "begin data flush failure");
+	WriteFileBytes(tagFile, "new");
+	WriteFileBytes(revisionFile, "4");
+	lock = CreateFileW((profile / tagFile).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	Check(lock != INVALID_HANDLE_VALUE, "deny write access required by FlushFileBuffers");
+	const bool committed = WorldSaveTransaction::Finish(true);
+	CloseHandle(lock);
+	Check(!committed && WorldSaveTransaction::Recover(world), "failed flush must veto commit");
+	CheckRestoredFiles(profile);
+}
+
+static void CheckOuterTransaction(CBlockWorld& blocks, BlockRegion& region, const disk::path& profile)
+{
+	const auto saved = ReadBytes(dataFile);
+	Check(WorldSaveTransaction::Begin(world), "begin metadata commit");
+	WriteFileBytes(tagFile, "committed");
+	WriteFileBytes(revisionFile, "3");
+	Check(WorldSaveTransaction::Finish(true) && WorldSaveTransaction::Recover(world), "commit metadata");
+	CheckRestoredFiles(profile);
+	CheckJournalIntegrity(profile);
+	CheckDurabilityFailures(profile);
+	CheckIncrementalPublish(blocks, profile);
+
+	Check(WorldSaveTransaction::Begin(world), "acquire save lock");
+	Check(!WorldSaveTransaction::Begin(world), "reject reentrant begin");
+	bool blocked = false;
+	std::thread other([&] {
+		const std::string alias = Path(profile / "worlds/TEST");
+		blocked = !WorldSaveTransaction::Recover(alias) && !WorldSaveTransaction::Begin(alias);
+	});
+	other.join();
+	Check(blocked, "second writer or recovery must not interrupt a live transaction");
+	WriteFileBytes(tagFile, "not committed");
+	Check(!CFileUtils::DeleteDirectory("worlds/Test/blockWorld"), "reject recursive removal");
+	Check(!WorldSaveTransaction::Finish(true), "failed journal capture must veto commit");
+	CheckRestoredFiles(profile);
+	Check(ReadBytes(dataFile) == saved, "recursive removal changed data");
+
+	for (bool blockRollback : {false, true})
+	{
+		Check(WorldSaveTransaction::Begin(world), "begin multi-file save");
+		region.SetChunkColumnTimeStamp(0, 0, blockRollback ? 45 : 44);
+		region.SetModified(true);
+		region.SaveToFile();
+		Check(!region.IsModified() && blocks.SaveToFile(false) && ReadBytes(dataFile) != saved &&
+			ReadBytes(dataFile) == ReadBytes(staging), "native publish inside outer transaction");
+		ModifyMetadata();
+		if (blockRollback)
+		{
+			HANDLE lock = CreateFileW((profile / tagFile).c_str(), GENERIC_READ, FILE_SHARE_READ,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			Check(lock != INVALID_HANDLE_VALUE, "lock changed tag");
+			const bool rolledBack = WorldSaveTransaction::Finish(false);
+			CloseHandle(lock);
+			Check(!rolledBack && ReadBytes(tagFile) == "partial", "blocked restoration must report failure");
+			Check(WorldSaveTransaction::Recover(world), "retry interrupted rollback after releasing lock");
+		}
+		else
+			Check(WorldSaveTransaction::Finish(false), "rollback multi-file save");
+		CheckRestoredFiles(profile);
+		Check(ReadBytes(dataFile) == saved && ReadBytes(staging) == saved, "restore both block directories byte for byte");
+	}
+}
+
+static int CheckInstalledData(const std::string& phase)
+{
+	if (phase == "--find-install")
+	{
+		// A protocol launch inherits a directory outside the installation.
+		const auto install = disk::current_path() / "Install Test";
+		struct StartupApp : CParaEngineAppBase { using CParaEngineAppBase::FindParaEngineDirectory; };
+		StartupApp application;
+		Check(application.FindParaEngineDirectory() && disk::equivalent(disk::current_path(), install),
+			"locate installation from executable");
+		Check(CFileUtils::GetInitialDirectory() == Path(install) + "/", "resource root after protocol launch");
+		Check(CFileUtils::GetWritablePath() == Path(install) + "/", "writable root after protocol launch");
+		return 0;
+	}
+	const auto app = disk::current_path();
+	wchar_t local[MAX_PATH] = {};
+	Check(SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local)), "local app data");
+	const auto profile = disk::path(WindowsStorage::UserDirectory(app.wstring(), local));
+	if (phase == "--id")
+	{
+		std::printf("PROFILE=%s\n", profile.filename().string().c_str());
+		return 0;
+	}
+	Check(phase == "--save" || phase == "--interrupt" || phase == "--recover" ||
+		phase == "--commit-exit" || phase == "--reload" || phase == "--deny-list" || phase == "--restored", "unknown phase");
+	Check(WindowsStorage::CanWrite(app.wstring()) == (phase == "--restored"), "fixture ACL");
+	Check(CFileUtils::GetWritablePath() == Path(profile) + "/", "persistent writable root");
+	CParaEngineAppBase application;
+	const char* oldFile = "worlds/Test/history.txt";
+	const char* config = "config/config.txt";
+	if (phase == "--save")
+	{
+		CheckExactDeletes(profile);
+		Check(CFileUtils::GetStringFromFile(oldFile) == "old", "read installed world");
+		Check(CParaFile::CreateDirectory("worlds/Test/extra/") && disk::is_directory(profile / world / "extra"), "create user directory");
+		CParaFile append;
+		Check(append.OpenAppendFile(oldFile) && append.WriteString("+new") == 4 && append.CloseChecked(), "first append");
+		CParaFile update;
+		Check(update.OpenFile("worlds/Test/edit.txt", false) && update.WriteString("X") == 1 && update.CloseChecked(), "first update");
+		char bytes[] = "profile";
+		Check(CFileUtils::SaveBufferToFile(config, true, bytes, 7), "config write");
+		Check(CFileUtils::GetFullPathForFilename(config) == Path(profile / config), "config selection");
+		Check(!CParaFile::CopyFile("worlds/Test/not-found", config, true) &&
+			CFileUtils::GetStringFromFile(config) == "profile", "copy failure preserves destination");
+		// The client creates the block material manager when it loads world assets.
+		CParaWorldAsset assets;
+		CBlockWorld blocks;
+		blocks.GetWorldInfo().ResetWorldName("worlds/Test/worldconfig.txt");
+		BlockRegion region(0, 0, &blocks);
+		region.SetChunkColumnTimeStamp(0, 0, 17);
+		region.SetModified(true);
+		region.SaveToFile();
+		Check(!region.IsModified() && disk::file_size(profile / staging) > 14, "region lastsave");
+		Check(blocks.SaveToFile(false), "publish world");
+		Check(!disk::exists(profile / "worlds/Test/blockWorld/stale.raw"), "stale installed staging not promoted");
+		const auto original = ReadBytes(dataFile);
+		Check(original.size() > 14 && original == ReadBytes(staging), "published bytes");
+		// A reader disallowing deletion must keep the old save intact on failed replace.
+		HANDLE lock = CreateFileW((profile / dataFile).c_str(), GENERIC_READ, FILE_SHARE_READ,
+			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		Check(lock != INVALID_HANDLE_VALUE, "lock destination");
+		region.SetChunkColumnTimeStamp(0, 0, 33);
+		region.SetModified(true);
+		region.SaveToFile();
+		const bool published = blocks.SaveToFile(false);
+		CloseHandle(lock);
+		Check(!published && ReadBytes(dataFile) == original, "failed move retained old world");
+		Check(blocks.SaveToFile(false) && ReadBytes(dataFile) != original, "retry publish");
+		CheckOuterTransaction(blocks, region, profile);
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+		CheckAsyncSave(profile);
+#endif
+	}
+	else if (phase == "--deny-list")
+	{
+		CParaWorldAsset assets;
+		CBlockWorld blocks;
+		blocks.GetWorldInfo().ResetWorldName("worlds/Test/worldconfig.txt");
+		const auto saved = ReadBytes(dataFile);
+		Check(WorldSaveTransaction::Begin(world), "begin failed listing");
+		WriteFileBytes(tagFile, "partial");
+		Check(WorldSizeBytes(Path(profile / world)) < 0, "no partial size after enumeration error");
+		Check(!blocks.SaveToFile(false), "inaccessible staging enumeration must veto publication");
+		Check(WorldSaveTransaction::Finish(false), "undo incomplete scan");
+		Check(ReadBytes(dataFile) == saved && ReadBytes(tagFile) == "committed", "preserve previous version on scan error");
+	}
+	else if (phase == "--commit-exit")
+	{
+		Check(WorldSaveTransaction::Begin(world), "start committed exit");
+		WriteFileBytes("worlds/Test/exit-proof.txt", "persisted");
+		Check(WorldSaveTransaction::Finish(true), "commit before process exit");
+		std::_Exit(0);
+	}
+	else if (phase == "--interrupt")
+	{
+		Check(WorldSaveTransaction::Begin(world), "begin interrupted save");
+		WriteFileBytes(staging, "partial stage");
+		WriteFileBytes(dataFile, "partial publish");
+		ModifyMetadata();
+		// Exit without Finish or global destructors. The next process must recover from disk alone.
+		std::_Exit(0);
+	}
+	else if (phase == "--recover")
+	{
+		Check(ReadBytes(staging) == "partial stage" && ReadBytes(dataFile) == "partial publish" &&
+			ReadBytes(tagFile) == "partial", "previous process stopped mid-save");
+		Check(WorldSaveTransaction::Recover(world), "restart recovery");
+		CheckRestoredFiles(profile);
+		Check(WorldSaveTransaction::Recover(world), "repeated recovery");
+	}
+	CheckRestoredFiles(profile);
+	if (phase == "--reload" || phase == "--restored")
+		Check(ReadBytes("worlds/Test/exit-proof.txt") == "persisted", "committed change survived process exit");
+	Check(CFileUtils::GetStringFromFile(oldFile) == "old+new", "append retained original bytes");
+	Check(CFileUtils::GetStringFromFile("worlds/Test/edit.txt") == "Xbc", "update retained untouched bytes");
+	Check(CFileUtils::GetStringFromFile(config) == "profile", "settings on restart");
+	Check(CFileUtils::GetStringFromFile(Path(app / oldFile)) == "old", "installed file preserved");
+	Check(CFileUtils::GetStringFromFile(Path(app / config)) == "installed", "installed settings preserved");
+	Check(ReadBytes(dataFile) == ReadBytes(staging), "world on restart");
+	if (phase != "--save")
+	{
+		CParaWorldAsset assets;
+		CBlockWorld blocks;
+		blocks.GetWorldInfo().ResetWorldName("worlds/Test/worldconfig.txt");
+		BlockRegion region(0, 0, &blocks);
+		Check(BlockRegion::LoadFromFile_s(&region, dataFile) == S_OK && region.GetChunkColumnTimeStamp(0, 0) == 33, "decode committed region");
+	}
+	Check(disk::file_size(profile / dataFile) > 14 && !disk::exists(profile / (std::string(dataFile) + ".writing")), "committed world");
+	std::printf("PASS %s\n", phase.c_str());
+	return 0;
+}
+
+int main(int argc, char** argv)
+{
+	if (argc == 2)
+	{
+		try { return CheckInstalledData(argv[1]); }
+		catch (const std::exception& e) { std::fprintf(stderr, "FAIL %s: %s\n", argv[1], e.what()); return 1; }
+	}
+	const auto cwd = disk::current_path();
+	const auto dir = disk::temp_directory_path() / ("NPLUserPaths-" + std::to_string(GetCurrentProcessId()) +
+		"-" + std::to_string(GetTickCount64()));
+	if (!disk::create_directory(dir)) return 1;
+	int status = 0;
+	try { Run(dir); }
+	catch (const std::exception& error)
+	{
+		std::fprintf(stderr, "FAIL %s\n", error.what());
+		status = 1;
+	}
+	CFileUtils::SetWritablePath("");
+	disk::current_path(cwd);
+	// The standalone archive fixture creates a logger under the temporary profile.
+	CLogger::GetSingleton().CloseLog();
+	// The search fixtures contain paths beyond MAX_PATH even when their root is short.
+	std::error_code cleanup;
+	disk::remove_all(disk::path(WindowsLongPath(dir.wstring(), true)), cleanup);
+	if (cleanup) { std::fprintf(stderr, "FAIL cleanup: %s\n", cleanup.message().c_str()); return 1; }
+	if (!status) std::puts("PASS Windows user data, readback, enumeration and protected installation assets");
+	return status;
+}

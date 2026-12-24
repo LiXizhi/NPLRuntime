@@ -16,6 +16,7 @@
 #include "NPLMsgOut.h"
 
 #include "NPLConnection.h"
+#include "NPLNetServer.h"
 #include "WebSocket/ByteBuffer.h"
 #include "WebSocket/WebSocketFrame.h"
 #include "json/json.h"
@@ -350,7 +351,19 @@ void NPL::CNPLConnection::stop(bool bRemoveConnection, int nReason)
 	}
 	else if (nReason <= -1)
 	{
-		CloseAfterSend();
+		// The manager removed this peer before calling stop(). Keep it tracked
+		// while draining so that a non-reading peer cannot survive server stop.
+		auto* server = m_msg_dispatcher.GetNetServer();
+		const bool stopping = server && server->IsStopping();
+		boost::asio::post(m_socket.get_executor(), [this, self = shared_from_this(), server, stopping] {
+			if (!IsConnected() || stopping || (server && server->IsStopping()))
+			{
+				handle_stop();
+				return;
+			}
+			m_connection_manager.add(self);
+			CloseAfterSend();
+		});
 	}
 	else
 	{
@@ -377,6 +390,11 @@ void NPL::CNPLConnection::handle_stop()
 
 		boost::system::error_code ec;
 
+		if (m_resolver)
+		{
+			m_resolver->cancel();
+			m_resolver.reset();
+		}
 		m_socket.close(ec);
 		if (ec)
 		{
@@ -405,6 +423,7 @@ void NPL::CNPLConnection::handle_stop()
 
 void NPL::CNPLConnection::handle_read(const boost::system::error_code& e, std::size_t bytes_transferred)
 {
+	if (!IsConnected()) return;
 	if (!e)
 	{
 		bool bRes = true;
@@ -475,6 +494,7 @@ void NPL::CNPLConnection::handle_read(const boost::system::error_code& e, std::s
 
 void NPL::CNPLConnection::handle_write(const boost::system::error_code& e)
 {
+	if (!IsConnected()) return;
 	if (!e)
 	{
 		// update the last send/receive time
@@ -525,6 +545,9 @@ void NPL::CNPLConnection::handle_write(const boost::system::error_code& e)
 
 void NPL::CNPLConnection::handle_resolve(const boost::system::error_code& err, boost::asio::ip::tcp::resolver::results_type results)
 {
+	auto* server = m_msg_dispatcher.GetNetServer();
+	if (m_state != ConnectionConnecting || err == boost::asio::error::operation_aborted ||
+		(server && server->IsStopping())) return;
 	if (!err)
 	{
 		// Attempt a connection to the first endpoint in the list. Each endpoint
@@ -547,6 +570,11 @@ void NPL::CNPLConnection::handle_resolve(const boost::system::error_code& err, b
 void NPL::CNPLConnection::handle_connect(const boost::system::error_code& err,
 	boost::asio::ip::tcp::resolver::results_type::iterator endpoint_iterator)
 {
+	// A cancelled connect may still have alternate endpoints. Retrying one
+	// here would reopen a socket that handle_stop has already closed.
+	auto* server = m_msg_dispatcher.GetNetServer();
+	if (m_state != ConnectionConnecting || err == boost::asio::error::operation_aborted ||
+		(server && server->IsStopping())) return;
 	if (!err)
 	{
 		m_state = ConnectionConnected;
@@ -711,7 +739,6 @@ NPL::NPLReturnCode NPL::CNPLConnection::SendMessage(NPLMsgOut_ptr& msg)
 		return NPL_ConnectionNotEstablished;
 	}
 
-	// NOTE: m_state is not protected by a lock. This is ok, since its value is always one of the enumeration type. 
 	if (msg->empty())
 		return NPL_OK;
 
@@ -976,20 +1003,11 @@ bool NPL::CNPLConnection::handleMessageIn()
 
 void NPL::CNPLConnection::SetAuthenticated(bool bAuthenticated)
 {
-	// no lock is needed. call this function when connection is connected. 
-	if (bAuthenticated)
+	// A concurrent stop must win over a late authentication response.
+	const auto desired = bAuthenticated ? ConnectionAuthenticated : ConnectionConnected;
+	auto state = m_state.load();
+	while (state >= ConnectionConnected && state != desired && !m_state.compare_exchange_weak(state, desired))
 	{
-		if (m_state >= ConnectionConnected)
-		{
-			m_state = ConnectionAuthenticated;
-		}
-	}
-	else
-	{
-		if (m_state > ConnectionConnected)
-		{
-			m_state = ConnectionConnected;
-		}
 	}
 }
 

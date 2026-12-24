@@ -139,6 +139,14 @@ int TextureEntity::GetRawDataSize()
 
 void TextureEntity::SetRawData(char* pData, int nSize)
 {
+#if defined(_WIN64) && !defined(NPLRUNTIME_SERVER)
+	// XFile textures keep the model key even if GetLocalFileName() is empty after failure.
+	if (m_pRawData && m_bIsInitialized && !IsEmbeddedTexture() && GetKey().find("/*") != std::string::npos)
+	{
+		CancelPendingTextureLoads();
+		m_bIsInitialized = false;
+	}
+#endif
 	SAFE_DELETE_ARRAY(m_pRawData);
 	m_pRawData = pData;
 	m_nRawDataSize = nSize;
@@ -425,20 +433,13 @@ HRESULT TextureEntity::CreateTextureFromFile_Async(void* pContext, RenderDeviceP
 	if (pAsyncLoader)
 	{
 		CTextureLoader* pLoader = new CTextureLoader(my_asset, sFileName);
-		CTextureProcessor* pProcessor = new CTextureProcessor(my_asset);
 
 		pLoader->m_dwTextureFormat = dwTextureFormat;
 		pLoader->m_nMipLevels = nMipLevels;
 		pLoader->m_ppTexture = ppTexture;
 		pLoader->m_dwColorKey = dwColorKey;
 
-		pProcessor->m_dwTextureFormat = dwTextureFormat;
-		pProcessor->m_nMipLevels = nMipLevels;
-		pProcessor->m_pDevice = pDev;
-		pProcessor->m_ppTexture = ppTexture;
-		pProcessor->m_dwColorKey = dwColorKey;
-
-		pAsyncLoader->AddWorkItem(pLoader, pProcessor, NULL, (void**)ppTexture);
+		pLoader->Enqueue(*pAsyncLoader, pDev, false);
 	}
 	return S_OK;
 }
@@ -453,8 +454,27 @@ HRESULT TextureEntity::InvalidateDeviceObjects()
 	return S_OK;
 }
 
+void TextureEntity::CancelPendingTextureLoads()
+{
+	++m_loadGeneration;
+	if (m_lockedByLoader)
+	{
+		UnLock();
+		m_lockedByLoader = false;
+	}
+	// Only undo a local manifest transition owned by this generation.
+	// An unrelated remote sync may also use ASSET_STATE_SYNC_START.
+	if (m_manifestPending && GetState() == ASSET_STATE_SYNC_START)
+	{
+		SetState(ASSET_STATE_NORMAL);
+		m_bIsValid = true;
+	}
+	m_manifestPending = false;
+}
+
 HRESULT TextureEntity::DeleteDeviceObjects()
 {
+	CancelPendingTextureLoads();
 	m_bIsInitialized = false;
 	return S_OK;
 }

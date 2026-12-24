@@ -3,6 +3,7 @@
 #include <vector>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <unordered_map>
@@ -18,6 +19,8 @@
 
 namespace ParaEngine
 {
+	struct RegionSaveSnapshot;
+	struct RegionSaveCursor;
 	class VerticalChunkIterator;
 	class BlockRegion;
 	class BlockChunk;
@@ -42,12 +45,13 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(BlockRegion, GetChunksLoaded_s, int*) { *p1 = cls->GetChunksLoaded(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, SetChunksLoaded_s, int) { cls->SetChunksLoaded((uint32)p1); return S_OK; }
 
-		ATTRIBUTE_METHOD1(BlockRegion, IsLocked_s, bool*) { *p1 = cls->IsLocked(); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockRegion, IsLocked_s, bool*) { *p1 = !cls->CanClear(); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockRegion, IsRegionWriteOwner_s, bool*) { *p1 = cls->IsRegionWriteOwner(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, SetLocked_s, bool) { cls->SetLocked(p1); return S_OK; }
 
 		ATTRIBUTE_METHOD1(BlockRegion, IsModified_s, bool*) { *p1 = cls->IsModified(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, SetModified_s, bool) { cls->SetModified(p1); return S_OK; }
-		ATTRIBUTE_METHOD1(BlockRegion, LoadFromFile_s, const char*) { cls->LoadFromFile(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockRegion, LoadFromFile_s, const char*) { return cls->TryLoadFromFile(p1) ? S_OK : E_FAIL; }
 		ATTRIBUTE_METHOD1(BlockRegion, SaveToFile_s, const char*) { cls->SaveToFile(p1); return S_OK; }
 		
 		ATTRIBUTE_METHOD1(BlockRegion, GetTag_s, const char**) { *p1 = cls->GetTag().c_str(); return S_OK; }
@@ -69,6 +73,8 @@ namespace ParaEngine
 		/* if locked, all block access functions takes no effect. Since it is either being loaded or saved asynchronously. */
 		bool IsLocked();
 		void SetLocked(bool bLocked);
+		bool IsRegionWriteOwner() { return m_bIsLocked && m_readWriteLock.IsCurrentThreadHasWriterLock(); }
+		bool TryLoadFromFile(const char* filename);
 
 		/**
 		@param x,z:  range in [0,512), y range in [0,256)
@@ -131,6 +137,17 @@ namespace ParaEngine
 
 		void SaveToFile(const char* sFilename = NULL);
 
+		// Main thread only. A later edit invalidates a prepared RAW even
+		// if the region was already dirty or its coordinates were reused.
+		uint64_t GetSaveGeneration() const { return m_saveGeneration.load(std::memory_order_relaxed); }
+		// True with a nonempty cursor means the next frame must resume the
+		// capture. The caller re-resolves the region and generation first.
+		bool CaptureSaveSnapshot(RegionSaveSnapshot& out, std::shared_ptr<RegionSaveCursor>& cursor,
+			std::chrono::steady_clock::time_point deadline);
+		bool SavePrepared(const RegionSaveSnapshot& snapshot, const std::string& physicalTempPath);
+		// Owner thread only, after the journal worker publishes the RAW.
+		bool AcceptPublishedSave(const RegionSaveSnapshot& snapshot);
+
 		void Load();
 
 		// called every frame move 
@@ -139,7 +156,10 @@ namespace ParaEngine
 		void OnLoadWorldFinished();
 		void OnUnloadWorld();
 
+		bool CanClear() const { return !m_bIsLocked && !m_loading && m_nEventAsyncLoadWorldFinished == 0; }
 		void DeleteAllBlocks();
+		bool LastClearSucceeded() const { return m_lastClearSucceeded; }
+		ATTRIBUTE_METHOD1(BlockRegion, LastClearSucceeded_s, bool*) { *p1 = cls->LastClearSucceeded(); return S_OK; }
 
 		bool RefreshAllLightsInColumn(uint16_t chunkX_ws, uint16_t chunkZ_ws);
 
@@ -257,6 +277,10 @@ namespace ParaEngine
 		void SetTag(const std::string& sTag);
 		
 	private:
+		bool SerializeForSave(RegionSaveCursor& cursor);
+		bool PublishSave(const std::string& staging, const std::string& filename, bool extended);
+		void CompleteSave(const std::string& filename, bool extended);
+
 		void ParserFile(CParaFile* pFile);
 		void ParserFile1_0(CParaFile* pFile);
 
@@ -290,7 +314,8 @@ namespace ParaEngine
 		int m_nTotalBytes;
 
 		/** whether block is modified or not */
-		bool m_bIsModified;
+		std::atomic<bool> m_bIsModified;
+		std::atomic<uint64_t> m_saveGeneration;
 
 		Int16x3 m_minChunkId_ws;
 		Int16x3 m_maxChunkId_ws;
@@ -303,13 +328,15 @@ namespace ParaEngine
 		CBlockWorld* m_pBlockWorld;
 
 		/* if locked, all block access functions takes no effect. Since it is either being loaded or saved asynchronously. */
-		bool m_bIsLocked;
+		std::atomic<bool> m_bIsLocked;
+		std::atomic<bool> m_loading{false};
+		bool m_lastClearSucceeded = false;
 		bool m_extendedFormat = false;
 		/** read-write lock. */
 		BlockReadWriteLock m_readWriteLock;
 
 		std::thread m_thread;
-		int32 m_nEventAsyncLoadWorldFinished;
+		std::atomic<int32> m_nEventAsyncLoadWorldFinished;
 		bool m_cacheLoadedSurface = false;
 		uint32 m_nChunksLoaded;
 

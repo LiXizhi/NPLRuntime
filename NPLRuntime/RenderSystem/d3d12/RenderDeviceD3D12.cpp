@@ -13,9 +13,16 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <future>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include "D3D12HdrPipeline.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -580,6 +587,60 @@ namespace ParaEngine
 		uint32_t m_srvSlot;
 	};
 
+	// Each slice owns a disjoint range for its entire lifetime. Barriers apply
+	// to the whole resource, so all slices must share one state tracker.
+	struct D3D12VertexPage
+	{
+		static constexpr uint32_t Capacity = 1024 * 1024;
+		ComPtr<ID3D12Resource> resource;
+		D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+		uint32_t used = 0;
+
+		static HRESULT Allocate(ID3D12Device* device, ComPtr<ID3D12Resource>& result)
+		{
+			D3D12_HEAP_PROPERTIES heap = {};
+			heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+			D3D12_RESOURCE_DESC desc = {};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			desc.Width = D3D12VertexPage::Capacity;
+			desc.Height = 1;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = 1;
+			desc.SampleDesc.Count = 1;
+			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+				&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&result));
+		}
+	};
+
+	// Prepare the first few device-local pages while the client is loading.
+	// The worker only creates resources. Only the render thread touches the
+	// command list, page offsets, resource states and device-loss handling.
+	struct RenderDeviceD3D12::VertexWarmup
+	{
+		static constexpr unsigned Count = 6;
+		ComPtr<ID3D12Resource> pages[Count];
+		std::atomic<unsigned> ready{0};
+		std::atomic<bool> stopping{false};
+		unsigned consumed = 0;
+		std::thread worker;
+
+		explicit VertexWarmup(ID3D12Device* device) : worker([this, device] {
+			for (unsigned i = 0; i < Count && !stopping.load(); ++i)
+			{
+				if (FAILED(D3D12VertexPage::Allocate(device, pages[i])) || !pages[i])
+					break;
+				ready.store(i + 1, std::memory_order_release);
+			}
+		}) {}
+
+		~VertexWarmup()
+		{
+			stopping.store(true);
+			worker.join();
+		}
+	};
+
 	class D3D12Buffer : public IRHIBuffer
 	{
 	public:
@@ -615,6 +676,11 @@ namespace ParaEngine
 			: m_owner(owner), m_resource(page), m_byteSize(size), m_isIndexBuffer(index),
 			  m_keepCpuCopy(false), m_immutable(true), m_gpuVA(address) {}
 
+		D3D12Buffer(RenderDeviceD3D12* owner, const std::shared_ptr<D3D12VertexPage>& page, uint32_t size)
+			: m_owner(owner), m_resource(page->resource), m_page(page), m_pageOffset(page->used),
+			  m_byteSize(size), m_isIndexBuffer(false), m_keepCpuCopy(false),
+			  m_gpuVA(m_resource->GetGPUVirtualAddress() + m_pageOffset) {}
+
 		virtual ~D3D12Buffer() override
 		{
 			m_owner->NotifyBufferDestroyed(this);
@@ -629,7 +695,7 @@ namespace ParaEngine
 
 		virtual void* Map(uint32_t offset, uint32_t size, ERHIMapMode mode) override
 		{
-			if (m_immutable || m_mapSize != 0 || offset >= m_byteSize)
+			if (m_owner->IsDeviceLost() || m_immutable || m_mapSize != 0 || offset >= m_byteSize)
 				return nullptr;
 			const uint32_t available = m_byteSize - offset;
 			m_mapSize = size == 0 ? available : (std::min)(size, available);
@@ -684,18 +750,21 @@ namespace ParaEngine
 			if (!cmd)
 				return false;
 
-			m_owner->TransitionResource(m_resource.Get(), m_state, D3D12_RESOURCE_STATE_COPY_DEST);
-			cmd->CopyBufferRegion(m_resource.Get(), offset, upRes, upOff, size);
+			auto& state = m_page ? m_page->state : m_state;
+			m_owner->TransitionResource(m_resource.Get(), state, D3D12_RESOURCE_STATE_COPY_DEST);
+			cmd->CopyBufferRegion(m_resource.Get(), m_pageOffset + offset, upRes, upOff, size);
 			D3D12_RESOURCE_STATES readState = m_isIndexBuffer
 				? D3D12_RESOURCE_STATE_INDEX_BUFFER
 				: D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-			m_owner->TransitionResource(m_resource.Get(), m_state, readState);
+			m_owner->TransitionResource(m_resource.Get(), state, readState);
 			return true;
 		}
 
 	private:
 		RenderDeviceD3D12* m_owner;
 		ComPtr<ID3D12Resource> m_resource;
+		std::shared_ptr<D3D12VertexPage> m_page;
+		uint32_t m_pageOffset = 0;
 		std::vector<uint8_t> m_cpuShadow;
 		uint32_t m_byteSize;
 		bool m_isIndexBuffer;
@@ -792,11 +861,11 @@ namespace ParaEngine
 					return;
 				const D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = owner->GetRtvAllocator().GetHandle(m_rtvSlots[i]);
 				dev->CreateRenderTargetView(colorRes.Get(), nullptr, rtvHandle);
-				if (ID3D12GraphicsCommandList* cmd = owner->EnsureRecording())
-				{
-					const FLOAT zeroRgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-					cmd->ClearRenderTargetView(rtvHandle, zeroRgba, 0, nullptr);
-				}
+				ID3D12GraphicsCommandList* cmd = owner->EnsureRecording();
+				if (!cmd)
+					return;
+				const FLOAT zeroRgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+				cmd->ClearRenderTargetView(rtvHandle, zeroRgba, 0, nullptr);
 
 				uint32_t srvSlot = UINT32_MAX;
 				if (m_sampleCount == 1)
@@ -909,6 +978,10 @@ namespace ParaEngine
 						D3D12_RESOURCE_STATE_DEPTH_WRITE,
 						depthSrvSlot);
 				}
+				// Never publish a color-only target when the caller requested
+				// depth. The factory releases partial attachments on failure.
+				if (!m_depthTexture || !HasDSV())
+					return;
 			}
 
 			m_valid = true;
@@ -1076,102 +1149,126 @@ namespace ParaEngine
 		bool m_resolved;
 	};
 
-	// A speculative PSO is local to its shader program. It only enters the normal
-	// cache on an exact match with a real draw, under that draw's normal key.
-	struct CompositePipeline
+	// The shader owns the candidate. Workers only see immutable copies of the
+	// bytecode, root signature and device, never a live shader or state tracker.
+	struct HdrWarmup
 	{
-		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-		struct Result
-		{
-			ComPtr<ID3D12PipelineState> pso;
-			double createMs = 0;
-		};
-		std::future<Result> pending;
+		D3D12HdrPipeline pipeline;
+		ComPtr<ID3D12PipelineState> pso;
+		double createMs = 0;
+		std::atomic<bool> ready{false};
+		std::once_flag once;
+		std::function<void()> build;
 
-		enum class Pass { Other, FirstHDR, HDR, Output };
-		static Pass Select(const RHIShaderProgramDesc& shader)
+		HdrWarmup(const D3D12HdrPipeline& recipe, ComPtr<ID3D12Device> device,
+			ComPtr<ID3D12RootSignature> root, const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps)
+			: pipeline(recipe)
 		{
-			if (!shader.vsEntryPoint || std::strcmp(shader.vsEntryPoint, "CompositeQuadVS") ||
-				!shader.psEntryPoint || !shader.debugName ||
-				_stricmp(shader.debugName, "script/apps/Aries/Creator/Game/Shaders/composite.fx"))
-				return Pass::Other;
-			const char* ps = shader.psEntryPoint;
-			if (!std::strcmp(ps, "CompositePS0")) return Pass::FirstHDR;
-			if (!std::strcmp(ps, "CompositePS1") || !std::strcmp(ps, "CompositePS2")) return Pass::HDR;
-			if (!std::strcmp(ps, "FinalPS") || !std::strcmp(ps, "CompositeFXAA")) return Pass::Output;
-			return Pass::Other;
-		}
-
-		void Start(ComPtr<ID3D12Device> device, ComPtr<ID3D12RootSignature> root, Pass pass,
-			const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps)
-		{
-			static const D3D12_INPUT_ELEMENT_DESC quad[] = {
-				{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-				{"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}
-			};
-			const bool first = pass == Pass::FirstHDR;
-			const bool hdr = pass != Pass::Output;
+			auto& desc = pipeline.desc;
 			desc.pRootSignature = root.Get();
 			desc.VS = {vs.data(), vs.size()};
 			desc.PS = {ps.data(), ps.size()};
-			desc.InputLayout = {quad, 2};
-			desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-			desc.SampleMask = UINT_MAX;
-			desc.SampleDesc.Count = 1;
-			desc.NumRenderTargets = first ? 2 : 1;
-			desc.RTVFormats[0] = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
-			if (first) desc.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
-			desc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-			desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-			desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-			desc.RasterizerState.DepthClipEnable = TRUE;
-			auto& ds = desc.DepthStencilState;
-			ds.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-			ds.StencilReadMask = ds.StencilWriteMask = 0xff;
-			ds.FrontFace = ds.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
-				D3D12_STENCIL_OP_ZERO, D3D12_COMPARISON_FUNC_LESS_EQUAL};
-			for (auto& rt : desc.BlendState.RenderTarget)
-			{
-				rt.BlendEnable = hdr;
-				rt.SrcBlend = rt.SrcBlendAlpha = D3D12_BLEND_SRC_ALPHA;
-				rt.DestBlend = rt.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
-				rt.BlendOp = rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-				rt.LogicOp = D3D12_LOGIC_OP_NOOP;
-				rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-			}
-			// Copy all worker inputs. Never access a live shader, tracker, command
-			// list or PSO map off the render thread, including on device teardown.
-			pending = std::async(std::launch::async, [device, root, vs = vs, ps = ps, state = desc]() mutable {
+			build = [this, device, root, vs = vs, ps = ps, state = desc]() mutable {
 				state.pRootSignature = root.Get();
 				state.VS = {vs.data(), vs.size()};
 				state.PS = {ps.data(), ps.size()};
-				Result result;
 				const auto start = std::chrono::steady_clock::now();
-				if (FAILED(device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&result.pso))))
-					result.pso.Reset();
-				result.createMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-				return result;
-			});
+				if (FAILED(device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&pso))))
+					pso.Reset();
+				createMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			};
 		}
 
-		bool Matches(D3D12_GRAPHICS_PIPELINE_STATE_DESC actual) const
+		// An immediate draw can claim a queued job without waiting behind other
+		// passes. Only an already running creation of this exact PSO can block it.
+		bool Run()
 		{
-			if (!pending.valid() || actual.InputLayout.NumElements != desc.InputLayout.NumElements)
-				return false;
-			for (UINT i = 0; i < actual.InputLayout.NumElements; ++i)
+			bool claimed = false;
+			std::call_once(once, [this, &claimed] {
+				claimed = true;
+				try { build(); }
+				catch (const std::exception&) { pso.Reset(); }
+				build = nullptr;
+				ready = true;
+			});
+			return claimed;
+		}
+	};
+
+	struct RenderDeviceD3D12::HdrWorkers
+	{
+		std::mutex mutex;
+		std::condition_variable wake;
+		std::deque<std::weak_ptr<HdrWarmup>> jobs;
+		// A direct preset change provides no lead time for material passes
+		// while the first, much heavier composite passes are compiling.
+		const unsigned limit = std::thread::hardware_concurrency() >= 8 ? 4u : 2u;
+		std::thread threads[4];
+		bool stopping = false;
+
+		~HdrWorkers()
+		{
 			{
-				auto item = actual.InputLayout.pInputElementDescs[i];
-				const auto& expected = desc.InputLayout.pInputElementDescs[i];
-				if (!item.SemanticName || _stricmp(item.SemanticName, expected.SemanticName))
-					return false;
-				item.SemanticName = expected.SemanticName;
-				if (std::memcmp(&item, &expected, sizeof(item)) != 0)
-					return false;
+				std::lock_guard<std::mutex> lock(mutex);
+				stopping = true;
 			}
-			// Both descriptors are zero-initialized. Only the address of the
-			// transient input array differs after checking its elements.
-			actual.InputLayout = desc.InputLayout;
-			return std::memcmp(&actual, &desc, sizeof(actual)) == 0;
+			wake.notify_all();
+			for (auto& thread : threads)
+				if (thread.joinable()) thread.join();
+		}
+
+		// Only the device thread schedules jobs. Keep at most one live hint
+		// per shared pass until a deferred program actually requests warmup.
+		std::weak_ptr<HdrWarmup> sky, mesh;
+		bool deferredRequested = false;
+		bool Schedule(const std::shared_ptr<HdrWarmup>& job)
+		{
+			using Shared = D3D12HdrPipeline::Shared;
+			if (!deferredRequested && job->pipeline.shared != Shared::None)
+			{
+				(job->pipeline.shared == Shared::Sky ? sky : mesh) = job;
+				return true;
+			}
+			if (!Enqueue(job)) return false;
+			if (!deferredRequested)
+			{
+				deferredRequested = true;
+				if (auto pending = sky.lock()) Enqueue(pending);
+				if (auto pending = mesh.lock()) Enqueue(pending);
+				sky.reset();
+				mesh.reset();
+			}
+			return true;
+		}
+
+		bool Enqueue(const std::shared_ptr<HdrWarmup>& job)
+		{
+			for (unsigned i = 0; i < limit; ++i)
+				if (!threads[i].joinable()) threads[i] = std::thread([this] { Process(); });
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				// One complete HDR set fits even during an effect reload.
+				if (jobs.size() >= 32) return false;
+				jobs.push_back(job);
+			}
+			wake.notify_one();
+			return true;
+		}
+
+		void Process()
+		{
+			for (;;)
+			{
+				std::shared_ptr<HdrWarmup> job;
+				{
+					std::unique_lock<std::mutex> lock(mutex);
+					wake.wait(lock, [this] { return stopping || !jobs.empty(); });
+					if (stopping) return;
+					job = jobs.front().lock();
+					jobs.pop_front();
+				}
+				if (job) job->Run();
+			}
 		}
 	};
 
@@ -1232,7 +1329,7 @@ namespace ParaEngine
 		uint64_t GetVSHash() const { return m_vsHash; }
 		uint64_t GetPSHash() const { return m_psHash; }
 		std::string traceName;
-		std::unique_ptr<CompositePipeline> composite;
+		std::shared_ptr<HdrWarmup> warmup;
 		bool UsesSVPosition() const { return m_usesSVPosition; }
 		uint8_t GetPSOutputMask() const { return m_psOutputMask; }
 		const std::vector<InputSigParam>& GetInputSignature() const { return m_inputParams; }
@@ -1540,7 +1637,7 @@ namespace ParaEngine
 		{
 			uint64_t key;
 			double ms, workerMs;
-			bool warmed;
+			bool warmed, waited;
 			uint32_t targets, format, second, depth;
 			std::string name;
 		};
@@ -1596,8 +1693,8 @@ namespace ParaEngine
 				reportFrames = 0;
 			}
 			for (const auto& p : pipelines)
-				OUTPUT_LOG("D3D12PSO serial=%llu qpc=%lld key=%016llx ms=%.3f warm=%u workerMs=%.3f rt=%u fmt=%u/%u depth=%u shader=%s\n",
-					serial, end.qpc.QuadPart, p.key, p.ms, unsigned(p.warmed), p.workerMs, p.targets, p.format, p.second, p.depth, p.name.c_str());
+				OUTPUT_LOG("D3D12PSO serial=%llu qpc=%lld key=%016llx ms=%.3f warm=%u workerMs=%.3f wait=%u rt=%u fmt=%u/%u depth=%u shader=%s\n",
+					serial, end.qpc.QuadPart, p.key, p.ms, unsigned(p.warmed), p.workerMs, unsigned(p.waited), p.targets, p.format, p.second, p.depth, p.name.c_str());
 			pipelines.clear();
 			frameCreateMs = 0;
 			previous = end;
@@ -1636,6 +1733,8 @@ namespace ParaEngine
 	{
 		if (m_presentTimes) m_presentTimes->Flush();
 		m_isShuttingDown = true;
+		m_vertexWarmup.reset();
+		m_hdrWorkers.reset();
 		ExecuteAndSyncGPU();
 
 		if (m_blitProgram)
@@ -1797,7 +1896,7 @@ namespace ParaEngine
 		RHIMipData mip0 = { &whitePixel, 4, 4 };
 		m_whiteFallbackTex = static_cast<D3D12Texture*>(CreateTexture(1, 1, PixelFormat::A8R8G8B8, 1, ERHITextureUsage::ShaderResource, &mip0, 1));
 
-		return ExecuteAndSyncGPU();
+		return m_whiteFallbackTex && ExecuteAndSyncGPU();
 	}
 
 	bool RenderDeviceD3D12::CreateRootSignatureAndHeaps()
@@ -1958,6 +2057,8 @@ namespace ParaEngine
 
 		// Prime the first small static geometry page before gameplay. Allocation failure is optional.
 		CreateUploadPage(ImmutablePageBytes, m_immutablePage);
+		const char* pages = std::getenv("PE_D3D12_VERTEX_PAGES");
+		m_vertexPagesEnabled = !pages || pages[0] != '0';
 
 		// Occlusion query heap + persistent readback buffer
 		D3D12_QUERY_HEAP_DESC qhd = {};
@@ -1979,11 +2080,27 @@ namespace ParaEngine
 			}
 		}
 
+		const char* warmup = std::getenv("PE_D3D12_VERTEX_WARMUP");
+		if (m_vertexPagesEnabled && !m_isWarp && (!warmup || warmup[0] != '0'))
+		{
+			try { m_vertexWarmup = std::make_unique<VertexWarmup>(m_device.Get()); }
+			catch (const std::system_error&) {} // Thread creation is optional.
+		}
 		return true;
 	}
 
 	void RenderDeviceD3D12::ReleaseBackBufferViews()
 	{
+		// A failed resize must leave no borrowed descriptors. Zero dimensions
+		// make BeginScene retry even if the window returns to its old size.
+		m_backBufferWidth = m_backBufferHeight = 0;
+		m_renderTargetWidth = m_renderTargetHeight = 0;
+		m_activeRTVCount = m_activeNullRtvMask = 0;
+		m_usingBackBufferRTV = m_hasActiveDSV = m_usingDefaultDSV = false;
+		m_activeDepthTexObj = nullptr;
+		m_activeDSV = {};
+		for (auto& tex : m_activeColorTexObjs) tex = nullptr;
+		for (auto& view : m_activeRTVs) view = {};
 		for (uint32_t i = 0; i < FRAME_COUNT; ++i)
 		{
 			m_backBuffers[i].Reset();
@@ -2009,8 +2126,13 @@ namespace ParaEngine
 
 		ReleaseBackBufferViews();
 
+		auto fail = [this]() {
+			ReleaseBackBufferViews();
+			return false;
+		};
 		DXGI_SWAP_CHAIN_DESC1 scDesc = {};
-		m_swapChain->GetDesc1(&scDesc);
+		if (!CheckResult(m_swapChain->GetDesc1(&scDesc), "SwapChain::GetDesc1"))
+			return false;
 		m_swapChainFlags = scDesc.Flags;
 		m_backBufferWidth = scDesc.Width > 0 ? scDesc.Width : width;
 		m_backBufferHeight = scDesc.Height > 0 ? scDesc.Height : height;
@@ -2019,10 +2141,11 @@ namespace ParaEngine
 
 		for (uint32_t i = 0; i < FRAME_COUNT; ++i)
 		{
-			if (FAILED(m_swapChain->GetBuffer(i, IID_PPV_ARGS(&m_backBuffers[i]))) || !m_backBuffers[i])
-				return false;
+			if (!CheckResult(m_swapChain->GetBuffer(i, IID_PPV_ARGS(&m_backBuffers[i])), "SwapChain::GetBuffer") || !m_backBuffers[i])
+				return fail();
 			m_backBufferStates[i] = D3D12_RESOURCE_STATE_PRESENT;
 			m_backBufferRtvSlots[i] = m_cpuRtvAlloc.Allocate();
+			if (m_backBufferRtvSlots[i] == UINT32_MAX) return fail();
 			m_device->CreateRenderTargetView(m_backBuffers[i].Get(), nullptr, m_cpuRtvAlloc.GetHandle(m_backBufferRtvSlots[i]));
 		}
 
@@ -2046,11 +2169,13 @@ namespace ParaEngine
 		dsClear.DepthStencil.Depth = 1.0f;
 		dsClear.DepthStencil.Stencil = 0;
 
-		if (FAILED(m_device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dsClear, IID_PPV_ARGS(&m_defaultDepthTex))) || !m_defaultDepthTex)
-			return false;
+		if (!CheckResult(m_device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &dd,
+			D3D12_RESOURCE_STATE_DEPTH_WRITE, &dsClear, IID_PPV_ARGS(&m_defaultDepthTex)), "CreateDepthTexture") || !m_defaultDepthTex)
+			return fail();
 
 		m_defaultDepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
 		m_defaultDsvSlot = m_cpuDsvAlloc.Allocate();
+		if (m_defaultDsvSlot == UINT32_MAX) return fail();
 		m_device->CreateDepthStencilView(m_defaultDepthTex.Get(), nullptr, m_cpuDsvAlloc.GetHandle(m_defaultDsvSlot));
 
 		m_usingBackBufferRTV = true;
@@ -2095,7 +2220,8 @@ namespace ParaEngine
 			return false;
 		ReleaseBackBufferViews();
 
-		m_swapChain->SetFullscreenState(isWindowed ? FALSE : TRUE, nullptr);
+		if (!CheckResult(m_swapChain->SetFullscreenState(isWindowed ? FALSE : TRUE, nullptr), "SetFullscreenState"))
+			return false;
 		HRESULT hr = m_swapChain->ResizeBuffers(FRAME_COUNT, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, m_swapChainFlags);
 		if (!CheckResult(hr, "ResizeBuffers"))
 		{
@@ -2109,11 +2235,23 @@ namespace ParaEngine
 		return CreateBackBufferViews(width, height);
 	}
 
+	bool RenderDeviceD3D12::ReadCompletedFence(uint64_t& completed)
+	{
+		if (!m_fence || IsDeviceLost())
+			return false;
+		completed = m_fence->GetCompletedValue();
+		// Removal signals every fence with UINT64_MAX. It never authorizes
+		// reuse of upload memory or release of resources from pending work.
+		if (completed == UINT64_MAX)
+			return CheckResult(DXGI_ERROR_DEVICE_REMOVED, "Fence::GetCompletedValue");
+		return true;
+	}
+
 	bool RenderDeviceD3D12::WaitForFenceValue(uint64_t fenceValue)
 	{
-		if (!m_fence || !m_fenceEvent || IsDeviceLost())
+		uint64_t completed;
+		if (!m_fenceEvent || !ReadCompletedFence(completed))
 			return false;
-		uint64_t completed = m_fence->GetCompletedValue();
 		if (completed < fenceValue)
 		{
 			const HRESULT eventResult = m_fence->SetEventOnCompletion(fenceValue, m_fenceEvent);
@@ -2141,19 +2279,18 @@ namespace ParaEngine
 					if (m_frameTrace) ++m_frameTrace->fallbackPolls;
 					::Sleep(250);
 				}
-				completed = m_fence->GetCompletedValue();
-				if (completed < fenceValue && !CheckDeviceError())
+				if (!ReadCompletedFence(completed) || (completed < fenceValue && !CheckDeviceError()))
 					return false;
 			}
 		}
-		if (completed == UINT64_MAX) // D3D12's sentinel for a removed device
-			return CheckResult(DXGI_ERROR_DEVICE_REMOVED, "Fence::GetCompletedValue");
 		return !IsDeviceLost();
 	}
 
-	void RenderDeviceD3D12::ReclaimCompletedFrameResources(uint32_t frameSlot)
+	bool RenderDeviceD3D12::ReclaimCompletedFrameResources(uint32_t frameSlot)
 	{
-		const uint64_t completed = m_fence ? m_fence->GetCompletedValue() : UINT64_MAX;
+		uint64_t completed;
+		if (!ReadCompletedFence(completed))
+			return false;
 		size_t writeIdx = 0;
 		for (size_t i = 0; i < m_deferredReleases.size(); ++i)
 		{
@@ -2190,6 +2327,7 @@ namespace ParaEngine
 			m_currentPsCbvGpuVA = m_zeroCbvGpuVA;
 			m_cbvDirtyAfterReset = true;
 		}
+		return true;
 	}
 
 	void RenderDeviceD3D12::DeferRelease(IUnknown* obj)
@@ -2301,7 +2439,12 @@ namespace ParaEngine
 		if (IsDeviceLost())
 			return nullptr;
 		if (m_isRecording)
-			return m_cmdList.Get();
+		{
+			// A device can disappear between two uploads on the same list.
+			// Check the fence, without querying the driver for a removal reason per draw.
+			uint64_t completed;
+			return ReadCompletedFence(completed) ? m_cmdList.Get() : nullptr;
+		}
 		if (!m_device || !m_cmdList)
 			return nullptr;
 
@@ -2329,7 +2472,8 @@ namespace ParaEngine
 			if (!CheckResult(m_cmdAllocators[m_frameIndex]->Reset(), "CommandAllocator::Reset"))
 				return nullptr;
 			if (trace) trace->reclaim.Record();
-			ReclaimCompletedFrameResources(m_frameIndex);
+			if (!ReclaimCompletedFrameResources(m_frameIndex))
+				return nullptr;
 			if (trace) trace->list.Record();
 			m_frameResetDone[m_frameIndex] = true;
 		}
@@ -2383,7 +2527,7 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D12::SubmitRecordedCommands()
 	{
-		if (!m_cmdQueue || IsDeviceLost())
+		if (!m_cmdQueue || !CheckDeviceError())
 			return false;
 		if (!m_isRecording)
 			return true;
@@ -2417,9 +2561,10 @@ namespace ParaEngine
 		// Safe to reclaim all frames since GPU is completely idle
 		for (uint32_t f = 0; f < FRAME_COUNT; ++f)
 		{
+			if (!ReclaimCompletedFrameResources(f))
+				return false;
 			m_frameFenceValues[f] = sigVal;
 			m_frameResetDone[f] = false;
-			ReclaimCompletedFrameResources(f);
 		}
 		if (m_frameTrace)
 		{
@@ -2451,6 +2596,8 @@ namespace ParaEngine
 			uint64_t aligned = AlignUpU64(cur.offset, alignment);
 			if (aligned + byteSize <= cur.capacity)
 			{
+				if (!cur.cpuBase || !cur.resource)
+					return false;
 				outCpuPtr = cur.cpuBase + aligned;
 				outGpuVA = cur.gpuBase + aligned;
 				outResource = cur.resource.Get();
@@ -2489,12 +2636,13 @@ namespace ParaEngine
 		rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
 		ComPtr<ID3D12Resource> resource;
-		if (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&resource))))
+		if (!CheckResult(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&resource)), "CreateCommittedResource(upload page)") || !resource)
 			return false;
 
 		void* mapped = nullptr;
 		D3D12_RANGE rr = { 0, 0 };
-		if (FAILED(resource->Map(0, &rr, &mapped)) || !mapped)
+		if (!CheckResult(resource->Map(0, &rr, &mapped), "Map(upload page)") || !mapped)
 			return false;
 
 		if (page.resource)
@@ -2511,7 +2659,9 @@ namespace ParaEngine
 	{
 		// Larger geometry benefits from device-local bandwidth. Small proxy VB/IBs can be
 		// read directly without recording a copy or waiting for a command allocator fence.
-		if (!bytes || bytes > ImmutablePageBytes / 4 || !data || IsDeviceLost() || !m_immutablePage.resource)
+		uint64_t completed;
+		if (!bytes || bytes > ImmutablePageBytes / 4 || !data || !m_immutablePage.resource ||
+			!m_immutablePage.cpuBase || !ReadCompletedFence(completed))
 			return nullptr;
 		auto& page = m_immutablePage;
 		uint64_t offset = AlignUpU64(page.offset, 16);
@@ -2529,9 +2679,11 @@ namespace ParaEngine
 
 	void RenderDeviceD3D12::TransitionResource(ID3D12Resource* resource, D3D12_RESOURCE_STATES& ioCurrentState, D3D12_RESOURCE_STATES targetState)
 	{
-		if (!resource || ioCurrentState == targetState)
+		if (!resource || ioCurrentState == targetState || IsDeviceLost())
 			return;
-		ID3D12GraphicsCommandList* cmd = EnsureRecording();
+		// Rebinding active targets during EnsureRecording also comes through
+		// here. Do not recursively poll the fence for every individual barrier.
+		ID3D12GraphicsCommandList* cmd = m_isRecording ? m_cmdList.Get() : EnsureRecording();
 		if (!cmd)
 			return;
 
@@ -2579,6 +2731,9 @@ namespace ParaEngine
 		if ((FAILED(reason) || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
 			hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR) && !m_deviceLost.exchange(true))
 		{
+			// Abandon any open list. In particular, viewport and scissor updates
+			// can occur without going through EnsureRecording().
+			m_isRecording = false;
 			char diagnostic[1024] = {};
 			std::snprintf(diagnostic, sizeof(diagnostic), "ERROR: D3D12 device lost: operation=%s hr=0x%08X removedReason=0x%08X adapter='%s' driver=%s WARP=%d\n",
 				operation, static_cast<unsigned int>(hr), static_cast<unsigned int>(reason),
@@ -2617,7 +2772,8 @@ namespace ParaEngine
 		{
 			auto* owner = dynamic_cast<RenderDeviceD3D12*>(&device);
 			if (!owner || owner->GetD3D12Device() != m_device.Get() || owner->IsDeviceLost() ||
-				!owner->CheckResult(m_result, "CreateCommittedResource(background texture)") || !m_resource)
+				!owner->CheckResult(m_result, "CreateCommittedResource(background texture)") ||
+				!m_resource || !owner->CheckDeviceError())
 				return nullptr;
 			return owner->WrapColorTexture(m_resource.Get(), m_desc, m_format, false, InitialState, true);
 		}
@@ -2666,8 +2822,95 @@ namespace ParaEngine
 			srv.Texture2D.MipLevels = desc.MipLevels;
 			m_device->CreateShaderResourceView(resource, &srv, m_cpuSrvAlloc.GetHandle(slot));
 		}
-		return new D3D12Texture(this, static_cast<uint32_t>(desc.Width), desc.Height, format,
+		auto* texture = new (std::nothrow) D3D12Texture(this, static_cast<uint32_t>(desc.Width), desc.Height, format,
 			desc.Format, desc.MipLevels, expanded, resource, state, slot);
+		if (!texture && slot != UINT32_MAX)
+			m_cpuSrvAlloc.Free(slot);
+		return texture;
+	}
+
+	// No command list may refer to the destination until every mip has been
+	// validated, converted and staged. A failed chain can then be discarded
+	// immediately without fencing or disturbing unrelated draws.
+	static bool StageTextureMip(RenderDeviceD3D12& device, const D3D12_RESOURCE_DESC& desc, UINT level,
+		const RHIMipData& mip, PixelFormat format, bool decodeBlocks, bool expand, D3D12_TEXTURE_COPY_LOCATION& src)
+	{
+		if (!mip.data)
+			return false;
+		auto& fp = src.PlacedFootprint;
+		UINT rows = 0;
+		UINT64 rowBytes = 0, bytes = 0;
+		device.GetD3D12Device()->GetCopyableFootprints(&desc, level, 1, 0, &fp, &rows, &rowBytes, &bytes);
+		if (!rows || !rowBytes || !bytes || bytes > UINT32_MAX || rowBytes > fp.Footprint.RowPitch ||
+			uint64_t(rows - 1) * fp.Footprint.RowPitch + rowBytes > bytes)
+			return false;
+
+		// Validate the source layout before any conversion reads it. A zero
+		// dataSize means unspecified length. The last row needs no padding.
+		const uint32_t width = (std::max)(1u, static_cast<uint32_t>(desc.Width) >> level);
+		const uint32_t height = (std::max)(1u, desc.Height >> level);
+		uint32_t sourceRows = rows;
+		uint32_t sourceBytes = static_cast<uint32_t>(rowBytes);
+		if (decodeBlocks)
+		{
+			if (!RHISoftwareS3TC::IsS3TCFormat(format))
+				return false;
+			sourceRows = (height + 3u) / 4u;
+			sourceBytes = ((width + 3u) / 4u) * (format == PixelFormat::DXT1 ? 8u : 16u);
+		}
+		else if (expand)
+		{
+			const uint32_t pixelBytes = format == PixelFormat::R8G8B8 ? 3u : (format == PixelFormat::L8 ? 1u : 2u);
+			sourceBytes = width * pixelBytes;
+		}
+		uint32_t stride = mip.rowPitch ? mip.rowPitch : sourceBytes;
+		const uint64_t required = uint64_t(sourceRows - 1) * stride + sourceBytes;
+		if (stride < sourceBytes || required > UINT32_MAX || (mip.dataSize && required > mip.dataSize))
+			return false;
+
+		auto* data = static_cast<const uint8_t*>(mip.data);
+		std::vector<uint8_t> rgba;
+		if (decodeBlocks)
+		{
+			// The software decoder expects tightly packed block rows.
+			std::vector<uint8_t> packed;
+			if (stride != sourceBytes && sourceRows > 1)
+			{
+				packed.resize(size_t(sourceRows) * sourceBytes);
+				for (UINT r = 0; r < sourceRows; ++r)
+					std::memcpy(packed.data() + size_t(r) * sourceBytes, data + size_t(r) * stride, sourceBytes);
+				data = packed.data();
+			}
+			if (!RHISoftwareS3TC::DecodeToRGBA8(format, data, size_t(sourceRows) * sourceBytes, width, height, rgba))
+				return false;
+		}
+		else if (expand && !RHISoftwareS3TC::ExpandToRGBA8(format, data, width, height, stride, rgba))
+			return false;
+		if (decodeBlocks || expand)
+		{
+			if (rgba.size() != rowBytes * rows)
+				return false;
+			data = rgba.data();
+			stride = static_cast<uint32_t>(rowBytes);
+		}
+
+		void* mapped = nullptr;
+		D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
+		src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		if (!device.AllocateUpload(static_cast<uint32_t>(bytes), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+			mapped, gpu, src.pResource, fp.Offset))
+			return false;
+		// Most large RGBA and block-compressed levels already match the
+		// upload footprint. Do not copy source or destination row padding.
+		if (stride == rowBytes && fp.Footprint.RowPitch == rowBytes)
+		{
+			std::memcpy(mapped, data, static_cast<size_t>(rowBytes * rows));
+			return true;
+		}
+		for (UINT r = 0; r < rows; ++r)
+			std::memcpy(static_cast<uint8_t*>(mapped) + size_t(r) * fp.Footprint.RowPitch,
+				data + size_t(r) * stride, static_cast<size_t>(rowBytes));
+		return true;
 	}
 
 	IRHITexture* RenderDeviceD3D12::CreateTexture(
@@ -2679,7 +2922,7 @@ namespace ParaEngine
 		const RHIMipData* initialMips,
 		uint32_t initialMipCount)
 	{
-		if (!m_device || IsDeviceLost() || width == 0 || height == 0)
+		if (!m_device || IsDeviceLost() || width == 0 || height == 0 || (initialMipCount && !initialMips))
 			return nullptr;
 
 		uint32_t numMips = (mipLevels > 0) ? mipLevels : 1u;
@@ -2688,6 +2931,7 @@ namespace ParaEngine
 
 		if (IsDepthPixelFormat(format))
 		{
+			if (initialMipCount) return nullptr; // No depth upload path.
 			const bool canSample = HasFlag(usage, ERHITextureUsage::ShaderResource);
 			DXGI_FORMAT resFmt = canSample ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_D24_UNORM_S8_UINT;
 			DXGI_FORMAT srvFmt = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
@@ -2721,17 +2965,20 @@ namespace ParaEngine
 			if (canSample)
 			{
 				srvSlot = m_cpuSrvAlloc.Allocate();
-				if (srvSlot != UINT32_MAX)
-				{
-					D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
-					sd.Format = srvFmt;
-					sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-					sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-					sd.Texture2D.MipLevels = 1;
-					m_device->CreateShaderResourceView(tex.Get(), &sd, m_cpuSrvAlloc.GetHandle(srvSlot));
-				}
+				if (srvSlot == UINT32_MAX)
+					return nullptr;
+				D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+				sd.Format = srvFmt;
+				sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+				sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+				sd.Texture2D.MipLevels = 1;
+				m_device->CreateShaderResourceView(tex.Get(), &sd, m_cpuSrvAlloc.GetHandle(srvSlot));
 			}
-			return new D3D12Texture(this, width, height, format, resFmt, 1, false, tex.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, srvSlot);
+			auto* texture = new (std::nothrow) D3D12Texture(this, width, height, format, resFmt, 1, false,
+				tex.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, srvSlot);
+			if (!texture && canSample)
+				m_cpuSrvAlloc.Free(srvSlot);
+			return texture;
 		}
 
 		bool expandedToRGBA8 = RHISoftwareS3TC::NeedsRGBA8Expansion(format, true);
@@ -2748,11 +2995,10 @@ namespace ParaEngine
 			{
 				softwareDecodeS3TC = true;
 				dxgiFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-				isBlockCompressed = false;
-				bytesPerBlock = 4;
 			}
 			else
 			{
+				if (initialMipCount) return nullptr;
 				dxgiFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 			}
 		}
@@ -2760,14 +3006,12 @@ namespace ParaEngine
 		{
 			softwareDecodeS3TC = true;
 			dxgiFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-			isBlockCompressed = false;
-			bytesPerBlock = 4;
 		}
 
-		if (initialMips && initialMipCount > 0 && numMips > initialMipCount)
-		{
-			numMips = initialMipCount;
-		}
+		if (initialMipCount)
+			numMips = (std::min)(numMips, initialMipCount);
+		if (numMips > D3D12_REQ_MIP_LEVELS)
+			return nullptr;
 
 		D3D12_RESOURCE_DESC td = {};
 		td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -2780,7 +3024,7 @@ namespace ParaEngine
 		td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 		td.Flags = HasFlag(usage, ERHITextureUsage::RenderTarget) ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
 
-		const bool hasInitMips = (initialMips && initialMipCount >= numMips);
+		const bool hasInitMips = initialMipCount != 0;
 		D3D12_RESOURCE_STATES initState = hasInitMips
 			? D3D12_RESOURCE_STATE_COPY_DEST
 			: (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -2790,101 +3034,126 @@ namespace ParaEngine
 		if (!CheckResult(hr, "CreateCommittedResource(texture)") || !tex)
 			return nullptr;
 
-		auto* texObj = WrapColorTexture(tex.Get(), td, format, expandedToRGBA8, initState);
+		const bool requireView = HasFlag(usage, ERHITextureUsage::ShaderResource);
+		if (!hasInitMips)
+			return WrapColorTexture(tex.Get(), td, format, expandedToRGBA8, initState, requireView);
 
-		if (hasInitMips)
+		ID3D12GraphicsCommandList* cmd = EnsureRecording();
+		if (!cmd)
+			return nullptr;
+
+		// EnsureRecording has reclaimed the frame. From here until the first
+		// copy, AllocateUpload only advances the last page or appends a page.
+		auto& pages = m_uploadPages[m_frameIndex];
+		const size_t pageCount = pages.size();
+		const uint64_t offset = pageCount ? pages.back().offset : 0;
+		D3D12_TEXTURE_COPY_LOCATION sources[D3D12_REQ_MIP_LEVELS] = {};
+		D3D12Texture* texture = nullptr;
+		try
 		{
-			ID3D12GraphicsCommandList* cmd = EnsureRecording();
-			if (cmd)
+			UINT m = 0;
+			for (; m < numMips; ++m)
+				if (!StageTextureMip(*this, td, m, initialMips[m], format, softwareDecodeS3TC, expandedToRGBA8, sources[m]))
+					break;
+			if (m == numMips)
+				texture = WrapColorTexture(tex.Get(), td, format, expandedToRGBA8, initState, requireView);
+		}
+		catch (const std::bad_alloc&)
+		{
+			// CPU conversion or upload page bookkeeping ran out of memory.
+		}
+		if (!texture)
+		{
+			while (pages.size() > pageCount)
 			{
-				uint32_t mipW = width;
-				uint32_t mipH = height;
-				for (uint32_t m = 0; m < numMips; ++m)
-				{
-					const RHIMipData& srcMip = initialMips[m];
-					if (!srcMip.data)
-						break;
-
-					std::vector<uint8_t> decoded;
-					const uint8_t* srcPtr = static_cast<const uint8_t*>(srcMip.data);
-					uint32_t srcStride = srcMip.rowPitch;
-
-					if (softwareDecodeS3TC)
-					{
-						size_t compBytes = srcMip.dataSize ? srcMip.dataSize : RHISoftwareS3TC::ComputeCompressedMipSize(format, mipW, mipH);
-						if (!RHISoftwareS3TC::DecodeToRGBA8(format, srcMip.data, compBytes, mipW, mipH, decoded))
-							break;
-						srcPtr = decoded.data();
-						srcStride = mipW * 4u;
-					}
-					else if (expandedToRGBA8)
-					{
-						if (!RHISoftwareS3TC::ExpandToRGBA8(format, srcMip.data, mipW, mipH, srcMip.rowPitch, decoded))
-							break;
-						srcPtr = decoded.data();
-						srcStride = mipW * 4u;
-					}
-					else if (isBlockCompressed)
-					{
-						uint32_t blocksX = (std::max)(1u, (mipW + 3u) / 4u);
-						srcStride = srcMip.rowPitch ? srcMip.rowPitch : (blocksX * bytesPerBlock);
-					}
-					else
-					{
-						srcStride = srcMip.rowPitch ? srcMip.rowPitch : (mipW * bytesPerBlock);
-					}
-
-					D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
-					UINT numRows = 0;
-					UINT64 rowSizeInBytes = 0;
-					UINT64 totalBytes = 0;
-					m_device->GetCopyableFootprints(&td, m, 1, 0, &fp, &numRows, &rowSizeInBytes, &totalBytes);
-
-					void* upCpu = nullptr;
-					D3D12_GPU_VIRTUAL_ADDRESS upGpu = 0;
-					ID3D12Resource* upRes = nullptr;
-					uint64_t upOff = 0;
-					if (totalBytes > 0 && AllocateUpload(static_cast<uint32_t>(totalBytes), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, upCpu, upGpu, upRes, upOff))
-					{
-						uint8_t* dstBase = static_cast<uint8_t*>(upCpu);
-						size_t copyBytesPerRow = static_cast<size_t>((std::min)(static_cast<UINT64>(srcStride), rowSizeInBytes));
-						for (UINT r = 0; r < numRows; ++r)
-						{
-							std::memcpy(dstBase + static_cast<size_t>(r) * fp.Footprint.RowPitch, srcPtr + static_cast<size_t>(r) * srcStride, copyBytesPerRow);
-						}
-
-						D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
-						dstLoc.pResource = tex.Get();
-						dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-						dstLoc.SubresourceIndex = m;
-
-						D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-						srcLoc.pResource = upRes;
-						srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-						srcLoc.PlacedFootprint = fp;
-						srcLoc.PlacedFootprint.Offset = upOff;
-
-						cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-					}
-
-					mipW = (std::max)(1u, mipW >> 1);
-					mipH = (std::max)(1u, mipH >> 1);
-				}
-
-				TransitionResource(tex.Get(), texObj->GetStateRef(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+				pages.back().resource->Unmap(0, nullptr);
+				pages.pop_back();
 			}
+			if (pageCount) pages.back().offset = offset;
+			return nullptr;
 		}
 
-		return texObj;
+		D3D12_TEXTURE_COPY_LOCATION dst = {};
+		dst.pResource = tex.Get();
+		dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		for (UINT m = 0; m < numMips; ++m)
+		{
+			dst.SubresourceIndex = m;
+			cmd->CopyTextureRegion(&dst, 0, 0, 0, &sources[m], nullptr);
+		}
+		TransitionResource(tex.Get(), texture->GetStateRef(),
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		return texture;
+	}
+
+	IRHIBuffer* RenderDeviceD3D12::TryCreateVertexSlice(uint32_t bytes)
+	{
+		// The chunk pool recycles whole vertex buffers. Never wrap or recycle a
+		// subrange behind its back, even if another slice has been destroyed.
+		const uint32_t aligned = static_cast<uint32_t>(AlignUpU64(bytes, 16));
+		std::weak_ptr<D3D12VertexPage>* vacant = nullptr;
+		for (auto& slot : m_vertexPages)
+		{
+			if (auto page = slot.lock())
+			{
+				if (aligned <= D3D12VertexPage::Capacity - page->used)
+				{
+					auto* buffer = new D3D12Buffer(this, page, bytes);
+					page->used += aligned;
+					return buffer;
+				}
+			}
+			else if (!vacant)
+				vacant = &slot;
+		}
+		if (!vacant)
+			return nullptr;
+
+		auto page = std::make_shared<D3D12VertexPage>();
+		HRESULT hr = S_OK;
+		if (m_vertexWarmup && m_vertexWarmup->consumed < VertexWarmup::Count)
+		{
+			auto& warm = *m_vertexWarmup;
+			// Never wait or allocate a duplicate page. A missed or failed
+			// reservation falls back to the original independent buffer.
+			if (warm.consumed >= warm.ready.load(std::memory_order_acquire))
+				return nullptr;
+			page->resource = std::move(warm.pages[warm.consumed++]);
+		}
+		else
+			hr = D3D12VertexPage::Allocate(m_device.Get(), page->resource);
+		if (!CheckResult(hr, "CreateCommittedResource(vertex page)") ||
+			!page->resource || !page->resource->GetGPUVirtualAddress())
+		{
+			// Do not retry a larger allocation for every subsequent chunk.
+			m_vertexPagesEnabled = false;
+			return nullptr;
+		}
+		*vacant = page;
+		auto* buffer = new D3D12Buffer(this, page, bytes);
+		page->used = aligned;
+		return buffer;
 	}
 
 	IRHIBuffer* RenderDeviceD3D12::CreateBuffer(uint32_t byteSize, bool isIndexBuffer, ERHIBufferUsage usage, const void* initialData)
 	{
 		if (!m_device || IsDeviceLost() || byteSize == 0)
 			return nullptr;
+		// Only pooled-style, write-only static VBs on the device thread.
+		// Keep dynamic streams, index buffers and worker allocations independent.
+		if (!isIndexBuffer && !initialData && usage == ERHIBufferUsage::WriteOnly &&
+			byteSize >= 32 * 1024 && byteSize <= D3D12VertexPage::Capacity / 4 &&
+			::GetCurrentThreadId() == m_vertexPageThread && m_vertexPagesEnabled)
+		{
+			if (auto* slice = TryCreateVertexSlice(byteSize))
+				return slice;
+			if (IsDeviceLost())
+				return nullptr;
+		}
 		auto* buffer = new D3D12Buffer(this, byteSize, isIndexBuffer, usage, initialData);
 		if (!buffer->GetGpuVA())
 		{
+			CheckDeviceError();
 			delete buffer;
 			return nullptr;
 		}
@@ -2904,6 +3173,7 @@ namespace ParaEngine
 		auto* rt = new D3D12RenderTarget(this, width, height, colorFormat, depthFormat, colorTargetCount, msaaSamples);
 		if (!rt->IsValid())
 		{
+			CheckDeviceError();
 			rt->ReleaseRHIResource();
 			return nullptr;
 		}
@@ -2948,8 +3218,8 @@ namespace ParaEngine
 		const uint32_t base = m_frameIndex * TimestampsPerFrame;
 		if (slot.fence)
 		{
-			const uint64_t completed = m_fence->GetCompletedValue();
-			if (completed == UINT64_MAX || completed < slot.fence)
+			uint64_t completed;
+			if (!ReadCompletedFence(completed) || completed < slot.fence)
 				return false;
 			if (slot.result.lock() == result)
 			{
@@ -3048,6 +3318,8 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D12::SetRenderTargets(uint32_t count, IRHIRenderTarget* const* targets, IRHIRenderTarget* depthStencilOverride)
 	{
+		if (IsDeviceLost() || !m_backBuffers[m_backBufferIndex] || !m_defaultDepthTex)
+			return false;
 		m_activeNullRtvMask = 0;
 		for (int i = 0; i < 4; ++i)
 		{
@@ -3658,7 +3930,12 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D12::ReadTexturePixels(IRHITexture* texture, void* pDataOut)
 	{
-		if (!m_device || !texture || !pDataOut)
+		return ReadTextureMipPixels(texture, 0, pDataOut);
+	}
+
+	bool RenderDeviceD3D12::ReadTextureMipPixels(IRHITexture* texture, UINT level, void* pDataOut)
+	{
+		if (!m_device || !texture || !pDataOut || level >= texture->GetMipLevels())
 			return false;
 
 		auto* d3dTex = static_cast<D3D12Texture*>(texture->GetNativeHandle());
@@ -3675,8 +3952,8 @@ namespace ParaEngine
 		D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
 		UINT numRows = 0;
 		UINT64 rowBytes = 0, totalBytes = 0;
-		m_device->GetCopyableFootprints(&td, 0, 1, 0, &fp, &numRows, &rowBytes, &totalBytes);
-		if (totalBytes == 0)
+		m_device->GetCopyableFootprints(&td, level, 1, 0, &fp, &numRows, &rowBytes, &totalBytes);
+		if (totalBytes == 0 || totalBytes == UINT64_MAX)
 			return false;
 
 		D3D12_HEAP_PROPERTIES rbHeap = {};
@@ -3706,7 +3983,7 @@ namespace ParaEngine
 		dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 		dstLoc.PlacedFootprint = fp;
 
-		D3D12_TEXTURE_COPY_LOCATION srcLoc = { srcRes, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, 0 };
+		D3D12_TEXTURE_COPY_LOCATION srcLoc = { srcRes, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, level };
 		cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
 		TransitionResource(srcRes, d3dTex->GetStateRef(), prev);
@@ -3717,6 +3994,8 @@ namespace ParaEngine
 		if (FAILED(rbBuf->Map(0, nullptr, &mapped)) || !mapped)
 			return false;
 
+		const uint32_t width = (std::max)(1u, d3dTex->GetWidth() >> level);
+		const uint32_t height = (std::max)(1u, d3dTex->GetHeight() >> level);
 		uint8_t* dst = static_cast<uint8_t*>(pDataOut);
 		const uint8_t* src = static_cast<const uint8_t*>(mapped);
 		// A BC footprint contains rows of 4x4 blocks, padded to RowPitch.
@@ -3729,7 +4008,7 @@ namespace ParaEngine
 			D3D12_RANGE emptyWrite = {};
 			rbBuf->Unmap(0, &emptyWrite);
 			std::vector<uint8_t> rgba;
-			if (!RHISoftwareS3TC::DecodeToRGBA8(d3dTex->GetFormat(), blocks.data(), blocks.size(), d3dTex->GetWidth(), td.Height, rgba))
+			if (!RHISoftwareS3TC::DecodeToRGBA8(d3dTex->GetFormat(), blocks.data(), blocks.size(), width, height, rgba))
 				return false;
 			std::memcpy(dst, rgba.data(), rgba.size());
 			return true;
@@ -3737,10 +4016,10 @@ namespace ParaEngine
 		const bool isBGRA = (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM || td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || td.Format == DXGI_FORMAT_B8G8R8X8_UNORM);
 		const bool isA8 = (td.Format == DXGI_FORMAT_A8_UNORM || td.Format == DXGI_FORMAT_R8_UNORM);
 
-		for (UINT y = 0; y < td.Height; ++y)
+		for (UINT y = 0; y < height; ++y)
 		{
 			const uint8_t* srcRow = src + static_cast<size_t>(y) * fp.Footprint.RowPitch;
-			uint8_t* dstRow = dst + static_cast<size_t>(y) * static_cast<size_t>(td.Width) * 4u;
+			uint8_t* dstRow = dst + static_cast<size_t>(y) * static_cast<size_t>(width) * 4u;
 			if (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
 			{
 				// ReadTexturePixels callers allocate four bytes per pixel. Convert
@@ -3748,12 +4027,12 @@ namespace ParaEngine
 				using namespace DirectX::PackedVector;
 				const auto* rgba = reinterpret_cast<const XMHALF4*>(srcRow);
 				auto* unorm = reinterpret_cast<XMUBYTEN4*>(dstRow);
-				for (UINT64 x = 0; x < td.Width; ++x)
+				for (UINT64 x = 0; x < width; ++x)
 					XMStoreUByteN4(unorm + x, XMLoadHalf4(rgba + x));
 			}
 			else if (isBGRA)
 			{
-				for (UINT64 x = 0; x < td.Width; ++x)
+				for (UINT64 x = 0; x < width; ++x)
 				{
 					dstRow[x * 4u + 0] = srcRow[x * 4u + 2];
 					dstRow[x * 4u + 1] = srcRow[x * 4u + 1];
@@ -3763,7 +4042,7 @@ namespace ParaEngine
 			}
 			else if (isA8)
 			{
-				for (UINT64 x = 0; x < td.Width; ++x)
+				for (UINT64 x = 0; x < width; ++x)
 				{
 					dstRow[x * 4u + 0] = 255u;
 					dstRow[x * 4u + 1] = 255u;
@@ -3773,7 +4052,7 @@ namespace ParaEngine
 			}
 			else
 			{
-				std::memcpy(dstRow, srcRow, static_cast<size_t>(td.Width) * 4u);
+				std::memcpy(dstRow, srcRow, static_cast<size_t>(width) * 4u);
 			}
 		}
 
@@ -3788,7 +4067,7 @@ namespace ParaEngine
 
 	IRHIShaderProgram* RenderDeviceD3D12::CompileShaderProgram(const RHIShaderProgramDesc& desc)
 	{
-		if (!m_device)
+		if (!m_device || IsDeviceLost())
 			return nullptr;
 		auto* prog = new D3D12ShaderProgram(this, desc);
 		if (m_frameTrace && m_frameTrace->tracePipelines)
@@ -3799,17 +4078,19 @@ namespace ParaEngine
 			prog->ReleaseRHIResource();
 			return nullptr;
 		}
-		const auto pass = CompositePipeline::Select(desc);
-		if (!m_isWarp && m_rootSignature && pass != CompositePipeline::Pass::Other)
+		D3D12HdrPipeline recipe;
+		if (!m_isWarp && m_rootSignature && recipe.Configure(desc))
 		{
 			char skip[2] = {};
 			if (::GetEnvironmentVariableA("PE_D3D12_SKIP_HDR_WARMUP", skip, sizeof(skip)) != 1 || skip[0] != '1')
 			{
 				try
 				{
-					auto pipeline = std::make_unique<CompositePipeline>();
-					pipeline->Start(m_device, m_rootSignature, pass, prog->GetVSBytecode(), prog->GetPSBytecode());
-					prog->composite = std::move(pipeline);
+					if (!m_hdrWorkers) m_hdrWorkers = std::make_unique<HdrWorkers>();
+					auto job = std::make_shared<HdrWarmup>(recipe, m_device, m_rootSignature,
+						prog->GetVSBytecode(), prog->GetPSBytecode());
+					if (m_hdrWorkers->Schedule(job))
+						prog->warmup = std::move(job);
 				}
 				catch (const std::exception&) {} // Optional. Draw will use the normal creation path.
 			}
@@ -4000,12 +4281,12 @@ namespace ParaEngine
 		HashCombineU32(h, stFunc | (stFail << 8) | (stZFail << 16) | (stPass << 24));
 		HashCombineU32(h, ccwFunc | (ccwFail << 8) | (ccwZFail << 16) | (ccwPass << 24));
 
-		auto& warm = m_currentProgram->composite;
+		auto& warm = m_currentProgram->warmup;
 		auto it = m_psoCache.find(h);
 		if (it != m_psoCache.end())
 		{
 			// An effect reload can produce a candidate already in the device cache.
-			if (warm && warm->pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+			if (warm && warm->pipeline.shared == D3D12HdrPipeline::Shared::None && warm->ready.load())
 				warm.reset();
 			return it->second.Get();
 		}
@@ -4156,19 +4437,18 @@ namespace ParaEngine
 		FrameTrace::Stamp start;
 		if (m_frameTrace) start.Record();
 		double workerMs = 0;
-		if (warm && warm->Matches(psoDesc))
+		bool waited = false, warmed = false;
+		if (warm && warm->pipeline.Matches(psoDesc))
 		{
-			try
-			{
-				auto result = warm->pending.get();
-				pso = std::move(result.pso);
-				workerMs = result.createMs;
-			}
-			catch (const std::exception&) { pso.Reset(); }
+			const bool pending = !warm->ready.load();
+			const bool claimed = warm->Run();
+			pso = std::move(warm->pso);
+			waited = pending && !claimed;
+			warmed = !claimed && pso != nullptr;
+			if (!claimed) workerMs = warm->createMs;
 			warm.reset();
 		}
-		const bool warmed = pso != nullptr;
-		HRESULT hr = warmed ? S_OK : m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso));
+		HRESULT hr = pso ? S_OK : m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso));
 		if (m_frameTrace)
 		{
 			FrameTrace::Stamp end;
@@ -4176,7 +4456,7 @@ namespace ParaEngine
 			double elapsed = m_frameTrace->Ms(start, end);
 			m_frameTrace->frameCreateMs += elapsed;
 			if (m_frameTrace->tracePipelines)
-				m_frameTrace->pipelines.push_back({h, elapsed, workerMs, warmed, psoDesc.NumRenderTargets, unsigned(psoDesc.RTVFormats[0]),
+				m_frameTrace->pipelines.push_back({h, elapsed, workerMs, warmed, waited, psoDesc.NumRenderTargets, unsigned(psoDesc.RTVFormats[0]),
 					unsigned(psoDesc.RTVFormats[1]), unsigned(psoDesc.DSVFormat), m_currentProgram->traceName});
 			if (SUCCEEDED(hr) && (m_streams[0].frequencyDivider & 0x40000000u))
 			{
@@ -4893,7 +5173,7 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D12::BeginScene()
 	{
-		if (IsDeviceLost())
+		if (!CheckDeviceError())
 			return false;
 		if (m_frameTrace && !m_frameTrace->begin.qpc.QuadPart) m_frameTrace->begin.Record();
 		auto* pApp = CGlobals::GetApp();
@@ -4927,12 +5207,12 @@ namespace ParaEngine
 
 	bool RenderDeviceD3D12::EndScene()
 	{
-		return true;
+		return !IsDeviceLost() && m_backBuffers[m_backBufferIndex] && m_defaultDepthTex;
 	}
 
 	bool RenderDeviceD3D12::Present()
 	{
-		if (!m_swapChain || !m_cmdQueue || !m_fence)
+		if (!m_swapChain || !m_cmdQueue || !m_fence || !m_backBuffers[m_backBufferIndex])
 			return false;
 
 		if (!EnsureRecording())

@@ -5,7 +5,7 @@
 #include "RenderWindowDelegate.h"
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
 #include <memory>
-#include "LinuxDesktop.h"
+#include "LinuxInstanceSocket.h"
 #endif
 
 namespace ParaEngine
@@ -25,6 +25,10 @@ namespace ParaEngine
 
 
 		virtual bool AppHasFocus() override;
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		void SetAllowWindowClosing(bool allow) override { m_allowWindowClosing = allow; }
+		bool IsWindowClosingAllowed() override { return m_allowWindowClosing; }
+#endif
 
 
 		virtual void GetStats(string& output, DWORD dwFields) override;
@@ -59,8 +63,9 @@ namespace ParaEngine
 	
 		virtual void StopApp() override { CParaEngineAppBase::StopApp(); m_exit = true; MainLoopStop(); }
 
-		/** Forward paracraft:// URL or .p3d command line to an already-running Linux desktop instance via AF_UNIX socket */
-		static bool TryForwardToExistingInstance(const std::string& cmdLine);
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		static LinuxInstanceSocket::Result StartSingleInstance(const std::string& cmdLine);
+#endif
 		
 		virtual void setIMEKeyboardState(bool bOpen, bool bMoveView = false, int ctrlBottom = -1, const string& editParams="") override;
 
@@ -137,8 +142,11 @@ namespace ParaEngine
     	bool m_is_wps_office_app;
 		bool m_bAutoLowerFrameRateWhenNotFocused;
 		bool m_bToggleSoundWhenNotFocused;
-		int m_ipcListenFd;
-		std::string m_ipcSockPath;
+#if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
+		bool m_allowWindowClosing = true;
+		static LinuxInstanceSocket m_instanceSocket;
+		bool m_waitForCommandLine = false;
+#endif
 		void InitSingleInstanceListener();
 		void PollSingleInstanceSocket();
 		void CloseSingleInstanceListener();

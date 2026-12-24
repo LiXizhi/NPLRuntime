@@ -17,7 +17,10 @@
 // define this to enable recursive directory watch by default, default to false under windows.
 #define RECUSRIVE_DIRECTORY_MONITOR TRUE
 #include "dirmonitor/dir_monitor.hpp"
-#include <boost/bind.hpp>
+#include <queue>
+#include <vector>
+#include <atomic>
+#include <chrono>
 
 using namespace ParaEngine;
 
@@ -28,11 +31,21 @@ using namespace ParaEngine;
 //////////////////////////////////////////////////////////////////////////
 
 ParaEngine::CFileSystemWatcherService::CFileSystemWatcherService()
-	: m_io_service(new boost::asio::io_context()),
-	m_io_service_work(new boost::asio::executor_work_guard<boost::asio::io_context::executor_type>(m_io_service->get_executor())),
-	m_bIsStarted(false)
+	: m_bIsStarted(false)
 {
+}
 
+boost::asio::io_context& ParaEngine::CFileSystemWatcherService::GetIOService()
+{
+	std::lock_guard<std::recursive_mutex> lock(m_lifecycle);
+	if (!m_io_service)
+	{
+		// A stopped context can contain callbacks bound to deleted watchers.
+		// A new session must never restart that old callback queue.
+		m_io_service.reset(new boost::asio::io_context());
+		m_io_service_work.reset(new boost::asio::executor_work_guard<boost::asio::io_context::executor_type>(m_io_service->get_executor()));
+	}
+	return *m_io_service;
 }
 
 ParaEngine::CFileSystemWatcherService::~CFileSystemWatcherService()
@@ -47,6 +60,8 @@ CFileSystemWatcherService* ParaEngine::CFileSystemWatcherService::GetInstance()
 
 CFileSystemWatcherPtr ParaEngine::CFileSystemWatcherService::GetDirWatcher(const std::string& name)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_lifecycle);
+	if (m_stopping) return CFileSystemWatcherPtr();
 	file_watcher_map_t::iterator itCur = m_file_watchers.find(name);
 	if (itCur != m_file_watchers.end())
 	{
@@ -62,45 +77,55 @@ CFileSystemWatcherPtr ParaEngine::CFileSystemWatcherService::GetDirWatcher(const
 
 int ParaEngine::CFileSystemWatcherService::DispatchEvents()
 {
-	int nCount = 0;
-	if (IsStarted())
+	std::vector<CFileSystemWatcherPtr> scheduled;
 	{
-		file_watcher_map_t::iterator itCur, itEnd = m_file_watchers.end();
-		for (itCur = m_file_watchers.begin(); itCur != itEnd; ++itCur)
-		{
-			nCount += itCur->second->DispatchEvents();
-		}
+		std::lock_guard<std::recursive_mutex> lock(m_lifecycle);
+		if (!m_bIsStarted) return 0;
+		for (const auto& entry : m_file_watchers)
+			if (entry.second->HasPendingEvents())
+				scheduled.push_back(entry.second);
 	}
-	return nCount;
+	int count = 0;
+	for (const auto& watcher : scheduled)
+		count += watcher->DispatchEvents();
+	return count;
 }
 
 void ParaEngine::CFileSystemWatcherService::DeleteDirWatcher(const std::string& name)
 {
-	file_watcher_map_t::iterator itCur = m_file_watchers.find(name);
-	if (itCur != m_file_watchers.end())
+	std::lock_guard<std::recursive_mutex> lock(m_lifecycle);
+	if (m_stopping) return;
+	auto it = m_file_watchers.find(name);
+	if (it == m_file_watchers.end()) return;
+	// A dispatch snapshot or NPL binding can hold a temporary reference.
+	// Cancel this registration even if the object itself outlives its name.
+	it->second->Destroy();
+	m_file_watchers.erase(it);
+}
+
+void ParaEngine::CFileSystemWatcherService::Stop()
+{
 	{
-		if (itCur->second.use_count() == 1)
-		{
-			itCur->second->Destroy();
-			// sleep some time for watcher to exit.
-			// TODO: poll for a signal, rather than this
-			SLEEP(100);
-			m_file_watchers.erase(itCur);
-		}
-		else
-		{
-			OUTPUT_LOG("warning: CFileSystemWatcherService::DeleteDirWatcher can not delete %s because there is some external references\n", name.c_str());
-		}
+		std::lock_guard<std::recursive_mutex> lock(m_lifecycle);
+		m_stopping = true;
+		m_bIsStarted = false;
+		if (m_io_service) m_io_service->stop();
 	}
+	// A running handler can still be completing an NPL activation. Join
+	// without holding the registry lock, before releasing the destination.
+	if (m_work_thread && m_work_thread->joinable())
+		m_work_thread->join();
 }
 
 void ParaEngine::CFileSystemWatcherService::Clear()
 {
 	try
 	{
-		if (m_io_service_work)
+		Stop();
+		std::lock_guard<std::recursive_mutex> lock(m_lifecycle);
+		if (m_io_service)
 		{
-			// First, destroy all watchers to cancel their async operations
+			m_work_thread.reset();
 			for (auto& watcher : m_file_watchers)
 			{
 				if (watcher.second.use_count() != 1)
@@ -110,28 +135,10 @@ void ParaEngine::CFileSystemWatcherService::Clear()
 				watcher.second->Destroy();
 			}
 			m_file_watchers.clear();
-
-			// Stop the io_service from accepting new work
 			m_io_service_work.reset();
-
-			// Stop any pending operations
-			if (m_io_service && !m_io_service->stopped())
-			{
-				m_io_service->stop();
-			}
-
-			// Force close the worker thread without waiting
-			if (m_work_thread)
-			{
-				// Detach the thread and let it be terminated by process exit
-				m_work_thread->join();
-				m_work_thread.reset();
-			}
-
-			// Clean up resources
 			m_io_service.reset();
 		}
-		m_bIsStarted = false;
+		m_stopping = false;
 	}
 	catch (...)
 	{
@@ -157,13 +164,13 @@ int ParaEngine::CFileSystemWatcherService::fileWatcherThreadMain()
 
 bool ParaEngine::CFileSystemWatcherService::Start()
 {
-	if (!IsStarted())
+	std::lock_guard<std::recursive_mutex> lock(m_lifecycle);
+	if (m_stopping) return false;
+	if (!m_bIsStarted)
 	{
+		GetIOService();
+		m_work_thread.reset(new boost::thread(boost::bind(&CFileSystemWatcherService::fileWatcherThreadMain, this)));
 		m_bIsStarted = true;
-		if (!m_work_thread)
-		{
-			m_work_thread.reset(new boost::thread(boost::bind(&CFileSystemWatcherService::fileWatcherThreadMain, this)));
-		}
 	}
 	return true;
 }
@@ -174,92 +181,147 @@ bool ParaEngine::CFileSystemWatcherService::Start()
 //
 //////////////////////////////////////////////////////////////////////////
 
-ParaEngine::CFileSystemWatcher::CFileSystemWatcher(const std::string& filename)
-	: m_bDispatchInMainThread(true), m_monitor_imp(NULL)
+// The native monitor can have a completion already posted when its owner
+// is removed. No callback should need the lifetime of the registry entry.
+struct ParaEngine::CFileSystemWatcher::Subscription : std::enable_shared_from_this<Subscription>
 {
-	m_monitor_imp = new boost::asio::dir_monitor(CFileSystemWatcherService::GetInstance()->GetIOService());
-	((boost::asio::dir_monitor*)m_monitor_imp)->async_monitor(boost::bind(&ParaEngine::CFileSystemWatcher::FileHandler, this, _1, _2));
-	CFileSystemWatcherService::GetInstance()->Start();
-	SetName(filename);
+	std::mutex mutex;
+	std::unique_ptr<boost::asio::dir_monitor> monitor;
+	FileSystemEvent_t notify;
+	std::queue<DirMonitorEvent> queued;
+	std::atomic<bool> dispatchOnMain{false};
+	std::atomic<bool> hasQueued{false};
+
+	void Listen()
+	{
+		std::weak_ptr<Subscription> weak = shared_from_this();
+		monitor->async_monitor([weak](const boost::system::error_code& ec, const DirMonitorEvent& ev) {
+			if (auto sub = weak.lock())
+				sub->Receive(ec, ev);
+		});
+	}
+
+	void Receive(const boost::system::error_code& ec, const DirMonitorEvent& ev)
+	{
+		if (ec)
+		{
+			if (ec != boost::asio::error::operation_aborted)
+				OUTPUT_LOG("warning: directory monitor: %s\n", ec.message().c_str());
+			return;
+		}
+		std::unique_lock<std::mutex> lock(mutex);
+		if (!monitor) return;
+		if (dispatchOnMain || hasQueued)
+		{
+			queued.push(ev);
+			hasQueued = true;
+			Listen();
+			return;
+		}
+
+#ifdef _WIN32
+		// Drain a short burst without posting a separate Asio task for each
+		// buffered change. Yield for other directories after a slow handler.
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(250);
+		DirMonitorEvent next;
+		const DirMonitorEvent* current = &ev;
+		for (unsigned count = 1; ; ++count)
+		{
+			lock.unlock();
+			Deliver(*current);
+			lock.lock();
+			if (!monitor) return; // the callback may have unsubscribed
+			if (count >= 8 || dispatchOnMain || std::chrono::steady_clock::now() >= deadline ||
+				!monitor->try_monitor(next))
+				break;
+			current = &next;
+		}
+		Listen();
+#else
+		Listen();
+		lock.unlock();
+		Deliver(ev);
+#endif
+	}
+
+	void Deliver(const DirMonitorEvent& ev)
+	{
+		// User code may unsubscribe or register another watcher.
+		try
+		{
+			notify(ev);
+		}
+		catch (...)
+		{
+			// A failing listener must not unwind the shared io_context::run().
+			OUTPUT_LOG("warning: file watcher callback failed\n");
+		}
+	}
+};
+
+ParaEngine::CFileSystemWatcher::CFileSystemWatcher(const std::string& filename)
+	: m_subscription(std::make_shared<Subscription>()), m_name(filename)
+{
+	auto* service = CFileSystemWatcherService::GetInstance();
+	m_subscription->monitor.reset(new boost::asio::dir_monitor(service->GetIOService()));
+	m_subscription->Listen();
+	service->Start();
 	OUTPUT_LOG("FileSystemWatcher: %s created\n", filename.c_str());
 }
 
 ParaEngine::CFileSystemWatcher::CFileSystemWatcher()
 	:CFileSystemWatcher("default")
 {
-
 }
 
 ParaEngine::CFileSystemWatcher::~CFileSystemWatcher()
 {
+	Destroy();
 	OUTPUT_LOG("FileSystemWatcher removed\n");
-}
-
-void ParaEngine::CFileSystemWatcher::FileHandler(const boost::system::error_code& ec, const boost::asio::dir_monitor_event& ev)
-{
-	if (!ec)
-	{
-		if (IsDispatchInMainThread())
-		{
-			m_file_event(ev);
-		}
-		else
-		{
-			ParaEngine::Lock lock_(m_mutex);
-			m_msg_queue.push(ev);
-		}
-		// continuously polling
-		if (m_monitor_imp) {
-			((boost::asio::dir_monitor*)m_monitor_imp)->async_monitor(boost::bind(&ParaEngine::CFileSystemWatcher::FileHandler, this, _1, _2));
-		}
-	}
-	else
-	{
-		// operation_aborted is expected during shutdown, don't log it as a warning
-		if (ec != boost::asio::error::operation_aborted)
-		{
-			std::string sError = ec.message();
-			OUTPUT_LOG("warning: in ParaEngine::CFileSystemWatcher::FileHandler. msg is %s\n", sError.c_str());
-		}
-	}
 }
 
 void ParaEngine::CFileSystemWatcher::SetDispatchInMainThread(bool bMainThread)
 {
-	m_bDispatchInMainThread = bMainThread;
+	m_subscription->dispatchOnMain = bMainThread;
 }
 
 bool ParaEngine::CFileSystemWatcher::IsDispatchInMainThread()
 {
-	return m_bDispatchInMainThread;
+	return m_subscription->dispatchOnMain;
+}
+
+bool ParaEngine::CFileSystemWatcher::HasPendingEvents() const
+{
+	return m_subscription->hasQueued;
 }
 
 int ParaEngine::CFileSystemWatcher::DispatchEvents()
 {
-	int nCount = 0;
-
-	if (IsDispatchInMainThread())
+	if (!HasPendingEvents()) return 0;
+	auto sub = m_subscription;
+	std::queue<DirMonitorEvent> pending;
 	{
-		ParaEngine::Lock lock_(m_mutex);
-		while (!m_msg_queue.empty())
-		{
-			m_file_event(m_msg_queue.front());
-			m_msg_queue.pop();
-			nCount++;
-		}
+		std::lock_guard<std::mutex> lock(sub->mutex);
+		// Keep the queue active while invoking the batch. Changing modes
+		// must not let a later IO callback overtake this one.
+		pending.swap(sub->queued);
 	}
-	else
+	const int count = static_cast<int>(pending.size());
+	while (!pending.empty())
 	{
-		while (!m_msg_queue.empty()) {
-			m_msg_queue.pop();
-		}
+		sub->Deliver(pending.front());
+		pending.pop();
 	}
-	return nCount;
+	{
+		std::lock_guard<std::mutex> lock(sub->mutex);
+		sub->hasQueued = !sub->queued.empty();
+	}
+	return count;
 }
 
 CFileSystemWatcher::FileSystemEvent_Connection_t ParaEngine::CFileSystemWatcher::AddEventCallback(FileSystemEvent_t::slot_type callback)
 {
-	return m_file_event.connect(callback);
+	return m_subscription->notify.connect(callback);
 }
 
 bool ParaEngine::CFileSystemWatcher::add_directory(const std::string& dirname)
@@ -267,7 +329,9 @@ bool ParaEngine::CFileSystemWatcher::add_directory(const std::string& dirname)
 	bool bRes = true;
 	try
 	{
-		((boost::asio::dir_monitor*)m_monitor_imp)->add_directory(dirname);
+		std::lock_guard<std::mutex> lock(m_subscription->mutex);
+		if (!m_subscription->monitor) return false;
+		m_subscription->monitor->add_directory(dirname);
 		OUTPUT_LOG("FileSystemWatcher %s begins monitoring all files in %s\n", m_name.c_str(), dirname.c_str());
 	}
 	catch (...)
@@ -283,7 +347,9 @@ bool ParaEngine::CFileSystemWatcher::remove_directory(const std::string& dirname
 	bool bRes = true;
 	try
 	{
-		((boost::asio::dir_monitor*)m_monitor_imp)->remove_directory(dirname);
+		std::lock_guard<std::mutex> lock(m_subscription->mutex);
+		if (!m_subscription->monitor) return false;
+		m_subscription->monitor->remove_directory(dirname);
 		OUTPUT_LOG("FileSystemWatcher %s stops monitoring in %s\n", m_name.c_str(), dirname.c_str());
 	}
 	catch (...)
@@ -306,21 +372,14 @@ void ParaEngine::CFileSystemWatcher::SetName(const std::string& val)
 
 void ParaEngine::CFileSystemWatcher::Destroy()
 {
-	ParaEngine::Lock lock_(m_mutex);
-	if (m_monitor_imp)
 	{
-		try
-		{
-			boost::asio::dir_monitor* pObj = (boost::asio::dir_monitor*)m_monitor_imp;
-			// Delete the monitor - this will cancel pending async operations
-			SAFE_DELETE(pObj);
-		}
-		catch (...)
-		{
-			// Silently ignore errors during shutdown
-		}
-		m_monitor_imp = NULL;
+		std::lock_guard<std::mutex> lock(m_subscription->mutex);
+		if (!m_subscription->monitor) return;
+		m_subscription->monitor.reset();
+		m_subscription->hasQueued = false;
+		while (!m_subscription->queued.empty()) m_subscription->queued.pop();
 	}
+	m_subscription->notify.disconnect_all_slots();
 }
 
 #endif

@@ -28,6 +28,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <cstdlib>
+#include <unordered_set>
 
 namespace ParaEngine
 {
@@ -37,6 +39,13 @@ namespace ParaEngine
 
 	namespace
 	{
+		// Opt-in diagnostics distinguish resources created at startup from passes
+		// actually bound by a scene. Log each pass only on its first successful bind.
+		const bool traceEffects = [] {
+			const char* value = std::getenv("PE_EFFECT_TRACE");
+			return value && std::strcmp(value, "1") == 0;
+		}();
+
 		std::string ToLowerStr(const std::string& s)
 		{
 			std::string out = s;
@@ -208,6 +217,9 @@ namespace ParaEngine
 					return true;
 
 				if (incLower == "wet_glass.h" && TryReadParaFile(":IDR_SHADER_INC_WET_GLASS", outContent))
+					return true;
+
+				if (incLower == "composite_fl93.h" && TryReadParaFile(":IDR_SHADER_INC_COMPOSITE_FL93", outContent))
 					return true;
 
 				if (incLower == "distant_depth.h" && TryReadParaFile(":IDR_SHADER_INC_DISTANT_DEPTH", outContent))
@@ -996,6 +1008,10 @@ namespace ParaEngine
 			return E_FAIL;
 		}
 
+		if (traceEffects)
+			OUTPUT_LOG("EffectTrace load %s source=%s target=%d techniques=%zu\n", m_filename.c_str(),
+				compiledEffect.sourceName.c_str(), static_cast<int>(target), m_techniques.size());
+
 		m_nTechniqueIndex = (firstDefaultTech >= 0) ? firstDefaultTech : 0;
 		m_nActivePassIndex = 0;
 
@@ -1515,6 +1531,13 @@ namespace ParaEngine
 			}
 
 			SyncPassUniforms(rtPass, isOpenGL);
+			if (traceEffects)
+			{
+				static thread_local std::unordered_set<std::string> seen;
+				const auto key = m_filename + " " + tech.name + "/" + std::to_string(pass);
+				if (seen.insert(key).second)
+					OUTPUT_LOG("EffectTrace bind %s\n", key.c_str());
+			}
 		}
 		return true;
 	}

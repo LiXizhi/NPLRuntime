@@ -12,9 +12,12 @@
 #include <d3d12.h>
 #include <dxgi1_5.h>
 #include <wrl/client.h>
+#include "WindowsAdapterSelection.h"
 
 #include <cstring>
 #include <string>
+#include <memory>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -76,12 +79,51 @@ namespace ParaEngine
 			static D3D12RuntimeLoader s_loader;
 			return s_loader;
 		}
+
+		struct D3D12Adapter
+		{
+			ComPtr<IDXGIAdapter1> adapter;
+			DXGI_ADAPTER_DESC1 desc = {};
+			std::uint64_t bytes = 0;
+		};
+
+		// The resource compiler emits a manifest only for a complete SM6 set.
+		// Look in this module (client EXE or DLL), not in the launcher.
+		bool HasBuiltinShaderModel6()
+		{
+			HMODULE module = nullptr;
+			if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCSTR>(&HasBuiltinShaderModel6), &module))
+				return false;
+			const auto type = MAKEINTRESOURCEA(10); // RT_RCDATA
+			HRSRC manifest = FindResourceA(module, "PARA_SM6_EFFECTS", type);
+			if (!manifest) return false;
+			const DWORD size = SizeofResource(module, manifest);
+			const auto names = static_cast<const char*>(LockResource(LoadResource(module, manifest)));
+			constexpr size_t keySize = 4 + 64; // PFX_ + expanded-source SHA-256
+			if (!names || !size || size % keySize) return false;
+			for (size_t pos = 0; pos < size; pos += keySize)
+			{
+				const std::string key(names + pos, keySize);
+				HRSRC effect = FindResourceA(module, key.c_str(), type);
+				if (!effect || SizeofResource(module, effect) <= sizeof(uint32_t)) return false;
+			}
+			return true;
+		}
+	}
+
+	bool RenderContextD3D12::AcceptsShaderModel6(long queryResult, unsigned highestModel)
+	{
+		return SUCCEEDED(queryResult) && highestModel >= D3D_SHADER_MODEL_6_0;
 	}
 
 	IRenderContext* CreateRenderContextD3D12()
 	{
 		return new RenderContextD3D12();
 	}
+
+	static IRenderDevice* CreateOnAdapter(const RenderConfiguration& cfg, HWND hWnd,
+		const ComPtr<IDXGIFactory4>& factory, const D3D12Adapter& item, bool usingWarp);
 
 	IRenderDevice* RenderContextD3D12::CreateDevice(const RenderConfiguration& cfg)
 	{
@@ -105,7 +147,14 @@ namespace ParaEngine
 			return nullptr;
 		}
 
-		const bool forceWarp = HasCommandLineFlag("--d3d12-warp") || HasCommandLineFlag("-d3d12-warp");
+		const bool forceWarp = cfg.adapterPolicy == ERHIAdapterPolicy::SoftwareOnly ||
+			(cfg.adapterPolicy == ERHIAdapterPolicy::Default &&
+				(HasCommandLineFlag("--d3d12-warp") || HasCommandLineFlag("-d3d12-warp")));
+		if (cfg.adapterPolicy != ERHIAdapterPolicy::Default && !HasBuiltinShaderModel6())
+		{
+			OUTPUT_LOG("ParaRHI: D3D12 skipped, incomplete built-in SM6 resources\n");
+			return nullptr;
+		}
 		const bool wantValidation = cfg.debugValidation || HasCommandLineFlag("--rhi-validation");
 
 		UINT dxgiFactoryFlags = 0;
@@ -139,6 +188,53 @@ namespace ParaEngine
 			return nullptr;
 		}
 
+		if (!forceWarp)
+		{
+			std::vector<WindowsAdapterSelection::Candidate> candidates;
+			std::vector<D3D12Adapter> adapters;
+			for (UINT idx = 0;; ++idx)
+			{
+				D3D12Adapter item;
+				if (FAILED(factory->EnumAdapters1(idx, &item.adapter)))
+					break;
+				auto& desc = item.desc;
+				if (!item.adapter || FAILED(item.adapter->GetDesc1(&desc)))
+					continue;
+				const bool software = WindowsAdapterSelection::IsSoftware(desc.VendorId, desc.DeviceId,
+					(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0);
+				item.bytes = WindowsAdapterSelection::DedicatedBytes(desc.AdapterLuid, desc.DedicatedVideoMemory);
+				candidates.push_back({ unsigned(adapters.size()), item.bytes, software });
+				adapters.push_back(item);
+			}
+
+			IRenderDevice* result = nullptr;
+			if (WindowsAdapterSelection::TryHardware(candidates, true, [&](unsigned index) {
+				result = CreateOnAdapter(cfg, hWnd, factory, adapters[index], false);
+				return result != nullptr;
+			}))
+				return result;
+		}
+
+		if (forceWarp || (cfg.adapterPolicy == ERHIAdapterPolicy::Default && cfg.allowSoftwareFallback))
+		{
+			D3D12Adapter warp;
+			if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp.adapter))) && warp.adapter)
+			{
+				if (SUCCEEDED(warp.adapter->GetDesc1(&warp.desc)))
+					warp.bytes = warp.desc.DedicatedVideoMemory;
+				return CreateOnAdapter(cfg, hWnd, factory, warp, true);
+			}
+		}
+		OUTPUT_LOG("ParaRHI: D3D12 failed on all eligible adapters\n");
+		return nullptr;
+	}
+
+	// Keep each attempt local so a failed swap chain is gone before the next
+	// adapter tries to present on the same HWND.
+	static IRenderDevice* CreateOnAdapter(const RenderConfiguration& cfg, HWND hWnd,
+		const ComPtr<IDXGIFactory4>& factory, const D3D12Adapter& item, bool usingWarp)
+	{
+		const auto& rt = GetD3D12Runtime();
 		const D3D_FEATURE_LEVEL candidateLevels[] = {
 			D3D_FEATURE_LEVEL_12_1,
 			D3D_FEATURE_LEVEL_12_0,
@@ -146,99 +242,42 @@ namespace ParaEngine
 			D3D_FEATURE_LEVEL_11_0
 		};
 
+		std::string adapterName = WideToUtf8(item.desc.Description);
+		if (usingWarp && adapterName.find("WARP") == std::string::npos)
+			adapterName = item.desc.Description[0] ? adapterName + " (WARP)" : "Microsoft Basic Render Driver (D3D12 WARP)";
 		ComPtr<ID3D12Device> device;
 		D3D_FEATURE_LEVEL achievedFL = D3D_FEATURE_LEVEL_11_0;
-		std::string adapterName = "Direct3D 12 Adapter";
-		std::string driverVersion = "unknown";
-		bool usingWarp = false;
-
-		auto tryCreateOnAdapter = [&](IDXGIAdapter1* adapter) -> bool {
-			for (D3D_FEATURE_LEVEL fl : candidateLevels)
-			{
-				ComPtr<ID3D12Device> dev;
-				if (SUCCEEDED(rt.pfnCreateDevice(adapter, fl, IID_PPV_ARGS(&dev))) && dev)
-				{
-					device = dev;
-					achievedFL = fl;
-					LARGE_INTEGER version = {};
-					if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version)))
-					{
-						driverVersion = std::to_string(HIWORD(version.HighPart)) + "." +
-							std::to_string(LOWORD(version.HighPart)) + "." +
-							std::to_string(HIWORD(version.LowPart)) + "." + std::to_string(LOWORD(version.LowPart));
-					}
-					return true;
-				}
-			}
-			return false;
-		};
-
-		if (!forceWarp)
+		HRESULT hr = E_FAIL;
+		for (D3D_FEATURE_LEVEL fl : candidateLevels)
 		{
-			ComPtr<IDXGIAdapter1> bestAdapter;
-			SIZE_T bestDedicatedVram = 0;
-
-			for (UINT idx = 0;; ++idx)
+			hr = rt.pfnCreateDevice(item.adapter.Get(), fl, IID_PPV_ARGS(&device));
+			if (SUCCEEDED(hr) && device)
 			{
-				ComPtr<IDXGIAdapter1> cand;
-				if (factory->EnumAdapters1(idx, &cand) == DXGI_ERROR_NOT_FOUND)
-					break;
-				if (!cand)
-					continue;
-
-				DXGI_ADAPTER_DESC1 desc = {};
-				if (FAILED(cand->GetDesc1(&desc)))
-					continue;
-				if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
-					continue;
-
-				if (SUCCEEDED(rt.pfnCreateDevice(cand.Get(), D3D_FEATURE_LEVEL_11_0, _uuidof(ID3D12Device), nullptr)))
-				{
-					if (!bestAdapter || desc.DedicatedVideoMemory > bestDedicatedVram)
-					{
-						bestAdapter = cand;
-						bestDedicatedVram = desc.DedicatedVideoMemory;
-					}
-				}
-			}
-
-			if (bestAdapter && tryCreateOnAdapter(bestAdapter.Get()))
-			{
-				DXGI_ADAPTER_DESC1 desc = {};
-				if (SUCCEEDED(bestAdapter->GetDesc1(&desc)))
-				{
-					adapterName = WideToUtf8(desc.Description);
-				}
+				achievedFL = fl;
+				break;
 			}
 		}
-
-		if (!device && (forceWarp || cfg.allowSoftwareFallback))
+		if (FAILED(hr) || !device)
 		{
-			ComPtr<IDXGIAdapter1> warpAdapter;
-			if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter))) && warpAdapter)
-			{
-				if (tryCreateOnAdapter(warpAdapter.Get()))
-				{
-					usingWarp = true;
-					DXGI_ADAPTER_DESC1 desc = {};
-					if (SUCCEEDED(warpAdapter->GetDesc1(&desc)))
-					{
-						adapterName = WideToUtf8(desc.Description);
-						if (adapterName.find("WARP") == std::string::npos)
-							adapterName += " (WARP)";
-					}
-					else
-					{
-						adapterName = "Microsoft Basic Render Driver (D3D12 WARP)";
-					}
-				}
-			}
-		}
-
-		if (!device)
-		{
-			OUTPUT_LOG("ERROR: D3D12CreateDevice failed on all adapters\n");
+			OUTPUT_LOG("ParaRHI: D3D12CreateDevice failed on '%s' (hr=0x%08X)\n", adapterName.c_str(), unsigned(hr));
 			return nullptr;
+		}
+
+		D3D12_FEATURE_DATA_SHADER_MODEL model = { D3D_SHADER_MODEL_6_0 };
+		const HRESULT query = device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model));
+		if (!RenderContextD3D12::AcceptsShaderModel6(query, model.HighestShaderModel))
+		{
+			OUTPUT_LOG("ParaRHI: D3D12 skipped '%s', SM6 unavailable (hr=0x%08X, model=0x%X)\n",
+				adapterName.c_str(), unsigned(query), unsigned(model.HighestShaderModel));
+			return nullptr; // Trying a lower feature level cannot add DXIL support.
+		}
+		std::string driverVersion = "unknown";
+		LARGE_INTEGER version = {};
+		if (SUCCEEDED(item.adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version)))
+		{
+			driverVersion = std::to_string(HIWORD(version.HighPart)) + "." +
+				std::to_string(LOWORD(version.HighPart)) + "." +
+				std::to_string(HIWORD(version.LowPart)) + "." + std::to_string(LOWORD(version.LowPart));
 		}
 
 		D3D12_COMMAND_QUEUE_DESC queueDesc = {};
@@ -251,7 +290,7 @@ namespace ParaEngine
 		hr = device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&cmdQueue));
 		if (FAILED(hr) || !cmdQueue)
 		{
-			OUTPUT_LOG("ERROR: CreateCommandQueue failed for D3D12 (hr=0x%08X)\n", static_cast<unsigned int>(hr));
+			OUTPUT_LOG("ParaRHI: CreateCommandQueue failed for D3D12 '%s' (hr=0x%08X)\n", adapterName.c_str(), unsigned(hr));
 			return nullptr;
 		}
 
@@ -300,29 +339,20 @@ namespace ParaEngine
 		}
 		if (FAILED(hr) || !swapChain1)
 		{
-			OUTPUT_LOG("ERROR: CreateSwapChainForHwnd failed for D3D12 (hr=0x%08X)\n", static_cast<unsigned int>(hr));
+			OUTPUT_LOG("ParaRHI: CreateSwapChainForHwnd failed for D3D12 '%s' (hr=0x%08X)\n", adapterName.c_str(), unsigned(hr));
 			return nullptr;
 		}
-
-		factory->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER);
 
 		ComPtr<IDXGISwapChain3> swapChain3;
 		hr = swapChain1.As(&swapChain3);
 		if (FAILED(hr) || !swapChain3)
 		{
-			OUTPUT_LOG("ERROR: QueryInterface IDXGISwapChain3 failed (hr=0x%08X)\n", static_cast<unsigned int>(hr));
+			OUTPUT_LOG("ParaRHI: QueryInterface IDXGISwapChain3 failed on '%s' (hr=0x%08X)\n", adapterName.c_str(), unsigned(hr));
+			if (!cfg.isWindowed) swapChain1->SetFullscreenState(FALSE, nullptr);
 			return nullptr;
 		}
 
-		OUTPUT_LOG(
-			"ParaRHI D3D12 initialized: Adapter='%s', FeatureLevel=0x%X, Size=%ux%u, WARP=%d, Driver=%s\n",
-			adapterName.c_str(),
-			static_cast<unsigned int>(achievedFL),
-			width,
-			height,
-			usingWarp ? 1 : 0, driverVersion.c_str());
-
-		auto* renderDevice = new RenderDeviceD3D12(
+		auto renderDevice = std::make_unique<RenderDeviceD3D12>(
 			device.Get(),
 			cmdQueue.Get(),
 			swapChain3.Get(),
@@ -333,12 +363,18 @@ namespace ParaEngine
 
 		if (!renderDevice->Initialize(width, height))
 		{
-			OUTPUT_LOG("ERROR: RenderDeviceD3D12::Initialize failed\n");
-			delete renderDevice;
+			OUTPUT_LOG("ParaRHI: RenderDeviceD3D12::Initialize failed on '%s'\n", adapterName.c_str());
+			if (!cfg.isWindowed) swapChain3->SetFullscreenState(FALSE, nullptr);
 			return nullptr;
 		}
 
-		return renderDevice;
+		factory->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER);
+		const LUID luid = device->GetAdapterLuid();
+		OUTPUT_LOG(
+			"ParaRHI D3D12 initialized: Adapter='%s', FeatureLevel=0x%X, Size=%ux%u, WARP=%d, Driver=%s, ShaderTarget=DXIL_SM60, luid=%08X:%08X dedicatedMiB=%llu\n",
+			adapterName.c_str(), unsigned(achievedFL), width, height, usingWarp ? 1 : 0, driverVersion.c_str(),
+			unsigned(luid.HighPart), unsigned(luid.LowPart), item.bytes >> 20);
+		return renderDevice.release();
 	}
 
 	bool RenderContextD3D12::IsDeviceLost(const IRenderDevice* device)

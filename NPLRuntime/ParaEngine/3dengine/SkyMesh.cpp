@@ -8,6 +8,7 @@
 // 
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include "Core/FrameStageTrace.h"
 #include "ParaWorldAsset.h"
 #include "MeshObject.h"
 #include "SceneObject.h"
@@ -507,15 +508,18 @@ void ParaEngine::CSkyMesh::DrawStaticMeshSky(EffectManager* pEffectManager, Scen
 
 void ParaEngine::CSkyMesh::DrawSimulatedSky(EffectManager* pEffectManager, SceneState * sceneState, CSunLight &sunlight, RenderDevicePtr pRenderDevice, Vector3 &vPos)
 {
+	FrameStageTrace::RenderBreakdown domeTrace;
 	if (!m_bSimsky_BufferInited)
 	{
 		InitDeviceObjects();
 	}
+	domeTrace.Lap("skyInit");
 	if (!m_simsky_vb.IsValid() || !m_simsky_ib.IsValid())
 		return;
 	if (!pEffectManager->BeginEffect(TECH_SKY_DOME, &(sceneState->m_pCurrentEffect)))
 		return;
 
+	domeTrace.Lap("skyEffect");
 	sunlight.SetHasNightHours(true);
 
 	CEffectFile* pEffectFile = sceneState->m_pCurrentEffect;
@@ -603,6 +607,7 @@ void ParaEngine::CSkyMesh::DrawSimulatedSky(EffectManager* pEffectManager, Scene
 			const bool advanced = blockWorld && blockWorld->IsInBlockWorld() && blockWorld->GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER;
 			int nRenderPass = advanced ? 2 : (m_bSimsky_isDaytime ? 0 : 1);
 
+			domeTrace.Lap("skyTexture");
 			if (pEffectFile->BeginPass(nRenderPass))
 			{
 				// manually apply camera matrices mostly for opengl, since secondary pass does not share uniform with first one. 

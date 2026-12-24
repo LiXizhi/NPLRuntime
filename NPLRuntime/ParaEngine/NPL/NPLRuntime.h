@@ -720,6 +720,11 @@ namespace NPL
 
 		/** get the default (main) runtime state.*/
 		NPLRuntimeState_ptr GetMainRuntimeState();
+#ifdef _WIN32
+		void QueueFileWatcherEvent(const string& code);
+		bool TakeFileWatcherHint();
+		bool TryProcessFileWatcherEvent();
+#endif
 
 		/** add a given runtime state to the main game thread.
 		* this function is thread safe

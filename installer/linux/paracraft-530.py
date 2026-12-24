@@ -85,6 +85,25 @@ def setup(root, release):
     os.replace(tmp.name, marker)
 
 
+def desktop_args(args):
+    # Resolve a file association before switching to the writable profile.
+    # Keep world=worlds/... relative to the profile, as on a cold start.
+    # Keep the sample world and other package defaults out of the IPC payload.
+    result = ['--forward-args', 'singleinstance=true']
+    for arg in args:
+        if (arg.lower().endswith('.p3d') and '://' not in arg and
+                ('=' not in arg or '/' in arg.partition('=')[0])):
+            arg = 'world=' + os.path.abspath(arg)
+        if arg.startswith('world=') and '"' in arg:
+            value = arg[6:]
+            if not (value.startswith('"') and value.endswith('"') and value.count('"') == 2):
+                sys.exit('A world path cannot contain double quotes.')
+        result.append(arg)
+    if not any(arg.startswith(('world=', 'paracraft://')) for arg in result):
+        result.insert(0, 'world=lixizhi_world_CodeBlockTest')
+    return result
+
+
 def main():
     args = sys.argv[1:]
     # Share the system directory lock with the updater across all desktop
@@ -112,13 +131,14 @@ def main():
         setup(root, release)
         for folder in ('database', 'temp', 'worlds', 'Mod'):
             (root / folder).mkdir(exist_ok=True)
-    os.chdir(root)
     if args[:1] == ['--qa']:
         args[:1] = ['debug=main', 'paracraft_qa_port=8099']
+    args = desktop_args(args)
+    os.chdir(root)
     os.execv('./ParaCraftSDL2', ['./ParaCraftSDL2', '--renderer=opengl', f'dev={root}',
              'mc=true', 'isDevEnv=true', 'lang=zhCN', 'noupdate=true', 'noclientupdate=true',
              'httpdebug=false', 'bootstrapper=script/apps/Aries/main_loop.lua',
-             'world=lixizhi_world_CodeBlockTest', *args])
+             'waitforcommandline=true', *args])
 
 
 if __name__ == '__main__':

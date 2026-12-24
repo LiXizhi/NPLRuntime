@@ -35,6 +35,7 @@
 #endif
 
 #include <regex>
+#include <atomic>
 
 /** define this to enable debugging of NPL code in visual studio */
 //#define DEBUG_NPL_GLIA_FILE
@@ -875,6 +876,46 @@ void CNPLRuntime::SetHostMainStatesInFrameMove(bool bHostMainStatesInFrameMove)
 		}
 	}
 }
+
+#ifdef _WIN32
+// A hint only. The FIFO remains the sole owner of all pending callbacks.
+// A stale hint (e.g. a reset or a normal dispatch) costs one empty check.
+static std::atomic<bool> fileWatcherPending{false};
+
+void CNPLRuntime::QueueFileWatcherEvent(const string& code)
+{
+	if (auto state = GetMainRuntimeState())
+	{
+		NPLMessage_ptr msg(new NPLMessage());
+		msg->m_type = MSG_TYPE_FILE_WATCHER;
+		msg->m_code.append(code.c_str(), (int)code.size());
+		if (state->Activate_async(msg) == NPL_OK)
+			fileWatcherPending.store(true, std::memory_order_release);
+	}
+}
+
+bool CNPLRuntime::TakeFileWatcherHint()
+{
+	return fileWatcherPending.load(std::memory_order_relaxed) &&
+		fileWatcherPending.exchange(false, std::memory_order_acquire);
+}
+
+bool CNPLRuntime::TryProcessFileWatcherEvent()
+{
+	NPLRuntimeState_ptr state;
+	NPLMessage_ptr msg;
+	{
+		ParaEngine::Lock lock_(m_mutex);
+		state = m_runtime_state_main;
+		if (!m_bHostMainStatesInFrameMove || !state || state->m_thread ||
+			m_runtime_states_main_threaded.find(state) == m_runtime_states_main_threaded.end() ||
+			!state->m_input_queue.try_pop_file_watcher(msg))
+			return false;
+	}
+	state->ProcessMsg(msg);
+	return true;
+}
+#endif
 
 void CNPLRuntime::Run(bool bToEnd)
 {

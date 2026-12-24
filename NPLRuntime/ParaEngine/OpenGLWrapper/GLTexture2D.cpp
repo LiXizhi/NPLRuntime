@@ -3,6 +3,7 @@
 
 #include "GLImage.h"
 #include "ParaImage.h"
+#include "Core/PreparedTextureImage.h"
 #include "GLProgram.h"
 #include "GLProgramCache.h"
 #include "RHISoftwareS3TC.h"
@@ -292,8 +293,11 @@ bool GLTexture2D::initWithImage(const ParaImage* image, PixelFormat format, bool
 	const bool automatic = format == PixelFormat::Unknown || format == PixelFormat::COUNT;
 	const bool sourceBC = RHISoftwareS3TC::IsS3TCFormat(sourceFormat);
 	const bool colorImage = sourceFormat == PixelFormat::A8R8G8B8 || sourceFormat == PixelFormat::R8G8B8;
+	const auto* prepared = TexturePreparation::Enabled() ? dynamic_cast<const PreparedTextureImage*>(image) : nullptr;
 	bool hasAlpha = sourceFormat != PixelFormat::R8G8B8;
-	if (sourceFormat == PixelFormat::A8R8G8B8)
+	if (prepared && colorImage)
+		hasAlpha = prepared->hasAlpha;
+	else if (sourceFormat == PixelFormat::A8R8G8B8)
 	{
 		if (static_cast<size_t>(image->getDataLen()) < static_cast<size_t>(width) * height * 4)
 			return false;
@@ -306,7 +310,8 @@ bool GLTexture2D::initWithImage(const ParaImage* image, PixelFormat format, bool
 	const bool canUsePacked16 = device && device->GetBackendType() == ERHIBackend::OpenGL;
 	PixelFormat targetFormat = automatic ? sourceFormat : format;
 	if (automatic && colorImage)
-		targetFormat = hasAlpha ? PixelFormat::DXT5 : PixelFormat::DXT1;
+		targetFormat = prepared && prepared->blockAllocationFailed ? sourceFormat :
+			(hasAlpha ? PixelFormat::DXT5 : PixelFormat::DXT1);
 	if (RHISoftwareS3TC::IsS3TCFormat(targetFormat) && !canUseBC)
 	{
 		// Do not encode blocks only to have the backend expand them to RGBA8 again.
@@ -326,7 +331,12 @@ bool GLTexture2D::initWithImage(const ParaImage* image, PixelFormat format, bool
 		const size_t inputSize = mipCount > 1 ? image->getMipmaps()[level].len : image->getDataLen();
 		if (!input || !inputSize)
 			return false;
-		if (sourceFormat == targetFormat)
+		if (prepared && mipCount == 1 && targetFormat == prepared->blockFormat && !prepared->blocks.empty())
+		{
+			mips[level].address = const_cast<unsigned char*>(prepared->blocks.data());
+			mips[level].len = static_cast<int>(prepared->blocks.size());
+		}
+		else if (sourceFormat == targetFormat)
 		{
 			mips[level].address = const_cast<unsigned char*>(input);
 			mips[level].len = static_cast<int>(inputSize);
