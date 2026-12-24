@@ -136,6 +136,24 @@ if(TARGET test_world_perf_optimizations)
     target_sources(test_world_perf_optimizations PRIVATE headless_platform_stubs.cpp)
     add_executable(test_texture_upload test_texture_upload.cpp headless_platform_stubs.cpp)
     get_target_property(texture_test_libraries test_world_perf_optimizations LINK_LIBRARIES)
+    if(WIN32)
+        add_executable(test_windows_file_io test_windows_file_io.cpp headless_platform_stubs.cpp
+            "${PROJECT_SOURCE_DIR}/Platform/Windows/src/ParaFileUtilsWin32.cpp"
+            "${PROJECT_SOURCE_DIR}/Platform/Windows/src/ReadFileWin32.cpp")
+        target_compile_definitions(test_windows_file_io PRIVATE NPL_TEST_PLATFORM_FILE_UTILS WIN32_LEAN_AND_MEAN)
+        target_include_directories(test_windows_file_io PRIVATE "${PROJECT_SOURCE_DIR}/Platform/Windows/src")
+        target_link_libraries(test_windows_file_io PRIVATE ${texture_test_libraries} shell32)
+
+        # Keep the simulated installation and its signature out of the shared DLL directory.
+        foreach(output IN ITEMS RUNTIME_OUTPUT_DIRECTORY RUNTIME_OUTPUT_DIRECTORY_DEBUG
+                RUNTIME_OUTPUT_DIRECTORY_RELEASE RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO)
+            set_property(TARGET test_windows_file_io PROPERTY ${output} "${CMAKE_CURRENT_BINARY_DIR}/windows-file-io/$<CONFIG>")
+        endforeach()
+        add_custom_command(TARGET test_windows_file_io POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E touch "$<TARGET_FILE_DIR:test_windows_file_io>/ParaEngine.sig" VERBATIM)
+        add_test(NAME windows_file_io_unit COMMAND test_windows_file_io WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+        set_tests_properties(windows_file_io_unit PROPERTIES TIMEOUT 45)
+    endif()
     add_executable(NPLQuotationTest "${PROJECT_SOURCE_DIR}/tests/NPLQuotationTest.cpp" headless_platform_stubs.cpp)
     target_link_libraries(NPLQuotationTest PRIVATE ${texture_test_libraries})
     add_test(NAME npl_quotation_unit COMMAND NPLQuotationTest)

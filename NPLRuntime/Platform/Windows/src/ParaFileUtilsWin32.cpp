@@ -20,6 +20,9 @@
 #include <iostream>
 #include "ReadFileWin32.h"
 #include "StringHelper.h"
+#ifdef _WIN32
+#include "IO/WindowsLongPath.h"
+#endif
 
 namespace fs = boost::filesystem;
 #define BOOST_FILESYSTEM_NO_DEPRECATED
@@ -36,11 +39,11 @@ ParaEngine::FileData CParaFileUtilsWin32::GetDataFromFile(const std::string& fil
 	FileData data;
 	fs::ifstream file;
 #if WIN32 && defined(DEFAULT_FILE_ENCODING)
-	LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+	const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING));
 #else
 	const auto& filename16 = filename;
 #endif
-	file.open(filename16, ios::in | ios::binary | ios::ate);
+	file.open(fs::path(filename16), ios::in | ios::binary | ios::ate);
 	if (file.is_open())
 	{
 		size_t nSize = (size_t)file.tellg();
@@ -97,7 +100,7 @@ bool ParaEngine::CParaFileUtilsWin32::Exists(const std::string& filename)
 {
 	boost::system::error_code err_code;
 #if WIN32 && defined(DEFAULT_FILE_ENCODING)
-	LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+	const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING));
 #else
 	const auto& filename16 = filename;
 #endif
@@ -121,34 +124,19 @@ bool ParaEngine::CParaFileUtilsWin32::Copy(const std::string& src, const std::st
 	try
 	{
 #if WIN32 && defined(DEFAULT_FILE_ENCODING)
-		std::wstring src16 = StringHelper::MultiByteToWideChar(src.c_str(), DEFAULT_FILE_ENCODING);
-		LPCWSTR dest16 = StringHelper::MultiByteToWideChar(dest.c_str(), DEFAULT_FILE_ENCODING);
+		const auto src16 = WindowsLongPath(StringHelper::MultiByteToWideChar(src.c_str(), DEFAULT_FILE_ENCODING));
+		const auto dest16 = WindowsLongPath(StringHelper::MultiByteToWideChar(dest.c_str(), DEFAULT_FILE_ENCODING));
 #else
 		const auto& src16 = src;
 		const auto& dest16 = dest;
 #endif
-		fs::path destFile(dest16);
-		if (fs::exists(destFile))
-		{
-			if (override)
-			{
-				if (!fs::remove(destFile))
-				{
-					return false;
-				}
-			}
-			else
-			{
-				return false;
-			}
-		}
-		fs::copy_file(fs::path(src16.c_str()), destFile);
+		// Never unlink the old destination before opening the source.
+		return ::CopyFileW(fs::path(src16).c_str(), fs::path(dest16).c_str(), !override) != FALSE;
 	}
 	catch (...)
 	{
 		return false;
 	}
-	return true;
 }
 
 //bool ParaEngine::CParaFileUtilsWin32::Move(const std::string& src, const std::string& dest)
@@ -170,7 +158,7 @@ bool ParaEngine::CParaFileUtilsWin32::MakeDirectoryFromFilePath(const std::strin
 	try
 	{
 #if WIN32 && defined(DEFAULT_FILE_ENCODING)
-		LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+		const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING));
 #else
 		const auto& filename16 = filename;
 #endif
@@ -191,11 +179,12 @@ bool ParaEngine::CParaFileUtilsWin32::Delete(const std::string& filename)
 	try
 	{
 #if WIN32 && defined(DEFAULT_FILE_ENCODING)
-		LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+		const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING));
 #else
-		const auto& filename16 = filename;
+		const auto filename16 = WindowsLongPath(fs::path(filename).wstring());
 #endif
-		return fs::remove(filename16);
+		// Boost remove also accepts empty directories and clears read-only.
+		return ::DeleteFileW(filename16.c_str()) != FALSE;
 	}
 	catch (...)
 	{
@@ -207,12 +196,48 @@ int ParaEngine::CParaFileUtilsWin32::DeleteDirectory(const std::string& filename
 {
 	try
 	{
-#if WIN32 && defined(DEFAULT_FILE_ENCODING)
-		LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+		// Never let normalization turn an empty name, "." or ".." into a
+		// recursive removal of the working directory or a parent.
+		const auto last = filename.find_last_not_of("/\\");
+		if (last == std::string::npos || filename[last] == ':' || filename[last] == '.' || filename[last] == ' ' ||
+			filename.find('\0') != std::string::npos) return 0;
+		auto absolute = [](const std::string& name) {
+#ifdef DEFAULT_FILE_ENCODING
+			return WindowsLongPath(StringHelper::MultiByteToWideChar(name.c_str(), DEFAULT_FILE_ENCODING), true);
 #else
-		const auto& filename16 = filename;
+			return WindowsLongPath(fs::path(name).wstring(), true);
 #endif
-		return (int)fs::remove_all(filename16);
+		};
+		const auto path = absolute(filename.substr(0, last + 1));
+		// Require a child of a drive or share, not a root or device name.
+		if (path.compare(0, 8, L"\\\\?\\UNC\\") == 0)
+		{
+			const auto server = path.find(L'\\', 8);
+			if (server == path.npos || path.find(L'\\', server + 1) == path.npos) return 0;
+		}
+		else if (path.size() < 8 || path.compare(0, 4, L"\\\\?\\") != 0 || path[5] != L':' || path[6] != L'\\')
+			return 0;
+
+		auto containsRoot = [&](const std::string& root) {
+			if (root.empty()) return false;
+			const auto full = absolute(root);
+			const int n = static_cast<int>(path.size());
+			if (full.size() >= path.size() && (full.size() == path.size() || full[path.size()] == L'\\') &&
+				::CompareStringOrdinal(path.c_str(), n, full.c_str(), n, TRUE) == CSTR_EQUAL)
+				return true;
+			// A short name or junction in the parent path may hide the same
+			// directory. Check the identities of the protected root and its parents.
+			boost::system::error_code ec;
+			for (fs::path ancestor(full); ancestor.has_relative_path(); ancestor = ancestor.parent_path())
+				if (fs::equivalent(path, ancestor, ec)) return true;
+			return false;
+		};
+		if (containsRoot(CFileUtils::GetWritablePath()) || containsRoot(CFileUtils::GetInitialDirectory()) ||
+			containsRoot(CParaFile::GetDevDirectory())) return 0;
+		const auto attributes = ::GetFileAttributesW(path.c_str());
+		if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+			(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+		return (int)fs::remove_all(path);
 	}
 	catch (...)
 	{
@@ -241,7 +266,7 @@ bool ParaEngine::CParaFileUtilsWin32::SaveBufferToFile(const std::string& filena
 		if (MakeDirectoryFromFilePath(filename.c_str()) == false)
 			return false;
 #if WIN32 && defined(DEFAULT_FILE_ENCODING)
-		LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+		const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING));
 #else
 		const auto& filename16 = filename;
 #endif
@@ -256,9 +281,8 @@ bool ParaEngine::CParaFileUtilsWin32::SaveBufferToFile(const std::string& filena
 			{
 				file.write(buffer, bufSize);
 			}
-			bool ok = !file.fail();
 			file.close();
-			return ok;
+			return !file.fail();
 		}
 	}
 	catch (...) {}

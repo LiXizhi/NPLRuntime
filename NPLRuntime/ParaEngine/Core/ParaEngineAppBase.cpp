@@ -37,6 +37,7 @@
 #include "ParaEngineAppBase.h"
 #include "NPLPackageConfig.h"
 #include "IO/ResourceEmbedded.h"
+#include "IO/FileUtils.h"
 #include "2dengine/GUIRoot.h"
 #include "2dengine/GUIMouseVirtual.h"
 #include "FrameRateController.h"
@@ -1754,15 +1755,22 @@ void CParaEngineAppBase::LoadPackages()
 
 bool CParaEngineAppBase::FindParaEngineDirectory(const char* sHint)
 {
+#ifdef WIN32
+	// Shell launches can inherit System32. Probe the disk directly so no
+	// resource search can cache that directory before we find ParaEngine.sig.
+	const auto startupExists = CFileUtils::FileExistRaw;
+#else
+	const auto startupExists = [](const char* path) { return CParaFile::DoesFileExist(path, false); };
+#endif
 	std::string sModuleDir = ParaEngine::GetExecutablePath();
 	if (!sModuleDir.empty())
 	{
 		m_sModuleDir = CParaFile::GetParentDirectoryFromPath(sModuleDir);
 		std::string packagesDir = m_sModuleDir + "packages";
-		if (!CParaFile::DoesFileExist(packagesDir.c_str(), false))
+		if (!startupExists(packagesDir.c_str()))
 		{
 			packagesDir = CParaFile::GetParentDirectoryFromPath(m_sModuleDir, 1) + "packages";
-			if (!CParaFile::DoesFileExist(packagesDir.c_str(), false))
+			if (!startupExists(packagesDir.c_str()))
 			{
 				packagesDir = "";
 			}
@@ -1779,18 +1787,18 @@ bool CParaEngineAppBase::FindParaEngineDirectory(const char* sHint)
 	}
 #ifdef WIN32
 	/// ParaEngine.sig must be called first, to locate the root dir.
-	if (!CParaFile::DoesFileExist(PARAENGINE_SIG_FILE, false))
+	if (!startupExists(PARAENGINE_SIG_FILE))
 	{
 		if (!sModuleDir.empty())
 		{
 			std::string workingDir = m_sModuleDir;
 			std::string sigPath = workingDir + PARAENGINE_SIG_FILE;
 			bool bFoundSigFile = false;
-			if (!CParaFile::DoesFileExist(sigPath.c_str(), false))
+			if (!startupExists(sigPath.c_str()))
 			{
 				/// search the parent directory of the module for signature file, if file exist, use it as current working directory.
 				sigPath = CParaFile::GetParentDirectoryFromPath(m_sModuleDir, 1) + PARAENGINE_SIG_FILE;
-				if (CParaFile::DoesFileExist(sigPath.c_str(), false))
+				if (startupExists(sigPath.c_str()))
 				{
 					workingDir = CParaFile::GetParentDirectoryFromPath(m_sModuleDir, 1);
 					bFoundSigFile = true;

@@ -333,7 +333,12 @@ namespace ParaScripting
 				file.m_pFile.reset(new CParaFile());
 				if (file.m_pFile->OpenFile(filename, false))
 				{
+#ifdef WIN32
+					if (!file.m_pFile->TrySetFilePointer(0, FILE_BEGIN))
+						file.m_pFile.reset();
+#else
 					file.m_pFile->SetFilePointer(0, FILE_BEGIN);
+#endif
 				}
 				else
 				{
@@ -347,9 +352,15 @@ namespace ParaScripting
 			file.m_pFile.reset(new CParaFile());
 			if (file.m_pFile->OpenFile(filename, false))
 			{
+#ifdef WIN32
+				if (!file.m_pFile->TrySetFilePointer(0, FILE_BEGIN) ||
+					!file.m_pFile->SetEndOfFile() || !file.m_pFile->TrySetFilePointer(0, FILE_BEGIN))
+					file.m_pFile.reset();
+#else
 				file.m_pFile->SetFilePointer(0, FILE_BEGIN);
 				file.m_pFile->SetEndOfFile();
 				file.m_pFile->SetFilePointer(0, FILE_BEGIN);
+#endif
 			}
 			else
 			{
@@ -362,7 +373,12 @@ namespace ParaScripting
 			file.m_pFile.reset(new CParaFile());
 			if (file.m_pFile->OpenFile(filename, false))
 			{
+#ifdef WIN32
+				if (!file.m_pFile->TrySetFilePointer(0, FILE_END))
+					file.m_pFile.reset();
+#else
 				file.m_pFile->SetFilePointer(0, FILE_END);
+#endif
 			}
 			else
 			{
@@ -1251,7 +1267,13 @@ namespace ParaScripting
 				m_sTempBuffer.resize(nCount);
 				int nOldPos = m_pFile->getPos();
 				m_pFile->seek(fromPos);
+#ifdef WIN32
+				const auto bytes = m_pFile->read(&m_sTempBuffer[0], nCount);
+				if (m_pFile->IsDiskFileOpened())
+					m_sTempBuffer.resize(bytes);
+#else
 				m_pFile->read((char*)(&(m_sTempBuffer[0])), nCount);
+#endif
 				m_pFile->seek(nOldPos);
 			}
 		}
@@ -1266,6 +1288,10 @@ namespace ParaScripting
 			int fromPos = (int)m_pFile->getPos();
 
 			int nSize = (int)m_pFile->getSize();
+#ifdef WIN32
+			if (fromPos < 0 || fromPos >= nSize)
+				return object(L, "");
+#endif
 			if (nCount < 0)
 				nCount = nSize - fromPos;
 			else if (nCount > nSize - fromPos)
@@ -1275,9 +1301,20 @@ namespace ParaScripting
 
 			if (nCount > 0)
 			{
-				m_pFile->seek(fromPos + nCount);
-
-				lua_pushlstring(L, m_pFile->getBuffer() + fromPos, nCount);
+#ifdef WIN32
+				if (m_pFile->IsDiskFileOpened())
+				{
+					// Update streams have no memory buffer, even for existing files.
+					m_sTempBuffer.resize(nCount);
+					const auto bytes = m_pFile->read(&m_sTempBuffer[0], nCount);
+					lua_pushlstring(L, m_sTempBuffer.data(), bytes);
+				}
+				else
+#endif
+				{
+					m_pFile->seek(fromPos + nCount);
+					lua_pushlstring(L, m_pFile->getBuffer() + fromPos, nCount);
+				}
 				object o(from_stack(L, -1));
 				lua_pop(L, 1);
 
@@ -1375,6 +1412,10 @@ namespace ParaScripting
 			data.resize(nSize);
 
 			nSize = (int)m_pFile->read(&(data[0]), nSize);
+#ifdef WIN32
+			if (m_pFile->IsDiskFileOpened())
+				data.resize(nSize);
+#endif
 
 			if (type(output) == LUA_TTABLE)
 			{
@@ -1613,12 +1654,28 @@ namespace ParaScripting
 			const int MAX_BINARY_DATA_SIZE = 1024000;
 			if (nBufferSize < MAX_BINARY_DATA_SIZE)
 			{
+#ifdef WIN32
+				std::string diskBytes;
+				if (m_pFile->IsDiskFileOpened())
+				{
+					if (m_nFromByte < 0 || nSrcSize > MAX_BINARY_DATA_SIZE)
+						return nullptr;
+					diskBytes = GetText2(m_nFromByte, nSrcSize);
+					if (diskBytes.size() != nSrcSize)
+						return nullptr;
+				}
+#endif
 				if ((int)m_sTempBuffer.size() < (nBufferSize + 10))
 				{
 					m_sTempBuffer.resize(nBufferSize + 10);
 				}
 
-				int filledsize = (int)CyoEncode::Base64Encode(&(m_sTempBuffer[0]), m_pFile->getBuffer() + m_nFromByte, nSrcSize);
+#ifdef WIN32
+				const char* source = m_pFile->IsDiskFileOpened() ? diskBytes.data() : m_pFile->getBuffer() + m_nFromByte;
+#else
+				const char* source = m_pFile->getBuffer() + m_nFromByte;
+#endif
+				int filledsize = (int)CyoEncode::Base64Encode(&(m_sTempBuffer[0]), source, nSrcSize);
 				if (filledsize >= 0 && filledsize < (int)m_sTempBuffer.size())
 				{
 					m_sTempBuffer[filledsize] = '\0';

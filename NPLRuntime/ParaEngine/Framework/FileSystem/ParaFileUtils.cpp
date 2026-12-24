@@ -12,6 +12,9 @@
 #include "WebFileMove.h"
 #endif
 #include "StringHelper.h"
+#ifdef _WIN32
+#include "IO/WindowsLongPath.h"
+#endif
 
 namespace fs = boost::filesystem;
 #define BOOST_FILESYSTEM_NO_DEPRECATED
@@ -29,7 +32,12 @@ ParaEngine::FileData CParaFileUtils::GetDataFromFile(const std::string& filename
 {
 	FileData data;
 	fs::ifstream file;
+#if defined(_WIN32) && defined(DEFAULT_FILE_ENCODING)
+	const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING));
+	file.open(fs::path(filename16), ios::in | ios::binary | ios::ate);
+#else
 	file.open(filename, ios::in | ios::binary | ios::ate);
+#endif
 	if (file.is_open())
 	{
 		size_t nSize = (size_t)file.tellg();
@@ -98,7 +106,7 @@ bool ParaEngine::CParaFileUtils::Exists(const std::string& filename)
 {
 	boost::system::error_code err_code;
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-	LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+	const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING));
 #else
 	const auto& filename16 = filename;
 #endif
@@ -122,8 +130,8 @@ bool ParaEngine::CParaFileUtils::Copy(const std::string& src, const std::string&
 	try
 	{
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-		std::wstring src16 = StringHelper::MultiByteToWideChar(src.c_str(), DEFAULT_FILE_ENCODING);
-		LPCWSTR dest16 = StringHelper::MultiByteToWideChar(dest.c_str(), DEFAULT_FILE_ENCODING);
+		const auto src16 = WindowsLongPath(StringHelper::MultiByteToWideChar(src.c_str(), DEFAULT_FILE_ENCODING));
+		const auto dest16 = WindowsLongPath(StringHelper::MultiByteToWideChar(dest.c_str(), DEFAULT_FILE_ENCODING));
 #else
 		const auto& src16 = src;
 		const auto& dest16 = dest;
@@ -158,14 +166,18 @@ bool ParaEngine::CParaFileUtils::Move(const std::string& src, const std::string&
 	{
 #ifdef __EMSCRIPTEN__
 		return MoveWebFile(src, dest);
+#elif defined(_WIN32)
+#ifdef DEFAULT_FILE_ENCODING
+		const auto src16 = WindowsLongPath(StringHelper::MultiByteToWideChar(src.c_str(), DEFAULT_FILE_ENCODING));
+		const auto dest16 = WindowsLongPath(StringHelper::MultiByteToWideChar(dest.c_str(), DEFAULT_FILE_ENCODING));
 #else
-#if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-		std::wstring src16 = StringHelper::MultiByteToWideChar(src.c_str(), DEFAULT_FILE_ENCODING);
-		LPCWSTR dest16 = StringHelper::MultiByteToWideChar(dest.c_str(), DEFAULT_FILE_ENCODING);
+		const auto src16 = WindowsLongPath(fs::path(src).wstring());
+		const auto dest16 = WindowsLongPath(fs::path(dest).wstring());
+#endif
+		return ::MoveFileExW(src16.c_str(), dest16.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 #else
 		const auto& src16 = src;
 		const auto& dest16 = dest;
-#endif
 		fs::path sSrc(src16);
 		boost::system::error_code err_code;
 		fs::rename(sSrc, fs::path(dest16), err_code);
@@ -184,7 +196,7 @@ bool ParaEngine::CParaFileUtils::MakeDirectoryFromFilePath(const std::string fil
 	try
 	{
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-		LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+		const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING));
 #else
 		const auto& filename16 = filename;
 #endif
@@ -205,7 +217,7 @@ bool ParaEngine::CParaFileUtils::Delete(const std::string& filename)
 	try
 	{
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-		LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+		const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING));
 #else
 		const auto& filename16 = filename;
 #endif
@@ -222,7 +234,7 @@ int ParaEngine::CParaFileUtils::DeleteDirectory(const std::string& filename)
 	try
 	{
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-		LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+		const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING), true);
 #else
 		const auto& filename16 = filename;
 #endif
@@ -260,7 +272,7 @@ bool ParaEngine::CParaFileUtils::SaveBufferToFile(const std::string& filename, b
 		if (MakeDirectoryFromFilePath(filename.c_str()) == false)
 			return false;
 #if defined(WIN32) && defined(DEFAULT_FILE_ENCODING)
-		LPCWSTR filename16 = StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING);
+		const auto filename16 = WindowsLongPath(StringHelper::MultiByteToWideChar(filename.c_str(), DEFAULT_FILE_ENCODING));
 #else
 		const auto& filename16 = filename;
 #endif
