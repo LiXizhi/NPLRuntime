@@ -61,7 +61,7 @@ public:
     WebView(const std::string& id = "");
     ~WebView();
 
-    bool Create(HINSTANCE hInstance, HWND hParentWnd = NULL);
+    bool Create(HINSTANCE hInstance, HWND hParentWnd = NULL, const std::wstring& userDataFolder = {});
     void Destroy();
 
     bool SetWnd(HWND hWnd);

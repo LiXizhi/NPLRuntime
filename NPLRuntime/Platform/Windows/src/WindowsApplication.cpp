@@ -1378,6 +1378,7 @@ namespace ParaEngine
 		(void)hInstance;
 		if (m_recoveryStartupFailed)
 			return EXIT_FAILURE;
+		COSInfo::DumpSystemInfo();
 		using WindowsFramePacing::Mode;
 		char option[16] = {};
 		const DWORD length = ::GetEnvironmentVariableA("PE_WINDOWS_FRAME_TIMER", option, sizeof(option));

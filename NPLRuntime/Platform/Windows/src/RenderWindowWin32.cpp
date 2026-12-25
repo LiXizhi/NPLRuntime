@@ -198,6 +198,9 @@ namespace ParaEngine {
 
 	static bool IsSynthesizedTouchMouseMessage()
 	{
+		static const bool hasPointerInfo = ::GetProcAddress(::GetModuleHandleW(L"user32.dll"), "GetPointerInfo") != nullptr;
+		if (!hasPointerInfo)
+			return false;
 		// MI_WP_SIGNATURE = 0xFF515700, SIGNATURE_MASK = 0xFFFFFF00 (touch/pen = 0xFF515780)
 		return (::GetMessageExtraInfo() & 0xFFFFFF80) == 0xFF515780;
 	}
@@ -615,10 +618,13 @@ namespace ParaEngine {
 			return 0;
 		}
 
+		case WM_QUERYENDSESSION:
 		case WM_CLOSE:
 		{
 			if (CGlobals::GetApp() && !CGlobals::GetApp()->IsWindowClosingAllowed() && !window->m_bForceClosing)
 			{
+				if (message == WM_QUERYENDSESSION)
+					::ShutdownBlockReasonCreate(hWnd, L"作品还没有保存");
 				if (CGlobals::GetEventsCenter())
 				{
 					SystemEvent event(SystemEvent::SYS_WM_CLOSE, "msg={type=\"WM_CLOSE\"};");
@@ -626,14 +632,19 @@ namespace ParaEngine {
 				}
 				return 0;
 			}
-			if (CGlobals::GetApp())
+			if (message == WM_CLOSE && CGlobals::GetApp())
 			{
 				CGlobals::GetApp()->SetHasClosingRequest(true);
 			}
 			break;
 		}
 
+		case WM_ENDSESSION:
+			::ShutdownBlockReasonDestroy(hWnd);
+			break;
+
 		case WM_DESTROY:
+			::ShutdownBlockReasonDestroy(hWnd);
 			::ClipCursor(NULL);
 			if (!window->m_bIsExternalWindow)
 			{
