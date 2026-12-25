@@ -214,6 +214,31 @@ static void Put(const disk::path& path, const char* bytes)
 	Check(output.good(), "cannot create storage fixture");
 }
 
+static void CheckWebCache(const disk::path& data)
+{
+	const char* zip = "temp/x.com/a.zip";
+	Put(data / zip, "archive");
+	Put(data / "temp/a.exe", "program");
+	Put(data / "temp/x.com/a.dll", "library");
+	Check(CFileUtils::GetStringFromFile(zip) == "archive", "read cached archive under a .com directory");
+	Check(CParaFile::CopyFile(zip, "temp/archive.zip", true) &&
+		CFileUtils::GetStringFromFile("temp/archive.zip") == "archive", "copy cached archive");
+
+	const auto listed = [](const char* root, const char* name) {
+		CSearchResult entries;
+		entries.InitSearch(root);
+		CFileUtils::FindDiskFiles(entries, entries.GetRootPath(), "*.*", 0);
+		for (int i = 0; i < entries.GetNumOfResult(); ++i)
+			if (std::string(entries.GetItem(i)) == name) return true;
+		return false;
+	};
+	Check(listed("temp/", "x.com") && listed("temp/x.com/", "a.zip"), "list cache directory and archive");
+	Check(!listed("temp/", "a.exe") && !listed("temp/x.com/", "a.dll"), "hide cached programs in listings");
+	for (const char* name : { "temp/a.exe", "temp/x.com/a.dll", "temp/a.exe/", "temp/x.com/a.dll/." })
+		Check(!CFileUtils::FileExist(name) && CFileUtils::GetStringFromFile(name).empty(), "hide cached programs");
+	Check(CParaFile::DeleteFile(zip) == 1 && !disk::exists(data / zip), "delete cached archive");
+}
+
 static void CheckExactDeletes(const disk::path& profile)
 {
 	// The download callback removes one cache entry, even if another
@@ -495,6 +520,7 @@ static void Run(const disk::path& fixture)
 	Check(!ListWorldFiles(result, Path(raw / "0_0.raw"), false), "invalid publication root");
 	// Archive lookups can consult the asset manager when a source disappears.
 	CParaEngineAppBase application;
+	CheckWebCache(data);
 	CheckExactDeletes(data);
 	CheckWindowsPaths(app, data);
 	CParaWorldAsset assets;
