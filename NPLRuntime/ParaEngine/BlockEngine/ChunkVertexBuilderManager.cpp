@@ -13,6 +13,9 @@ ProcessOneChunk() is most time consuming. takes 20-30ms per chunk (typically 300
 #include "util/CSingleton.h"
 #include "RenderableChunk.h"
 #include "BlockWorld.h"
+#include "BlockChunk.h"
+#include <new>
+#include <chrono>
 #include "ParaTime.h"
 #include "ChunkVertexBuilderManager.h"
 #include "ChunkUploadTrace.h"
@@ -327,7 +330,30 @@ int ParaEngine::ChunkVertexBuilderManager::ProcessOneChunk(Scoped_ReadLock<Block
 		int64 nFromTime = GetTimeUS();
 #endif
 		int nCpuYieldCount = 0;
-		pChunkToBuild->RebuildRenderBufferToMemory(&ReadWriteLock_, &nCpuYieldCount);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+		try
+		{
+#endif
+			pChunkToBuild->RebuildRenderBufferToMemory(&ReadWriteLock_, &nCpuYieldCount);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+		}
+		catch (const std::bad_alloc&)
+		{
+			pChunkToBuild->ClearBuilderBuffer();
+			// A dirty render slot hides its mesh. If an older mesh exists,
+			// mark the source for another build and leave that mesh visible.
+			auto* source = pChunkToBuild->GetChunk();
+			if (source && pChunkToBuild->HasRenderableMesh())
+				source->SetDirty(true);
+			else
+				pChunkToBuild->SetChunkDirty(true);
+
+			std::lock_guard<std::mutex> lock(m_mutex);
+			m_pendingChunks.erase(std::remove(m_pendingChunks.begin(), m_pendingChunks.end(), pChunkToBuild), m_pendingChunks.end());
+			pChunkToBuild->SetChunkBuildState(pChunkToBuild->IsDirty() ? RenderableChunk::ChunkBuild_empty : RenderableChunk::ChunkBuild_Ready);
+			return -1;
+		}
+#endif
 #ifdef PRINT_CHUNK_LOG
 		Uint16x3 posChunk = pChunkToBuild->GetChunkPosWs();
 		OUTPUT_LOG("chunk rebuild: %d %d %d time: %d us cpu yieldtime: %d\n", (int)posChunk.x, (int)posChunk.y, (int)posChunk.z, (int)(GetTimeUS() - nFromTime), (int)nCpuYieldCount);
@@ -362,7 +388,11 @@ void ParaEngine::ChunkVertexBuilderManager::ChunkBuildThreadProc()
 		Scoped_ReadLock<BlockReadWriteLock> lock_(m_pBlockWorld->GetReadWriteLock(), __func__);
 		if (!m_pBlockWorld->IsInBlockWorld())
 			return;
-		ProcessOneChunk(lock_);
+		if (ProcessOneChunk(lock_) < 0)
+		{
+			lock_.unlock();
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		}
 	}
 }
 #endif

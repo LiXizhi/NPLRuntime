@@ -63,6 +63,37 @@
 
 using namespace ParaEngine;
 
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+#include "IO/AsyncLoader.h"
+#include <atomic>
+#include <exception>
+#include <new>
+#include <cstring>
+
+// If a worker lets the injected failure escape, fail just this test process
+// without the interactive crash dialog. Do not exhaust the machine's memory.
+[[noreturn]] static void InjectAllocationFailure()
+{
+	std::set_terminate([] {
+		std::fputs("FAIL injected bad_alloc escaped the worker\n", stderr);
+		std::_Exit(EXIT_FAILURE);
+	});
+	throw std::bad_alloc();
+}
+
+// Restrict injection to the selected worker's one-cube vertex array.
+static std::atomic<DWORD> failMeshWorker{0};
+void* operator new[](std::size_t bytes)
+{
+	if (bytes == 6 * 4 * sizeof(BlockVertexCompressed) && failMeshWorker == GetCurrentThreadId())
+	{
+		failMeshWorker = 0;
+		InjectAllocationFailure();
+	}
+	return ::operator new(bytes);
+}
+#endif
+
 namespace
 {
 	int g_passed = 0;
@@ -526,6 +557,93 @@ namespace
 		}
 		BlockRegion region;
 	};
+
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+	void TestLoaderAllocationFailure(int stage)
+	{
+		struct Loader : IDataLoader
+		{
+			int fail;
+			explicit Loader(int f) : fail(f) {}
+			const char* GetFileName() override { return "memory-test"; }
+			HRESULT Load() override { if (fail == 1) InjectAllocationFailure(); return S_OK; }
+			HRESULT Decompress(void**, int*) override { if (fail == 2) InjectAllocationFailure(); return S_OK; }
+			HRESULT Destroy() override { return S_OK; }
+		};
+		struct Processor : IDataProcessor
+		{
+			int fail;
+			bool& processed;
+			Processor(int f, bool& done) : fail(f), processed(done) {}
+			HRESULT Process(void*, int) override
+			{
+				if (fail == 3) InjectAllocationFailure();
+				processed = true;
+				return S_OK;
+			}
+			HRESULT LockDeviceObject() override { return S_OK; }
+			HRESULT CopyToResource() override { return S_OK; }
+			HRESULT UnLockDeviceObject() override { return S_OK; }
+			HRESULT Destroy() override { return S_OK; }
+			void SetResourceError() override {}
+		};
+		CAsyncLoader loader;
+		loader.Start();
+		HRESULT failed = E_PENDING, recovered = E_PENDING;
+		bool firstProcessed = false, retryProcessed = false;
+		TEST_CHECK(loader.AddWorkItem(new Loader(stage), new Processor(stage, firstProcessed), &failed, nullptr) == S_OK);
+		loader.WaitForAllItems();
+		TEST_CHECK(loader.GetItemsLeft() == 0);
+		// Submit the retry only after the failing request has retired.
+		TEST_CHECK(loader.AddWorkItem(new Loader(0), new Processor(0, retryProcessed), &recovered, nullptr) == S_OK);
+		loader.WaitForAllItems();
+		TEST_CHECK(loader.GetItemsLeft() == 0);
+		loader.Stop();
+		TEST_CHECK(!firstProcessed && failed == E_OUTOFMEMORY);
+		TEST_CHECK(retryProcessed && recovered == S_OK);
+	}
+
+	void TestMeshAllocationFailure()
+	{
+		struct Queue : ChunkVertexBuilderManager
+		{
+			DWORD WorkerId() { return GetThreadId(m_chunk_build_thread.native_handle()); }
+		} queue;
+		RenderDeviceNull device;
+		auto* previous = CGlobals::GetRenderDevice();
+		CGlobals::SetRenderDevice(&device);
+		LightingTestWorld world;
+		world.RegisterTemplate(1, BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel, 0);
+		world.SetBlockId(8, 8, 8, 1);
+		RenderableChunk mesh;
+		mesh.ReuseChunk(&world.region, CalcPackedChunkID(8, 8, 8));
+		queue.StartChunkBuildThread(&world);
+		auto build = [&] {
+			TEST_CHECK(queue.AddChunk(&mesh));
+			auto end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (queue.GetPendingChunksCount() && std::chrono::steady_clock::now() < end)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			TEST_CHECK(queue.GetPendingChunksCount() == 0);
+		};
+		build();
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(mesh.HasRenderableMesh() && mesh.GetTotalFaceCount() == 6);
+		mesh.GetChunk()->SetDirty(true);
+		failMeshWorker = queue.WorkerId();
+		TEST_CHECK(failMeshWorker != 0);
+		build();
+		TEST_CHECK(failMeshWorker.exchange(0) == 0);
+		TEST_CHECK(!queue.GetPendingUploadChunksCount() && mesh.IsReadyOrEmpty());
+		TEST_CHECK(mesh.HasRenderableMesh() && mesh.GetTotalFaceCount() == 6);
+		TEST_CHECK(mesh.ShouldRebuildRenderBuffer(&world));
+		build();
+		TEST_CHECK(queue.GetPendingUploadChunksCount() == 1);
+		queue.UploadPendingChunksToDevice();
+		TEST_CHECK(mesh.HasRenderableMesh() && mesh.GetTotalFaceCount() == 6);
+		queue.Cleanup();
+		CGlobals::SetRenderDevice(previous);
+	}
+#endif
 
 	void TestRegionWriterDuringMeshBuild()
 	{
@@ -1595,6 +1713,75 @@ namespace
 		}
 	};
 
+	void TestVertexBufferAllocationFailure()
+	{
+		struct Device : RenderDeviceNull
+		{
+			int failures = 0;
+			IRHIBuffer* CreateBuffer(uint32_t bytes, bool index, ERHIBufferUsage usage, const void* data) override
+			{
+				if (failures > 0)
+				{
+					--failures;
+					return nullptr;
+				}
+				return RenderDeviceNull::CreateBuffer(bytes, index, usage, data);
+			}
+		} device;
+		auto* previous = CGlobals::GetRenderDevice();
+		CGlobals::SetRenderDevice(&device);
+		{
+			ParaVertexBufferPool pool;
+			pool.SetFullSizedBufferSize(720000u);
+			pool.ReleaseBuffer(pool.CreateBuffer(3200));
+			device.failures = 1;
+			auto* recovered = pool.CreateBuffer(128);
+			TEST_CHECK(recovered && recovered->IsValid() && pool.GetActiveBufferCount() == 1);
+			TEST_CHECK(pool.GetTotalBufferBytes() == 2560 && pool.GetTotalBufferCount() == 1);
+			pool.ReleaseBuffer(recovered);
+			device.failures = 2;
+			TEST_CHECK(pool.CreateBuffer(3200) == nullptr);
+			TEST_CHECK(pool.GetTotalBufferBytes() == 0 && pool.GetActiveBufferCount() == 0);
+		}
+
+		for (bool async : {false, true})
+		{
+			LightingTestWorld world;
+			world.RegisterTemplate(1, BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel, 0);
+			world.SetBlockId(8, 8, 8, 1);
+			RenderableChunk mesh;
+			mesh.ReuseChunk(&world.region, CalcPackedChunkID(8, 8, 8));
+			struct Queue : ChunkVertexBuilderManager
+			{
+				Queue() { m_bChunkThreadStarted = true; }
+			} queue;
+			auto rebuild = [&] {
+				if (!async)
+				{
+					TEST_CHECK(mesh.RebuildRenderBuffer(&world, false));
+					return;
+				}
+				Scoped_ReadLock<BlockReadWriteLock> read(world.GetReadWriteLock());
+				TEST_CHECK(queue.AddChunk(&mesh));
+				TEST_CHECK(queue.ProcessOneChunk(read) == 1);
+				queue.UploadPendingChunksToDevice();
+			};
+			auto* pool = RenderableChunk::GetVertexBufferPool();
+			pool->TrimUnusedBuffers(0);
+			const auto active = pool->GetActiveBufferCount();
+			device.failures = 2;
+			rebuild();
+			TEST_CHECK(mesh.IsDirty() && !mesh.ShouldRebuildRenderBuffer(&world));
+			TEST_CHECK(pool->GetActiveBufferCount() == active);
+			std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			TEST_CHECK(mesh.ShouldRebuildRenderBuffer(&world));
+			device.failures = 0;
+			rebuild();
+			TEST_CHECK(mesh.HasRenderableMesh() && !mesh.ShouldRebuildRenderBuffer(&world));
+		}
+		CGlobals::SetRenderDevice(previous);
+	}
+
 	void TestChunkCompactMemoryAndBucketPool()
 	{
 		// 1. ParaMemoryBuffer tracks exact post-culling byte count separately from pre-culling capacity
@@ -1972,11 +2159,24 @@ namespace
 	}
 }
 
-int main()
+int main(int argc, char** argv)
 {
 	std::printf("=== Running World & Block Rendering Optimization Unit Tests ===\n");
 
 	CParaEngineAppBase application;
+#if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+	const char* probes[] = { "--oom-load", "--oom-decompress", "--oom-process", "--oom-chunk" };
+	for (int i = 0; i < 4; ++i)
+	{
+		if (argc > 1 && std::strcmp(argv[1], probes[i])) continue;
+		std::fprintf(stderr, "Running %s\n", probes[i]);
+		auto previousHandler = std::get_terminate();
+		if (i == 3) TestMeshAllocationFailure();
+		else TestLoaderAllocationFailure(i + 1);
+		std::set_terminate(previousHandler);
+		if (argc > 1) return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+	}
+#endif
 	TestSentientGroupMasks();
 	TestBlockRenderTaskReuse();
 	TestAnimationKeyIntervals();
@@ -2003,6 +2203,7 @@ int main()
 	TestCpuSkinning();
 	TestReflectionMeshRemap();
 	TestRigidBodyFastPathAndPsoStateHashCache();
+	TestVertexBufferAllocationFailure();
 	TestChunkCompactMemoryAndBucketPool();
 	TestWaveBRuntimeOptimizations();
 	TestProceduralWorldGenFast();

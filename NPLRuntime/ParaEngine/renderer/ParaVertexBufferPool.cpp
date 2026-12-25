@@ -264,12 +264,17 @@ ParaVertexBuffer* ParaEngine::ParaVertexBufferPool::AcquireBucket(uint32 bucketS
 	}
 
 	ParaVertexBuffer* vertexBuffer = new ParaVertexBuffer();
-	if (vertexBuffer)
+	if (!vertexBuffer->CreateBuffer(bucketSize, dwFormat, dwUsage, dwPool))
 	{
-		m_activeBuffers.insert(vertexBuffer);
-		vertexBuffer->CreateBuffer(bucketSize, dwFormat, dwUsage, dwPool);
-		m_nTotalBufferBytes += bucketSize;
+		TrimUnusedBuffers(0);
+		if (!vertexBuffer->CreateBuffer(bucketSize, dwFormat, dwUsage, dwPool))
+		{
+			delete vertexBuffer;
+			return nullptr;
+		}
 	}
+	m_activeBuffers.insert(vertexBuffer);
+	m_nTotalBufferBytes += bucketSize;
 	return vertexBuffer;
 }
 

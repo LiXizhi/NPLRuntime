@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -28,6 +30,62 @@ namespace ParaEngine
 		WindowsGraphicsRecovery* watchedClient = nullptr;
 		std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> previousFilter{nullptr};
 		std::atomic<bool> crashDumpWritten{false};
+
+		using AbortHandler = void (__cdecl*)(int);
+		std::atomic<AbortHandler> previousAbort{nullptr};
+		std::atomic<_invalid_parameter_handler> previousInvalid{nullptr};
+		std::atomic<_purecall_handler> previousPureCall{nullptr};
+		std::atomic_flag reportingCrtFailure = ATOMIC_FLAG_INIT;
+
+		template<LPTOP_LEVEL_EXCEPTION_FILTER Filter>
+		struct CrtHandlers
+		{
+			static void Report(DWORD code)
+			{
+				// A fault in diagnostic code must not recursively start another dump.
+				if (reportingCrtFailure.test_and_set())
+					return;
+				CONTEXT context = {};
+				RtlCaptureContext(&context);
+				EXCEPTION_RECORD record = {};
+				record.ExceptionCode = code;
+#if defined(_M_IX86)
+				record.ExceptionAddress = reinterpret_cast<void*>(context.Eip);
+#elif defined(_M_X64)
+				record.ExceptionAddress = reinterpret_cast<void*>(context.Rip);
+#else
+				record.ExceptionAddress = reinterpret_cast<void*>(context.Pc);
+#endif
+				EXCEPTION_POINTERS info = { &record, &context };
+				Filter(&info);
+				reportingCrtFailure.clear();
+			}
+
+			static void __cdecl Abort(int signal)
+			{
+				const auto next = previousAbort.load();
+				Report(STATUS_FATAL_APP_EXIT);
+				if (next && next != SIG_IGN && next != SIG_ERR && next != Abort)
+					next(signal);
+			}
+
+			static void __cdecl InvalidParameter(const wchar_t* expression, const wchar_t* function,
+				const wchar_t* file, unsigned line, uintptr_t reserved)
+			{
+				const auto next = previousInvalid.load();
+				Report(STATUS_INVALID_CRUNTIME_PARAMETER);
+				if (next && next != InvalidParameter)
+					next(expression, function, file, line, reserved);
+			}
+
+			static void __cdecl PureCall()
+			{
+				const auto next = previousPureCall.load();
+				Report(STATUS_ASSERTION_FAILURE);
+				if (next && next != PureCall)
+					next();
+			}
+		};
 
 		// Good launches on a fallback renderer before the default one is tried again. Doubles after each failed retry.
 		const unsigned retryAfterLaunches = 5;
@@ -813,6 +871,10 @@ namespace ParaEngine
 			const auto previous = SetUnhandledExceptionFilter(CrashFilter);
 			if (previous != CrashFilter)
 				previousFilter.store(previous);
+			using Handlers = CrtHandlers<CrashFilter>;
+			previousAbort.store(std::signal(SIGABRT, Handlers::Abort));
+			previousInvalid.store(_set_invalid_parameter_handler(Handlers::InvalidParameter));
+			previousPureCall.store(_set_purecall_handler(Handlers::PureCall));
 		}
 		ReleaseSRWLockExclusive(&filterLock);
 		if (firstWatch)
@@ -830,6 +892,19 @@ namespace ParaEngine
 		if (watchedClient == this)
 		{
 			watchedClient = nullptr;
+			// Keep any handlers the host installed while we were watching.
+			using Handlers = CrtHandlers<CrashFilter>;
+			const auto savedAbort = previousAbort.load();
+			if (savedAbort != SIG_ERR)
+			{
+				const auto currentAbort = std::signal(SIGABRT, savedAbort);
+				if (currentAbort != SIG_ERR && currentAbort != Handlers::Abort)
+					std::signal(SIGABRT, currentAbort);
+			}
+			if (_get_invalid_parameter_handler() == Handlers::InvalidParameter)
+				_set_invalid_parameter_handler(previousInvalid.load());
+			if (_get_purecall_handler() == Handlers::PureCall)
+				_set_purecall_handler(previousPureCall.load());
 			const auto current = SetUnhandledExceptionFilter(previousFilter.load());
 			if (current != CrashFilter)
 				SetUnhandledExceptionFilter(current);
