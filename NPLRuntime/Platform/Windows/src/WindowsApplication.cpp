@@ -1169,8 +1169,12 @@ namespace ParaEngine
 		if (interactive && initialized && m_pRenderDevice && m_pRenderDevice->GetCaps().isSoftwareAdapter &&
 			verifiedCmd.find("-d3d11-warp") == std::string::npos && verifiedCmd.find("-d3d12-warp") == std::string::npos)
 		{
-			GraphicsMessage(GetMainWindow(), L"当前使用处理器绘制画面，运行可能较慢。建议安装或更新显卡驱动后重新启动。",
-				L"Software rendering is active and may run slowly. Install or update your graphics driver and restart.");
+			const char* adapter = m_pRenderDevice->GetCaps().adapterName;
+			if (m_graphicsRecovery->TakeSoftwareWarning(StringHelper::MultiByteToWideChar(adapter ? adapter : "", CP_UTF8)))
+			{
+				GraphicsMessage(GetMainWindow(), L"当前使用处理器绘制画面，运行可能较慢。建议安装或更新显卡驱动后重新启动。",
+					L"Software rendering is active and may run slowly. Install or update your graphics driver and restart.");
+			}
 		}
 		if (m_startupPending && initialized && m_pRenderDevice && !recovery)
 		{

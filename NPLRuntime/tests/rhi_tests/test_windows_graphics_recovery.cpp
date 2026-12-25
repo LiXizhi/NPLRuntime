@@ -116,6 +116,24 @@ namespace
 			data.c_str(), static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t)));
 	}
 
+	bool CheckSoftwareWarning()
+	{
+		WindowsGraphicsRecovery first, second, next;
+		first.Open(L"first-client");
+		second.Open(L"second-client");
+		auto concurrent = std::async(std::launch::async, [&] { return second.TakeSoftwareWarning(L"Adapter A"); });
+		const bool warned = first.TakeSoftwareWarning(L"Adapter A");
+		if (warned == concurrent.get())
+			return false;
+
+		// A launch without automatic recovery still shares the user's warning history.
+		if (next.TakeSoftwareWarning(L"adapter a") || !next.TakeSoftwareWarning(L"Adapter B"))
+			return false;
+		next.Open(L"first-client");
+		return !next.TakeSoftwareWarning(L"Adapter B") && !next.TakeSoftwareWarning(L"Adapter A") &&
+			next.TakeAutomaticStartup() == WindowsGraphicsRecovery::Startup::Default;
+	}
+
 	bool CheckStartupFallback()
 	{
 		const std::wstring client = L"fallback-client";
@@ -449,7 +467,7 @@ int main()
 	const bool created = std::filesystem::create_directory(directory);
 	const bool passed = redirected && created && CheckScreenReset() && CheckRecovery(directory) &&
 		std::filesystem::create_directory(directory / L"crt") && CheckCrtRecovery(directory / L"crt") &&
-		CheckStartupFallback() && CheckChainedLoss() && CheckRestart();
+		CheckSoftwareWarning() && CheckStartupFallback() && CheckChainedLoss() && CheckRestart();
 	if (created)
 		std::filesystem::remove_all(directory);
 	RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);

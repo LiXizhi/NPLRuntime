@@ -92,16 +92,18 @@ namespace ParaEngine
 		const unsigned maxRetryAfterLaunches = 40;
 		const size_t keptDumps = 5;
 
-		std::wstring TrialClaimKey(std::wstring executable, const std::wstring& drivers)
+		constexpr wchar_t recoveryKey[] = L"Software\\ParaEngine\\GraphicsRecovery";
+
+		// A fixed-length registry subkey lets independent launches atomically claim one trial or warning.
+		std::wstring DriverClaimId(std::wstring identity, const std::wstring& drivers)
 		{
-			// A fixed-length registry subkey lets independent launches atomically claim one trial.
-			CharUpperBuffW(executable.data(), static_cast<DWORD>(executable.size()));
-			executable.push_back(L'\0');
-			executable += drivers;
+			CharUpperBuffW(identity.data(), static_cast<DWORD>(identity.size()));
+			identity.push_back(L'\0');
+			identity += drivers;
 			uint64_t hash = 14695981039346656037ULL;
-			for (wchar_t ch : executable)
+			for (wchar_t ch : identity)
 				hash = (hash ^ static_cast<uint16_t>(ch)) * 1099511628211ULL;
-			return L"Tried\\" + std::to_wstring(hash);
+			return std::to_wstring(hash);
 		}
 
 		std::wstring DisplayDriverIdentity()
@@ -460,9 +462,23 @@ namespace ParaEngine
 		m_strikesValue = L"startup-strikes|" + executable;
 		m_retryValue = L"startup-retry|" + executable;
 		m_faultValue = L"graphics-faults|" + executable;
-		m_trialClaim = TrialClaimKey(executable, m_drivers);
-		RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\ParaEngine\\GraphicsRecovery", 0, nullptr, 0,
+		m_trialClaim = L"Tried\\" + DriverClaimId(executable, m_drivers);
+		RegCreateKeyExW(HKEY_CURRENT_USER, recoveryKey, 0, nullptr, 0,
 			KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_CREATE_SUB_KEY, nullptr, &m_key, nullptr);
+	}
+
+	bool WindowsGraphicsRecovery::TakeSoftwareWarning(const std::wstring& adapter) const
+	{
+		// Interactive clients may have disabled automatic recovery and skipped Open().
+		const auto path = std::wstring(recoveryKey) + L"\\SoftwareWarning\\" +
+			DriverClaimId(adapter, m_key ? m_drivers : DisplayDriverIdentity());
+		HKEY claim = nullptr;
+		DWORD disposition = 0;
+		if (RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_QUERY_VALUE,
+			nullptr, &claim, &disposition) != ERROR_SUCCESS)
+			return true; // Keep the warning if the user's settings are inaccessible.
+		RegCloseKey(claim);
+		return disposition == REG_CREATED_NEW_KEY;
 	}
 
 	bool WindowsGraphicsRecovery::MatchesDriver(const std::wstring& value) const
