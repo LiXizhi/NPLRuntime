@@ -208,7 +208,7 @@ endif()
 
 if(_D3D_REDIST_ARCH STREQUAL "x64" AND NOT PARAENGINE_COMPILE_LIB)
     set(deploy_targets WindowsApplication ParaApplyWaiter)
-    foreach(plugin IN ITEMS PhysicsBT PhysicsJolt cAudioEngine ParaSqlite ParaWebView webview libcurl lua luajit20 luajit21)
+    foreach(plugin IN ITEMS PhysicsBT PhysicsJolt cAudioEngine ParaSqlite ParaWebView libcurl lua luajit20 luajit21)
         if(TARGET ${plugin})
             get_target_property(plugin_type ${plugin} TYPE)
             if(plugin_type MATCHES "^(EXECUTABLE|SHARED_LIBRARY|MODULE_LIBRARY)$")

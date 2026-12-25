@@ -12,15 +12,19 @@ else()
 endif()
 
 ################################
-# standalone executable
+# Developer sample. Build the webview target explicitly, outside the client bin directory.
 ################################
-add_executable(webview
+add_executable(webview EXCLUDE_FROM_ALL
 	${CMAKE_CURRENT_SOURCE_DIR}/webview.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
 )
 set_target_properties(webview PROPERTIES
 	WIN32_EXECUTABLE true
+	EXCLUDE_FROM_DEFAULT_BUILD TRUE
 	DEBUG_OUTPUT_NAME "webview_d"
+	RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
+	RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_BINARY_DIR}/Debug"
+	RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/Release"
 )
 target_compile_definitions(webview PRIVATE
 	_HAS_STD_BYTE=0
@@ -34,13 +38,6 @@ target_link_libraries(webview PUBLIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/${webview_arch}/lib/WebView2LoaderStatic.lib"
 	dcomp.lib
 	urlmon.lib
-)
-
-ADD_CUSTOM_COMMAND(
-	TARGET webview
-	POST_BUILD
-	COMMAND ${CMAKE_COMMAND} -E make_directory ${OUTPUT_BIN_DIR}
-	COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:webview> ${OUTPUT_BIN_DIR}
 )
 
 ################################

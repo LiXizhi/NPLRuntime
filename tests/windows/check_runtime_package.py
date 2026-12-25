@@ -28,7 +28,7 @@ ARCH = {0x014C: "x86", 0x8664: "x64", 0xAA64: "arm64"}
 OPTIONAL = {"mujoco.dll", "onnxruntime.dll", "physicsjolt.dll"}
 LOCAL_IMPORTS = {"lua.dll", "libcurl.dll", "parasqlite.dll", "parawebview.dll", "caudioengine.dll",
                  "paraengineclient.dll", "physicsbt.dll"}
-TOOLS = {"buildvm.exe", "minilua.exe", "embed-resource.exe", "parafxc.exe"}
+TOOLS = {"buildvm.exe", "minilua.exe", "embed-resource.exe", "parafxc.exe", "webview.exe"}
 
 
 class PE:
