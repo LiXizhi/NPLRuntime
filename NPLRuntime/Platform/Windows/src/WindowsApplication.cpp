@@ -54,6 +54,7 @@
 #include "DynamicAttributeField.h"
 #include "ParaEngineInfo.h"
 #include "OSWindows.h"
+#include <timeapi.h>
 #include "GuiConsole.h"
 #include "RHIBackendRegistry.h"
 #include "FxCompiler.h"
@@ -1377,19 +1378,24 @@ namespace ParaEngine
 		(void)hInstance;
 		if (m_recoveryStartupFailed)
 			return EXIT_FAILURE;
-		// Normal timers are an explicit experiment. Unsupported high-resolution timers
-		// retain the original asynchronous feedback loop without changing clock precision.
 		using WindowsFramePacing::Mode;
 		char option[16] = {};
 		const DWORD length = ::GetEnvironmentVariableA("PE_WINDOWS_FRAME_TIMER", option, sizeof(option));
 		const Mode mode = length < sizeof(option) && strcmp(option, "feedback") == 0 ? Mode::Feedback :
 			length < sizeof(option) && strcmp(option, "normal") == 0 ? Mode::Normal : Mode::HighResolution;
-		const bool available = m_frameTimer.Open(mode);
+		// Simulate the missing high-resolution timer on pre-1803 Windows.
+		const bool legacy = length < sizeof(option) && strcmp(option, "legacy") == 0;
+		bool available = !legacy && m_frameTimer.Open(mode);
+		const bool raised = !available && mode == Mode::HighResolution && ::timeBeginPeriod(1) == TIMERR_NOERROR;
+		if (raised)
+			available = m_frameTimer.Open(Mode::Normal);
 		OUTPUT_LOG("Windows frame timer: %s, arch=%u\n",
-			available ? (mode == Mode::Normal ? "normal" : "high-resolution") :
+			available ? (raised ? "normal, 1 ms" : mode == Mode::Normal ? "normal" : "high-resolution") :
 			(mode == Mode::Feedback ? "feedback" : "feedback (timer unavailable)"), unsigned(sizeof(void*) * 8));
 		NextLoop(1, &CWindowsApplication::handle_mainloop_timer, this);
 		MainLoopRun();
+		if (raised)
+			::timeEndPeriod(1);
 #ifdef _WIN64
 		UpdateFrameThreadPriority(false);
 #endif
