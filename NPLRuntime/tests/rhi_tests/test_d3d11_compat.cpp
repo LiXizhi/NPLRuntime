@@ -1,10 +1,12 @@
 #include "ParaEngine.h"
+#include "3dengine/RenderTarget.h"
 #include "rhi_core/StartupRenderProbe.h"
 #include "d3d11/RenderContextD3D11.h"
 #include "d3d11/RenderDeviceD3D11.h"
 #include "rhi_core/WindowsAdapterSelection.h"
 #include "renderer/VertexDeclarationOpenGL.h"
 #include <d3dcompiler.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -112,6 +114,69 @@ namespace
 			unsigned(desc.AdapterLuid.LowPart), std::uint64_t(desc.DedicatedVideoMemory), bytes);
 		return bytes >= desc.DedicatedVideoMemory &&
 			(sizeof(SIZE_T) == 4 || bytes == desc.DedicatedVideoMemory);
+	}
+
+	bool CheckSelfPaint(RenderDeviceD3D11& device)
+	{
+		// Use the real render target lifecycle without the scene or texture asset manager.
+		struct WindowTarget : CRenderTarget
+		{
+			IRHIRenderTarget* Display() const { return m_rhiRenderTarget; }
+			IRHIRenderTarget* Resize(IRenderDevice& device, int w, int h)
+			{
+				SetRenderTargetSize(w, h);
+				m_rhiRenderTarget = device.CreateRenderTarget(w, h);
+				m_bInitialized = m_rhiRenderTarget != nullptr;
+				return m_rhiRenderTarget;
+			}
+		};
+		struct DeviceScope
+		{
+			IRenderDevice* previous = CGlobals::GetRenderDevice();
+			~DeviceScope() { CGlobals::SetRenderDevice(previous); }
+		} scope;
+		CGlobals::SetRenderDevice(&device);
+		WindowTarget window;
+		const auto viewport = device.GetViewport();
+		for (int width : {256, 128})
+		{
+			auto* display = window.Resize(device, width, 64);
+			if (!display || !window.Begin()) return false;
+			device.SetClearColor(Color4f(1, 1, 1, 1));
+			device.Clear(true, false, false);
+			window.End();
+
+			std::vector<uint32_t> pixels(width * 64);
+			auto matches = [&](IRHIRenderTarget* target, uint32_t expected) {
+				return target->GetWidth() == static_cast<uint32_t>(width) && target->GetHeight() == 64 &&
+					device.ReadTexturePixels(target->GetColorTexture(), pixels.data()) &&
+					std::all_of(pixels.begin(), pixels.end(), [expected](uint32_t v) { return v == expected; });
+			};
+			if (!window.BeginSelfPaint()) return false;
+			const auto binding = device.GetCurrentRenderTargetBinding();
+			auto* scratch = binding.targets[0];
+			if (!scratch || scratch == display || window.Display() != display ||
+				!!scratch->GetDepthTexture() != !!display->GetDepthTexture() ||
+				!matches(scratch, 0xffffffff)) return false;
+			device.SetClearColor(Color4f(0, 0, 0, 0));
+			device.Clear(true, false, false);
+			if (!matches(display, 0xffffffff)) return false;
+			device.SetClearColor(Color4f(0, 0, 0, 1));
+			device.Clear(true, false, false);
+			window.End();
+			if (window.Display() != scratch || !matches(scratch, 0xff000000) ||
+				!matches(display, 0xffffffff) || device.GetViewport() != viewport) return false;
+
+			// No automatic clear: an incremental pass starts from the last completed pixels.
+			if (!window.BeginSelfPaint() || device.GetCurrentRenderTargetBinding().targets[0] != display ||
+				!matches(display, 0xff000000)) return false;
+			window.End();
+			if (window.Display() != display) return false;
+		}
+		if (!window.Begin() || device.GetCurrentRenderTargetBinding().targets[0] != window.Display()) return false;
+		window.End();
+		std::printf("D3D11 SelfPaint isolation, publication, reuse and resize passed\n");
+		return true;
 	}
 
 	bool CheckDraws(RenderDeviceD3D11& device, bool dedup)
@@ -304,6 +369,7 @@ namespace
 		if (!device) return latency ? 1 : 77;
 		auto& d3d = static_cast<RenderDeviceD3D11&>(*device);
 		if (d3d.GetCaps().isSoftwareAdapter != warp || !CheckMemory(d3d.GetD3DDevice())) return 1;
+		if (!CheckSelfPaint(d3d)) return 1;
 		if (pack) return CheckFL93(d3d, *pack) ? 0 : 1;
 		if (d3d.GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0) return 77;
 		std::printf("adapter=%s software=%d prefer=%d dedup=%d\n", d3d.GetCaps().adapterName, warp, prefer, latency != 0);
