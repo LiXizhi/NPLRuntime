@@ -1,5 +1,7 @@
 #include "ParaEngine.h"
 #include "IO/FileUtils.h"
+#include "InfoCenter/ICDBManager.h"
+#include <sqlite3.h>
 #include "Core/ParaEngineAppBase.h"
 #include "Core/ParaWorldAsset.h"
 #include "BlockEngine/BlockWorld.h"
@@ -212,6 +214,58 @@ static void Put(const disk::path& path, const char* bytes)
 	output << bytes;
 	output.close();
 	Check(output.good(), "cannot create storage fixture");
+}
+
+static void CheckDatabaseSeed(const disk::path& app, const disk::path& data)
+{
+	const char* name = "Database/seed.db";
+	const auto original = app / name;
+	const auto bytes = [&]() {
+		std::ifstream in(original, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(in), {});
+	};
+	const auto open = [](const char* path) {
+		auto* db = CDBManager::OpenDBEntity(path);
+		Check(db && db->IsValid(), "open existing database in writable root");
+		return db;
+	};
+	const auto checkRow = [](DBEntity* db, int expected) {
+		sqlite3_stmt* query = nullptr;
+		Check(sqlite3_prepare_v2(db->GetDBHandle(), "SELECT value FROM sample", -1, &query, nullptr) == SQLITE_OK,
+			"retain installed table");
+		const bool found = sqlite3_step(query) == SQLITE_ROW && sqlite3_column_int(query, 0) == expected;
+		sqlite3_finalize(query);
+		Check(found, "read expected database row");
+	};
+
+	disk::create_directory(data);
+	disk::create_directories(original.parent_path());
+	CFileUtils::SetWritablePath(Path(app));
+	sqlite3* fixture = nullptr;
+	Check(sqlite3_open(name, &fixture) == SQLITE_OK &&
+		sqlite3_exec(fixture, "CREATE TABLE sample(value); INSERT INTO sample VALUES(17);", nullptr, nullptr, nullptr) == SQLITE_OK &&
+		sqlite3_close(fixture) == SQLITE_OK, "create installed database");
+	const auto before = bytes();
+	const auto stamp = disk::last_write_time(original);
+	auto* db = open(name);
+	checkRow(db, 17);
+	CDBManager::CloseDBEntity(db);
+	Check(!before.empty() && bytes() == before && disk::last_write_time(original) == stamp, "unsplit open leaves database intact");
+
+	CFileUtils::SetWritablePath(Path(data));
+	Check(!disk::exists(data / "Database"), "fresh database profile");
+	db = open(name);
+	checkRow(db, 17);
+	Check(sqlite3_exec(db->GetDBHandle(), "UPDATE sample SET value=23", nullptr, nullptr, nullptr) == SQLITE_OK,
+		"update profile database");
+	CDBManager::CloseDBEntity(db);
+	Check(disk::exists(data / name) && bytes() == before, "write only to the profile");
+	db = open(name);
+	checkRow(db, 23);
+	CDBManager::CloseDBEntity(db);
+	db = open(Path(original).c_str());
+	checkRow(db, 17);
+	CDBManager::CloseDBEntity(db);
 }
 
 static void CheckWebCache(const disk::path& data)
@@ -545,6 +599,7 @@ static void Run(const disk::path& fixture)
 	for (int i = 0; i < result.GetNumOfResult(); ++i)
 		if (result.GetItem(i) == "windows-update.xml")
 			Check(result.GetItemData(i)->m_dwFileSize == 9, "user policy metadata shadowed installation");
+	CheckDatabaseSeed(app, fixture / "fresh");
 	CFileUtils::SetWritablePath(Path(app));
 	Check(CFileUtils::GetStringFromFile(world) == "factory", "switch back to installation");
 	const char* exact = "temp/delete-target.txt";
