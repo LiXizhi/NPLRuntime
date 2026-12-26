@@ -96,6 +96,8 @@ namespace ParaEngine
 			SYS_APP_STOP = 8,
 			// Android: onDestroy, iOS: applicationWillTerminate
 			SYS_APP_DESTROY = 9,
+			// Standalone client before graphics device loss recovery.
+			SYS_GRAPHICS_LOST = 10,
 		};
 	public:
 		SystemEvent(int nType, const string& sCode) :m_nType(nType), m_sCode(sCode), m_bIsAsyncMode(true){};

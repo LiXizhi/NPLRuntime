@@ -54,6 +54,7 @@
 #include "DynamicAttributeField.h"
 #include "ParaEngineInfo.h"
 #include "OSWindows.h"
+#include <timeapi.h>
 #include "GuiConsole.h"
 #include "RHIBackendRegistry.h"
 #include "FxCompiler.h"
@@ -1168,8 +1169,12 @@ namespace ParaEngine
 		if (interactive && initialized && m_pRenderDevice && m_pRenderDevice->GetCaps().isSoftwareAdapter &&
 			verifiedCmd.find("-d3d11-warp") == std::string::npos && verifiedCmd.find("-d3d12-warp") == std::string::npos)
 		{
-			GraphicsMessage(GetMainWindow(), L"当前使用处理器绘制画面，运行可能较慢。建议安装或更新显卡驱动后重新启动。",
-				L"Software rendering is active and may run slowly. Install or update your graphics driver and restart.");
+			const char* adapter = m_pRenderDevice->GetCaps().adapterName;
+			if (m_graphicsRecovery->TakeSoftwareWarning(StringHelper::MultiByteToWideChar(adapter ? adapter : "", CP_UTF8)))
+			{
+				GraphicsMessage(GetMainWindow(), L"当前使用处理器绘制画面，运行可能较慢。建议安装或更新显卡驱动后重新启动。",
+					L"Software rendering is active and may run slowly. Install or update your graphics driver and restart.");
+			}
 		}
 		if (m_startupPending && initialized && m_pRenderDevice && !recovery)
 		{
@@ -1259,6 +1264,29 @@ namespace ParaEngine
 		{
 			// An external host owns its window and process lifetime.
 			return false;
+		}
+		// There may be no next frame. Only this event must run before teardown.
+		struct GraphicsLostEvent final : SystemEvent
+		{
+			GraphicsLostEvent() : SystemEvent(SYS_GRAPHICS_LOST, "") {}
+			bool IsAsyncMode() const override { return false; }
+		};
+		try
+		{
+			auto* world = BlockWorldClient::GetInstance();
+			auto* events = CGlobals::GetEventsCenter();
+			if (world && events && GetAppState() != PEAppState_Exiting && !HasClosingRequest() &&
+				!CGlobals::GetAISim()->IsCleanedUp() && CGlobals::GetNPLRuntime()->GetMainRuntimeState())
+			{
+				// Outside FrameMove, acquire the same world lock for the synchronous NPL handler.
+				Scoped_WriteLock<BlockReadWriteLock> lock(world->GetReadWriteLock(), __func__);
+				GraphicsLostEvent event;
+				events->FireEvent(event);
+			}
+		}
+		catch (...)
+		{
+			OUTPUT_LOG("ParaRHI: graphics loss event failed; continuing recovery\n");
 		}
 #ifdef PARA_RHI_HAS_D3D11
 		const bool lostD3D11 = m_pRenderDevice->GetBackendType() == ERHIBackend::D3D11;
@@ -1377,19 +1405,25 @@ namespace ParaEngine
 		(void)hInstance;
 		if (m_recoveryStartupFailed)
 			return EXIT_FAILURE;
-		// Normal timers are an explicit experiment. Unsupported high-resolution timers
-		// retain the original asynchronous feedback loop without changing clock precision.
+		COSInfo::DumpSystemInfo();
 		using WindowsFramePacing::Mode;
 		char option[16] = {};
 		const DWORD length = ::GetEnvironmentVariableA("PE_WINDOWS_FRAME_TIMER", option, sizeof(option));
 		const Mode mode = length < sizeof(option) && strcmp(option, "feedback") == 0 ? Mode::Feedback :
 			length < sizeof(option) && strcmp(option, "normal") == 0 ? Mode::Normal : Mode::HighResolution;
-		const bool available = m_frameTimer.Open(mode);
+		// Simulate the missing high-resolution timer on pre-1803 Windows.
+		const bool legacy = length < sizeof(option) && strcmp(option, "legacy") == 0;
+		bool available = !legacy && m_frameTimer.Open(mode);
+		const bool raised = !available && mode == Mode::HighResolution && ::timeBeginPeriod(1) == TIMERR_NOERROR;
+		if (raised)
+			available = m_frameTimer.Open(Mode::Normal);
 		OUTPUT_LOG("Windows frame timer: %s, arch=%u\n",
-			available ? (mode == Mode::Normal ? "normal" : "high-resolution") :
+			available ? (raised ? "normal, 1 ms" : mode == Mode::Normal ? "normal" : "high-resolution") :
 			(mode == Mode::Feedback ? "feedback" : "feedback (timer unavailable)"), unsigned(sizeof(void*) * 8));
 		NextLoop(1, &CWindowsApplication::handle_mainloop_timer, this);
 		MainLoopRun();
+		if (raised)
+			::timeEndPeriod(1);
 #ifdef _WIN64
 		UpdateFrameThreadPriority(false);
 #endif

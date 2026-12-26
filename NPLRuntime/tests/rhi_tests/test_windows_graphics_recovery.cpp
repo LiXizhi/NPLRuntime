@@ -1,5 +1,7 @@
 #include "WindowsGraphicsRecovery.h"
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -112,6 +114,24 @@ namespace
 		const std::wstring data = backend + L"|" + drivers;
 		RegSetKeyValueW(HKEY_CURRENT_USER, recoveryKey, (L"startup-pending|" + client + L"|1:1").c_str(), REG_SZ,
 			data.c_str(), static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t)));
+	}
+
+	bool CheckSoftwareWarning()
+	{
+		WindowsGraphicsRecovery first, second, next;
+		first.Open(L"first-client");
+		second.Open(L"second-client");
+		auto concurrent = std::async(std::launch::async, [&] { return second.TakeSoftwareWarning(L"Adapter A"); });
+		const bool warned = first.TakeSoftwareWarning(L"Adapter A");
+		if (warned == concurrent.get())
+			return false;
+
+		// A launch without automatic recovery still shares the user's warning history.
+		if (next.TakeSoftwareWarning(L"adapter a") || !next.TakeSoftwareWarning(L"Adapter B"))
+			return false;
+		next.Open(L"first-client");
+		return !next.TakeSoftwareWarning(L"Adapter B") && !next.TakeSoftwareWarning(L"Adapter A") &&
+			next.TakeAutomaticStartup() == WindowsGraphicsRecovery::Startup::Default;
 	}
 
 	bool CheckStartupFallback()
@@ -295,6 +315,68 @@ namespace
 		return {std::istreambuf_iterator<char>(file), {}};
 	}
 
+	void HostAbort(int) {}
+	void HostInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t) {}
+	void HostPureCall() {}
+	DWORD crtException = 0;
+
+	LONG WINAPI CaptureCrtException(EXCEPTION_POINTERS* info)
+	{
+		if (info && info->ContextRecord && info->ContextRecord->ContextFlags &&
+			info->ExceptionRecord && info->ExceptionRecord->ExceptionAddress)
+			crtException = info->ExceptionRecord->ExceptionCode;
+		return EXCEPTION_EXECUTE_HANDLER;
+	}
+
+	bool CheckCrtRecovery(const std::filesystem::path& directory)
+	{
+		const auto log = directory / L"log.txt";
+		const auto oldAbort = std::signal(SIGABRT, HostAbort);
+		if (oldAbort == SIG_ERR)
+			return false;
+		const auto oldInvalid = _set_invalid_parameter_handler(HostInvalidParameter);
+		const auto oldPure = _set_purecall_handler(HostPureCall);
+		const auto oldFilter = SetUnhandledExceptionFilter(CaptureCrtException);
+		WindowsGraphicsRecovery session;
+		session.Open(L"crt-client");
+		session.WatchForCrash(log.wstring(), L"D3D12");
+		session.WatchForCrash(log.wstring(), L"Vulkan");
+
+		// Call the installed callbacks directly. Never abort or invoke undefined behavior.
+		const auto onAbort = std::signal(SIGABRT, HostAbort);
+		if (onAbort != SIG_ERR)
+			std::signal(SIGABRT, onAbort);
+		const auto onInvalid = _get_invalid_parameter_handler();
+		const auto onPure = _get_purecall_handler();
+		bool passed = onAbort != SIG_ERR && onAbort != SIG_IGN && onAbort != SIG_DFL && onAbort != HostAbort &&
+			onInvalid && onInvalid != HostInvalidParameter && onPure && onPure != HostPureCall;
+		if (!passed)
+			std::puts("Missing SIGABRT, invalid parameter or pure call observer");
+		auto recorded = [&](const char* marker, auto invoke) {
+			std::ofstream(log) << marker;
+			crtException = 0;
+			invoke();
+			const auto archive = OnlyGraphicsLog(directory);
+			char code[16];
+			std::snprintf(code, sizeof(code), "0x%08lX", crtException);
+			return crtException && crtException != EXCEPTION_ACCESS_VIOLATION &&
+				archive.find(marker) != std::string::npos && archive.find(code) != std::string::npos;
+		};
+		passed = passed && recorded("abort callback", [&] { onAbort(SIGABRT); }) &&
+			recorded("invalid parameter callback", [&] { onInvalid(nullptr, nullptr, nullptr, 0, 0); }) &&
+			recorded("pure call callback", [&] { onPure(); });
+		session.StopWatching();
+		const auto restoredAbort = std::signal(SIGABRT, oldAbort);
+		const auto restoredInvalid = _set_invalid_parameter_handler(oldInvalid);
+		const auto restoredPure = _set_purecall_handler(oldPure);
+		const auto restoredFilter = SetUnhandledExceptionFilter(oldFilter);
+		WindowsGraphicsRecovery nextLaunch;
+		nextLaunch.Open(L"crt-client");
+		return passed && restoredAbort == HostAbort && restoredInvalid == HostInvalidParameter &&
+			restoredPure == HostPureCall && restoredFilter == CaptureCrtException &&
+			nextLaunch.TakeAutomaticStartup() == WindowsGraphicsRecovery::Startup::Default;
+	}
+
 	bool CheckRecovery(const std::filesystem::path& directory)
 	{
 		using Startup = WindowsGraphicsRecovery::Startup;
@@ -383,7 +465,9 @@ int main()
 	const auto directory = std::filesystem::temp_directory_path() /
 		(L"ParaEngine-recovery-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
 	const bool created = std::filesystem::create_directory(directory);
-	const bool passed = redirected && created && CheckScreenReset() && CheckRecovery(directory) && CheckStartupFallback() && CheckChainedLoss() && CheckRestart();
+	const bool passed = redirected && created && CheckScreenReset() && CheckRecovery(directory) &&
+		std::filesystem::create_directory(directory / L"crt") && CheckCrtRecovery(directory / L"crt") &&
+		CheckSoftwareWarning() && CheckStartupFallback() && CheckChainedLoss() && CheckRestart();
 	if (created)
 		std::filesystem::remove_all(directory);
 	RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);

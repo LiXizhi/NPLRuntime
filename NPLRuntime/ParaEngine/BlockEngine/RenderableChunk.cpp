@@ -21,6 +21,7 @@
 #include "VertexFVF.h"
 #include "ChunkVertexBuilderManager.h"
 #include "ChunkUploadTrace.h"
+#include "util/ParaTime.h"
 
 
 namespace ParaEngine
@@ -190,6 +191,8 @@ namespace ParaEngine
 		else
 			m_pWorld = pOwnerBlockRegion->GetBlockWorld();
 
+		if (m_retryUploadAfterMs && GetTimeMS() < m_retryUploadAfterMs)
+			return false;
 		return ((bNewBuffer && m_isDirty) ||
 			(bUpdatedBuffer && ((m_retained && DetailPending()) || pOwnerBlockRegion->IsChunkDirty(m_packedChunkID)))) && !IsBuildingBuffer();
 	}
@@ -206,10 +209,10 @@ namespace ParaEngine
 			else
 			{
 				BuildRenderGroup();
-				UploadFromMemoryToDeviceBuffer();
 				m_isDirty = false;
 				if (IsMainRenderer())
 					pOwnerBlockRegion->SetChunkDirty(m_packedChunkID, false);
+				UploadFromMemoryToDeviceBuffer();
 				SetChunkBuildState(RenderableChunk::ChunkBuild_Ready);
 				return true;
 			}
@@ -1514,6 +1517,7 @@ namespace ParaEngine
 			ClearBuilderBuffer();
 			return;
 		}
+		m_retryUploadAfterMs = 0;
 		PrepareMeshUpload();
 		ReleaseVertexBuffers();
 		ClearRenderTasks();
@@ -1545,6 +1549,15 @@ namespace ParaEngine
 						trace->copyUs += ChunkUploadTrace::Us(allocated, ChunkUploadTrace::Clock::now());
 					}
 					bufferRemap[idx] = (int32)m_vertexBuffers.size() - 1;
+				}
+				else
+				{
+					// Do not publish a partial mesh or rebuild it every frame under pressure.
+					ReleaseVertexBuffers();
+					ClearBuilderBuffer();
+					SetChunkDirty(true);
+					m_retryUploadAfterMs = GetTimeMS() + 200;
+					return;
 				}
 			}
 
@@ -1724,6 +1737,7 @@ namespace ParaEngine
 
 	void RenderableChunk::ClearChunkData()
 	{
+		m_retryUploadAfterMs = 0;
 		m_retryMesh = false;
 		DropCachedMesh();
 		m_retained.reset();

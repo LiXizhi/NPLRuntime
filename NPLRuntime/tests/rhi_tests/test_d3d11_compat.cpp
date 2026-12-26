@@ -6,6 +6,7 @@
 #include "rhi_core/WindowsAdapterSelection.h"
 #include "renderer/VertexDeclarationOpenGL.h"
 #include <d3dcompiler.h>
+#include <psapi.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -114,6 +115,57 @@ namespace
 			unsigned(desc.AdapterLuid.LowPart), std::uint64_t(desc.DedicatedVideoMemory), bytes);
 		return bytes >= desc.DedicatedVideoMemory &&
 			(sizeof(SIZE_T) == 4 || bytes == desc.DedicatedVideoMemory);
+	}
+
+	bool CheckStaticWriteOnlyBuffers(RenderDeviceD3D11& device)
+	{
+		constexpr uint32_t bytes = 720000;
+		auto* context = device.GetD3DContext();
+		D3D11_BUFFER_DESC desc = {};
+		desc.ByteWidth = bytes;
+		desc.Usage = D3D11_USAGE_STAGING;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		ComPtr<ID3D11Buffer> staging;
+		if (FAILED(device.GetD3DDevice()->CreateBuffer(&desc, nullptr, &staging))) return false;
+		std::vector<uint8_t> expected(bytes, 0);
+		auto matches = [&](IRHIBuffer& buffer) {
+			context->CopyResource(staging.Get(), static_cast<ID3D11Buffer*>(buffer.GetNativeHandle()));
+			D3D11_MAPPED_SUBRESOURCE mapped = {};
+			if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+			const bool equal = !std::memcmp(mapped.pData, expected.data(), bytes);
+			context->Unmap(staging.Get(), 0);
+			return equal;
+		};
+		auto privateBytes = [] {
+			PROCESS_MEMORY_COUNTERS_EX counters = {};
+			counters.cb = sizeof(counters);
+			return GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+				sizeof(counters)) ? counters.PrivateUsage : SIZE_T(0);
+		};
+
+		// Allocate and touch GPU storage before sampling, including WARP's host memory.
+		// Synchronous readback keeps transient driver uploads out of the retained total.
+		std::unique_ptr<IRHIBuffer> buffers[64];
+		for (auto& buffer : buffers)
+		{
+			buffer.reset(device.CreateBuffer(bytes, false, ERHIBufferUsage::Static | ERHIBufferUsage::WriteOnly));
+			if (!buffer) return false;
+			context->UpdateSubresource(static_cast<ID3D11Buffer*>(buffer->GetNativeHandle()), 0, nullptr, expected.data(), 0, 0);
+			if (!matches(*buffer)) return false;
+		}
+		const auto before = privateBytes();
+		uint8_t pattern = 0;
+		for (auto& buffer : buffers)
+		{
+			std::fill(expected.begin(), expected.end(), ++pattern);
+			if (!buffer->UpdateData(0, bytes, expected.data())) return false;
+			std::fill_n(expected.data() + 128, 64, 0xa5);
+			if (!buffer->UpdateData(128, 64, expected.data() + 128) || !matches(*buffer)) return false;
+		}
+		const auto after = privateBytes();
+		const auto growth = after > before ? after - before : 0;
+		std::printf("D3D11 64 static write-only buffers: private growth=%zu bytes\n", growth);
+		return before && after && growth < 4u * 1024 * 1024;
 	}
 
 	bool CheckSelfPaint(RenderDeviceD3D11& device)
@@ -372,6 +424,7 @@ namespace
 		if (!CheckSelfPaint(d3d)) return 1;
 		if (pack) return CheckFL93(d3d, *pack) ? 0 : 1;
 		if (d3d.GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0) return 77;
+		if (!latency && !CheckStaticWriteOnlyBuffers(d3d)) return 1;
 		std::printf("adapter=%s software=%d prefer=%d dedup=%d\n", d3d.GetCaps().adapterName, warp, prefer, latency != 0);
 		const auto viewport = d3d.GetViewport();
 		const ParaViewport large(0, 0, 1280, 720);

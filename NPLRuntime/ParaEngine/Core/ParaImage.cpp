@@ -570,7 +570,6 @@ namespace ParaEngine
 		struct MyErrorMgr jerr;
 		/* libjpeg data structure for storing one row, that is, scanline of an image */
 		JSAMPROW row_pointer[1] = { 0 };
-		unsigned long location = 0;
 
 		bool ret = false;
 		do
@@ -615,23 +614,33 @@ namespace ParaEngine
 			}
 
 			/* Start decompression jpeg here */
-			jpeg_start_decompress(&cinfo);
+			if (!jpeg_start_decompress(&cinfo) || !cinfo.output_width || !cinfo.output_height ||
+				cinfo.output_components <= 0 ||
+				cinfo.output_width > size_t((std::numeric_limits<int>::max)()) / cinfo.output_height / cinfo.output_components)
+			{
+				jpeg_destroy_decompress(&cinfo);
+				return false;
+			}
 
 			/* init image info */
 			_width = (float)cinfo.output_width;
 			_height = (float)cinfo.output_height;
 
-			_dataLen = cinfo.output_width*cinfo.output_height*cinfo.output_components;
-			_data = static_cast<unsigned char*>(malloc(_dataLen * sizeof(unsigned char)));
+			const size_t rowbytes = size_t(cinfo.output_width) * cinfo.output_components;
+			const size_t bytes = rowbytes * cinfo.output_height;
+			_data = static_cast<unsigned char*>(malloc(bytes));
 			if (!_data)
-				break;
+			{
+				jpeg_destroy_decompress(&cinfo);
+				return false;
+			}
+			_dataLen = static_cast<int>(bytes);
 
 			/* now actually read the jpeg into the raw buffer */
 			/* read one scan line at a time */
 			while (cinfo.output_scanline < cinfo.output_height)
 			{
-				row_pointer[0] = _data + location;
-				location += cinfo.output_width*cinfo.output_components;
+				row_pointer[0] = _data + cinfo.output_scanline * rowbytes;
 				jpeg_read_scanlines(&cinfo, row_pointer, 1);
 			}
 

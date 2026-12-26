@@ -58,6 +58,8 @@ namespace ParaEngine
 		bool IsRunningTrial() const { return m_ownedTrialKey != nullptr; }
 		bool FinishCleanTrial(bool renderedWorld);
 		void RememberDeviceLoss() const;
+		// Claim the first interactive warning for this adapter and display driver set.
+		bool TakeSoftwareWarning(const std::wstring& adapter) const;
 		void ArchiveLog(const char* diagnostic) const;
 		// Any unhandled exception writes a minidump and archives the log for upload on the next launch.
 		// Only an access violation on D3D12 or Vulkan schedules a D3D11 trial.

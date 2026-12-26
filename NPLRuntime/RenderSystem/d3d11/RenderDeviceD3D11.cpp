@@ -472,6 +472,7 @@ namespace ParaEngine
 			, m_isIndexBuffer(isIndexBuffer)
 			, m_legacyVertex(!isIndexBuffer && owner->GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0)
 			, m_isDynamic(HasFlag(usage, ERHIBufferUsage::Dynamic) || HasFlag(usage, ERHIBufferUsage::Stream))
+			, m_writeOnly(HasFlag(usage, ERHIBufferUsage::WriteOnly))
 			, m_mappedHardware(false)
 			, m_mappedShadow(false)
 			, m_mapOffset(0)
@@ -509,7 +510,7 @@ namespace ParaEngine
 				}
 				pInit = &initSub;
 
-				if (m_legacyVertex || !HasFlag(usage, ERHIBufferUsage::WriteOnly))
+				if (m_legacyVertex || !m_writeOnly)
 				{
 					m_cpuShadow.resize(byteSize);
 					std::memcpy(m_cpuShadow.data(), initialData, byteSize);
@@ -642,8 +643,16 @@ namespace ParaEngine
 
 		virtual bool UpdateData(uint32_t offset, uint32_t size, const void* data) override
 		{
-			if (!data || size == 0 || offset + size > m_byteSize || !m_context || !m_buffer)
+			if (!data || size == 0 || offset >= m_byteSize || size > m_byteSize - offset || !m_context || !m_buffer)
 				return false;
+
+			// Static terrain uploads need no CPU copy. Keep existing mapped shadows coherent.
+			if (m_writeOnly && !m_legacyVertex && !m_isDynamic && m_cpuShadow.empty() && !m_mappedShadow && m_byteSize >= 16u)
+			{
+				D3D11_BOX box = { offset, 0, 0, offset + size, 1, 1 };
+				m_context->UpdateSubresource(m_buffer.Get(), 0, &box, data, 0, 0);
+				return true;
+			}
 
 			if (!m_legacyVertex && m_isDynamic && offset == 0 && size == m_byteSize && m_cpuShadow.empty())
 			{
@@ -680,6 +689,7 @@ namespace ParaEngine
 		bool m_isIndexBuffer;
 		bool m_legacyVertex;
 		bool m_isDynamic;
+		bool m_writeOnly;
 		bool m_mappedHardware;
 		bool m_mappedShadow;
 		uint32_t m_mapOffset;

@@ -312,7 +312,7 @@ LRESULT CALLBACK WebViewWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM l
 	return 0;
 }
 
-bool WebView::Create(HINSTANCE hInstance, HWND hParentWnd)
+bool WebView::Create(HINSTANCE hInstance, HWND hParentWnd, const std::wstring& userDataFolder)
 {
 	if (!IsSupported())
 	{
@@ -327,6 +327,7 @@ bool WebView::Create(HINSTANCE hInstance, HWND hParentWnd)
 			m_on_created_callback();
 		return true;
 	}
+	m_user_data_folder = userDataFolder;
 	m_nWndState = WEBVIEW_STATE_INITIALIZING;
 
 	static const char* s_szWindowClass = "ParaCraftWebView";
@@ -881,28 +882,37 @@ bool WebView::IsSupported()
 
 bool WebView::DownloadAndInstallWV2RT(std::function<void()> successed, std::function<void()> failed)
 {
-	HRESULT hr = URLDownloadToFileA(NULL, "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/fe757736-da6f-40aa-801b-184c7e959409/MicrosoftEdgeWebview2Setup.exe", ".\\MicrosoftEdgeWebview2Setup.exe", 0, 0);
-	if (hr == S_OK)
+	wchar_t temp[MAX_PATH + 1] = {};
+	wchar_t name[40] = {};
+	GUID id;
+	const DWORD length = GetTempPathW(_countof(temp), temp);
+	if (!length || length >= _countof(temp) || FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, _countof(name)))
 	{
-		SHELLEXECUTEINFOA shExInfo = {};
+		if (failed != nullptr) failed();
+		return false;
+	}
+	const std::wstring installer = std::wstring(temp) + L"MicrosoftEdgeWebview2Setup-" + name + L".exe";
+	WIN32_FILE_ATTRIBUTE_DATA data = {};
+	if (URLDownloadToFileW(nullptr, L"https://go.microsoft.com/fwlink/p/?LinkId=2124703", installer.c_str(), 0, nullptr) == S_OK &&
+		GetFileAttributesExW(installer.c_str(), GetFileExInfoStandard, &data) &&
+		!(data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) && (data.nFileSizeHigh || data.nFileSizeLow))
+	{
+		SHELLEXECUTEINFOW shExInfo = {};
 		shExInfo.cbSize = sizeof(shExInfo);
 		shExInfo.fMask = SEE_MASK_NOASYNC;
-		shExInfo.lpVerb = "runas";
-		shExInfo.lpFile = "MicrosoftEdgeWebview2Setup.exe";
-		shExInfo.lpParameters = " /silent /install";
+		shExInfo.lpVerb = L"runas";
+		shExInfo.lpFile = installer.c_str();
+		shExInfo.lpParameters = L" /silent /install";
 
-		if (ShellExecuteExA(&shExInfo))
+		if (ShellExecuteExW(&shExInfo))
 		{
 			WriteLog("ParaWebView: WV2RT Install successful\n");
 			if (successed != nullptr) successed();
 			return true;
 		}
-		else
-		{
-			WriteLog("Error ParaWebView: WV2RT Install failed\n");
-			if (failed != nullptr) failed();
-		}
 	}
+	WriteLog("Error ParaWebView: WV2RT Install failed\n");
+	if (failed != nullptr) failed();
 	return false;
 }
 

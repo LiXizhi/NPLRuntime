@@ -327,12 +327,47 @@ int CreateHostApp(HINSTANCE hInst, const std::string& sAppCmdLine)
 }
 
 /** create a standalone app */
+static std::string GetUtf8CommandLineArgs(const std::string& fallback)
+{
+	const WCHAR* p = ::GetCommandLineW();
+	if (!p || !*p)
+		return fallback;
+
+	// Skip the executable, preserving quotes and spaces in the arguments.
+	while (*p == L' ' || *p == L'\t')
+		++p;
+	if (*p == L'"')
+	{
+		++p;
+		while (*p && *p != L'"')
+			++p;
+		if (*p) ++p;
+	}
+	else
+	{
+		while (*p && *p != L' ' && *p != L'\t')
+			++p;
+	}
+	while (*p == L' ' || *p == L'\t')
+		++p;
+
+	const int size = ::WideCharToMultiByte(CP_UTF8, 0, p, -1, nullptr, 0, nullptr, nullptr);
+	if (size <= 0)
+		return fallback;
+	std::string args(size, '\0');
+	if (!::WideCharToMultiByte(CP_UTF8, 0, p, -1, &args[0], size, nullptr, nullptr))
+		return fallback;
+	args.pop_back();
+	return args;
+}
+
 int CreateStandAloneApp(HINSTANCE hInst, const std::string& sAppCmdLine)
 {
-	const auto target = WindowsSingleInstance::ProtocolTarget(sAppCmdLine);
+	const auto args = GetUtf8CommandLineArgs(sAppCmdLine);
+	const auto target = WindowsSingleInstance::ProtocolTarget(args);
 	const bool single = WindowsSingleInstance::IsParacraft(target)
-		? WindowsSingleInstance::HasSingleInstanceFlag(sAppCmdLine)
-		: sAppCmdLine.find("single=\"true\"") != std::string::npos;
+		? WindowsSingleInstance::HasSingleInstanceFlag(args)
+		: args.find("single=\"true\"") != std::string::npos;
 	if (single)
 	{
 		// only prevent multiple instance if single is true.
@@ -349,10 +384,11 @@ int CreateStandAloneApp(HINSTANCE hInst, const std::string& sAppCmdLine)
 			// send ID_GAME_COMMANDLINE message to the existing instance. We will write the current command line to a temp/cmdline.txt for reference.
 			COPYDATASTRUCT MyCDS;
 			MyCDS.dwData = ID_GAME_COMMANDLINE; // function identifier
-			MyCDS.cbData = sAppCmdLine.size() + 1; // size of data
-			MyCDS.lpData = (void*)(sAppCmdLine.c_str());           // data structure
+			MyCDS.cbData = static_cast<DWORD>(args.size() + 1); // size of data
+			MyCDS.lpData = const_cast<char*>(args.c_str());           // data structure
 
-			::SendMessage(hWnd, WM_COPYDATA, 0, (LPARAM) (LPVOID) &MyCDS);
+			DWORD_PTR result = 0;
+			::SendMessageTimeoutW(hWnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&MyCDS), SMTO_ABORTIFHUNG, 3000, &result);
 			return 0;
 		}
 	}
@@ -366,7 +402,7 @@ int CreateStandAloneApp(HINSTANCE hInst, const std::string& sAppCmdLine)
 			return 0;
 		}
 	}
-	return myApp.Run(0, sAppCmdLine.c_str());
+	return myApp.Run(0, args.c_str());
 }
 //-----------------------------------------------------------------------------
 // Name: WinMain()
