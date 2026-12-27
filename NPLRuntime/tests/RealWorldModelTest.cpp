@@ -224,6 +224,29 @@ static void checkAnatomy()
     CHECK(feather>wool && wool>detailed);
 }
 
+static void checkWingSlices()
+{
+    // Uniform mass puts the centre at 8.5. Reversing the head should
+    // mirror both wings' attachment points along the 17-slice spine.
+    struct Cell { bool solid; };
+    const int dims[]={17,11,9},stride[]={1,17,187};
+    std::vector<Cell> cells(17*11*9,Cell{true});
+    for (int direction : {-1,1})
+    {
+        AnimalAnatomy graph;
+        graph.trace(cells,dims,stride,2,{8.5f+direction*4.f,8.5f,4.5f});
+        CHECK(graph.winged && graph.limbs.size()==2);
+        CHECK(graph.slice(-1.f)==0 && graph.slice(17.f)==16);
+        for (const auto& wing : graph.limbs)
+        {
+            CHECK(wing.part==AnimalAnatomy::Wing);
+            CHECK(wing.root.x==8.5f);
+            CHECK(wing.middle.x==8.5f-direction*2.f);
+            CHECK(wing.tip.x==8.5f-direction*5.f);
+        }
+    }
+}
+
 static void checkFalsePositives()
 {
     // Furniture with exactly two pairs of vertical supports. Painting a
@@ -452,6 +475,7 @@ int main(int argc,char** argv)
 {
     checkVoxelBoundary();
     checkAnatomy();
+    checkWingSlices();
     checkAnimals();
     checkFalsePositives();
     checkAppearance();

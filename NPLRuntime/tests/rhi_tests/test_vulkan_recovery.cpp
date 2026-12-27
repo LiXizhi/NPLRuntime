@@ -1,7 +1,7 @@
 #include "ParaEngine.h"
 #include "vulkan/RenderContextVulkan.h"
 #include "vulkan/RenderDeviceVulkan.h"
-#include "test_vulkan_window.h"
+#include "test_hidden_window.h"
 #include <cstdio>
 #include <memory>
 
@@ -233,7 +233,7 @@ static int RunScenarios()
 	for (const auto& test : scenarios)
 	{
 		std::printf("BEGIN Vulkan %s\n", test.name);
-		VulkanTestWindow window;
+		HiddenTestWindow window;
 		if (!window.hwnd) return 1;
 		RenderConfiguration cfg;
 		cfg.renderWindow = &window;

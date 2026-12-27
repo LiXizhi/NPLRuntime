@@ -562,6 +562,11 @@ endif ()
 
 if (MSVC)
 	list(APPEND PARAENGINE_DEF_LIST _HAS_STD_BYTE=0)
+    if (WIN32 AND NOT NPLRUNTIME_SERVER)
+        # Use standard coroutines for C++/WinRT. VS 2026 rejects the
+        # experimental coroutine header selected in C++17 mode.
+        set_property(SOURCE IO/BlueTooth.cpp APPEND PROPERTY COMPILE_OPTIONS /std:c++20)
+    endif()
 endif ()
 
 if (NPLRUNTIME_DARKNET)

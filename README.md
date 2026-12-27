@@ -32,7 +32,7 @@ Run `build_win32.bat --help` (Windows) or `./build_linux.sh --help` (Linux/macOS
 
 1. **CMake >= 3.15** (`>= 3.28` recommended for Emscripten / modern Visual Studio).
 2. **Boost (1.74 – 1.90)** with static libraries (`thread`, `filesystem`, `system`, `chrono`, `serialization`, `iostreams`, `locale`, `date_time`, `regex`):
-   - Set `BOOST_ROOT` to your Boost directory, or place Boost in a standard path auto-detected by `build_win32.bat` (`C:\lxzsrc\externals\boost_1_90_0`, `C:\local\boost_1_85_0`, `C:\Boost`).
+   - Set `BOOST_ROOT` to your Boost directory, or place Boost in a standard path auto-detected by `build_win32.bat` (`C:\lxzsrc\externals\boost_1_90_0`, `C:\lxzsrc\externals\boost_1_87_0`, `C:\local\boost_1_85_0`, `C:\Boost`).
    - On Linux/macOS, system Boost packages (`libboost-all-dev` / `brew install boost`) work out of the box (or set `BOOST_ROOT` to a custom static Boost build).
 3. **Platform Toolchains:**
    - **Windows:** Visual Studio 2022 or 2026 (`Desktop development with C++`, Windows 10/11 SDK). No Developer Command Prompt needed when using `build_win32.bat` or `cmake --build`.
@@ -63,8 +63,10 @@ A single `build-win64` build compiles `ParaEngineClient.exe` with **ParaRHI mult
 
 # Direct CMake equivalent (works with VS 2022 .sln and VS 2026 .slnx)
 cmake -S NPLRuntime -B build-win64 -A x64 -DBOOST_ROOT="C:/lxzsrc/externals/boost_1_90_0" -DNPLRUNTIME_RENDERER=OPENGL
-cmake --build build-win64 --config Release --parallel -- /v:minimal
+cmake --build build-win64 --config Release --parallel 2 -- /v:minimal /p:CL_MPCount=4
 ```
+
+The Windows build script defaults to two concurrent MSBuild projects and four compiler processes per project using `/MP`. Set `CMAKE_BUILD_PARALLEL_LEVEL` and `CL_MPCount` to override these limits. On machines with limited memory, start with one project and two compiler processes.
 
 **Run on Windows (World PID 530 or custom world, choosing any graphics API at runtime):**
 ```powershell
@@ -76,7 +78,10 @@ cmake --build build-win64 --config Release --parallel -- /v:minimal
 .\build_win32.bat run vulkan 530
 .\build_win32.bat run opengl 530
 
-# Run CTest verification suite (RHI + subsystem tests)
+# Quickly switch graphics backends in one process using a hidden window
+.\build_win32.bat test-rhi
+
+# Run the full CTest verification suite (includes shader compilation)
 .\build_win32.bat test Release
 ```
 > Note: `build_win32.bat run` (backed by [`tests/windows/launch_paracraft_530.bat`](tests/windows/launch_paracraft_530.bat)) expects a Paracraft working directory at `..\ParaEngine\Paraworld` by default, or set `PARAWORLD_ROOT=C:\Paracraft`.

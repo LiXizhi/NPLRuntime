@@ -7,7 +7,7 @@
 #include <glad/glad_wgl.h>
 #include <glad/glad.h>
 
-#include "RenderWindowWin32.h"
+#include "Framework/Interface/Render/IRenderWindow.h"
 #include "RenderContextWGL.h"
 #include "RenderDeviceWGL.h"
 
@@ -143,8 +143,7 @@ namespace ParaEngine
 		if (!cfg.renderWindow)
 			return nullptr;
 
-		RenderWindowWin32* pWindow = static_cast<RenderWindowWin32*>(cfg.renderWindow);
-		HWND hWnd = pWindow->GetHandle();
+		HWND hWnd = reinterpret_cast<HWND>(cfg.renderWindow->GetNativeHandle());
 		if (!hWnd)
 			return nullptr;
 

@@ -19,6 +19,7 @@ rem   build_win32.bat picovr [gradle_task]         Build PICO VR OpenXR APK (Pla
 rem   build_win32.bat run [renderer] [world_pid]   Launch Paracraft Client (default: auto 530)
 rem   build_win32.bat run-server [script.lua]      Run ParaEngineServer (default: helloworld.lua)
 rem   build_win32.bat test [Release|Debug]         Run CTest verification suite in build-win64
+rem   build_win32.bat test-rhi [Release|Debug]     Switch renderers in one hidden window
 rem   build_win32.bat clean [client|server]        Clean build-win64 or build-server
 rem   build_win32.bat --help                       Show this help message
 rem
@@ -65,7 +66,13 @@ if /I "%~1"=="run-server" (
     shift
     goto :cmd_run_server
 )
+set "TEST_ARGS="
 if /I "%~1"=="test" (
+    shift
+    goto :cmd_test
+)
+if /I "%~1"=="test-rhi" (
+    set "TEST_ARGS=-R ^rhi_backend_switch_gpu$ --no-tests=error"
     shift
     goto :cmd_test
 )
@@ -194,8 +201,12 @@ if "%NEED_CONFIGURE%"=="1" (
 set "CLEAN_ARG="
 if "%CLEAN_FIRST%"=="1" set "CLEAN_ARG=--clean-first"
 
-echo [build_win32] Building %MODE% ^(%CONFIG%^) in "%BUILD_DIR%"...
-cmake --build "%BUILD_DIR%" --config %CONFIG% %CLEAN_ARG% --parallel -- /v:minimal
+rem MSBuild can run several projects at once, each spawning its own /MP pool.
+rem Bound both levels so a high core count cannot exhaust commit memory.
+if not defined CMAKE_BUILD_PARALLEL_LEVEL set "CMAKE_BUILD_PARALLEL_LEVEL=2"
+if not defined CL_MPCount set "CL_MPCount=4"
+echo [build_win32] Building %MODE% ^(%CONFIG%^) in "%BUILD_DIR%" with %CMAKE_BUILD_PARALLEL_LEVEL% projects, %CL_MPCount% compilers per /MP project...
+cmake --build "%BUILD_DIR%" --config %CONFIG% %CLEAN_ARG% --parallel "%CMAKE_BUILD_PARALLEL_LEVEL%" -- /v:minimal /p:CL_MPCount=%CL_MPCount%
 if errorlevel 1 (
     echo [build_win32] ERROR: Build failed.
     exit /b 1
@@ -204,7 +215,7 @@ if errorlevel 1 (
 echo.
 echo [build_win32] Build succeeded!
 echo   Binary : %EXPECTED_BIN%
-echo   Copied : %REPO_ROOT%\ParaWorld\bin64\
+if /I "%MODE%"=="client" if /I "%CONFIG%"=="Release" if exist "%REPO_ROOT%\..\ParaEngine\ParaWorld\bin64\" echo   Copied : %REPO_ROOT%\..\ParaEngine\ParaWorld\bin64\
 endlocal
 exit /b 0
 
@@ -264,7 +275,7 @@ exit /b %ERRORLEVEL%
 call :ensure_cmake || exit /b 1
 set "TEST_CFG=%~1"
 if "%TEST_CFG%"=="" set "TEST_CFG=Release"
-ctest --test-dir "%REPO_ROOT%\build-win64" -C %TEST_CFG% --output-on-failure
+ctest --test-dir "%REPO_ROOT%\build-win64" -C %TEST_CFG% !TEST_ARGS! --output-on-failure
 exit /b %ERRORLEVEL%
 
 :cmd_clean
@@ -303,6 +314,7 @@ if defined BOOST_ROOT (
 )
 for %%D in (
     "C:\lxzsrc\externals\boost_1_90_0"
+    "C:\lxzsrc\externals\boost_1_87_0"
     "C:\lxzsrc\externals\boost_1_85_0"
     "C:\local\boost_1_90_0"
     "C:\local\boost_1_85_0"
@@ -368,6 +380,7 @@ echo   build_win32.bat picovr [gradle_task]         Build PICO VR OpenXR APK ^(N
 echo   build_win32.bat run [renderer] [world_pid]   Launch Paracraft Client ^(auto^|d3d12^|vulkan^|d3d11^|opengl^|webgpu^)
 echo   build_win32.bat run-server [script.lua]      Run ParaEngineServer ^(default: NPLRuntime\tests\helloworld.lua^)
 echo   build_win32.bat test [Release^|Debug]         Run CTest verification suite in build-win64
+echo   build_win32.bat test-rhi [Release^|Debug]     Switch renderers in one hidden window
 echo   build_win32.bat clean [client^|server]        Clean CMake build artifacts
 echo.
 echo Flags ^(for client/server builds^):
@@ -380,6 +393,8 @@ echo.
 echo Environment Variables:
 echo   BOOST_ROOT           Path to Boost root ^(auto-checks C:\lxzsrc\externals\boost_1_90_0, C:\local\boost_1_85_0^)
 echo   CMAKE_GENERATOR      Optional CMake generator override ^(e.g. "Visual Studio 17 2022"^)
+echo   CMAKE_BUILD_PARALLEL_LEVEL  Concurrent MSBuild projects ^(default: 2^)
+echo   CL_MPCount                  Compilers per /MP project ^(default: 4^)
 echo   PARAWORLD_ROOT       Paracraft working directory for "run" ^(default: ..\ParaEngine\Paraworld^)
 endlocal
 exit /b 0

@@ -64,7 +64,14 @@ namespace ParaEngine { namespace RealWorld { namespace Surface
         }
         float x(Point p) const { return p[along]; }
         float z(Point p) const { return p[side]; }
-        int slice(float a) const { return (std::max)(0,(std::min)(length-1,int(a))); }
+        int slice(float a) const
+        {
+            // Keep the index by value. Optimized MSVC can miscompile the
+            // nested min/max references when inlining the wing offsets.
+            int i=int(a);
+            if (i<0) return 0;
+            return i<length ? i : length-1;
+        }
 
         template<class Cells>
         void trace(const Cells& cells,const int* size,const int* stride,int axis,Point eyes)

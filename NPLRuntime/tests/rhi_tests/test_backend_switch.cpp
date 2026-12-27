@@ -1,0 +1,94 @@
+#include "ParaEngine.h"
+#include "Framework/Interface/Render/IRenderDevice.h"
+#include "RHIBackendRegistry.h"
+#include "test_hidden_window.h"
+#ifdef TEST_D3D11
+#include "RenderContextD3D11.h"
+#endif
+#ifdef TEST_D3D12
+#include "RenderContextD3D12.h"
+#endif
+#ifdef TEST_VULKAN
+#include "RenderContextVulkan.h"
+#endif
+#ifdef TEST_WEBGPU
+#include "RenderContextWebGPU.h"
+#include "WebGPULoader.h"
+#endif
+#ifdef TEST_OPENGL
+#include "RenderContextWGL.h"
+#endif
+#include <cstdio>
+#include <memory>
+
+using namespace ParaEngine;
+
+int main()
+{
+	using Backend = ERHIBackend;
+	auto& registry = RHIBackendRegistry::GetInstance();
+#ifdef TEST_D3D11
+	registry.RegisterBackend(Backend::D3D11, "D3D11", CreateRenderContextD3D11, 100);
+#endif
+#ifdef TEST_D3D12
+	registry.RegisterBackend(Backend::D3D12, "D3D12", CreateRenderContextD3D12, 90);
+#endif
+#ifdef TEST_VULKAN
+	registry.RegisterBackend(Backend::Vulkan, "Vulkan", CreateRenderContextVulkan, 80);
+#endif
+#ifdef TEST_WEBGPU
+	registry.RegisterBackend(Backend::WebGPU, "WebGPU", CreateRenderContextWebGPU, 70);
+#endif
+#ifdef TEST_OPENGL
+	registry.RegisterBackend(Backend::OpenGL, "OpenGL", CreateRenderContextWGL, 60);
+#endif
+
+	// Keep the HWND and dispatcher alive. Release each device and its swap
+	// chain before the dispatcher binds the next backend to the same HWND.
+	HiddenTestWindow window;
+	std::unique_ptr<IRenderContext> context(registry.CreateBackendContext());
+	if (!window.hwnd || !context) return 1;
+	RenderConfiguration cfg;
+	cfg.renderWindow = &window;
+	cfg.screenWidth = window.width;
+	cfg.screenHeight = window.height;
+	cfg.allowBackendFallback = false;
+	int tested = 0;
+	for (const auto& entry : registry.GetEntries())
+	{
+		if (entry.backend == Backend::Null) continue;
+		std::printf("Switching to %s\n", entry.name);
+		cfg.preferredBackend = entry.backend;
+		std::unique_ptr<IRenderDevice> device(context->CreateDevice(cfg));
+#ifdef TEST_WEBGPU
+		if (!device && entry.backend == Backend::WebGPU)
+		{
+			WebGPUDispatch runtime;
+			if (!runtime.Load())
+			{
+				std::puts("WebGPU runtime unavailable");
+				continue;
+			}
+			runtime.Unload();
+		}
+#endif
+		if (!device || context->GetBackendType() != entry.backend || device->GetBackendType() != entry.backend)
+			return 1;
+		if (entry.backend == Backend::OpenGL && !device->ImportExternalFramebuffer(0, window.width, window.height))
+			return 1;
+		// Alternate colors so a stale back buffer cannot pass the next check.
+		const bool green = tested % 2;
+		const Color4f color = green ? Color4f(0, 1, 0, 1) : Color4f(1, 0, 0, 1);
+		unsigned char pixel[4] = {};
+		if (!device->BeginScene() || !device->SetClearColor(color) || !device->Clear(true, false, false) ||
+			!device->EndScene() || !device->ReadPixels(window.width / 2, window.height / 2, 1, 1, pixel) ||
+			!device->Present() || !device->CheckDeviceError() ||
+			pixel[0] != (green ? 0 : 255) || pixel[1] != (green ? 255 : 0) || pixel[2] != 0)
+		{
+			std::fprintf(stderr, "%s frame failed, RGB %u %u %u\n", entry.name, pixel[0], pixel[1], pixel[2]);
+			return 1;
+		}
+		++tested;
+	}
+	return tested >= 2 ? 0 : 77;
+}

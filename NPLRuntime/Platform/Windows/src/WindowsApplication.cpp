@@ -1581,6 +1581,9 @@ namespace ParaEngine
 
 		FrameStageTrace::Mark("screen");
 		const HRESULT frame = DoWork();
+		// NPL can call Exit during DoWork, destroying the window. Probing
+		// the lost Vulkan surface then triggers a restart on normal exit.
+		if (GetAppState() == PEAppState_Exiting) return;
 		if (CheckGraphicsDeviceLost(false)) return;
 		// A scene can advance its frame number before Present reports removal.
 		if (frame == S_OK && getRenderEnabled() && m_pRootScene && m_pRootScene->GetFrameNumber() > 0)
