@@ -213,6 +213,8 @@ namespace ParaEngine
 					return true;
 				if (incLower == "realworld_coat.h" && TryReadParaFile(":IDR_SHADER_INC_REALWORLD_COAT", outContent))
 					return true;
+				if (incLower == "style_detail.h" && TryReadParaFile(":IDR_SHADER_INC_STYLE_DETAIL", outContent))
+					return true;
 				if (incLower == "realworld_detail.h" && TryReadParaFile(":IDR_SHADER_INC_REALWORLD_DETAIL", outContent))
 					return true;
 
@@ -607,7 +609,8 @@ namespace ParaEngine
 		// Only the built-in desktop variants use the compressed PFXZ wrapper.
 		// Unpack on first activation, with a hard limit before allocation.
 		if (resolvedName == ":IDR_FX_MRT_REALWORLD" || resolvedName == ":IDR_FX_MRT_REALWORLD_BMAX" ||
-			resolvedName == ":IDR_FX_MRT_REALWORLD_BMAX_SKINNED")
+			resolvedName == ":IDR_FX_MRT_REALWORLD_BMAX_SKINNED" ||
+			resolvedName == ":IDR_FX_MRT_PAPER" || resolvedName == ":IDR_FX_MRT_CRAFT")
 		{
 			uint32_t size = 0;
 			if (fileBytes.size() <= sizeof(size)) return E_FAIL;

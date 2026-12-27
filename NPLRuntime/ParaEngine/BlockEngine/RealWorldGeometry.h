@@ -10,7 +10,7 @@
 
 namespace ParaEngine { namespace RealWorld {
 enum Option { Enabled=1, High=2, Learned=4, Autumn=8, Semantics=16, Geometry=32, Grid=64, Ray=128,
-              Near=256, Trace=512 };
+              Near=256, Trace=512, Paper=1024, Craft=2048 };
 // IDs are shared with realworld_detail.h. Preserve the existing values.
 enum Kind { Original, Grass, Soil, Rock, Sand, Brick, Stone, Board, Bark, Crown, Roof, Blade, Snow, Pane, Lantern, Trim,
             Meadow, Seed, Gravel, Beam, Rush, Rosette, Blossom, Frond, KindCount };

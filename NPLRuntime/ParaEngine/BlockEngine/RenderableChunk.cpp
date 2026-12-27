@@ -17,7 +17,7 @@
 #include "BlockWorld.h"
 #include "BlockCommon.h"
 #include "BlockTessellators.h"
-#include "RealWorldGeometry.h"
+#include "StyleGeometry.h"
 #include "VertexFVF.h"
 #include "ChunkVertexBuilderManager.h"
 #include "ChunkUploadTrace.h"
@@ -410,7 +410,8 @@ namespace ParaEngine
 		using namespace RealWorld;
 		auto& tess = GetBlockTessellator();
 		auto origin = chunk->m_minBlockId_ws;
-		Builder builder;
+		StyleBuilder builder;
+		const bool style = styled(mode);
 		std::vector<BlockVertexCompressed> batch;
 		// Rounding a log exposes the previously culled top of its support.
 		// Group these quads by the support's actual material, not by tree.
@@ -443,6 +444,7 @@ namespace ParaEngine
 			BlockRenderTask* task = nullptr;
 			const auto id = group->m_pTemplate->GetID();
 			const Kind kind = classify(id);
+			const bool plain = style && kind == Original;
 			for (uint16_t packed : group->instances)
 			{
 				if (reads && !reads->YieldToWriter(chunk))
@@ -458,7 +460,7 @@ namespace ParaEngine
 				Block* support = nullptr;
 				RootTile tile;
 				const auto pass = group->m_pTemplate->GetRenderPass();
-				if (kind != Original && group->m_materialId <= 0 && !chunk->HasBlockMaterial(packed) &&
+				if ((kind != Original || plain) && group->m_materialId <= 0 && !chunk->HasBlockMaterial(packed) &&
 					!group->m_pTemplate->IsMatchAttribute(BlockTemplate::batt_twoTexture) &&
 					(pass == BlockRenderPass_Opaque || (pass == BlockRenderPass_AlphaTest && (kind == Crown || kind == Pane))))
 				{
@@ -507,7 +509,7 @@ namespace ParaEngine
 					}
 					cell.at(0,0,0)=id;
 					post=cell.timberPost();
-					builder.build(cell,count,[&](int f) {
+					auto source = [&](int f) {
 						Quad q{};
 						for (int j=0;j<4;++j)
 						{
@@ -516,7 +518,9 @@ namespace ParaEngine
 							q.n[j]={v.normal[0],v.normal[1],v.normal[2]};
 						}
 						return q;
-					});
+					};
+					if (style) builder.build(cell,count,source);
+					else builder.Builder::build(cell,count,source);
 				}
 				const bool generated=!builder.faces.empty();
 				TrunkLight lighting;

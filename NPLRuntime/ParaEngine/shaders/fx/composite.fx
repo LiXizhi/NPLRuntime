@@ -57,6 +57,7 @@ float4 BlockSkyVolume;
 float BlockReflectionEnabled = 0;
 float HasWaterDepth = 0;
 float WaterWind = 0; // Opt-in wind strength for exposed block water, 0..1.
+float BlockLook = 0; // Opt-in block style: 1 folded paper, 2 handmade.
 // Camera submersion in world units, animation time in seconds, absolute camera XZ.
 float4 WaterView = float4(0, 0, 0, 0);
 float QualityLevel = 4.0f;
@@ -1989,6 +1990,47 @@ void ApplyWindWaves(inout SurfaceStruct2 surface, float skyLight)
 	surface.color = lerp(surface.color, water, WaterWind);
 }
 
+#ifdef FILM_EFFECTS
+// Water in the optional block styles: a folded blue sheet or poured resin.
+void ApplyStyleWater(inout SurfaceStruct2 surface, float skyLight, float waterPath)
+{
+	float3 ray = mul(surface.cameraSpacePos, (float3x3)matViewInverse);
+	float2 p = WaterView.zw + ray.xz;
+	float t = WaterView.y;
+	float energy = saturate(skyLight) * (1.0 - 0.5 * rainStrength) * lerp(1.0, 0.12, timeMidnight);
+	float footprint = 2.0 * TanHalfFOV * surface.depth /
+		(max(screenParam.y * viewportScale.y, 1.0) * max(abs(normalize(ray).y), 0.08));
+	float depthTone = smoothstep(0.3, 7.0, waterPath);
+	[branch] if (BlockLook < 1.5)
+	{
+		// Skew the plane into triangles. Each one keeps a single tone.
+		const float size = 2.3;
+		// Bend the rows a little so the folds do not read as a grid.
+		float2 q = (p + float2(0.9 * sin(p.y * 0.31), 0.8 * sin(p.x * 0.23 + 1.3))) / size;
+		q.x += q.y * 0.5;
+		float2 cell = floor(q), f = frac(q);
+		float upper = step(1.0, f.x + f.y);
+		float2 center = cell + (upper > 0.5 ? 0.67 : 0.33);
+		float tone = 0.5 + 0.28 * sin(center.x * 1.9 + center.y * 0.7 + t * 0.35)
+			+ 0.22 * sin(dot(center, float2(12.99, 78.23)));
+		float edge = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), abs(f.x + f.y - 1.0) * 0.71) * size;
+		float crease = (1.0 - smoothstep(0.02, 0.03 + 1.5 * footprint, edge)) * saturate(0.09 / (footprint + 0.03));
+		float3 sheet = lerp(float3(0.16, 0.45, 0.56), float3(0.035, 0.17, 0.36), depthTone);
+		sheet = lerp(sheet, float3(0.62, 0.78, 0.78), 1.0 - smoothstep(0.15, 0.5, waterPath));
+		sheet = sheet * (0.45 + 1.10 * tone) + crease * 0.075 * tone;
+		surface.color = lerp(surface.color, sheet * energy, 0.80);
+	}
+	else
+	{
+		// Clear at the rim, deep in the middle, with slow cast swirls.
+		float swirl = 0.5 + 0.5 * sin(p.x * 0.55 + 1.7 * sin(p.y * 0.37 + t * 0.05) + 0.6 * sin(p.x * 0.23));
+		float3 resin = lerp(float3(0.13, 0.42, 0.40), float3(0.012, 0.11, 0.17), depthTone);
+		resin *= 0.86 + 0.30 * swirl;
+		surface.color = lerp(surface.color, resin * energy, 0.28 + 0.34 * depthTone);
+	}
+}
+#endif
+
 void CalculateSpecularReflections(inout SurfaceStruct2 surface)
 {
 	int category_id = surface.category_id;
@@ -2611,13 +2653,22 @@ float4 CompositePS1(VSOutput input) :COLOR
 		surface.normal = normalize(lerp(float3(0.0f, 1.0f, 0.0f), surface.normal, keepBump));
 #ifdef FILM_EFFECTS
 		if (WaterView.x <= 0.0)
+		{
 			ApplyFilmWater(surface, block_info.g, waterPath);
+			// Paper and resin lie almost flat.
+			[branch] if (BlockLook > 0.5)
+				surface.normal = normalize(lerp(float3(0,1,0), surface.normal, 0.22));
+		}
 #endif
 		if (WaterWind > 0.0f && WaterView.x <= 0.0f && UseSceneFog < 0.5f)
 			ApplyWindWaves(surface, block_info.g);
 	}
 	ApplyWaterRipples(surface);
 	CalculateSpecularReflections(surface);
+#ifdef FILM_EFFECTS
+	[branch] if (BlockLook > 0.5 && WaterView.x <= 0.0 && surface.category_id == 8 && surface.normal.y > 0.65)
+		ApplyStyleWater(surface, block_info.g, waterPath);
+#endif
 	ApplyRainSurface(surface);
 	// Near-field probes replace the screen gather in the interior of the volume.
 	float residual = Cinema.x > 0.5 ? 1 - tex2D(ShadowMapSampler,texCoord).a : 1.0;

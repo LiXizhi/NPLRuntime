@@ -138,19 +138,19 @@ else ()
         # Precompile only opt-in variants. The base shaders are also inputs
         # to the variants, and remain available to ordinary block rendering.
         set(fx_dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fx")
-        foreach(effect mrt_realworld mrt_realworld_bmax mrt_realworld_bmax_skinned)
+        foreach(effect mrt_realworld mrt_realworld_bmax mrt_realworld_bmax_skinned mrt_paper mrt_craft)
             set(realworld_fx "${fx_dir}/${effect}.fx")
             set(realworld_gl "${CMAKE_CURRENT_BINARY_DIR}/${effect}.pfxz")
             add_custom_command(OUTPUT "${realworld_gl}"
                 COMMAND parafxc --target glsl120 "${realworld_fx}" -o "${realworld_gl}"
                 DEPENDS parafxc "${realworld_fx}" "${fx_dir}/wet_glass.h"
-                    "${fx_dir}/mrt_blocks.fx" "${fx_dir}/realworld_detail.h"
+                    "${fx_dir}/mrt_blocks.fx" "${fx_dir}/realworld_detail.h" "${fx_dir}/style_detail.h"
                     "${fx_dir}/mrt_bmax_model.fx" "${fx_dir}/mrt_bmax_model_skinned.fx" "${fx_dir}/realworld_paint.h" "${fx_dir}/realworld_coat.h"
                 COMMENT "Precompiling ${effect} for desktop OpenGL" VERBATIM)
             list(REMOVE_ITEM SHADER_FX_FILES "${realworld_fx}")
             list(APPEND SHADER_FX_FILES "${realworld_gl}")
         endforeach()
-        list(REMOVE_ITEM SHADER_FX_FILES "${fx_dir}/realworld_detail.h" "${fx_dir}/realworld_paint.h" "${fx_dir}/realworld_coat.h")
+        list(REMOVE_ITEM SHADER_FX_FILES "${fx_dir}/realworld_detail.h" "${fx_dir}/style_detail.h" "${fx_dir}/realworld_paint.h" "${fx_dir}/realworld_coat.h")
         set_property(SOURCE ResourceEmbedded.cpp renderer/effect_file_RHI.cpp
             APPEND PROPERTY COMPILE_DEFINITIONS PARA_REALWORLD_GLSL120)
     endif()

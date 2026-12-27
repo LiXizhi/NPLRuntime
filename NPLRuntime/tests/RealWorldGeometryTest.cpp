@@ -1,4 +1,4 @@
-#include "BlockEngine/RealWorldGeometry.h"
+#include "BlockEngine/StyleGeometry.h"
 #include "BlockEngine/RealWorldCity.h"
 #include "Framework/Interface/Render/IBlockSkyRayTracer.h"
 #include <cstdio>
@@ -677,5 +677,32 @@ int main()
     cell.at(0,1,0)=232;
     b.build(cell,1,slab);
     CHECK(b.faces.size()==1);
+    // Optional looks: reshape plain blocks, leave partial shapes alone, and
+    // keep canopy vertices shared between neighbouring blocks.
+    CHECK(styled(Enabled|Paper) && styled(Enabled|Craft) && !styled(Enabled|High|Near|Ray));
+    for(int look : {int(Paper),int(Craft)})
+    {
+        StyleBuilder s;
+        Cell plain{10,10,10,Enabled|Near|look};
+        plain.at(0,0,0)=10;
+        s.build(plain,1,top);
+        CHECK(s.faces.size()==(look==Paper ? 4u : 9u) && s.faces[0].kind==Plain);
+        for(const auto& q:s.faces) for(auto p:q.p)
+            CHECK(p.x>=0 && p.x<=1 && p.z>=0 && p.z<=1 && p.y<=1 && p.y>.85f);
+        s.build(plain,1,[](int){auto q=top(0);for(auto& v:q.p)v.y=.5f;return q;});
+        CHECK(s.faces.empty());
+        for(int id : {86,91})
+        {
+            Cell l{20,30,40,Enabled|Near|look},r{21,30,40,Enabled|Near|look};
+            l.at(0,0,0)=l.at(1,0,0)=r.at(0,0,0)=r.at(-1,0,0)=id;
+            Point n{};
+            for(float z : {0.f,1.f})
+            {
+                Point a=StyleBuilder::canopy(l,{1,1,z},look==Paper,id==91,n);
+                Point c=StyleBuilder::canopy(r,{0,1,z},look==Paper,id==91,n);
+                CHECK(std::abs(a.x-c.x-1)<1e-5f && std::abs(a.y-c.y)<1e-5f && std::abs(a.z-c.z)<1e-5f);
+            }
+        }
+    }
     std::puts("RealWorld surface, layout, reconstruction, cache and geometry tests passed");
 }
