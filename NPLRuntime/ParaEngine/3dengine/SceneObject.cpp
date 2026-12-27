@@ -5209,6 +5209,7 @@ int CSceneObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("MaxCharTriangles", FieldType_Int, (void*)SetMaxCharTriangles_s, (void*)GetMaxCharTriangles_s, NULL, NULL, bOverride);
 	pClass->AddField("EffectiveMaxCharTriangles", FieldType_Int, NULL, (void*)GetEffectiveMaxCharTriangles_s, NULL, NULL, bOverride);
 	pClass->AddField("CharacterTriangleBudgetCulled", FieldType_Int, NULL, (void*)GetCharacterTriangleBudgetCulled_s, NULL, NULL, bOverride);
+	pClass->AddField("CharacterCrowdDetail", FieldType_Bool, NULL, (void*)HasCharacterCrowdDetail_s, NULL, "generated people use every detail level in ordinary worlds", bOverride);
 	pClass->AddField("AdaptiveCharTriangleBudget", FieldType_Bool, (void*)SetAdaptiveCharTriangleBudget_s, (void*)GetAdaptiveCharTriangleBudget_s, NULL, NULL, bOverride);
 
 	pClass->AddField("CapeSystemVersion", FieldType_Int, NULL, (void*)GetCapeSystemVersion_s, NULL, NULL, bOverride);

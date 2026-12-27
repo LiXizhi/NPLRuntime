@@ -51,6 +51,7 @@ namespace ParaEngine
             void configureRefined();
             ~ModelCache();
             void configure(int style, bool enabled, int cacheMB);
+            static bool automatic();
             void clear(bool deviceLost = false);
             void configureDistantCharacters();
             void bind(ParaXEntity& asset, const char* profile, int tier = 0);

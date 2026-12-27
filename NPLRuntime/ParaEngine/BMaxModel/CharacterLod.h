@@ -25,12 +25,28 @@ namespace ParaEngine { namespace RealWorld {
         return preferred+bias>4 ? 4 : preferred+bias;
     }
 
+    // Ordinary worlds have no lighter close mesh. Under pressure, anyone
+    // past conversation range steps down instead of being hidden.
+    inline int ordinaryCrowdTier(int preferred, int bias, float distance)
+    {
+        // Close crowds give way before the middle distance loses its shape.
+        constexpr int ladder[4][4] = {{0,1,2,3},{1,2,3,3},{2,2,3,4},{2,3,4,4}};
+        if (preferred<0 || preferred>3) return preferred;
+        if (preferred==0 && distance<4.f) return bias>=2 && distance>=3.f ? 1 : 0;
+        return ladder[bias<0 ? 0 : bias>3 ? 3 : bias][preferred];
+    }
+
     struct CrowdBudget
     {
         long long totals[4] = {};
         void add(int preferred, const int costs[5])
         {
             for (int i=0; i<4; ++i) totals[i]+=costs[crowdTier(preferred,i)];
+        }
+
+        void addOrdinary(int preferred, float distance, const int costs[5])
+        {
+            for (int i=0; i<4; ++i) totals[i]+=costs[ordinaryCrowdTier(preferred,i,distance)];
         }
 
         int choose(int available, int previous) const

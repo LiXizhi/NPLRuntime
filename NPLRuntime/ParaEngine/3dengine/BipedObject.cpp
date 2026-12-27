@@ -1833,7 +1833,7 @@ int CBipedObject::GetCharacterTechnique(SceneState* sceneState)
 	auto* asset = GetParaXEntity();
 	if (!asset || !asset->HasCharacterProfiles()) return primary;
 	const float distance = sceneState->GetCameraToCurObjectDistance();
-	const int tier = sceneState->characterBatch.tier(SelectCharacterLod(distance, true));
+	const int tier = sceneState->characterBatch.tier(SelectCharacterLod(distance, true), distance);
 	if (!tier || asset->GetLodIndex(distance, GetScaling())) return primary;
 
 	// This shortcut only applies to a single, fully visible root. If its
@@ -5798,13 +5798,13 @@ int CBipedObject::EstimateDrawTriangles(const SceneState& sceneState, float dist
 	if (asset && !lod && asset->HasCharacterProfiles() && !GetModelLook())
 	{
 		const int preferred = SelectCharacterLod(distance,sceneState.IsGlobalLODEnabled() && IsLODEnabled());
-		const int tier = sceneState.characterBatch.tier(preferred);
+		const int tier = sceneState.characterBatch.tier(preferred,distance);
 		if (auto* mesh=RealWorld::ModelCache::readyCharacter(*asset,tier)) return mesh->GetPolyCount();
 		if (auto* model=asset->TryGetModel(0))
 		{
 			// A large original can be culled before Draw. Request its cheaper
 			// replacement here or that actor might never enter the queue.
-			if (sceneState.characterBatch.bias && tier>=2)
+			if (tier>=1)
 				RealWorld::ModelCache::prepareCharacter(*asset,model,sceneState.m_nRenderCount,tier);
 			return model->GetPolyCount();
 		}
