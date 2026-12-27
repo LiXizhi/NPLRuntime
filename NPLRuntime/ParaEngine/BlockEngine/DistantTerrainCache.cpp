@@ -797,7 +797,9 @@ struct DistantTerrainCache::Impl
                 CParaFileInfo info;
                 std::string raw;
                 Header signature{};
-                if (persist)
+                // External snapshots can roll back while this job runs. Keep their
+                // RAW files and sidecars out of the worker's disk I/O.
+                if (persist && (explicitRaw.empty() || explicitRaw == paths.temp || explicitRaw == paths.saved))
                 {
                     raw = explicitRaw.empty() ? SourcePath(paths, info) : explicitRaw;
                     if (!raw.empty() && RegionInfo(raw, info))
