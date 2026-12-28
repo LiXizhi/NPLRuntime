@@ -270,6 +270,14 @@ namespace ParaEngine
 			OUTPUT_LOG("ParaRHI: WGL software renderer rejected in hardware pass\n");
 			return nullptr;
 		}
+		// GL texture binding and deletion require an active GL device. The
+		// dispatcher publishes this one only after the framebuffer probe.
+		struct DeviceScope
+		{
+			IRenderDevice* previous = CGlobals::GetRenderDevice();
+			~DeviceScope() { CGlobals::SetRenderDevice(previous); }
+		} scope;
+		CGlobals::SetRenderDevice(pDevice.get());
 		// Exercise the same color and packed depth/stencil attachments used by real draws.
 		auto* probe = pDevice->CreateRenderTarget(2, 2, PixelFormat::A8R8G8B8, PixelFormat::D24S8, 1, 0);
 		if (!probe)

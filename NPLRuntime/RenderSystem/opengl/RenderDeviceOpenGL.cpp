@@ -232,12 +232,20 @@ namespace ParaEngine
 				else if (HasFlag(usage, ERHIBufferUsage::Dynamic))
 					m_glUsage = GL_DYNAMIC_DRAW;
 
+				// Ignore stale errors, but never expose a buffer without storage.
+				while (glGetError() != GL_NO_ERROR) {}
 				glGenBuffers(1, &m_bufferId);
 				GLint prevBinding = 0;
 				glGetIntegerv(m_isIndexBuffer ? GL_ELEMENT_ARRAY_BUFFER_BINDING : GL_ARRAY_BUFFER_BINDING, &prevBinding);
 				glBindBuffer(m_target, m_bufferId);
 				glBufferData(m_target, static_cast<GLsizeiptr>(m_byteSize), initialData, m_glUsage);
 				glBindBuffer(m_target, static_cast<GLuint>(prevBinding));
+				if (glGetError() != GL_NO_ERROR || !m_bufferId)
+				{
+					if (m_bufferId) glDeleteBuffers(1, &m_bufferId);
+					m_bufferId = 0;
+					return;
+				}
 
 				if (initialData && m_byteSize > 0 && !HasFlag(usage, ERHIBufferUsage::WriteOnly))
 				{
@@ -599,6 +607,7 @@ namespace ParaEngine
 				GLint oldFbo = 0;
 				glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldFbo);
 
+				while (glGetError() != GL_NO_ERROR) {}
 				glGenFramebuffers(1, &m_fbo);
 				glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
 
@@ -737,7 +746,7 @@ namespace ParaEngine
 					if (wasScissor)
 						glEnable(GL_SCISSOR_TEST);
 				}
-				while (glGetError() != GL_NO_ERROR) {}
+				while (glGetError() != GL_NO_ERROR) m_valid = false;
 				glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(oldFbo));
 			}
 
@@ -1426,8 +1435,10 @@ namespace ParaEngine
 		if (!MapPixelFormatToGL(format, fl, internalFmt, glFmt, glType, bpp))
 			return nullptr;
 
+		while (glGetError() != GL_NO_ERROR) {}
 		GLuint texId = 0;
 		glGenTextures(1, &texId);
+		if (!texId) return nullptr;
 		GL::bindTexture2D(texId);
 		uint32_t numMips = (mipLevels > 0) ? mipLevels : 1;
 		const bool nonFilterableFloat = (glType == GL_FLOAT && !SupportsFloatLinearFilter());
@@ -1461,6 +1472,11 @@ namespace ParaEngine
 			mipW = (mipW > 1) ? (mipW >> 1) : 1;
 			mipH = (mipH > 1) ? (mipH >> 1) : 1;
 		}
+		if (glGetError() != GL_NO_ERROR)
+		{
+			GL::deleteTexture(texId);
+			return nullptr;
+		}
 		return new GLRawTexture(texId, width, height, numMips, format, glFmt, glType);
 	}
 
@@ -1468,7 +1484,13 @@ namespace ParaEngine
 	{
 		if (byteSize == 0)
 			return nullptr;
-		return new GLBuffer(m_BufferBindings, byteSize, isIndexBuffer, usage, initialData);
+		auto* buffer = new GLBuffer(m_BufferBindings, byteSize, isIndexBuffer, usage, initialData);
+		if (!buffer->GetNativeHandle())
+		{
+			buffer->ReleaseRHIResource();
+			return nullptr;
+		}
+		return buffer;
 	}
 
 	IRHIRenderTarget* RenderDeviceOpenGL::CreateRenderTarget(uint32_t width, uint32_t height, PixelFormat colorFormat, PixelFormat depthFormat, uint32_t colorTargetCount, uint32_t /*msaaSamples*/)

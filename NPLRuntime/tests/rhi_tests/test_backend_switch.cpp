@@ -17,11 +17,69 @@
 #endif
 #ifdef TEST_OPENGL
 #include "RenderContextWGL.h"
+#include <glad/glad.h>
 #endif
 #include <cstdio>
 #include <memory>
 
 using namespace ParaEngine;
+
+#ifdef TEST_OPENGL
+namespace
+{
+	// Simulate the error after the real allocation, without exhausting GPU memory.
+	PFNGLGETERRORPROC getError;
+	PFNGLBUFFERDATAPROC bufferData;
+	PFNGLTEXIMAGE2DPROC texImage;
+	GLenum pendingError = GL_NO_ERROR;
+	GLenum APIENTRY ReadError()
+	{
+		const auto error = pendingError;
+		pendingError = GL_NO_ERROR;
+		return error ? error : getError();
+	}
+	void APIENTRY AllocateBuffer(GLenum target, GLsizeiptr bytes, const void* data, GLenum usage)
+	{
+		bufferData(target, bytes, data, usage);
+		pendingError = GL_OUT_OF_MEMORY;
+	}
+	void APIENTRY AllocateTexture(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h,
+		GLint border, GLenum format, GLenum type, const void* data)
+	{
+		texImage(target, level, internal, w, h, border, format, type, data);
+		pendingError = GL_OUT_OF_MEMORY;
+	}
+	bool CheckAllocations(IRenderDevice& device)
+	{
+		struct DeviceScope
+		{
+			IRenderDevice* previous = CGlobals::GetRenderDevice();
+			~DeviceScope() { CGlobals::SetRenderDevice(previous); }
+		} scope;
+		CGlobals::SetRenderDevice(&device);
+		getError = glGetError;
+		bufferData = glBufferData;
+		texImage = glTexImage2D;
+		glGetError = ReadError;
+		glBufferData = AllocateBuffer;
+		glTexImage2D = AllocateTexture;
+		const auto rgba = PixelFormat::A8R8G8B8;
+		std::unique_ptr<IRHIBuffer> buffer(device.CreateBuffer(64, false));
+		std::unique_ptr<IRHITexture> texture(device.CreateTexture(4, 4, rgba, 2));
+		std::unique_ptr<IRHIRenderTarget> target(device.CreateRenderTarget(4, 4, rgba, PixelFormat::Unknown));
+		glBufferData = bufferData;
+		glTexImage2D = texImage;
+		// An earlier operation's error must not poison a valid allocation.
+		pendingError = GL_INVALID_OPERATION;
+		std::unique_ptr<IRHIBuffer> retry(device.CreateBuffer(64, true));
+		glGetError = getError;
+		std::unique_ptr<IRHITexture> textureRetry(device.CreateTexture(4, 4, rgba, 2));
+		std::unique_ptr<IRHIRenderTarget> targetRetry(device.CreateRenderTarget(4, 4, rgba, PixelFormat::Unknown));
+		return !buffer && !texture && !target && retry && textureRetry && targetRetry &&
+			!pendingError && glGetError() == GL_NO_ERROR;
+	}
+}
+#endif
 
 int main()
 {
@@ -76,6 +134,13 @@ int main()
 			return 1;
 		if (entry.backend == Backend::OpenGL && !device->ImportExternalFramebuffer(0, window.width, window.height))
 			return 1;
+#ifdef TEST_OPENGL
+		if (entry.backend == Backend::OpenGL && !CheckAllocations(*device))
+		{
+			std::fputs("OpenGL allocation failure handling failed\n", stderr);
+			return 1;
+		}
+#endif
 		// Alternate colors so a stale back buffer cannot pass the next check.
 		const bool green = tested % 2;
 		const Color4f color = green ? Color4f(0, 1, 0, 1) : Color4f(1, 0, 0, 1);
