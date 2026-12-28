@@ -56,7 +56,12 @@ if(WIN32)
     endif()
 
     add_executable(test_active_app_count test_active_app_count.cpp)
+    # The counter matches by executable name. RUN_SERIAL only covers one
+    # CTest invocation, so simultaneous build trees need distinct fixtures.
+    string(SHA256 app_count_id "${CMAKE_CURRENT_BINARY_DIR}")
+    string(SUBSTRING "${app_count_id}" 0 10 app_count_id)
     set_target_properties(test_active_app_count PROPERTIES
+        OUTPUT_NAME "test_active_app_count_${app_count_id}"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/client-cleanup"
         RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/client-cleanup/Release")
     target_include_directories(test_active_app_count PRIVATE "${PROJECT_SOURCE_DIR}/ParaEngine")
