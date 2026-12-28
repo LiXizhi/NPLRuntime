@@ -2732,16 +2732,19 @@ bool CBlockWorld::PickScaled(const Vector3& rayOrig, const Vector3& dir, float l
 			else
 			{
 				// use AABB for non-cube model
-				CShapeAABB aabb;
-				pBlockTemplate->GetAABB(this, curBlockIdX, curBlockIdY, curBlockIdZ, &aabb);
+				CShapeAABB aabbs[6];
+				const int nAABBCount = pBlockTemplate->GetPickingAABBs(this, curBlockIdX, curBlockIdY, curBlockIdZ, aabbs, 6);
 				Vector3 vOrig = rayOrig - Vector3((float)(blockSize * curBlockIdX), (float)(blockSize * curBlockIdY + offsetY), (float)(blockSize * curBlockIdZ));
 
-				float fHitDist = -1;
-				int nHitSide = 0;
-				if (aabb.IntersectOutside(&fHitDist, &vOrig, &dir, &nHitSide))
+				for (int i = 0; i < nAABBCount; ++i)
 				{
-					rayLength = fHitDist;
-					side = nHitSide;
+					float fHitDist = -1;
+					int nHitSide = 0;
+					if (aabbs[i].IntersectOutside(&fHitDist, &vOrig, &dir, &nHitSide) && (rayLength < 0 || fHitDist < rayLength))
+					{
+						rayLength = fHitDist;
+						side = nHitSide;
+					}
 				}
 			}
 
@@ -3695,6 +3698,7 @@ int ParaEngine::CBlockWorld::InstallFields(CAttributeClass* pClass, bool bOverri
 	pClass->AddField("IsReadOnly", FieldType_Bool, (void*)SetReadOnly_s, (void*)IsReadOnly_s, NULL, NULL, bOverride);
 	pClass->AddField("IsRemote", FieldType_Bool, (void*)SetIsRemote_s, (void*)IsRemote_s, NULL, NULL, bOverride);
 	pClass->AddField("IsServerWorld", FieldType_Bool, (void*)SetIsServerWorld_s, (void*)IsServerWorld_s, NULL, NULL, bOverride);
+	pClass->AddField("SupportWireFaces", FieldType_Bool, NULL, (void*)SupportWireFaces_s, NULL, NULL, bOverride);
 	pClass->AddField("SaveLightMap", FieldType_Bool, (void*)SetSaveLightMap_s, (void*)IsSaveLightMap_s, NULL, NULL, bOverride);
 	pClass->AddField("UseAsyncLoadWorld", FieldType_Bool, (void*)SetUseAsyncLoadWorld_s, (void*)IsUseAsyncLoadWorld_s, NULL, NULL, bOverride);
 	pClass->AddField("UseLinearTorchBrightness", FieldType_Bool, (void*)UseLinearTorchBrightness_s, (void*)0, NULL, NULL, bOverride);

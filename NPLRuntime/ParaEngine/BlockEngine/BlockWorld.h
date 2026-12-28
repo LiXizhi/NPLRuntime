@@ -98,6 +98,9 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(CBlockWorld, IsServerWorld_s, bool*) { *p1 = cls->IsServerWorld(); return S_OK; }
 		ATTRIBUTE_METHOD1(CBlockWorld, SetIsServerWorld_s, bool) { cls->SetIsServerWorld(p1); return S_OK; }
 
+		/** whether wires can be rendered on walls and ceilings. Scripts read this to stay compatible with old executables. */
+		ATTRIBUTE_METHOD1(CBlockWorld, SupportWireFaces_s, bool*) { *p1 = true; return S_OK; }
+
 		ATTRIBUTE_METHOD1(CBlockWorld, IsSaveLightMap_s, bool*) { *p1 = cls->IsSaveLightMap(); return S_OK; }
 		ATTRIBUTE_METHOD1(CBlockWorld, SetSaveLightMap_s, bool) { cls->SaveLightMap(p1); return S_OK; }
 

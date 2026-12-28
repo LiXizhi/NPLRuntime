@@ -177,6 +177,11 @@ namespace ParaEngine
 		/** get AABB in local space */
 		void GetAABB(CBlockWorld* pBlockManager, uint16_t bx, int16_t by, uint16_t bz, CShapeAABB* pOutAABB);
 
+		/** get bounding boxes in local space for ray picking. there is at least one box.
+		* @return number of boxes.
+		*/
+		int GetPickingAABBs(CBlockWorld* pBlockManager, uint16_t bx, int16_t by, uint16_t bz, CShapeAABB* pOutAABBs, int nMaxCount);
+
 		/** get bounding box vertices */
 		void GetBoundingBoxVertices(Vector3 * pVertices, int* pNumber);
 

@@ -534,6 +534,27 @@ namespace ParaEngine
 		}
 	}
 
+	int BlockTemplate::GetPickingAABBs(CBlockWorld* pBlockManager, uint16_t bx, int16_t by, uint16_t bz, CShapeAABB* pOutAABBs, int nMaxCount)
+	{
+		if (m_pBlockModelFilter)
+		{
+			Block* pBlock = pBlockManager->GetBlock(bx, by, bz);
+			int nCount = pBlock ? m_pBlockModelFilter->GetPickingAABBs(pBlock->GetUserData(), pOutAABBs, nMaxCount) : 0;
+			if (nCount > 0)
+			{
+				if (pBlockManager->GetCoordinates().version)
+				{
+					float ratio = float(pBlockManager->GetCoordinates().blockSize / BlockConfig::g_blockSize);
+					for (int i = 0; i < nCount; ++i)
+						pOutAABBs[i].SetMinMax(pOutAABBs[i].GetMin() * ratio, pOutAABBs[i].GetMax() * ratio);
+				}
+				return nCount;
+			}
+		}
+		GetAABB(pBlockManager, bx, by, bz, pOutAABBs);
+		return 1;
+	}
+
 	float BlockTemplate::GetPhysicalHeight()
 	{
 		return m_fPhysicalHeight;
