@@ -104,11 +104,16 @@ namespace ParaEngine::WindowsSingleInstance
 			while (!value.empty() && value.front() == ' ')
 				value.remove_prefix(1);
 			value = value.substr(0, value.find_first_of(separators));
-			value = value.substr(0, value.find("%20"));
+			const auto nextOption = value.find("%20");
+			value = value.substr(0, nextOption);
 			if (value == "\"true\"")
 				return true;
 			if (!value.empty() && value.back() == '"')
 				value.remove_suffix(1); // closing quote around the entire URL
+			// ShellExecute may append one slash to an otherwise pathless URI.
+			if ((prefix == "%20" || prefix == "://") && nextOption == value.npos &&
+				!value.empty() && value.back() == '/')
+				value.remove_suffix(1);
 			return value == "true" || value == "\"true\"" || value == "%22true%22";
 		}
 		return false;

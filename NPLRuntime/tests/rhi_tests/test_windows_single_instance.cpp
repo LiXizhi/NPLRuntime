@@ -5,7 +5,7 @@
 
 using namespace ParaEngine::WindowsSingleInstance;
 
-static constexpr char course[] = R"(mc="true" palakaedu://cmd%2Floadworld%20530%20single=%22true%22)";
+static constexpr char course[] = R"(mc="true" "palakaedu://cmd%2Floadworld%20530%20single=%22true%22/")";
 
 // Use a private window class so a running game cannot affect the test.
 static bool CheckProtocolWindows()
@@ -135,6 +135,8 @@ static bool SendCourseToInstallation(const std::wstring& image, const std::wstri
 	const auto name = L"EducationProtocolTest-" + std::to_wstring(GetCurrentProcessId());
 	EducationWindow other, local;
 	const auto client = ProtocolTarget(course);
+	if (client != Client::PalakaEdu || !HasSingleInstanceFlag(course))
+		return false;
 	if (!other.Start(copy, name, L"older"))
 	{
 		std::fprintf(stderr, "Could not create the other installation's window (%lu)\n", GetLastError());
@@ -196,6 +198,10 @@ int wmain(int argc, wchar_t** argv)
 	const struct { const char* args; bool forward; } cases[] = {
 		{R"(mc="true" palakaedu://protocol%3D%22palakaedu%22%20cmd%2Floadworld%20530%20single=%22true%22)", true},
 		{R"(mc="true" "palakaedu://cmd%2Floadworld%20530%20single=%22true%22")", true},
+		{course, true},
+		{"palakaedu://cmd%2Floadworld%20530%20single=%22true%22/", true},
+		{R"("palakaedu://cmd/loadworld/530%20single=true/")", true},
+		{"palakaedu://single=true/", true},
 		{R"(palakaai://cmd%2Fedu_do_works%20e30%3D%20single="true")", true},
 		{"paracraft://cmd/loadworld/530%20single=true", true},
 		{R"(single="true" mc="true")", true},
@@ -206,6 +212,12 @@ int wmain(int argc, wchar_t** argv)
 		{"mc=true single=%22true%22", true},
 		{R"(mc="true" debug="main" paracraft://cmd/loadworld/530)", false},
 		{"palakaedu://cmd%2Floadworld%20530%20single=%22false%22", false},
+		{R"("palakaedu://cmd/loadworld/530%20single=%22false%22/")", false},
+		{R"("palakaedu://cmd/loadworld/530%20single=%22true%22//")", false},
+		{R"("palakaedu://cmd/loadworld/530%20single=true/path")", false},
+		{"palakaedu://cmd/loadworld/530%20single=true/%20path", false},
+		{R"("palakaedu://cmd/loadworld/530%20single=true/" single=false)", false},
+		{"mc=true single=true/", false},
 		{"palakaedu://cmd%2Floadworld%20530%20single=true single=false", false},
 		{"asksingle=true", false},
 		{"mc=true single=trueX", false},
