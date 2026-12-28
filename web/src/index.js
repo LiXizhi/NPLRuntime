@@ -445,6 +445,11 @@ let isTouchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0 || 
 let isMobile = /iPhone|iPad|iPod|Android|OpenHarmony|HarmonyOS|Windows Phone|Mobile/i.test(navigator.userAgent);
 var isiOS = /iPad|iPhone|iPod/i.test(navigator.userAgent) && !window.MSStream;
 
+if ((isTouchDevice || isMobile) && GetQueryString("IsTouchDevice") === "" && !/IsTouchDevice=/i.test(cmdline || "")) {
+    const search = (window.location.search || "") + (window.location.search ? "&" : "?") + "IsTouchDevice=true";
+    window.history.replaceState({}, "", window.location.pathname + search);
+}
+
 // tricky: when mouse down, let the input capture key event, otherwise the web paracraft will not get key event 
 var canvasElem = document.getElementById('canvas');
 var inputElem = document.getElementById('input')

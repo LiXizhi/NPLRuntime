@@ -590,7 +590,7 @@ void ParaEngine::CPaintEngineGPU::setState(CPainterState *new_state)
 	}
 		
 
-	if (old_state->m_composition_mode != s->m_composition_mode)
+	if (old_state->m_composition_mode != s->m_composition_mode || old_state->compositionModeChanged)
 		m_compositionModeDirty = true;
 
 	if (old_state == s || old_state->clipChanged) {
