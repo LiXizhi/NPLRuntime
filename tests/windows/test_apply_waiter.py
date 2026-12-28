@@ -186,7 +186,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(status, 0, log)
         eventually(self.receipt.exists, "launcher did not run")
         cwd, *argv = self.receipt.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(Path(cwd), self.root)
+        self.assertTrue(Path(cwd).samefile(self.root), (cwd, self.root))
         self.assertEqual(argv, self.args)
         for path, data in self.markers.items():
             self.assertEqual(path.read_bytes(), data)
@@ -205,6 +205,21 @@ class HandoffTests(unittest.TestCase):
         self.prepare()
         other, _ = self.hold("ParaCraft.mem.exe")
         self.invoke(False)
+        self.assertIsNone(other.poll())
+
+    def test_busy_short_root(self):
+        import ctypes
+
+        self.prepare()
+        short = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(self.root), short, len(short))
+        if not 0 < length < len(short) or Path(short.value) == self.root:
+            self.skipTest("8.3 aliases are disabled on this volume")
+        self.assertTrue(Path(short.value).samefile(self.root))
+        self.options.append("rootDir=" + short.value)
+        other, _ = self.hold("ParaEngineClient.exe")
+        self.invoke(False)
+        self.assertIn(b"another client is running", self.log.read_bytes())
         self.assertIsNone(other.poll())
 
     def test_timeout(self):
@@ -330,7 +345,7 @@ def replay(waiter, source):
         receipt = root / "argv.txt"
         eventually(receipt.exists, "NPL handoff did not reach recorder")
         cwd, *actual = receipt.read_text(encoding="utf-8").splitlines()
-        if Path(cwd) != root or actual != expected:
+        if not Path(cwd).samefile(root) or actual != expected:
             raise AssertionError((cwd, actual))
         print("PASS NPL handoff", arch, *actual)
 

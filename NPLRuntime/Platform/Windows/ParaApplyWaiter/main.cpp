@@ -84,6 +84,15 @@ namespace ParaApplyWaiter
 		return n && n < path.size() ? wstring(path.data(), n) : wstring();
 	}
 
+	// A launch via an 8.3 path and a running client can name the same tree
+	// differently. Compare long names whenever the filesystem exposes them.
+	static wstring LongPath(const wstring& path)
+	{
+		std::vector<wchar_t> buffer(32768);
+		const DWORD n = GetLongPathNameW(path.c_str(), buffer.data(), (DWORD)buffer.size());
+		return n && n < buffer.size() ? wstring(buffer.data(), n) : path;
+	}
+
 	static bool WaitForProcessExit(DWORD pid, DWORD timeoutSec)
 	{
 		if (!pid) return true;
@@ -122,7 +131,7 @@ namespace ParaApplyWaiter
 			std::vector<wchar_t> path(32768);
 			DWORD size = (DWORD)path.size();
 			busy = QueryFullProcessImageNameW(process, 0, path.data(), &size)
-				&& !_wcsnicmp(path.data(), root.c_str(), root.size());
+				&& !_wcsnicmp(LongPath(path.data()).c_str(), root.c_str(), root.size());
 			CloseHandle(process);
 			if (busy) break;
 		}
@@ -220,6 +229,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 	if (!SetCurrentDirectoryW(dir.c_str())) return 1;
 	auto root = FullPath(options.Get(L"rootDir", L"."));
 	if (root.empty() || !SetCurrentDirectoryW(root.c_str())) return 1;
+	root = LongPath(root);
 	if (root.back() != L'\\') root.push_back(L'\\');
 
 	DWORD pid, timeoutSec, exclude;
@@ -241,6 +251,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 	if (InstallationBusy(root, 0))
 	{
 		Log("another client is running in this installation, leaving update pending");
+		// Ask the user to save work in the other window, close it and restart.
+		if (!GetEnvironmentVariableW(L"PARAENGINE_NO_CRASH_DIALOG", nullptr, 0))
+			MessageBoxW(nullptr, L"\u8fd8\u6709\u5176\u4ed6\u7a97\u53e3\u6b63\u5728\u4f7f\u7528\u8fd9\u4e2a\u5b89\u88c5\u76ee\u5f55\u3002"
+				L"\u8bf7\u4fdd\u5b58\u4f5c\u54c1\u5e76\u5173\u95ed\u5176\u4ed6\u7a97\u53e3\uff0c\u518d\u91cd\u65b0\u542f\u52a8\u8f6f\u4ef6\u5b8c\u6210\u66f4\u65b0\u3002",
+				L"\u8f6f\u4ef6\u66f4\u65b0", MB_OK | MB_ICONINFORMATION);
 		return 1;
 	}
 	// A separate check may withdraw the package or publish a new batch while
