@@ -13,6 +13,7 @@
 #include "UrlLoaders.h"
 #include "AsyncLoader.h"
 #include <climits>
+#include <new>
 #ifndef __EMSCRIPTEN__
 #include "HttpDownload.h"
 #if defined(PLATFORM_WINDOWS) && !defined(PARAENGINE_SERVER)
@@ -959,6 +960,7 @@ size_t ParaEngine::CUrlProcessor::write_data_callback(void *buffer, size_t size,
 		if (m_sSaveToFileName.empty())
 		{
 			// save to memory if no disk file name is provided
+			if (m_data.size() > static_cast<size_t>(INT_MAX - nByteCount)) return 0;
 			int nOldSize = (int)m_data.size();
 			m_data.resize(nOldSize + nByteCount);
 			memcpy(&(m_data[nOldSize]), buffer, nByteCount);
@@ -1024,31 +1026,36 @@ size_t ParaEngine::CUrlProcessor::write_data_callback(void *buffer, size_t size,
 	return nByteCount;
 }
 
+// An allocation failure must unwind through our callback, never through
+// libcurl: its easy handle belongs to this worker and will be reused.
 size_t ParaEngine::CUrlProcessor::CUrl_write_data_callback(void *buffer, size_t size, size_t nmemb, void *stream)
 {
-	CUrlProcessor * pTask = (CUrlProcessor *)stream;
-	if (pTask)
+	auto* task = static_cast<CUrlProcessor*>(stream);
+	try
 	{
-		return pTask->write_data_callback(buffer, size, nmemb);
+		return task ? task->write_data_callback(buffer, size, nmemb) : 0;
 	}
-	// If that amount differs from the amount passed to your function, it'll signal an error to the library and 
-	// it will abort the transfer and return CURLE_WRITE_ERROR. 
-	return 0;
+	catch (const std::bad_alloc&)
+	{
+		return 0;
+	}
 }
-
 
 int ParaEngine::CUrlProcessor::CUrl_progress_callback(void *clientp, double dltotal, double dlnow, double ultotal, double ulnow)
 {
-	if (CAsyncLoader::GetSingleton().interruption_requested())
-		return -1;
-	if (clientp)
+	try
 	{
-		CUrlProcessor* pUrlProcessor = (CUrlProcessor*)clientp;
-		if (pUrlProcessor->IsAborted()) return -1;
-		if (pUrlProcessor->IsEnableProgressUpdate())
-			return pUrlProcessor->progress_callback(dltotal, dlnow, ultotal, ulnow);
+		if (CAsyncLoader::GetSingleton().interruption_requested()) return -1;
+		auto* task = static_cast<CUrlProcessor*>(clientp);
+		if (task && task->IsAborted()) return -1;
+		if (task && task->IsEnableProgressUpdate())
+			return task->progress_callback(dltotal, dlnow, ultotal, ulnow);
+		return 0;
 	}
-	return 0;
+	catch (const std::bad_alloc&)
+	{
+		return -1;
+	}
 }
 
 int ParaEngine::CUrlProcessor::progress_callback(double dltotal, double dlnow, double ultotal, double ulnow)
@@ -1113,6 +1120,7 @@ size_t ParaEngine::CUrlProcessor::write_header_callback(void *buffer, size_t siz
 #ifndef __EMSCRIPTEN__
 		if (m_download) m_download->Header(std::string_view((const char*)buffer, nByteCount));
 #endif
+		if (m_header.size() > static_cast<size_t>(INT_MAX - nByteCount)) return 0;
 		int nOldSize = (int)m_header.size();
 		m_header.resize(nOldSize + nByteCount);
 		memcpy(&(m_header[nOldSize]), buffer, nByteCount);
@@ -1124,15 +1132,15 @@ size_t ParaEngine::CUrlProcessor::write_header_callback(void *buffer, size_t siz
 
 size_t ParaEngine::CUrlProcessor::CUrl_write_header_callback(void *buffer, size_t size, size_t nmemb, void *stream)
 {
-	CUrlProcessor * pTask = (CUrlProcessor *)stream;
-	if (pTask)
+	auto* task = static_cast<CUrlProcessor*>(stream);
+	try
 	{
-		return pTask->write_header_callback(buffer, size, nmemb);
+		return task ? task->write_header_callback(buffer, size, nmemb) : 0;
 	}
-	// The callback function must return the number of bytes actually taken care of, or 
-	// return -1 to signal error to the library (it will cause it to abort the transfer with 
-	// a CURLE_WRITE_ERROR return code
-	return -1;
+	catch (const std::bad_alloc&)
+	{
+		return 0;
+	}
 }
 
 void ParaEngine::CUrlProcessor::CompleteTask()

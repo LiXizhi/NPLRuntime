@@ -8,6 +8,7 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include <climits>
+#include <memory>
 #include <zlib.h>
 #include "UrlLoaders.h"
 #include "AsyncLoader.h"
@@ -529,47 +530,39 @@ void CParaFile::SetIsCompressed(bool bCompressed)
 
 bool CParaFile::UnzipMemToFile(const char* buffer, int nSize, const char* destFilename, bool bAutoMakeDirectory)
 {
-	bool bRes = false;
 	CZipArchive zip_file;
-	zip_file.OpenMemFile(buffer, nSize, false);
+	if (!buffer || nSize <= 0 || !zip_file.OpenMemFile(buffer, nSize, false)) return false;
 	for (int nIndex = 0; nIndex < zip_file.GetFileCount(); nIndex++)
 	{
 		FileHandle file_handle;
 		file_handle.m_pArchive = &zip_file;
 		file_handle.m_index = nIndex;
-		DWORD nSize = zip_file.GetFileSize(file_handle);
-		DWORD nBytesRead = 0;
-		if (nSize > 0)
-		{
-			// skip zero length file. 
-			char * buffer = new char[nSize];
-			DWORD lastWriteTime;
-			if (zip_file.ReadFile(file_handle, buffer, nSize, &nBytesRead, &lastWriteTime))
-			{
-				CParaFile file;
-				// save file to temp/cache directory.
-				if (file.CreateNewFile(destFilename, bAutoMakeDirectory))
-				{
-					// TODO: check the MD5 
-					// TODO: make file writing atomic operation, such as writing to a temporary file and then call file rename function. 
-					file.write(buffer, nSize);
-					file.close();
-					SAFE_DELETE_ARRAY(buffer);
+		const DWORD size = zip_file.GetFileSize(file_handle);
+		if (!size) continue;
+		if (size > INT_MAX) return false;
 
-					bRes = true;
-				}
-				else
-				{
-					OUTPUT_LOG("warning: failed creating file %s for saving cached asset file.\n", destFilename);
-				}
-			}
-			SAFE_DELETE_ARRAY(buffer);
-			return bRes;
+		std::unique_ptr<char[]> bytes(new char[size]);
+		DWORD read = 0;
+		if (!zip_file.ReadFile(file_handle, bytes.get(), size, &read, nullptr) || read != size)
+			return false;
+
+		CParaFile file;
+		if (!file.CreateNewFile(destFilename, bAutoMakeDirectory))
+		{
+			OUTPUT_LOG("warning: failed creating file %s for saving cached asset file.\n", destFilename);
+			return false;
 		}
+		const int written = file.write(bytes.get(), static_cast<int>(size));
+		if (!file.CloseChecked() || written != static_cast<int>(size))
+		{
+			CFileUtils::DeleteFile(destFilename);
+			return false;
+		}
+		return true;
 	}
 
 	OUTPUT_LOG("warning: no file in the downloaded asset file %s\n", destFilename);
-	return bRes;
+	return false;
 }
 
 

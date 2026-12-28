@@ -588,11 +588,15 @@ bool AssetFileEntry::SaveToDisk(const char* buffer, int nSize, bool bCheckMD5)
 		CParaFile file;
 		// save file to temp/cache directory.
 		if (file.CreateNewFile(tmpName.c_str(), false))
-		{	
-			file.write(buffer, nSize);
-			file.close();
-			
-			if (CParaFile::MoveFile(tmpName.c_str(), GetLocalFileName().c_str()))
+		{
+			// A buffered write can first report disk full when the file closes.
+			const int written = file.write(buffer, nSize);
+			if (!file.CloseChecked() || written != nSize)
+			{
+				CFileUtils::DeleteFile(tmpName.c_str());
+				CAsyncLoader::GetSingleton().log(string("Failed To WriteFile:") + m_url + "\n");
+			}
+			else if (CParaFile::MoveFile(tmpName.c_str(), GetLocalFileName().c_str()))
 			{
 				m_nStatus = AssetFileStatus_Downloaded;
 				return true;

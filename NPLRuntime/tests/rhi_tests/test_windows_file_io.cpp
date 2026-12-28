@@ -6,10 +6,16 @@
 #include "IO/ParaFile.h"
 #include "IO/WindowsLongPath.h"
 #include "IO/ZipWriter.h"
+#include "IO/AsyncLoader.h"
+#include "IO/AssetManifest.h"
+#include <climits>
+#include <cstdlib>
+#include <new>
 #include "util/StringHelper.h"
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 
 using namespace ParaEngine;
@@ -141,6 +147,87 @@ static void CheckArchive(const disk::path& root)
 		FileTimeToSystemTime(&info.ftLastWriteTime, &utc) && utc.wYear == 2020, "restore ZIP times on close");
 }
 
+// Only fail the selected buffer allocation on this test thread, without
+// exhausting memory or throwing through an actual C library.
+static thread_local size_t failBuffer;
+void* operator new(size_t bytes)
+{
+	if (failBuffer && bytes == failBuffer)
+	{
+		failBuffer = 0;
+		throw std::bad_alloc();
+	}
+	if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+	throw std::bad_alloc();
+}
+
+static void CheckDownloadAllocation()
+{
+	char bytes[4093] = {};
+	CUrlProcessor processor;
+	for (auto callback : {CUrlProcessor::CUrl_write_data_callback, CUrlProcessor::CUrl_write_header_callback})
+	{
+		failBuffer = sizeof(bytes);
+		const auto result = callback(bytes, 1, sizeof(bytes), &processor);
+		const bool injected = !failBuffer;
+		failBuffer = 0;
+		Check(injected && result == 0, "failed allocation aborts only the current transfer");
+		Check(callback(bytes, 1, sizeof(bytes), &processor) == sizeof(bytes), "next transfer accepts bytes");
+		Check(callback(bytes, 1, INT_MAX, &processor) == 0, "cumulative download size overflow");
+	}
+	Check(processor.GetData().size() == sizeof(bytes) && processor.GetHeader().size() == sizeof(bytes),
+		"failed callback left partial data");
+}
+
+static void CheckWorkerReuse(const disk::path& root)
+{
+	struct Worker : IProcessorWorkerData
+	{
+		CURL* easy = curl_easy_init();
+		void* GetCurlInterface(int) override { return easy; }
+		~Worker() { if (easy) curl_easy_cleanup(easy); }
+	} worker;
+	Check(worker.easy != nullptr, "initialize shared curl handle");
+	const auto file = root / "download.bin";
+	const std::string bytes(4093, 'x');
+	Put(file, bytes.c_str());
+	const std::string url = "file:///" + file.generic_string();
+	CUrlProcessor first(url, ""), next(url, "");
+	first.SetProcessorWorkerData(&worker);
+	next.SetProcessorWorkerData(&worker);
+	failBuffer = bytes.size();
+	first.Process(nullptr, 0);
+	const bool injected = !failBuffer;
+	failBuffer = 0;
+	Check(injected && first.m_returnCode == CURLE_WRITE_ERROR, "transfer reports failed allocation");
+	next.Process(nullptr, 0);
+	Check(next.m_returnCode == CURLE_OK && std::string(next.GetData().begin(), next.GetData().end()) == bytes,
+		"same worker downloads a full file after allocation failure");
+}
+
+static void CheckAssetWrite(const disk::path& root, const char* name, const std::string& bytes, bool zipped)
+{
+	const auto path = root / name;
+	const auto temporary = root / (std::string(name) + ".tmp");
+	AssetFileEntry entry;
+	entry.m_localFileName = Path(path);
+	entry.m_bIsZipFile = zipped;
+	if (zipped) Put(path, "previous");
+	// A byte-range lock allows fopen and truncation but rejects the write.
+	// The small fixture fails at fclose, the larger one can fail in fwrite.
+	HANDLE lock = CreateFileW(temporary.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+	Check(lock != INVALID_HANDLE_VALUE && LockFile(lock, 0, 0, 1, 0), "lock temporary cache file");
+	const bool saved = entry.SaveToDisk(bytes.data(), static_cast<int>(bytes.size()), false);
+	CloseHandle(lock);
+	Check(!saved && entry.GetStatus() == AssetFileEntry::AssetFileStatus_Unknown &&
+		(zipped ? CFileUtils::GetStringFromFile(Path(path)) == "previous" : !disk::exists(path)) &&
+		!disk::exists(temporary), "failed asset write must not publish " + Path(path));
+	Check(entry.SaveToDisk(bytes.data(), static_cast<int>(bytes.size()), false) &&
+		entry.GetStatus() == AssetFileEntry::AssetFileStatus_Downloaded &&
+		CFileUtils::GetStringFromFile(Path(path)) == (zipped ? "stamp" : bytes), "retry after write failure");
+}
+
 static void CheckDeletes(const std::string& dir)
 {
 	Put(dir + "a.bin", "one");
@@ -205,6 +292,14 @@ int main()
 		CheckPaths(root, relative);
 		CheckUpdates(relative);
 		CheckArchive(root);
+		CheckDownloadAllocation();
+		CheckWorkerReuse(root);
+		CheckAssetWrite(root, "short", "small", false);
+		CheckAssetWrite(root, "large", std::string(32768, 'z'), false);
+		std::ifstream archive(root / "lookup.zip", std::ios::binary);
+		const std::string packed{std::istreambuf_iterator<char>(archive), std::istreambuf_iterator<char>()};
+		Check(!packed.empty() && packed.find('\0') != std::string::npos, "read complete ZIP fixture");
+		CheckAssetWrite(root, "packed", packed, true);
 		CheckDeletes(relative + "delete/");
 		return 0;
 	}
