@@ -6,7 +6,7 @@
 *.suo
 *.zip
 log.txt
-assets.log
+*.log
 *.user
 *.ncb
 *.aps

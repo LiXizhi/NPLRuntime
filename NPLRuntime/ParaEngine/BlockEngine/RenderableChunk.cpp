@@ -614,10 +614,12 @@ namespace ParaEngine
 							if ((earth || herb(q.kind)) && (mode & Autumn)) flags|=128;
 							if (kind==Pane && q.variation) flags|=128; // narrow shopfront mullions
 							if (q.kind==Crown) flags=(flags&~64)|((mode & Autumn) ? 64 : 0);
-							const uint16_t mix=earth || q.kind==Crown || q.kind==Frond || builtSurface(q.kind) ? q.mix[j] : cardUV(corner);
+							const uint16_t mix=!q.hasFaceUV && (earth || q.kind==Crown || q.kind==Frond || builtSurface(q.kind)) ? q.mix[j] : cardUV(corner);
 							auto* src=vertices+4*q.source;
 							PackedUV st=groundUV(q.patch,corner);
-							if (blend && (!terrain(q.kind) || herb(q.kind)))
+							if (q.hasFaceUV)
+								st=StyleBuilder::facePoint(q,j);
+							else if (blend && (!terrain(q.kind) || herb(q.kind)))
 								st={dot(p-start,u),dot(p-start,vAxis)};
 							else if(q.kind==Crown)
 								st={1.f-(mix%128)/127.f,(mix/128)/127.f};
