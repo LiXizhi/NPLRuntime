@@ -275,11 +275,73 @@ ParaEngine::BlockGeneralTessellator::BlockGeneralTessellator(CBlockWorld* pWorld
 {
 }
 
+// Bend the existing straight (+X) rail mesh without changing its template,
+// lighting, texture coordinates, or saved block data. Adjacent ends share a frame.
+// Preserve the rail texture and the existing cross ties. Only split faces
+// that run along the track, so long rails follow the sampled curve too.
+static void SubdivideRail(BlockModel& mesh)
+{
+	auto vertices = mesh.GetVertices();
+	const int count = mesh.GetVerticesCount();
+	std::vector<BlockVertexCompressed> source(vertices, vertices + count);
+	mesh.ClearVertices();
+	auto between = [](const BlockVertexCompressed& a, const BlockVertexCompressed& b, float t) {
+		auto v = a;
+		for (int i = 0; i < 3; ++i) {
+			v.position[i] += t * (b.position[i] - a.position[i]);
+			v.normal[i] += t * (b.normal[i] - a.normal[i]);
+		}
+		for (int i = 0; i < 2; ++i)
+			v.texcoord[i] += t * (b.texcoord[i] - a.texcoord[i]);
+		return v;
+	};
+	int faces = 0;
+	for (int i = 0; i < count; i += 4) {
+		auto q = source.data() + i;
+		const float w = std::abs(q[0].position[0] - q[1].position[0]);
+		const float h = std::abs(q[1].position[0] - q[2].position[0]);
+		const int n = (w > .3f || h > .3f) ? 8 : 1;
+		const int j = h > w ? 1 : 0;
+		for (int k = 0; k < n; ++k) {
+			const float a = float(k) / n, b = float(k + 1) / n;
+			mesh.AddVertex(between(q[j], q[j+1], a));
+			mesh.AddVertex(between(q[j], q[j+1], b));
+			mesh.AddVertex(between(q[(j+3)%4], q[j+2], b));
+			mesh.AddVertex(between(q[(j+3)%4], q[j+2], a));
+		}
+		faces += n;
+	}
+	mesh.SetFaceCount(faces);
+}
+
+static void BendRail(BlockModel& mesh, const CBlockWorld::RailSpan& span)
+{
+	const int segments = int(span.frames.size()) / 12 - 1;
+	if (segments > 1) SubdivideRail(mesh);
+	auto vertices = mesh.GetVertices();
+	for (int i = 0, count = mesh.GetVerticesCount(); i < count; ++i) {
+		auto& v = vertices[i];
+		const float sample = v.position[0] * segments;
+		const int index = sample <= 0 ? 0 : sample >= segments ? segments - 1 : int(sample);
+		const float t = sample - index, h = v.position[1], side = v.position[2] - .5f;
+		const Vector3 n = v.GetNormal();
+		for (int axis = 0; axis < 3; ++axis) {
+			const float* a = span.frames.data() + 12 * index + axis;
+			auto mix = [a,t](int j) { return a[j] + t * (a[j + 12] - a[j]); };
+			v.position[axis] = mix(0) + h * mix(6) + side * mix(9);
+			v.normal[axis] = n.x * mix(3) + n.y * mix(6) + n.z * mix(9);
+		}
+	}
+}
+
 int32 ParaEngine::BlockGeneralTessellator::TessellateBlock(BlockChunk* pChunk, uint16 packedBlockId, BlockRenderMethod dwShaderID, BlockVertexCompressed** pOutputData, int materialId)
 {
 	if (!UpdateCurrentBlock(pChunk, packedBlockId))
 		return 0;
 
+	const auto* span = m_pWorld->GetRailSpan(m_blockId_ws, m_pCurBlockTemplate->GetID());
+	if (span)
+		m_pCurBlockModel = &m_pCurBlockTemplate->GetBlockModel(1);
 	if (m_pCurBlockTemplate->IsMatchAttribute(BlockTemplate::batt_liquid))
 	{
 		// water, ice or other transparent cube blocks
@@ -307,6 +369,10 @@ int32 ParaEngine::BlockGeneralTessellator::TessellateBlock(BlockChunk* pChunk, u
 	int nFaceCount = tessellatedModel.GetFaceCount();
 	if (nFaceCount > 0)
 	{
+		if (span) {
+			BendRail(tessellatedModel, *span);
+			nFaceCount = tessellatedModel.GetFaceCount();
+		}
 		tessellatedModel.TranslateVertices(m_blockId_cs.x, m_blockId_cs.y, m_blockId_cs.z);
 		*pOutputData = tessellatedModel.GetVertices();
 	}
