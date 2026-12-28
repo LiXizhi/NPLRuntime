@@ -1378,6 +1378,7 @@ void ParaEngine::CBlockWorld::LeaveWorld()
 #endif
 	Scoped_WriteLock<BlockReadWriteLock> Lock_(GetReadWriteLock());
 
+	m_railSpans.clear();
 	m_curRegionIdX = 0;
 	m_curRegionIdZ = 0;
 
@@ -2296,6 +2297,18 @@ BlockTemplate* CBlockWorld::GetBlockTemplate(uint16_t x, int32_t y, uint16_t z)
 BlockTemplate* CBlockWorld::GetBlockTemplate(Uint16x3& blockId)
 {
 	return GetBlockTemplate(blockId.x, blockId.y, blockId.z);
+}
+
+void CBlockWorld::SetRailSpan(uint16_t x, uint16_t y, uint16_t z, const RailSpan* span)
+{
+	Scoped_WriteLock<BlockReadWriteLock> guard(GetReadWriteLock());
+	auto key = RailKey(x, y, z);
+	if (span)
+		m_railSpans[key] = *span;
+	else if (!m_railSpans.erase(key))
+		return;
+	Uint16x3 chunk(x >> 4, y >> 4, z >> 4);
+	SetChunkDirty(chunk, true);
 }
 
 void CBlockWorld::SetChunkDirty(Uint16x3& chunkId_ws, bool isDirty)

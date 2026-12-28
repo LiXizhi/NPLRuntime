@@ -410,6 +410,20 @@ namespace ParaEngine
 
 		//set chunk dirty will rebuild vertex buffer of the chunk
 		void SetChunkDirty(Uint16x3& chunkId_ws, bool isDirty);
+
+		// Transient, per-cell geometry. Each end is [origin, forward, up, right]
+		// in block units. Owned by this world and guarded by its chunk read/write lock.
+		struct RailSpan {
+			uint16_t block;
+			// Two end frames for straight pieces, nine samples for free curves.
+			std::vector<float> frames;
+		};
+		void SetRailSpan(uint16_t x, uint16_t y, uint16_t z, const RailSpan* span);
+		const RailSpan* GetRailSpan(const Uint16x3& cell, uint16_t block) const {
+			if (m_railSpans.empty()) return nullptr;
+			auto it = m_railSpans.find(RailKey(cell.x, cell.y, cell.z));
+			return it != m_railSpans.end() && it->second.block == block ? &it->second : nullptr;
+		}
 		void SetChunkLightDirty(Uint16x3& chunkId_ws);
 
 		/** set chunk column time stamp. usually 0 for non-generated. 1 for generated.
@@ -610,6 +624,12 @@ namespace ParaEngine
 
 
 		void ResetAllLight();
+	private:
+		static uint64_t RailKey(uint16_t x, uint16_t y, uint16_t z) {
+			return (uint64_t(x) << 32) | (uint64_t(z) << 16) | y;
+		}
+		std::unordered_map<uint64_t, RailSpan> m_railSpans;
+
 	protected:
 		/** removed given region from memory. */
 		void UnloadRegion(BlockRegion* pRegion, bool bAutoSave = true);

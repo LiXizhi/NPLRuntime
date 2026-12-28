@@ -443,6 +443,29 @@ namespace ParaScripting
 		return 0;
 	}
 
+	bool ParaTerrain::SetRailSpan(uint16_t x, int32_t y, uint16_t z, uint16_t block, const object& frames)
+	{
+		auto world = BlockWorldClient::GetInstance();
+		if (!world || y < 0 || y >= 256) return false;
+		CBlockWorld::RailSpan span{};
+		if (block) {
+			if (!frames.is_valid() || type(frames) != LUA_TTABLE) return false;
+			span.block = block;
+			object segments = frames["segments"];
+			const int count = type(segments) == LUA_TNUMBER && luabind::object_cast<int>(segments) == 8 ? 108 : 24;
+			span.frames.resize(count);
+			for (int i = 0; i < count; ++i) {
+				object v = frames[i + 1];
+				if (type(v) != LUA_TNUMBER) return false;
+				float value = luabind::object_cast<float>(v);
+				if (!(value >= -4 && value <= 4)) return false;
+				span.frames[i] = value;
+			}
+		}
+		world->SetRailSpan(x, (uint16_t)y, z, block ? &span : nullptr);
+		return true;
+	}
+
 	bool ParaTerrain::SetBlockMaterial(uint16_t x, int32_t y, uint16_t z, int16_t nFaceId, int32_t nMaterial)
 	{
 		BlockWorldClient* mgr = BlockWorldClient::GetInstance();

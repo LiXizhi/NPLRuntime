@@ -433,6 +433,7 @@ namespace ParaScripting
 		* @param nFaceIndex: if -1, we will remove all materials from the block
 		* @param nMaterialID: global unique material id in CBlockMaterialManager
 		*/
+		static bool SetRailSpan(uint16_t x, int32_t y, uint16_t z, uint16_t block, const object& frames);
 		static bool SetBlockMaterial(uint16_t x, int32_t y, uint16_t z, int16_t nFaceId, int32_t nMaterial);
 
 		/** get block's material of a given face
