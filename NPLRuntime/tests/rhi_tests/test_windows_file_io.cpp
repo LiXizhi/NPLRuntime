@@ -205,6 +205,35 @@ static void CheckWorkerReuse(const disk::path& root)
 		"same worker downloads a full file after allocation failure");
 }
 
+static void CheckAssetAllocation(const disk::path& root)
+{
+	// The transfer has already completed when the asset expands its first
+	// ZIP entry. A failed allocation must reach the normal completion path.
+	const auto path = root / "cached.bin";
+	const std::string bytes(65437, 'a');
+	Put(path, "previous");
+	Put(root / "payload", bytes.c_str());
+	{
+		CZipWriter zip;
+		zip.InitNewZip(Path(root / "payload.zip").c_str());
+		zip.ZipAdd("payload", Path(root / "payload").c_str());
+	}
+	std::ifstream file(root / "payload.zip", std::ios::binary);
+	const std::string packed{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+	AssetFileEntry entry;
+	entry.m_localFileName = Path(path);
+	entry.m_bIsZipFile = true;
+	failBuffer = bytes.size();
+	const bool saved = entry.SaveToDisk(packed.data(), static_cast<int>(packed.size()), false);
+	const bool injected = !failBuffer;
+	failBuffer = 0;
+	Check(injected && !saved && entry.GetStatus() == AssetFileEntry::AssetFileStatus_Unknown &&
+		CFileUtils::GetStringFromFile(Path(path)) == "previous" && !disk::exists(root / "cached.bin.tmp"),
+		"asset allocation failure preserves the existing file");
+	Check(entry.SaveToDisk(packed.data(), static_cast<int>(packed.size()), false) &&
+		CFileUtils::GetStringFromFile(Path(path)) == bytes, "retry after asset allocation failure");
+}
+
 static void CheckAssetWrite(const disk::path& root, const char* name, const std::string& bytes, bool zipped)
 {
 	const auto path = root / name;
@@ -294,6 +323,7 @@ int main()
 		CheckArchive(root);
 		CheckDownloadAllocation();
 		CheckWorkerReuse(root);
+		CheckAssetAllocation(root);
 		CheckAssetWrite(root, "short", "small", false);
 		CheckAssetWrite(root, "large", std::string(32768, 'z'), false);
 		std::ifstream archive(root / "lookup.zip", std::ios::binary);

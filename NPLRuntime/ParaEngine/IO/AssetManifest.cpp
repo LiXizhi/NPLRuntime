@@ -18,6 +18,7 @@
 #include "ParaWorldAsset.h"
 #include "util/regularexpression.h"
 #include <fstream>
+#include <new>
 #include <boost/make_shared.hpp>
 /** we will load these files as assets manifest file. such as "assets_manifest*.txt" */
 #define ASSETS_MANIFEST_FILE_PATTERN		"assets_manifest*.txt"
@@ -542,6 +543,7 @@ std::string AssetFileEntry::GetFullFilePath()
 
 
 bool AssetFileEntry::SaveToDisk(const char* buffer, int nSize, bool bCheckMD5)
+try
 {
 	if (bCheckMD5 && !CheckMD5AndSize(buffer, nSize))
 	{
@@ -613,6 +615,14 @@ bool AssetFileEntry::SaveToDisk(const char* buffer, int nSize, bool bCheckMD5)
 			CAsyncLoader::GetSingleton().log(sTmp);
 		}
 	}
+	m_nStatus = AssetFileStatus_Unknown;
+	return false;
+}
+
+catch (const std::bad_alloc&)
+{
+	// Decompression still needs memory after curl has finished. Return to
+	// the normal completion path so pending requests can be notified.
 	m_nStatus = AssetFileStatus_Unknown;
 	return false;
 }
