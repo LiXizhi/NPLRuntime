@@ -36,6 +36,7 @@ namespace ParaEngine
 		std::atomic<_invalid_parameter_handler> previousInvalid{nullptr};
 		std::atomic<_purecall_handler> previousPureCall{nullptr};
 		std::atomic_flag reportingCrtFailure = ATOMIC_FLAG_INIT;
+		std::atomic_flag invalidParameterReported = ATOMIC_FLAG_INIT;
 
 		template<LPTOP_LEVEL_EXCEPTION_FILTER Filter>
 		struct CrtHandlers
@@ -73,7 +74,9 @@ namespace ParaEngine
 				const wchar_t* file, unsigned line, uintptr_t reserved)
 			{
 				const auto next = previousInvalid.load();
-				Report(STATUS_INVALID_CRUNTIME_PARAMETER);
+				// Recoverable errors can recur every frame. Keep fatal reports independent.
+				if (!invalidParameterReported.test_and_set())
+					Report(STATUS_INVALID_CRUNTIME_PARAMETER);
 				if (next && next != InvalidParameter)
 					next(expression, function, file, line, reserved);
 			}

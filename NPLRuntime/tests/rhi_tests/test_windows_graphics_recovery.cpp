@@ -316,7 +316,8 @@ namespace
 	}
 
 	void HostAbort(int) {}
-	void HostInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t) {}
+	int invalidCalls = 0;
+	void HostInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t) { ++invalidCalls; }
 	void HostPureCall() {}
 	DWORD crtException = 0;
 
@@ -365,6 +366,13 @@ namespace
 		passed = passed && recorded("abort callback", [&] { onAbort(SIGABRT); }) &&
 			recorded("invalid parameter callback", [&] { onInvalid(nullptr, nullptr, nullptr, 0, 0); }) &&
 			recorded("pure call callback", [&] { onPure(); });
+		if (passed)
+		{
+			crtException = 0;
+			onInvalid(nullptr, nullptr, nullptr, 0, 0);
+			passed = invalidCalls == 2 && !crtException;
+			if (!passed) std::puts("Repeated invalid parameter must reach host without another dump");
+		}
 		session.StopWatching();
 		const auto restoredAbort = std::signal(SIGABRT, oldAbort);
 		const auto restoredInvalid = _set_invalid_parameter_handler(oldInvalid);
