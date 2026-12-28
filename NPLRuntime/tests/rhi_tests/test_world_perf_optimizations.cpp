@@ -2165,6 +2165,18 @@ int main(int argc, char** argv)
 
 	CParaEngineAppBase application;
 #if defined(_WIN32) && !defined(NPLRUNTIME_SERVER)
+	// A legacy script only intercepts window close. A current one publishes
+	// its own clean/dirty state before taking over the normal close command.
+	auto& settings = ParaEngineSettings::GetSingleton();
+	TEST_CHECK(!settings.HasUnsavedWork(false));
+	TEST_CHECK(settings.HasUnsavedWork(true));
+	settings.SetHasUnsavedWork(false);
+	TEST_CHECK(!settings.HasUnsavedWork(true));
+	settings.SetHasUnsavedWork(true);
+	TEST_CHECK(settings.HasUnsavedWork(false));
+	settings.SetHasUnsavedWork(false);
+	TEST_CHECK(!settings.HasUnsavedWork());
+
 	const char* probes[] = { "--oom-load", "--oom-decompress", "--oom-process", "--oom-chunk" };
 	for (int i = 0; i < 4; ++i)
 	{

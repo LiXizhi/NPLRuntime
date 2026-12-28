@@ -623,10 +623,9 @@ namespace ParaEngine {
 		case WM_QUERYENDSESSION:
 		case WM_CLOSE:
 		{
-			// Normal close may always need a script handler. Only pending
-			// local edits justify vetoing a system-wide shutdown.
-			const bool block = message == WM_QUERYENDSESSION ? ParaEngineSettings::GetSingleton().HasUnsavedWork() :
-				(CGlobals::GetApp() && !CGlobals::GetApp()->IsWindowClosingAllowed());
+			const bool interceptClose = CGlobals::GetApp() && !CGlobals::GetApp()->IsWindowClosingAllowed();
+			const bool block = message == WM_QUERYENDSESSION ?
+				ParaEngineSettings::GetSingleton().HasUnsavedWork(interceptClose) : interceptClose;
 			if (block && !window->m_bForceClosing)
 			{
 				if (message == WM_QUERYENDSESSION)
