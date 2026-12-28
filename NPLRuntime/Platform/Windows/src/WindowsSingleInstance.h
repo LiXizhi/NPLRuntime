@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <string>
 #include <string_view>
 
 namespace ParaEngine::WindowsSingleInstance
@@ -39,13 +40,44 @@ namespace ParaEngine::WindowsSingleInstance
 		return client != Client::Any && client != Client::Unmarked;
 	}
 
+	inline std::wstring ProcessImage(HANDLE process)
+	{
+		wchar_t image[32768];
+		DWORD length = _countof(image);
+		return ::QueryFullProcessImageNameW(process, 0, image, &length) ? std::wstring(image, length) : std::wstring();
+	}
+
+	inline bool SameInstallation(HWND window, const std::wstring& executable)
+	{
+		DWORD pid = 0;
+		if (!::GetWindowThreadProcessId(window, &pid))
+			return false;
+		HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+		if (!process)
+			return false;
+		const auto image = ProcessImage(process);
+		::CloseHandle(process);
+		return !image.empty() && ::CompareStringOrdinal(image.c_str(), -1, executable.c_str(), -1, TRUE) == CSTR_EQUAL;
+	}
+
 	inline HWND FindWindowForClient(Client client, const wchar_t* windowClass)
 	{
+		// A running older 431 copy must not intercept a link opened by the
+		// registered installation. If either image is unknown, start normally.
+		std::wstring executable;
+		if (client == Client::PalakaEdu)
+		{
+			executable = ProcessImage(::GetCurrentProcess());
+			if (executable.empty())
+				return nullptr;
+		}
 		HWND window = nullptr;
 		while ((window = ::FindWindowExW(nullptr, window, windowClass, nullptr)) != nullptr)
 		{
-			if (client == Client::Any ||
-				reinterpret_cast<INT_PTR>(::GetPropW(window, ProtocolProperty)) == static_cast<INT_PTR>(client))
+			if (client != Client::Any &&
+				reinterpret_cast<INT_PTR>(::GetPropW(window, ProtocolProperty)) != static_cast<INT_PTR>(client))
+				continue;
+			if (client != Client::PalakaEdu || SameInstallation(window, executable))
 				return window;
 		}
 		return nullptr;
@@ -72,11 +104,16 @@ namespace ParaEngine::WindowsSingleInstance
 			while (!value.empty() && value.front() == ' ')
 				value.remove_prefix(1);
 			value = value.substr(0, value.find_first_of(separators));
-			value = value.substr(0, value.find("%20"));
+			const auto nextOption = value.find("%20");
+			value = value.substr(0, nextOption);
 			if (value == "\"true\"")
 				return true;
 			if (!value.empty() && value.back() == '"')
 				value.remove_suffix(1); // closing quote around the entire URL
+			// ShellExecute may append one slash to an otherwise pathless URI.
+			if ((prefix == "%20" || prefix == "://") && nextOption == value.npos &&
+				!value.empty() && value.back() == '/')
+				value.remove_suffix(1);
 			return value == "true" || value == "\"true\"" || value == "%22true%22";
 		}
 		return false;

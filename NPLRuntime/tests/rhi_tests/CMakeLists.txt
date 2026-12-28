@@ -109,6 +109,12 @@ if(WIN32)
     endif()
 
     if(NOT NPLRUNTIME_SERVER AND TARGET WindowsApplication)
+        add_executable(test_windows_asset_cdn test_windows_asset_cdn.cpp)
+        target_include_directories(test_windows_asset_cdn PRIVATE "${PROJECT_SOURCE_DIR}/Platform/Windows/src")
+        target_link_libraries(test_windows_asset_cdn PRIVATE libcurl)
+        target_compile_features(test_windows_asset_cdn PRIVATE cxx_std_17)
+        add_test(NAME windows_asset_cdn_unit COMMAND test_windows_asset_cdn)
+
         add_executable(test_windows_single_instance test_windows_single_instance.cpp)
         target_include_directories(test_windows_single_instance PRIVATE "${PROJECT_SOURCE_DIR}/Platform/Windows/src")
         add_test(NAME windows_single_instance_unit COMMAND test_windows_single_instance)
