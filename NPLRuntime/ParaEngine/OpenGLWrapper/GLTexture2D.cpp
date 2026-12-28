@@ -623,6 +623,7 @@ bool GLTexture2D::initWithMipmaps(const MipmapInfo* mipmaps, int mipmapsNum, Pix
 	}
 
 	const PixelFormatInfo& info = _pixelFormatInfoTables.at(pixelFormat);
+	if (!GL::clearErrors()) return false;
 
 	//Set the row align only when mipmapsNum == 1 and the data is uncompressed
 	if (mipmapsNum == 1 && !info.compressed)
@@ -665,8 +666,8 @@ bool GLTexture2D::initWithMipmaps(const MipmapInfo* mipmaps, int mipmapsNum, Pix
 	}
 	_ownsRHITexture = true;
 
-	glGenTextures(1, &_name);
-	GL::bindTexture2D(_name);
+	_name = GL::createBoundTexture2D();
+	if (!_name) return false;
 
 	if (mipmapsNum == 1)
 	{
@@ -712,11 +713,11 @@ bool GLTexture2D::initWithMipmaps(const MipmapInfo* mipmaps, int mipmapsNum, Pix
 	}
 #endif
 
-	// clean possible GL error
 	GLenum err = glGetError();
 	if (err != GL_NO_ERROR)
 	{
 		OUTPUT_LOG("OpenGL error 0x%04X in %s %s %d\n", err, __FILE__, __FUNCTION__, __LINE__);
+		return false;
 	}
 
 	// Specify OpenGL texture image

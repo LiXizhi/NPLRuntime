@@ -18,6 +18,7 @@
 #endif
 #ifdef TEST_OPENGL
 #include "RenderContextWGL.h"
+#include "OpenGLWrapper/GLType.h"
 #include <glad/glad.h>
 #endif
 #include <cstdio>
@@ -54,8 +55,20 @@ namespace
 	PFNGLBUFFERDATAPROC bufferData;
 	PFNGLTEXIMAGE2DPROC texImage;
 	GLenum pendingError = GL_NO_ERROR;
+	unsigned repeatedErrors = 0;
+	void APIENTRY RejectBinding(GLenum, GLuint)
+	{
+		pendingError = GL_OUT_OF_MEMORY;
+	}
+	unsigned writesAfterFailure = 0;
+	void APIENTRY CountImage(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*)
+	{
+		++writesAfterFailure;
+	}
+	void APIENTRY CountClear(GLbitfield) { ++writesAfterFailure; }
 	GLenum APIENTRY ReadError()
 	{
+		if (repeatedErrors) { --repeatedErrors; return GL_INVALID_OPERATION; }
 		const auto error = pendingError;
 		pendingError = GL_NO_ERROR;
 		return error ? error : getError();
@@ -91,13 +104,55 @@ namespace
 		std::unique_ptr<IRHIRenderTarget> target(device.CreateRenderTarget(4, 4, rgba, PixelFormat::Unknown));
 		glBufferData = bufferData;
 		glTexImage2D = texImage;
+		// If binding fails, GL still points at the previous resource. Do
+		// not resize its storage or clear the last working framebuffer.
+		GLint oldBuffer = 0, size = 0;
+		glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldBuffer);
+		GLuint live = 0;
+		glGenBuffers(1, &live);
+		glBindBuffer(GL_ARRAY_BUFFER, live);
+		glBufferData(GL_ARRAY_BUFFER, 32, nullptr, GL_STATIC_DRAW);
+		const auto bindBuffer = glBindBuffer;
+		glBindBuffer = RejectBinding;
+		std::unique_ptr<IRHIBuffer> unbound(device.CreateBuffer(64, false));
+		glBindBuffer = bindBuffer;
+		glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
+		glBindBuffer(GL_ARRAY_BUFFER, oldBuffer);
+		glDeleteBuffers(1, &live);
+		GLuint liveTexture = 0;
+		glGenTextures(1, &liveTexture);
+		GL::bindTexture2D(liveTexture);
+		const auto bindTexture = glBindTexture;
+		const auto bindTarget = glBindFramebuffer;
+		const auto clear = glClear;
+		glBindTexture = RejectBinding;
+		glTexImage2D = CountImage;
+		std::unique_ptr<IRHITexture> unboundTexture(device.CreateTexture(4, 4, rgba, 1));
+		glBindTexture = bindTexture;
+		const GLuint displaced = GL::bindTexture2DN(0, 0);
+		GL::deleteTexture(liveTexture);
+		glBindFramebuffer = RejectBinding;
+		glClear = CountClear;
+		std::unique_ptr<IRHIRenderTarget> unboundTarget(device.CreateRenderTarget(4, 4, rgba, PixelFormat::Unknown));
+		glClear = clear;
+		glBindFramebuffer = bindTarget;
+		glTexImage2D = texImage;
+		repeatedErrors = 100;
+		std::unique_ptr<IRHIBuffer> lost(device.CreateBuffer(64, false));
+		const bool stopped = repeatedErrors > 0;
+		repeatedErrors = 0;
 		// An earlier operation's error must not poison a valid allocation.
 		pendingError = GL_INVALID_OPERATION;
 		std::unique_ptr<IRHIBuffer> retry(device.CreateBuffer(64, true));
 		glGetError = getError;
 		std::unique_ptr<IRHITexture> textureRetry(device.CreateTexture(4, 4, rgba, 2));
 		std::unique_ptr<IRHIRenderTarget> targetRetry(device.CreateRenderTarget(4, 4, rgba, PixelFormat::Unknown));
-		return !buffer && !texture && !target && retry && textureRetry && targetRetry &&
+		if (size != 32 || writesAfterFailure || !stopped || displaced != liveTexture)
+			std::fprintf(stderr, "binding failure: buffer size %d, writes %u, bounded %d, texture %u expected %u\n",
+				size, writesAfterFailure, stopped, displaced, liveTexture);
+		return !unbound && !unboundTexture && !unboundTarget && !lost && size == 32 && displaced == liveTexture &&
+			!writesAfterFailure && stopped &&
+			!buffer && !texture && !target && retry && textureRetry && targetRetry &&
 			!pendingError && glGetError() == GL_NO_ERROR;
 	}
 }

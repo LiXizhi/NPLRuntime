@@ -70,6 +70,37 @@ void GL::useProgram(GLuint program)
 #endif
 }
 
+// A lost or missing context can keep reporting errors. Do not spin
+// indefinitely while clearing stale flags before an allocation.
+bool GL::clearErrors()
+{
+#ifdef PARA_ENABLE_OPENGL
+	for (int i = 0; i < 16; ++i)
+		if (glGetError() == GL_NO_ERROR) return true;
+#endif
+	return false;
+}
+
+// A rejected bind leaves the previous image current. Never change its
+// parameters or allocate storage on it.
+GLuint GL::createBoundTexture2D()
+{
+#ifdef PARA_ENABLE_OPENGL
+	if (!IsOpenGLBackendActive()) return 0;
+	GLuint texture = 0;
+	glGenTextures(1, &texture);
+	const GLuint previous = texture ? bindTexture2DN(0, texture) : 0;
+	if (glGetError() == GL_NO_ERROR) return texture;
+	if (texture)
+	{
+		deleteTexture(texture);
+		// bindTexture2DN also tracks the displaced binding for scoped draws.
+		bindTexture2D(previous);
+	}
+#endif
+	return 0;
+}
+
 void GL::deleteTexture(GLuint textureId)
 {
 #ifdef PARA_ENABLE_OPENGL

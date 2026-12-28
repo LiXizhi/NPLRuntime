@@ -233,14 +233,17 @@ namespace ParaEngine
 					m_glUsage = GL_DYNAMIC_DRAW;
 
 				// Ignore stale errors, but never expose a buffer without storage.
-				while (glGetError() != GL_NO_ERROR) {}
+				if (!GL::clearErrors()) return;
 				glGenBuffers(1, &m_bufferId);
+				if (!m_bufferId) return;
 				GLint prevBinding = 0;
 				glGetIntegerv(m_isIndexBuffer ? GL_ELEMENT_ARRAY_BUFFER_BINDING : GL_ARRAY_BUFFER_BINDING, &prevBinding);
 				glBindBuffer(m_target, m_bufferId);
-				glBufferData(m_target, static_cast<GLsizeiptr>(m_byteSize), initialData, m_glUsage);
+				// A rejected bind leaves the caller's buffer current.
+				const bool bound = glGetError() == GL_NO_ERROR;
+				if (bound) glBufferData(m_target, static_cast<GLsizeiptr>(m_byteSize), initialData, m_glUsage);
 				glBindBuffer(m_target, static_cast<GLuint>(prevBinding));
-				if (glGetError() != GL_NO_ERROR || !m_bufferId)
+				if (glGetError() != GL_NO_ERROR || !bound)
 				{
 					if (m_bufferId) glDeleteBuffers(1, &m_bufferId);
 					m_bufferId = 0;
@@ -604,12 +607,17 @@ namespace ParaEngine
 #endif
 				m_colorFormat = effectiveColorFormat;
 
-				GLint oldFbo = 0;
-				glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldFbo);
-
-				while (glGetError() != GL_NO_ERROR) {}
+				if (!GL::clearErrors()) return;
+				struct RestoreFramebuffer
+				{
+					GLint previous = 0;
+					~RestoreFramebuffer() { glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previous)); }
+				} restore;
+				glGetIntegerv(GL_FRAMEBUFFER_BINDING, &restore.previous);
 				glGenFramebuffers(1, &m_fbo);
+				if (!m_fbo) return;
 				glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+				if (glGetError() != GL_NO_ERROR) return;
 
 				uint32_t rtCount = colorTargetCount;
 				if (rtCount > 4)
@@ -631,9 +639,8 @@ namespace ParaEngine
 					const bool is32BitFloatTex = (type == GL_FLOAT);
 					const GLint filterMode = (is32BitFloatTex && !supportsFloatLinear) ? GL_NEAREST : GL_LINEAR;
 
-					GLuint texId = 0;
-					glGenTextures(1, &texId);
-					GL::bindTexture2D(texId);
+					const GLuint texId = GL::createBoundTexture2D();
+					if (!texId) return;
 					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filterMode);
 					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filterMode);
 					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -671,9 +678,8 @@ namespace ParaEngine
 				{
 					if (fl >= 300 && (depthFormat == PixelFormat::D32 || depthFormat == PixelFormat::D32F_LOCKABLE || rtCount == 0))
 					{
-						GLuint depthTex = 0;
-						glGenTextures(1, &depthTex);
-						GL::bindTexture2D(depthTex);
+						const GLuint depthTex = GL::createBoundTexture2D();
+						if (!depthTex) return;
 						glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 						glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 						glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -686,7 +692,9 @@ namespace ParaEngine
 					else
 					{
 						glGenRenderbuffers(1, &m_depthRbo);
+						if (!m_depthRbo) return;
 						glBindRenderbuffer(GL_RENDERBUFFER, m_depthRbo);
+						if (glGetError() != GL_NO_ERROR) return;
 						if (depthFormat == PixelFormat::D16 || depthFormat == PixelFormat::D16_LOCKABLE)
 						{
 							glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
@@ -709,7 +717,8 @@ namespace ParaEngine
 				}
 				m_attachedDepthOwnerId = m_selfId;
 
-				m_valid = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+				m_valid = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+					glGetError() == GL_NO_ERROR;
 				if (m_valid && (rtCount > 0 || HasDepthAttachment()))
 				{
 					const GLboolean wasScissor = glIsEnabled(GL_SCISSOR_TEST);
@@ -746,8 +755,7 @@ namespace ParaEngine
 					if (wasScissor)
 						glEnable(GL_SCISSOR_TEST);
 				}
-				while (glGetError() != GL_NO_ERROR) m_valid = false;
-				glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(oldFbo));
+				if (glGetError() != GL_NO_ERROR) m_valid = false;
 			}
 
 			~GLRenderTarget() override
@@ -1354,7 +1362,7 @@ namespace ParaEngine
 		}
 
 		// Drain any benign GL error from extension/format probing
-		while (glGetError() != GL_NO_ERROR) {}
+		GL::clearErrors();
 
 		m_Caps.supportsRuntimeShaderCompile = true;
 		m_Caps.topLeftScreenOrigin = false;
@@ -1435,11 +1443,9 @@ namespace ParaEngine
 		if (!MapPixelFormatToGL(format, fl, internalFmt, glFmt, glType, bpp))
 			return nullptr;
 
-		while (glGetError() != GL_NO_ERROR) {}
-		GLuint texId = 0;
-		glGenTextures(1, &texId);
+		if (!GL::clearErrors()) return nullptr;
+		const GLuint texId = GL::createBoundTexture2D();
 		if (!texId) return nullptr;
-		GL::bindTexture2D(texId);
 		uint32_t numMips = (mipLevels > 0) ? mipLevels : 1;
 		const bool nonFilterableFloat = (glType == GL_FLOAT && !SupportsFloatLinearFilter());
 		const GLint minFilter = nonFilterableFloat ? GL_NEAREST : ((numMips > 1) ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
@@ -1613,7 +1619,7 @@ namespace ParaEngine
 	{
 		GLint prevFbo = 0;
 		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
-		while (glGetError() != GL_NO_ERROR) {}
+		if (!GL::clearErrors()) return false;
 
 		GLuint srcFbo = src ? static_cast<GLRenderTarget*>(src)->GetFBO() : m_DefaultFBO;
 		GLuint dstFbo = dst ? static_cast<GLRenderTarget*>(dst)->GetFBO() : m_DefaultFBO;
