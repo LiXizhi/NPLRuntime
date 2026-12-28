@@ -103,7 +103,6 @@ namespace
       int results = -1;
 
 #ifndef LUABIND_NO_EXCEPTIONS
-      bool caught_exception = false;
       try
       {
 #endif
@@ -140,24 +139,13 @@ namespace
       catch (...)
       {
           handle_exception_aux(L);
-          caught_exception = true;
+          return -1;
       }
-      if (LUABIND_UNLIKELY(caught_exception))
-          lua_error(L);
 #endif
 
       if (LUABIND_UNLIKELY(results < 0))
-      {
           format_invoke_error(L, impl, cand_idx, candidates);
-          lua_error(L);
-      }
       return results;
-  }
-
-  LUABIND_NOINLINE void raise_no_matching_overload(lua_State* L, function_object const* impl)
-  {
-      format_invoke_error(L, impl, 0, 0);
-      lua_error(L);
   }
 
 } // namespace unnamed
@@ -181,6 +169,7 @@ LUABIND_API void format_signature_steps(
   , std::size_t count
 )
 {
+    int const top = lua_gettop(L);
     push_fns[0](L);
     lua_pushliteral(L, " ");
     lua_pushstring(L, function);
@@ -192,18 +181,17 @@ LUABIND_API void format_signature_steps(
         push_fns[i](L);
     }
     lua_pushliteral(L, ")");
-    int const nparts = (count <= 1) ? 4 : static_cast<int>(count * 2 + 2);
-    lua_concat(L, nparts);
+    // Include the return type even when there are no arguments.
+    lua_concat(L, lua_gettop(L) - top);
 }
 
-LUABIND_API int invoke_function_object(lua_State* L, function_object const* impl, int nargs)
+#if defined(_WIN32) && !defined(_WIN64)
+LUABIND_NOINLINE
+#endif
+static int dispatch_by_arity(lua_State* L, function_object const* impl, int nargs)
 {
-    if (LUABIND_UNLIKELY(impl->has_same_arity_overload))
-        return dispatch_same_arity_overloads(L, impl, nargs);
-
     int results = -1;
 #ifndef LUABIND_NO_EXCEPTIONS
-    bool caught_exception = false;
     try
     {
 #endif
@@ -227,15 +215,26 @@ LUABIND_API int invoke_function_object(lua_State* L, function_object const* impl
     catch (...)
     {
         handle_exception_aux(L);
-        caught_exception = true;
+        return -1;
     }
-    if (LUABIND_UNLIKELY(caught_exception))
-        lua_error(L);
 #endif
 
     if (LUABIND_UNLIKELY(results < 0))
-        raise_no_matching_overload(L, impl);
+        format_invoke_error(L, impl, 0, 0);
 
+    return results;
+}
+
+LUABIND_API int invoke_function_object(lua_State* L, function_object const* impl, int nargs)
+{
+    // Win32 LuaJIT unwinds internally. Calling lua_error in a function with
+    // try/catch would skip its SEH epilogue, even outside the catch block.
+    // Both dispatchers leave the error on the stack and return normally first.
+    int const results = LUABIND_UNLIKELY(impl->has_same_arity_overload)
+        ? dispatch_same_arity_overloads(L, impl, nargs)
+        : dispatch_by_arity(L, impl, nargs);
+    if (LUABIND_UNLIKELY(results < 0))
+        return lua_error(L);
     return results;
 }
 

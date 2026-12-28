@@ -16,6 +16,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(_MSC_VER) && defined(_M_IX86)
+#include <intrin.h>
+#endif
+
 extern "C" {
 #include "lua.h"
 #include "lualib.h"
@@ -112,7 +116,11 @@ public:
     int PlayAnim(int animId) { return animId + 1; }
     int PlayAnim2(int animId, float speed) { return animId + static_cast<int>(speed * 10.0f); }
     int TargetBy(const ParaObjectHandle& o) const { return o.GetID() + 100; }
-    int TargetByName(const char* s) const { return s ? static_cast<int>(std::strlen(s)) : -1; }
+    int TargetByName(const char* s) const {
+        if (s && std::strcmp(s, "throw") == 0)
+            throw std::runtime_error("boom_from_overload");
+        return s ? static_cast<int>(std::strlen(s)) : -1;
+    }
 
     int RawStackAdd(int a, lua_State* L) const {
         return a + GetID() + lua_gettop(L);
@@ -283,8 +291,20 @@ static void RegisterTestModule(lua_State* L) {
 }
 
 static void EvalLuaOrDie(lua_State* L, const char* script) {
-    if (luaL_dostring(L, script) != 0) {
-        std::fprintf(stderr, "[LuabindOptimizationTest] Lua error: %s\n", lua_tostring(L, -1));
+#if defined(_MSC_VER) && defined(_M_IX86)
+    // On Win32 a skipped C++ frame can leave the SEH list pointing into stale
+    // stack memory. Check it before the next throw, even when pcall succeeded.
+    const unsigned long sehHead = __readfsdword(0);
+#endif
+    const int status = luaL_dostring(L, script);
+#if defined(_MSC_VER) && defined(_M_IX86)
+    if (__readfsdword(0) != sehHead) {
+        std::fprintf(stderr, "[LuabindOptimizationTest] Win32 SEH chain changed after: %s\n", script);
+        std::exit(1);
+    }
+#endif
+    if (status != 0) {
+        std::fprintf(stderr, "[LuabindOptimizationTest] NPL error: %s\n", lua_tostring(L, -1));
         std::exit(1);
     }
 }
@@ -399,11 +419,31 @@ int main(int argc, char** argv) {
         local ok, res = coroutine.resume(co)
         assert(ok and res == 42 + MockScene.GetBlockId(1, 2, 3))
 
-        local ok1, err1 = pcall(function() p:SetPosition("bad", 1, 2) end)
-        assert(not ok1 and type(err1) == "string")
-        local ok2, err2 = pcall(function() MockScene.ThrowRuntimeErr() end)
-        assert(not ok2 and string.find(err2, "boom_from_cpp") ~= nil)
+        collectgarbage("collect")
+    )LUA");
 
+    // Check each error boundary separately so a later call cannot mask it.
+    EvalLuaOrDie(L, R"LUA(
+        local ok, err = pcall(MockScene.GetPlayer, "extra")
+        assert(not ok and string.find(err, "No matching overload", 1, true))
+        assert(string.find(err, "GetPlayer()", 1, true))
+    )LUA");
+    EvalLuaOrDie(L, R"LUA(
+        local ok, err = pcall(function() MockScene.GetPlayer():SetPosition("bad", 1, 2) end)
+        assert(not ok and string.find(err, "No matching overload", 1, true))
+    )LUA");
+    EvalLuaOrDie(L, R"LUA(
+        local ok, err = pcall(function() MockScene.GetPlayer():TargetBy({}) end)
+        assert(not ok and string.find(err, "No matching overload", 1, true))
+    )LUA");
+    EvalLuaOrDie(L, R"LUA(
+        local ok, err = pcall(MockScene.ThrowRuntimeErr)
+        assert(not ok and string.find(err, "boom_from_cpp", 1, true))
+    )LUA");
+    EvalLuaOrDie(L, R"LUA(
+        local ok, err = pcall(function() MockScene.GetPlayer():TargetBy("throw") end)
+        assert(not ok and string.find(err, "boom_from_overload", 1, true))
+        assert(MockScene.GetPlayer():GetID() == 42)
         collectgarbage("collect")
     )LUA");
 
