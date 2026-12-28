@@ -1953,6 +1953,7 @@ int ParaEngineSettings::InstallFields(CAttributeClass* pClass, bool bOverride)
 		
 	pClass->AddField("HasNewConfig", FieldType_Bool, (void*)SetHasNewConfig_s, (void*)HasNewConfig_s, NULL, NULL, bOverride);
 
+	pClass->AddField("HasUnsavedWork", FieldType_Bool, (void*)SetHasUnsavedWork_s, (void*)HasUnsavedWork_s, NULL, NULL, bOverride);
 	pClass->AddField("IsWindowClosingAllowed", FieldType_Bool, (void*)SetAllowWindowClosing_s, (void*)IsWindowClosingAllowed_s, NULL, NULL, bOverride);
 	pClass->AddField("HasClosingRequest", FieldType_Bool, (void*)SetHasClosingRequest_s, (void*)HasClosingRequest_s, NULL, NULL, bOverride);
 	pClass->AddField("IsFullScreenMode", FieldType_Bool, (void*)SetFullScreenMode_s, (void*)IsFullScreenMode_s, NULL, NULL, bOverride);

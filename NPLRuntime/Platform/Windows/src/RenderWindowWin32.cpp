@@ -4,6 +4,8 @@
 #include "Winuser.h"
 #include "IParaEngineApp.h"
 #include "ParaEngineAppBase.h"
+#include "ParaEngineSettings.h"
+#include "WindowsApplication.h"
 #include "EventClasses.h"
 #include "EventsCenter.h"
 #include "util/StringHelper.h"
@@ -621,7 +623,11 @@ namespace ParaEngine {
 		case WM_QUERYENDSESSION:
 		case WM_CLOSE:
 		{
-			if (CGlobals::GetApp() && !CGlobals::GetApp()->IsWindowClosingAllowed() && !window->m_bForceClosing)
+			// Normal close may always need a script handler. Only pending
+			// local edits justify vetoing a system-wide shutdown.
+			const bool block = message == WM_QUERYENDSESSION ? ParaEngineSettings::GetSingleton().HasUnsavedWork() :
+				(CGlobals::GetApp() && !CGlobals::GetApp()->IsWindowClosingAllowed());
+			if (block && !window->m_bForceClosing)
 			{
 				if (message == WM_QUERYENDSESSION)
 					::ShutdownBlockReasonCreate(hWnd, L"作品还没有保存");
@@ -641,6 +647,8 @@ namespace ParaEngine {
 
 		case WM_ENDSESSION:
 			::ShutdownBlockReasonDestroy(hWnd);
+			if (wParam && !window->m_bIsExternalWindow && ParaEngineSettings::GetSingleton().HasUnsavedWork())
+				CWindowsApplication::StagePendingWorldEdits(SystemEvent::SYS_SESSION_END);
 			break;
 
 		case WM_DESTROY:

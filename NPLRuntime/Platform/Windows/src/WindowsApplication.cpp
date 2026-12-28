@@ -1254,6 +1254,34 @@ namespace ParaEngine
 		return false;
 	}
 
+	void CWindowsApplication::StagePendingWorldEdits(int eventType)
+	{
+		// There may be no next frame. Only this event must run before teardown.
+		struct RecoveryEvent final : SystemEvent
+		{
+			explicit RecoveryEvent(int type) : SystemEvent(type, "") {}
+			bool IsAsyncMode() const override { return false; }
+		};
+		try
+		{
+			auto* app = CGlobals::GetApp();
+			auto* world = BlockWorldClient::GetInstance();
+			auto* events = CGlobals::GetEventsCenter();
+			if (app && world && events && app->GetAppState() != PEAppState_Exiting && !app->HasClosingRequest() &&
+				!CGlobals::GetAISim()->IsCleanedUp() && CGlobals::GetNPLRuntime()->GetMainRuntimeState())
+			{
+				// Outside FrameMove, acquire the same world lock for the synchronous NPL handler.
+				Scoped_WriteLock<BlockReadWriteLock> lock(world->GetReadWriteLock(), __func__);
+				RecoveryEvent event(eventType);
+				events->FireEvent(event);
+			}
+		}
+		catch (...)
+		{
+			OUTPUT_LOG("Local recovery event failed; continuing shutdown\n");
+		}
+	}
+
 	bool CWindowsApplication::HandleGraphicsDeviceLost()
 	{
 		m_deviceLossHandled = true;
@@ -1265,29 +1293,7 @@ namespace ParaEngine
 			// An external host owns its window and process lifetime.
 			return false;
 		}
-		// There may be no next frame. Only this event must run before teardown.
-		struct GraphicsLostEvent final : SystemEvent
-		{
-			GraphicsLostEvent() : SystemEvent(SYS_GRAPHICS_LOST, "") {}
-			bool IsAsyncMode() const override { return false; }
-		};
-		try
-		{
-			auto* world = BlockWorldClient::GetInstance();
-			auto* events = CGlobals::GetEventsCenter();
-			if (world && events && GetAppState() != PEAppState_Exiting && !HasClosingRequest() &&
-				!CGlobals::GetAISim()->IsCleanedUp() && CGlobals::GetNPLRuntime()->GetMainRuntimeState())
-			{
-				// Outside FrameMove, acquire the same world lock for the synchronous NPL handler.
-				Scoped_WriteLock<BlockReadWriteLock> lock(world->GetReadWriteLock(), __func__);
-				GraphicsLostEvent event;
-				events->FireEvent(event);
-			}
-		}
-		catch (...)
-		{
-			OUTPUT_LOG("ParaRHI: graphics loss event failed; continuing recovery\n");
-		}
+		StagePendingWorldEdits(SystemEvent::SYS_GRAPHICS_LOST);
 #ifdef PARA_RHI_HAS_D3D11
 		const bool lostD3D11 = m_pRenderDevice->GetBackendType() == ERHIBackend::D3D11;
 		bool useOpenGL = false;

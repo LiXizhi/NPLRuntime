@@ -55,6 +55,7 @@ namespace ParaEngine
 
 		virtual void SetAllowWindowClosing(bool bAllowClosing) override;
 		virtual bool IsWindowClosingAllowed() override;
+		static void StagePendingWorldEdits(int eventType);
 
 		virtual bool HasNewConfig() override;
 		virtual void SetHasNewConfig(bool bHasNewConfig) override;
