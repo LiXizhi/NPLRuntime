@@ -10,6 +10,8 @@ int main()
 {
 	const std::string prefix = "https://cdn.keepwork.com/update61/assetdownload/update/";
 	const std::string entry = "texture/start.png.p,0123456789abcdef0123456789abcdef,120";
+	CHECK(ConnectTimeout("") == 20L);
+	CHECK(ConnectTimeout("192.0.2.1") == 4L);
 	CHECK(IsAsset(prefix + entry));
 	CHECK(IsAsset(prefix + "model/test%20file.x.z,0123456789abcdef0123456789abcdef,5050"));
 	CHECK(!IsAsset("http://cdn.keepwork.com/update61/assetdownload/update/" + entry));

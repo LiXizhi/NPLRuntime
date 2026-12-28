@@ -38,6 +38,13 @@ namespace ParaEngine::AssetCdn
 		}
 	};
 
+	// Keep the normal resolver's original handshake budget on slow networks.
+	// A speculative edge must not consume another full connection window.
+	inline long ConnectTimeout(const std::string& address)
+	{
+		return address.empty() ? 20L : 4L;
+	}
+
 	template<class Configure>
 	Result Fetch(CURL* curl, const std::string& address, Configure configure)
 	{
@@ -61,7 +68,7 @@ namespace ParaEngine::AssetCdn
 		curl_easy_setopt(request, CURLOPT_SSL_VERIFYHOST, 2L);
 		curl_easy_setopt(request, CURLOPT_SSL_VERIFYPEER, 1L);
 		curl_easy_setopt(request, CURLOPT_REDIR_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
-		curl_easy_setopt(request, CURLOPT_CONNECTTIMEOUT, 4L);
+		curl_easy_setopt(request, CURLOPT_CONNECTTIMEOUT, ConnectTimeout(address));
 		const auto code = curl_easy_perform(request);
 		long http = 0;
 		char* ip = nullptr;
