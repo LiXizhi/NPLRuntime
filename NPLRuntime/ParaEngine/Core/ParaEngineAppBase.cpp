@@ -694,6 +694,17 @@ bool ParaEngine::CParaEngineAppBase::FrameMove(double fTime)
 	double fElapsedGameTime = CGlobals::GetFrameRateController(FRC_GAME)->FrameMove(fTime);
 	PERF_BEGIN("Main FrameMove");
 	double fElapsedEnvSimTime = CGlobals::GetFrameRateController(FRC_SIM)->FrameMove(fTime);
+	auto processInput = [this, fTime]() {
+		const double elapsed = CGlobals::GetFrameRateController(FRC_IO)->FrameMove(fTime);
+		if (elapsed > 0)
+			HandleUserInput();
+		return elapsed;
+	};
+#ifdef __EMSCRIPTEN__
+	// SDL has already polled the browser events for this animation frame.
+	// Queue the GUI scripts before the NPL pass so they can affect this paint.
+	const double fElapsedIOTime = processInput();
+#endif
 	if (fElapsedEnvSimTime > 0)
 	{
 		PERF_BEGIN("Script&Net FrameMove");
@@ -722,12 +733,9 @@ bool ParaEngine::CParaEngineAppBase::FrameMove(double fTime)
 		}
 	}
 
-	double fElapsedIOTime = CGlobals::GetFrameRateController(FRC_IO)->FrameMove(fTime);
-	//OUTPUT_LOG("curTime %f: elapsedIO: %f, simtTime: %f\n", fTime, fElapsedIOTime, fElapsedEnvSimTime);
-	if (fElapsedIOTime > 0)
-	{
-		HandleUserInput();
-	}
+#ifndef __EMSCRIPTEN__
+	const double fElapsedIOTime = processInput();
+#endif
 	FrameStageTrace::Mark("audioInput");
 
 	if (fElapsedEnvSimTime > 0 || fElapsedIOTime > 0)

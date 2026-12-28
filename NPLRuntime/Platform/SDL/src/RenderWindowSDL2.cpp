@@ -301,6 +301,10 @@ namespace ParaEngine
 #endif
 		}
 
+#ifdef __EMSCRIPTEN__
+		// Advertise support before SDL makes its first canvas.getContext call.
+		EM_ASM({ Module['canvas']['paraBufferedPresent'] = true; });
+#endif
 		m_gl_context = SDL_GL_CreateContext(m_sdl2_window);
 #ifdef __EMSCRIPTEN__
 		if (!m_gl_context)

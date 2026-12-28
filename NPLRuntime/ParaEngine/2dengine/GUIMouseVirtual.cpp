@@ -272,12 +272,18 @@ bool ParaEngine::CGUIMouseVirtual::ReadBufferedData()
 				DeviceMouseButtonEvent* buttonEvent = (DeviceMouseButtonEvent*)(e.get());
 				m_curMouseState.buttons[(int)buttonEvent->GetButton()] = buttonEvent->GetKeyState();
 				m_curMouseState.x = buttonEvent->GetX(); m_curMouseState.y = buttonEvent->GetY();
+#ifdef __EMSCRIPTEN__
+				// A press and the first drag can arrive in one SDL poll. Start
+				// measuring at the press instead of zeroing the whole frame.
+				m_lastMouseState.x = lastX = m_curMouseState.x;
+				m_lastMouseState.y = lastY = m_curMouseState.y;
+				m_dims2.x = m_dims2.y = 0;
+#else
 				ResetLastMouseState();
+#endif
 
-                if (nFirstMouseMoveIndex > 0) {
-					// this will disable merging mouse move event, if there is any button event in the middle.
-					nFirstMouseMoveIndex = -1;
-				}
+				// Do not merge motion across a button boundary, even at index 0.
+				nFirstMouseMoveIndex = -1;
 				break;
 			}
 			case EMouseEventType::Move:
@@ -317,6 +323,13 @@ bool ParaEngine::CGUIMouseVirtual::ReadBufferedData()
 		}
 	}
 
+	// Buffered moves already supplied this frame's delta. Advance the
+	// baseline so ReadImmediateData won't replay it on the first idle frame.
+	if (bHasMouseMove)
+	{
+		m_lastMouseState.x = m_curMouseState.x;
+		m_lastMouseState.y = m_curMouseState.y;
+	}
 	m_buffered_mouse_msgs_count = 0;
 	return S_OK;
 }

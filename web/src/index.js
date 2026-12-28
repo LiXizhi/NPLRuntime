@@ -12,6 +12,19 @@ canvas.style.height = g_window_height + 'px';
 canvas.width = Math.ceil(g_window_width * window.devicePixelRatio);
 canvas.height = Math.ceil(g_window_height * window.devicePixelRatio);
 
+// A desynchronized canvas may expose the clear or a partially drawn frame.
+// Only opt in when the engine can present a completed WebGL2 frame.
+if (new URLSearchParams(window.location.search).get("lowLatency") === "1") {
+    const getContext = canvas.getContext;
+    canvas.getContext = function (type, options) {
+        if (type === "webgl2" && this.paraBufferedPresent) {
+            options = { ...options, desynchronized: true, preserveDrawingBuffer: true,
+                antialias: false, alpha: false, powerPreference: "high-performance" };
+        }
+        return getContext.call(this, type, options);
+    };
+}
+
 (function installNativeInnerSize() {
     function wrap(prop, nativeStore) {
         var desc = Object.getOwnPropertyDescriptor(Window.prototype, prop)
