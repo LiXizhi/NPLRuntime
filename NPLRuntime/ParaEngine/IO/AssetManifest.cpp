@@ -373,7 +373,7 @@ DWORD AssetFileEntry_Request_Signal_CallBack(int nResult, CUrlProcessor* pReques
 			}
 			else
 			{
-				OUTPUT_LOG("warn: %s curl return code", sTmp.c_str(), nResult);
+				OUTPUT_LOG("warn: %s curl=%d http=%ld\n", sTmp.c_str(), nResult, pRequest->m_responseCode);
 			}
 		}
 

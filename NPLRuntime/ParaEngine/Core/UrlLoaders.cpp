@@ -15,6 +15,10 @@
 #include <climits>
 #ifndef __EMSCRIPTEN__
 #include "HttpDownload.h"
+#if defined(PLATFORM_WINDOWS) && !defined(PARAENGINE_SERVER)
+#include "WindowsAssetCdn.h"
+#include "AssetCdnDns.h"
+#endif
 #endif
 
 #ifdef __EMSCRIPTEN__
@@ -582,8 +586,39 @@ HRESULT ParaEngine::CUrlProcessor::Process(void* pData, int cBytes)
 				m_returnCode = CURLE_WRITE_ERROR;
 				break;
 			}
-			m_returnCode = curl_easy_perform(curl);
-			curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &m_responseCode);
+#if defined(PLATFORM_WINDOWS) && !defined(PARAENGINE_SERVER)
+			if (!download && !m_options && !m_pFormPost && !m_pHttpHeaders && m_sRequestData.empty() &&
+				m_sSaveToFileName.empty() && !IsEnableDataStreaming() && m_type == URL_REQUEST_HTTP_AUTO &&
+				AssetCdn::IsAsset(m_url))
+			{
+				static AssetCdn::Routes routes;
+				CURLcode firstError = CURLE_OK;
+				const auto result = routes.Download([&](const std::string& address) {
+					UpdateTime();
+					auto received = AssetCdn::Fetch(curl, address, [&](CURL* request) { SetCurlEasyOpt(request); });
+					if (received.code != CURLE_OK && firstError == CURLE_OK)
+						firstError = received.code;
+					return received;
+				}, AssetCdn::ResolveAddresses, [&]() {
+					return !IsAborted() && m_data.empty() && m_header.empty();
+				});
+				if (firstError != CURLE_OK)
+				{
+					const std::string diagnostic = "Asset CDN: initial curl=" + std::to_string(firstError) +
+						" final curl=" + std::to_string(result.code) + " http=" + std::to_string(result.http) +
+						" edge=" + result.address + "\n";
+					CAsyncLoader::GetSingleton().log(CAsyncLoader::Log_Warn, diagnostic);
+					OUTPUT_LOG("%s", diagnostic.c_str());
+				}
+				m_returnCode = result.code;
+				m_responseCode = result.http;
+			}
+			else
+#endif
+			{
+				m_returnCode = curl_easy_perform(curl);
+				curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &m_responseCode);
+			}
 			if (!download) break;
 			if (attempt == 0 && !IsAborted() && download->RetryFull(m_responseCode))
 			{

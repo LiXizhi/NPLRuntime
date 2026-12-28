@@ -88,7 +88,8 @@ endif()
  #   ${CMAKE_CURRENT_SOURCE_DIR}/Framework/Interface
 
 IF(WIN32)
-	ADD_DEFINITIONS(-D_WIN32_WINNT=0x0501)
+	# QueryFullProcessImageNameW is needed for cross-bitness protocol routing.
+	ADD_DEFINITIONS(-D_WIN32_WINNT=0x0600)
 ENDIF(WIN32)
 
 
