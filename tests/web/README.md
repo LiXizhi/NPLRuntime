@@ -29,6 +29,20 @@ final blits and rejects color clears on the visible canvas during drags.
 For a visual comparison, drag continuously and resize the window, then
 repeat with only `&renderer=opengl` for standard WebGL.
 
+## WebGPU frame pacing
+
+Run the following against the same plain world in a WebGPU-enabled browser.
+
+```powershell
+python tests/web/test_webgpu_pacing.py "$url&renderer=webgpu" --executable "$env:LOCALAPPDATA/Google/Chrome/Bin/chrome.exe"
+```
+
+The test delays queue completion notifications and checks that no more than
+two frames accumulate while a right drag still changes the camera. It verifies
+recovery both on completion and after a lost notification. For timing tests,
+measure queue submissions separately from animation callbacks. A callback can
+process input without presenting a new frame.
+
 ## Paracraft shader presets
 
 Serve the local [WebAssembly build](../../docs/web-dev-workflow.md) and open Project 530 through Python Playwright. With Chromium installed for Playwright, run the following from the repository root.
