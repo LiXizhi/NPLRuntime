@@ -834,6 +834,10 @@ void VertShadow(	float4 position	: POSITION,
 	outTex.xy = DetailUV(texcoord);
 	outTex.w = DetailPosition(position.xyz,texcoord,color2.w).w;
 	position.xyz = MeadowMotion(position.xyz,outTex.w,outTex.xy);
+#if defined(STYLE_PAPER) || defined(STYLE_CRAFT)
+	// Sample the pack's leaf alpha at the same UV as the visible canopy.
+	if (fmod(floor(outTex.w + .5), 32.0) == 9.0) outTex.xy = SourceUV(texcoord);
+#endif
 	oPos = mul(position,mWorldViewProj);
 	outTex.z = oPos.z;
 #else

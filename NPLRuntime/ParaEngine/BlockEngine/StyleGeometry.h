@@ -14,10 +14,25 @@ struct StyleBuilder : Builder
     static bool solid(int id) { return id && id!=75 && id!=76; }
     static bool leafy(const Cell& c,int i,int j,int k) { return c.kind(i,j,k)==Crown; }
 
-    void fold(Kind k,int src,Point a,Point b,Point c)
+    // Keep the original face parameterization through folds and bevels.
+    // Two bytes per corner, with exact halves and quarters for shared edges.
+    static void mapFace(Quad& q,int j,float s,float t)
+    {
+        q.hasFaceUV=true;
+        q.mix[j]=uint16_t(int(s*252+.5f)*256+int(t*252+.5f));
+    }
+    static PackedUV facePoint(const Quad& q,int j)
+    {
+        return {(q.mix[j]>>8)/252.f,(q.mix[j]&255)/252.f};
+    }
+    void fold(Kind k,int src,Point a,Point b,Point c,int edge)
     {
         quad(k,src,a,b,c,c);
-        for(int j=0;j<4;++j) faces.back().mix[j]=cardUV(j);
+        for(int j=0;j<4;++j)
+        {
+            auto uv=j<2 ? groundUV(0,(edge+j)%4) : PackedUV{.5f,.5f};
+            mapFace(faces.back(),j,uv.x,uv.y);
+        }
     }
 
     // Round the canopy by the leaves around a lattice point. Every incident
@@ -67,7 +82,7 @@ struct StyleBuilder : Builder
         center=center+n*(paper ? .15f : .13f);
         if(paper)
         {
-            for(int j=0;j<4;++j) fold(Crown,q.source,p[j],p[(j+1)%4],center);
+            for(int j=0;j<4;++j) fold(Crown,q.source,p[j],p[(j+1)%4],center,j);
             return;
         }
         // A padded felt tuft with continuous normals.
@@ -80,7 +95,11 @@ struct StyleBuilder : Builder
             quad(Crown,q.source,a,p[j],b,center);
             Quad& f=faces.back();
             f.n[0]=na; f.n[1]=m[j]; f.n[2]=nb; f.n[3]=normal;
-            for(int i=0;i<4;++i) f.mix[i]=cardUV(i);
+            auto left=groundUV(0,l),mid=groundUV(0,j),right=groundUV(0,r);
+            mapFace(f,0,(left.x+mid.x)*.5f,(left.y+mid.y)*.5f);
+            mapFace(f,1,mid.x,mid.y);
+            mapFace(f,2,(right.x+mid.x)*.5f,(right.y+mid.y)*.5f);
+            mapFace(f,3,.5f,.5f);
         }
     }
 
@@ -88,11 +107,10 @@ struct StyleBuilder : Builder
     void sheet(const Cell& c,const Quad& q)
     {
         Point p[4];
-        uint16_t mix[4];
         for(int j=0;j<4;++j)
         {
             Corner s=corner(c,q.p[j],q.n[0]);
-            p[j]=s.p; mix[j]=s.mix;
+            p[j]=s.p;
         }
         int turn=(c.x+c.y+c.z)&1;
         for(int t=0;t<2;++t)
@@ -101,7 +119,11 @@ struct StyleBuilder : Builder
             quad(q.kind,q.source,p[i[0]],p[i[1]],p[i[2]],p[i[2]]);
             Quad& f=faces.back();
             f.variation=q.variation;
-            for(int j=0;j<4;++j) f.mix[j]=mix[i[(std::min)(j,2)]];
+            for(int j=0;j<4;++j)
+            {
+                auto uv=groundUV(0,i[(std::min)(j,2)]);
+                mapFace(f,j,uv.x,uv.y);
+            }
         }
     }
 
@@ -109,7 +131,7 @@ struct StyleBuilder : Builder
     void pinwheel(const Quad& q,float depth)
     {
         Point center=(q.p[0]+q.p[1]+q.p[2]+q.p[3])*.25f-q.n[0]*depth;
-        for(int j=0;j<4;++j) fold(q.kind,q.source,q.p[j],q.p[(j+1)%4],center);
+        for(int j=0;j<4;++j) fold(q.kind,q.source,q.p[j],q.p[(j+1)%4],center,j);
     }
 
     // Soften exposed edges and leave a fine joint between flush blocks.
@@ -148,6 +170,10 @@ struct StyleBuilder : Builder
             Point m[4],a=vertex(i,j,m[0]),b=vertex(i+1,j,m[1]),d=vertex(i+1,j+1,m[2]),e=vertex(i,j+1,m[3]);
             quad(q.kind,q.source,a,b,d,e);
             std::copy_n(m,4,faces.back().n);
+            mapFace(faces.back(),0,s[i],s[j]);
+            mapFace(faces.back(),1,s[i+1],s[j]);
+            mapFace(faces.back(),2,s[i+1],s[j+1]);
+            mapFace(faces.back(),3,s[i],s[j+1]);
         }
     }
 
@@ -167,6 +193,9 @@ struct StyleBuilder : Builder
                 Point p0=q.p[0]+across*a+l,p1=q.p[0]+across*b+r,p2=q.p[3]+across*b+r,p3=q.p[3]+across*a+l;
                 if(j==0) { faces[i]=Quad{}; Point n=unit(cross(p1-p0,p3-p0)); faces[i]={{p0,p1,p2,p3},{n,n,n,n},Roof,q.source}; }
                 else quad(Roof,q.source,p0,p1,p2,p3);
+                auto& strip=j==0 ? faces[i] : faces.back();
+                mapFace(strip,0,a,0); mapFace(strip,1,b,0);
+                mapFace(strip,2,b,1); mapFace(strip,3,a,1);
             }
         }
     }
@@ -177,9 +206,11 @@ struct StyleBuilder : Builder
         Kind k=c.kind(0,0,0);
         faces.clear();
         if(!count) return;
-        if(k==Roof || k==Brick || k==Bark || k==Pane || k==Lantern || c.at(0,0,0)==160 || c.at(0,0,0)==101)
+        // Keep the pack's own glass and frame, including the alpha mask.
+        if(k==Pane) return;
+        if(k==Roof || k==Brick || k==Bark || k==Lantern || c.at(0,0,0)==160 || c.at(0,0,0)==101)
         {
-            // The shared builder recognizes roofs, ridges, trees and windows.
+            // The shared builder recognizes roofs, ridges and trees.
             Cell plain=c;
             if(paper) plain.mode&=~Near;
             Builder::build(plain,count,source);

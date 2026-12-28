@@ -45,7 +45,7 @@ inline uint32_t tint(Kind k, int mode, uint32_t original)
         0xb5b0d4,0xffbf54,0x944025,0x248c4b,0xe631a3,0x97f94a,0xf4fcff,0x3dbbee,0xffcc22,0x494949,
         0x97f94a,0xffffcc,0x838894,0xeba463,0xc6b52a,0x9fe136,0xe281bf,0x4b8d39};
     static_assert(sizeof(debug)/sizeof(*debug)==KindCount,"diagnostic palette");
-    if (mode & Semantics) return debug[k];
+    if (mode & Semantics) return debug[k<KindCount ? k : Original];
     if (mode & Geometry) return 0xcccccc;
     return original & 0xffffff;
 }
@@ -288,6 +288,7 @@ struct Quad
     uint8_t variation = 0;
     bool reverse = false;
     uint8_t patch = 0; // one-based index of a subdivided terrain quad
+    bool hasFaceUV = false; // mix holds coordinates within the original face
     uint16_t mix[4] = {};
 };
 
