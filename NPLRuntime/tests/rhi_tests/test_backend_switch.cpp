@@ -10,6 +10,7 @@
 #endif
 #ifdef TEST_VULKAN
 #include "RenderContextVulkan.h"
+#include "VulkanLoader.h"
 #endif
 #ifdef TEST_WEBGPU
 #include "RenderContextWebGPU.h"
@@ -27,6 +28,27 @@ using namespace ParaEngine;
 #ifdef TEST_OPENGL
 namespace
 {
+	// The inbox GDI Generic driver only exposes OpenGL 1.1. Confirm this
+	// independently before treating a failed WGL initialization as unavailable.
+	bool HasOnlyLegacyGL()
+	{
+		HiddenTestWindow probe;
+		if (!probe.hwnd) return false;
+		HDC dc = GetDC(probe.hwnd);
+		if (!dc) return false;
+		PIXELFORMATDESCRIPTOR format = {};
+		format.nSize = sizeof(format);
+		format.nVersion = 1;
+		format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+		format.iPixelType = PFD_TYPE_RGBA;
+		format.cColorBits = 32;
+		const int index = ChoosePixelFormat(dc, &format);
+		const bool legacy = index && DescribePixelFormat(dc, index, sizeof(format), &format) &&
+			(format.dwFlags & PFD_GENERIC_FORMAT) && !(format.dwFlags & PFD_GENERIC_ACCELERATED);
+		ReleaseDC(probe.hwnd, dc);
+		return legacy;
+	}
+
 	// Simulate the error after the real allocation, without exhausting GPU memory.
 	PFNGLGETERRORPROC getError;
 	PFNGLBUFFERDATAPROC bufferData;
@@ -115,6 +137,17 @@ int main()
 	for (const auto& entry : registry.GetEntries())
 	{
 		if (entry.backend == Backend::Null) continue;
+#ifdef TEST_VULKAN
+		if (entry.backend == Backend::Vulkan)
+		{
+			VulkanDispatch runtime;
+			if (!runtime.LoadGlobal())
+			{
+				std::puts("Vulkan runtime unavailable");
+				continue;
+			}
+		}
+#endif
 		std::printf("Switching to %s\n", entry.name);
 		cfg.preferredBackend = entry.backend;
 		std::unique_ptr<IRenderDevice> device(context->CreateDevice(cfg));
@@ -130,8 +163,18 @@ int main()
 			runtime.Unload();
 		}
 #endif
+#ifdef TEST_OPENGL
+		if (!device && entry.backend == Backend::OpenGL && HasOnlyLegacyGL())
+		{
+			std::puts("Only GDI Generic OpenGL is available");
+			continue;
+		}
+#endif
 		if (!device || context->GetBackendType() != entry.backend || device->GetBackendType() != entry.backend)
+		{
+			std::fprintf(stderr, "%s initialization or backend identity failed\n", entry.name);
 			return 1;
+		}
 		if (entry.backend == Backend::OpenGL && !device->ImportExternalFramebuffer(0, window.width, window.height))
 			return 1;
 #ifdef TEST_OPENGL

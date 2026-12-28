@@ -318,6 +318,26 @@ namespace
 
 		// Deny termination only on our own disposable fixture, while preserving
 		// identity queries. Existing parent handles retain their original rights.
+		// Elevated runners may start the test with SeDebugPrivilege enabled,
+		// bypassing the fixture's DACL. Disable it in this test process only.
+		TOKEN_PRIVILEGES privileges = {};
+		privileges.PrivilegeCount = 1;
+		HANDLE token = nullptr;
+		if (!LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &privileges.Privileges[0].Luid) ||
+			!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token))
+		{
+			std::fprintf(stderr, "Could not query the test token: %lu\n", GetLastError());
+			return false;
+		}
+		// A token without this privilege already obeys the access check.
+		const BOOL adjusted = AdjustTokenPrivileges(token, FALSE, &privileges, 0, nullptr, nullptr);
+		const DWORD error = GetLastError();
+		CloseHandle(token);
+		if (!adjusted || (error != ERROR_SUCCESS && error != ERROR_NOT_ALL_ASSIGNED))
+		{
+			std::fprintf(stderr, "Could not disable test debug privilege: %lu\n", error);
+			return false;
+		}
 		DWORD savedSize = 0;
 		GetKernelObjectSecurity(protectedStartup.process.hProcess, DACL_SECURITY_INFORMATION, nullptr, 0, &savedSize);
 		std::vector<BYTE> savedSecurity(savedSize);
@@ -333,14 +353,30 @@ namespace
 			!AddAccessAllowedAce(acl, ACL_REVISION, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL, worldSid) ||
 			!InitializeSecurityDescriptor(&security, SECURITY_DESCRIPTOR_REVISION) ||
 			!SetSecurityDescriptorDacl(&security, TRUE, acl, FALSE) ||
-			!SetKernelObjectSecurity(protectedStartup.process.hProcess, DACL_SECURITY_INFORMATION, &security)) return false;
+			!SetKernelObjectSecurity(protectedStartup.process.hProcess, DACL_SECURITY_INFORMATION, &security))
+		{
+			std::fprintf(stderr, "Could not set fixture permissions: %lu\n", GetLastError());
+			return false;
+		}
 		Cleanup denied(policy);
 		denied.Poll();
 		const bool permissionReported = denied.GetStatus().failed == 1 && denied.GetStatus().closed == 0 &&
 			denied.GetStatus().lastError == ERROR_ACCESS_DENIED &&
 			WaitForSingleObject(protectedStartup.process.hProcess, 0) == WAIT_TIMEOUT;
 		if (!SetKernelObjectSecurity(protectedStartup.process.hProcess, DACL_SECURITY_INFORMATION,
-			reinterpret_cast<PSECURITY_DESCRIPTOR>(savedSecurity.data())) || !permissionReported) return false;
+			reinterpret_cast<PSECURITY_DESCRIPTOR>(savedSecurity.data())))
+		{
+			std::fprintf(stderr, "Could not restore fixture permissions: %lu\n", GetLastError());
+			return false;
+		}
+		if (!permissionReported)
+		{
+			const auto status = denied.GetStatus();
+			std::fprintf(stderr, "Expected access denied, failed=%lu closed=%lu error=%lu pending=%zu\n",
+				static_cast<DWORD>(status.failed), static_cast<DWORD>(status.closed), status.lastError,
+				static_cast<size_t>(denied.Pending()));
+			return false;
+		}
 		std::puts("termination permission denied: failure reported, no false confirmed exit");
 		return true;
 	}
