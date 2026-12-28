@@ -152,6 +152,8 @@ HRESULT ParaEngine::CParaXProcessor::UnLockDeviceObject()
 		}
 
 		m_asset->UnLock();
+		if (m_asset->TryGetModel())
+			m_asset->InvalidateInstanceBounds();
 	}
 	return S_OK;
 }

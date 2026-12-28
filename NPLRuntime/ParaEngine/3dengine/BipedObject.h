@@ -933,6 +933,7 @@ namespace ParaEngine
 		ParaXEntity* GetParaXEntity();
 	private:
 		int GetCharacterTechnique(SceneState* sceneState);
+		void BindModelAsset(AssetEntity* asset);
 
 		// -- data structuring
 		asset_ptr<AssetEntity>			m_pMultiAnimationEntity;
