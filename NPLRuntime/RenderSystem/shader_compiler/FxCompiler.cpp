@@ -23,7 +23,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <zlib.h>
-#include <d3dcompiler.h>
+#include "WindowsD3DCompiler.h"
 #include <d3d11shader.h>
 #include <d3d12shader.h>
 #include <dxcapi.h>
@@ -571,40 +571,6 @@ namespace ParaEngine
 			uint32_t componentType = 3; // D3D_REGISTER_COMPONENT_FLOAT32
 		};
 
-		using PFN_D3DCompile = HRESULT(WINAPI*)(
-			LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
-		using PFN_D3DReflect = HRESULT(WINAPI*)(
-			LPCVOID, SIZE_T, REFIID, void**);
-
-		struct D3DCompilerLoader
-		{
-			HMODULE hMod = nullptr;
-			PFN_D3DCompile pfnCompile = nullptr;
-			PFN_D3DReflect pfnReflect = nullptr;
-
-			D3DCompilerLoader()
-			{
-				const char* dllNames[] = { "d3dcompiler_47.dll", "d3dcompiler_46.dll", "d3dcompiler_43.dll" };
-				for (const char* name : dllNames)
-				{
-					hMod = ::LoadLibraryA(name);
-					if (hMod)
-						break;
-				}
-				if (hMod)
-				{
-					pfnCompile = reinterpret_cast<PFN_D3DCompile>(::GetProcAddress(hMod, "D3DCompile"));
-					pfnReflect = reinterpret_cast<PFN_D3DReflect>(::GetProcAddress(hMod, "D3DReflect"));
-				}
-			}
-		};
-
-		static D3DCompilerLoader& GetD3DCompiler()
-		{
-			static D3DCompilerLoader s_loader;
-			return s_loader;
-		}
-
 		bool CompileStageDXBC(
 			const std::string& hlslSource,
 			const std::string& sourceName,
@@ -618,10 +584,10 @@ namespace ParaEngine
 			if (outSigParams)
 				outSigParams->clear();
 			outStage = FxCompiledStage();
-			auto& d3dc = GetD3DCompiler();
+			const auto& d3dc = WindowsD3DCompiler::Get();
 			if (!d3dc.pfnCompile || !d3dc.pfnReflect)
 			{
-				outError = "d3dcompiler_47.dll not found on system";
+				outError = "No usable D3D compiler (47, 46 or 43) found";
 				return false;
 			}
 

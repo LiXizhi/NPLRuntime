@@ -5,7 +5,7 @@ import struct
 from tempfile import TemporaryDirectory
 import unittest
 
-from check_runtime_package import PE, audit
+from check_runtime_package import PE, audit, build_info
 
 
 def fixture(arch="x64", normal=None, delayed=None, legacy=False):
@@ -105,11 +105,85 @@ class RuntimePackageTests(unittest.TestCase):
     def test_win7_ignores_delay_loads_and_unrelated_strings(self):
         self.args.check_win7_imports = True
         for data in (named_imports("x64", [b"CopyFile2"], delayed=True),
+                     named_imports("x64", [b"EventSetInformation"], module=b"ADVAPI32", delayed=True),
+                     named_imports("x64", [b"RoInitialize"], module=b"api-ms-win-core-winrt-l1-1-0.dll", delayed=True),
                      named_imports("x64", [b"CreateFile2"], module=b"vendor.dll"),
+                     named_imports("x64", [b"CreateDXGIFactory1"], module=b"DXGI.dll"),
                      named_imports("x64", [6, b"CreateFile2Extra", b"GetSystemTimeAsFileTime"])):
             data[960:969] = b"CopyFile2"
             self.client.write_bytes(data)
             self.assertFalse(audit(self.args)["errors"])
+
+    def test_win7_plugin_imports(self):
+        self.args.check_win7_imports = True
+        for arch in ("x86", "x64"):
+            self.args.arch = arch
+            for module, symbol in ((b"ADVAPI32", b"EventSetInformation"), (b"dxgi.dll", b"CreateDXGIFactory2"),
+                                   (b"user32.dll", b"GetPointerInfo"), (b"dnsapi.dll", b"DnsQueryEx"),
+                                   (b"kernel32.dll", b"GetProcessMitigationPolicy")):
+                with self.subTest(arch=arch, module=module):
+                    self.client.write_bytes(named_imports(arch, [symbol], module=module, iat_only=True))
+                    errors = audit(self.args)["errors"]
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn(symbol.decode(), errors[0])
+                    self.assertIn(module.decode().lower(), errors[0])
+
+    def test_win7_missing_system_dll(self):
+        self.args.check_win7_imports = True
+        for name in (b"DCOMP.dll", b"api-ms-win-core-path-l1-1-0.dll", b"D3D12.dll"):
+            self.client.write_bytes(named_imports("x64", [6], module=name))
+            errors = audit(self.args)["errors"]
+            self.assertEqual(len(errors), 1)
+            self.assertIn(name.decode().lower(), errors[0])
+        (self.root / "d3d12.dll").write_bytes(fixture())
+        result = audit(self.args)
+        self.assertFalse(result["errors"])
+        self.assertTrue(any("bundled d3d12.dll" in w for w in result["warnings"]))
+
+    def test_win7_header_versions(self):
+        self.args.check_win7_imports = True
+        data = fixture()
+        struct.pack_into("<HH", data, 88 + 40, 10, 0)
+        struct.pack_into("<HH", data, 88 + 48, 6, 1)
+        self.client.write_bytes(data)
+        result = audit(self.args)
+        self.assertFalse(result["errors"])
+        self.assertTrue(any("PE OS version" in w for w in result["warnings"]))
+        struct.pack_into("<HH", data, 88 + 48, 6, 10)
+        (self.root / "d3dcompiler_47.dll").write_bytes(data)
+        result = audit(self.args)
+        self.assertFalse(result["errors"])
+        self.assertTrue(any("subsystem 6.10" in w for w in result["warnings"]))
+        self.client.write_bytes(data)
+        self.assertTrue(any("subsystem 6.10" in e for e in audit(self.args)["errors"]))
+        self.args.check_win7_imports = False
+        self.assertFalse(audit(self.args)["errors"])
+
+    def test_client_linker_including_plugins(self):
+        self.args.expect_client_linker = "14.44"
+        data = fixture()
+        struct.pack_into("BB", data, 88 + 2, 14, 44)
+        self.client.write_bytes(data)
+        (self.root / "d3dcompiler_47.dll").write_bytes(fixture())
+        (self.root / "plugins").mkdir()
+        cad = self.root / "plugins/nploce.dll"
+        cad.write_bytes(data)
+        self.assertFalse(audit(self.args)["errors"])
+        struct.pack_into("BB", data, 88 + 2, 14, 50)
+        cad.write_bytes(data)
+        errors = audit(self.args)["errors"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("plugins/nploce.dll", errors[0])
+        self.assertIn("14.50", errors[0])
+
+    def test_ninja_msvc_toolset(self):
+        (self.root / "CMakeCache.txt").write_text("CMAKE_GENERATOR:INTERNAL=Ninja\n")
+        compiler = self.root / "CMakeFiles" / "4.4" / "CMakeCXXCompiler.cmake"
+        compiler.parent.mkdir(parents=True)
+        for version, toolset in (("19.44.35224.0", "v143"), ("19.50.35717.0", "v145"), ("19.99.0", None)):
+            compiler.write_text('set(CMAKE_CXX_COMPILER_ID "MSVC")\n'
+                                f'set(CMAKE_CXX_COMPILER_VERSION "{version}")\n')
+            self.assertEqual(build_info(self.root)["toolset"], toolset)
 
     def test_invalid_win7_lookup_tables(self):
         self.args.check_win7_imports = True

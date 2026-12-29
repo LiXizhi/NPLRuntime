@@ -4,16 +4,21 @@ get_filename_component(OCE_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 get_filename_component(RT_ROOT "${OCE_ROOT}/../../.." ABSOLUTE)
 set(DEP "${OCE_ROOT}/NplOce-Deps/libs")
 set(SRC "${OCE_ROOT}/NplOce")
-set(LUA_LIB "${RT_ROOT}/build-win64/lib/Release/lua.lib" CACHE FILEPATH "Client x64 import library")
-
-if(NOT MSVC OR NOT MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64")
-    message(FATAL_ERROR "Windows x64 MSVC is required")
+if(MSVC AND MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64")
+    set(client_build build-win64)
+    set(plugin_dir bin64)
+elseif(MSVC AND MSVC_CXX_ARCHITECTURE_ID STREQUAL "X86")
+    set(client_build build-win32)
+    set(plugin_dir plugins)
+else()
+    message(FATAL_ERROR "Windows x86 or x64 MSVC is required")
 endif()
+set(LUA_LIB "${RT_ROOT}/${client_build}/lib/Release/lua.lib" CACHE FILEPATH "Matching client import library")
 if(NOT EXISTS "${DEP}/oce/CMakeLists.txt" OR NOT EXISTS "${SRC}/src/NplOceScripting.cpp")
     message(FATAL_ERROR "Clone NplOce and NplOce-Deps under ${OCE_ROOT} before building")
 endif()
 if(NOT EXISTS "${LUA_LIB}")
-    message(FATAL_ERROR "Build the x64 client first or provide -DLUA_LIB=<path to x64 lua.lib>")
+    message(FATAL_ERROR "Build the ${MSVC_CXX_ARCHITECTURE_ID} client first or provide -DLUA_LIB=<path to its lua.lib>")
 endif()
 find_path(BOOST_INCLUDE_DIR boost/version.hpp
     HINTS "${BOOST_ROOT}" ENV BOOST_ROOT "${RT_ROOT}/bin/boost"
@@ -68,4 +73,4 @@ target_link_libraries(nploce PRIVATE
     "${LUA_LIB}"
     harfbuzz freetype TKBO TKBool TKBRep TKernel TKFeat TKFillet TKG2d TKG3d TKGeomAlgo
     TKGeomBase TKHLR TKMath TKMesh TKOffset TKPrim TKShHealing TKTopAlgo TKXMesh)
-install(TARGETS nploce RUNTIME DESTINATION bin64 COMPONENT CAD)
+install(TARGETS nploce RUNTIME DESTINATION ${plugin_dir} COMPONENT CAD)

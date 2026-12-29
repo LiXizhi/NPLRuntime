@@ -5,7 +5,8 @@
 #include "d3d11/RenderDeviceD3D11.h"
 #include "rhi_core/WindowsAdapterSelection.h"
 #include "renderer/VertexDeclarationOpenGL.h"
-#include <d3dcompiler.h>
+#include "shader_compiler/WindowsD3DCompiler.h"
+#include <vector>
 #include <psapi.h>
 #include <algorithm>
 #include <chrono>
@@ -467,8 +468,34 @@ namespace
 	}
 }
 
+static bool CheckCompilerFallback()
+{
+	wchar_t system[MAX_PATH] = {};
+	UINT length = GetSystemDirectoryW(system, MAX_PATH);
+	if (!length || length >= MAX_PATH) return false;
+	std::vector<std::wstring> paths;
+	std::vector<std::wstring> expected;
+	for (auto name : {L"d3dcompiler_47.dll", L"d3dcompiler_46.dll", L"d3dcompiler_43.dll"})
+	{
+		expected.emplace_back(name);
+		expected.emplace_back(std::wstring(system) + L"\\" + name);
+	}
+	for (size_t success = 0; success <= expected.size(); ++success)
+	{
+		paths.clear();
+		bool found = WindowsD3DCompiler::Find([&](const wchar_t* path) {
+			paths.emplace_back(path);
+			return paths.size() == success;
+		});
+		if (found != (success != 0) || paths.size() != (success ? success : expected.size()) ||
+			!std::equal(paths.begin(), paths.end(), expected.begin())) return false;
+	}
+	return true;
+}
+
 int main(int argc, char** argv)
 {
+	if (!CheckCompilerFallback()) return 1;
 	WNDCLASSW cls = {};
 	cls.lpfnWndProc = DefWindowProcW;
 	cls.hInstance = GetModuleHandle(nullptr);

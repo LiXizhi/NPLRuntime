@@ -1,4 +1,4 @@
-// Windows x64 NPL entry for the standalone CAD plug-in.
+// Windows x86/x64 NPL entry for the standalone CAD plug-in.
 #include "PEtypes.h"
 #include "INPLRuntimeState.h"
 #include "NPLInterface.hpp"
@@ -7,7 +7,7 @@
 namespace ParaEngine { class ClassDescriptor; }
 
 extern "C" {
-__declspec(dllexport) const char* LibDescription() { return "ParaEngine NplOce x64"; }
+__declspec(dllexport) const char* LibDescription() { return sizeof(void*) == 8 ? "ParaEngine NplOce x64" : "ParaEngine NplOce x86"; }
 __declspec(dllexport) unsigned long LibVersion() { return 1; }
 __declspec(dllexport) int LibNumberClasses() { return 0; }
 __declspec(dllexport) ParaEngine::ClassDescriptor* LibClassDesc(int) { return nullptr; }

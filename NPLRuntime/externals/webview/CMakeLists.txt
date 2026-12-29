@@ -32,7 +32,6 @@ endif()
 target_include_directories(webview PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/${webview_arch}/include")
 target_link_libraries(webview PUBLIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/${webview_arch}/lib/WebView2LoaderStatic.lib"
-	dcomp.lib
 	urlmon.lib
 )
 
@@ -82,9 +81,17 @@ target_include_directories(ParaWebView PRIVATE
 )
 target_link_libraries(ParaWebView PRIVATE
 	"${CMAKE_CURRENT_SOURCE_DIR}/${webview_arch}/lib/WebView2LoaderStatic.lib"
-	dcomp.lib
 	urlmon.lib
 )
+
+# The bundled WebView2 loader imports an optional Windows 8 ETW API.
+# Resolve it at first use so Windows 7 can still load and probe the plugin.
+if(MSVC)
+	foreach(target IN ITEMS webview ParaWebView)
+		target_link_libraries(${target} PRIVATE delayimp)
+		target_link_options(${target} PRIVATE /DELAYLOAD:advapi32.dll)
+	endforeach()
+endif()
 
 ADD_CUSTOM_COMMAND(
 	TARGET ParaWebView

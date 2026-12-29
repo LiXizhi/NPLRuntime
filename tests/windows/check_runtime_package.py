@@ -12,8 +12,8 @@ The input is an unpacked directory. No input DLLs are loaded or modified.
 Release scans the full tree. Dev scans root files and plugins, allowing build
 tools and reporting stale files as warnings. Static checks cannot establish
 the minimum supported OS, signature validity, or actual runtime module paths.
---check-win7-imports screens only known incompatible named imports from
-kernel32.dll. It skips delay loads and cannot certify Windows 7 compatibility.
+--check-win7-imports screens PE versions and known incompatible load-time
+imports. It skips delay loads and cannot certify Windows 7 compatibility.
 """
 
 import argparse
@@ -31,7 +31,26 @@ OPTIONAL = {"mujoco.dll", "onnxruntime.dll", "physicsjolt.dll"}
 LOCAL_IMPORTS = {"lua.dll", "libcurl.dll", "parasqlite.dll", "parawebview.dll", "caudioengine.dll",
                  "paraengineclient.dll", "physicsbt.dll"}
 TOOLS = {"buildvm.exe", "minilua.exe", "embed-resource.exe", "parafxc.exe"}
-WIN7_INCOMPATIBLE = {"CreateFile2", "CopyFile2", "GetSystemTimePreciseAsFileTime"}
+# Selected Windows 8+ entry points from the client, its toolchain and plugins.
+# Match each function to its actual provider, never to strings in the image.
+WIN7_INCOMPATIBLE = {
+    "advapi32.dll": {"EventSetInformation"},
+    "dnsapi.dll": {"DnsCancelQuery", "DnsQueryEx"},
+    "dxgi.dll": {"CreateDXGIFactory2"},
+    "kernel32.dll": {"CreateFile2", "CopyFile2", "GetSystemTimePreciseAsFileTime",
+                     "GetProcessMitigationPolicy", "GetMachineTypeAttributes",
+                     "IsWow64Process2", "SetThreadDescription"},
+    "user32.dll": {"GetPointerInfo", "GetDpiForWindow", "GetSystemMetricsForDpi",
+                   "SetProcessDpiAwarenessContext"},
+}
+# These DLLs are not part of stock Windows 7. A bundled implementation
+# (e.g. D3D12on7) needs a separate compatibility and loader-path check.
+WIN7_NEW_MODULES = {
+    "dcomp.dll", "d3d12.dll", "shcore.dll", "combase.dll",
+    "api-ms-win-core-path-l1-1-0.dll", "api-ms-win-core-winrt-l1-1-0.dll",
+    "api-ms-win-core-winrt-error-l1-1-0.dll", "api-ms-win-core-winrt-error-l1-1-1.dll",
+    "api-ms-win-core-winrt-string-l1-1-0.dll",
+}
 
 
 class PE:
@@ -113,14 +132,21 @@ class PE:
     def win7_imports(self):
         thunk = struct.Struct("<I" if self.arch == "x86" else "<Q")
         ordinal = 1 << (8 * thunk.size - 1)
-        found = set()
+        found = {}
         for module, pos in self._import_descriptors(False):
-            if module.replace("\\", "/").split("/")[-1] not in ("kernel32.dll", "kernel32"):
+            module = module.replace("\\", "/").split("/")[-1]
+            if "." not in module:
+                module += ".dll"
+            if module in WIN7_NEW_MODULES:
+                found[module] = set()
+                continue
+            incompatible = WIN7_INCOMPATIBLE.get(module)
+            if not incompatible:
                 continue
             # OriginalFirstThunk may be absent. Use the on-disk IAT in that case.
             table = self.u32(pos) or self.u32(pos + 16)
             if not table:
-                raise ValueError("missing kernel32 import lookup table")
+                raise ValueError(f"missing {module} import lookup table")
             for i in range(65536):
                 entry = self.offset(table + i * thunk.size, thunk.size)
                 value, = thunk.unpack_from(self.data, entry)
@@ -128,14 +154,14 @@ class PE:
                     break
                 if value & ordinal:
                     if value & ~(ordinal | 0xffff):
-                        raise ValueError("invalid kernel32 import ordinal")
+                        raise ValueError(f"invalid {module} import ordinal")
                     continue
                 name = self._import_name(value, hint=2)
-                if name in WIN7_INCOMPATIBLE:
-                    found.add(name)
+                if name in incompatible:
+                    found.setdefault(module, set()).add(name)
             else:
-                raise ValueError("unterminated kernel32 import lookup table")
-        return sorted(found)
+                raise ValueError(f"unterminated {module} import lookup table")
+        return {module: sorted(names) for module, names in sorted(found.items())}
 
     def version(self):
         # RT_VERSION -> resource name -> language -> VS_VERSION_INFO
@@ -198,6 +224,14 @@ def build_info(directory):
                 compiler=found.get("ID"), version=found.get("VERSION"),
                 arch=found.get("ARCHITECTURE_ID") or opts.get("CMAKE_GENERATOR_PLATFORM"),
                 sdk=read(r"<WindowsTargetPlatformVersion>([^<]+)"), winnt=read(r"_WIN32_WINNT=(\w+)"))
+    # Ninja has no .vcxproj. Identify the selected MSVC compiler, not the
+    # Visual Studio installation hosting it (VS 2026 also ships v143).
+    if not info["toolset"] and info["compiler"] == "MSVC":
+        match = re.match(r"19\.(\d+)\.", info["version"] or "")
+        if match and 30 <= int(match[1]) <= 44:
+            info["toolset"] = "v143"
+        elif match and int(match[1]) in (50, 51):
+            info["toolset"] = "v145"
     info["switches"] = {key: opts.get(key) for key in (
         "PARAENGINE_CLIENT_DLL", "NPLRUNTIME_PHYSICS", "NPLRUNTIME_PHYSICS_BT", "NPLRUNTIME_PHYSICS_JOLT",
         "NPLRUNTIME_MUJOCO", "NPLRUNTIME_ONNXRUNTIME", "NPLRUNTIME_PREBUILT_MUJOCO_REQUIRES_AVX",
@@ -208,6 +242,7 @@ def build_info(directory):
 def audit(args):
     root = args.directory.resolve()
     dev = args.mode == "dev"
+    check_win7 = getattr(args, "check_win7_imports", False)
     errors, warnings, records, build = [], [], {}, {}
     stale = warnings if dev else errors
     report = dict(mode=args.mode, root=str(root), arch=args.arch, build=build,
@@ -282,15 +317,17 @@ def audit(args):
             with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
                 image = PE(data)
                 item = records[relative] = image.record()
-                if getattr(args, "check_win7_imports", False):
-                    incompatible = image.win7_imports()
-                    if incompatible:
-                        errors.append(f"{relative}: kernel32.dll imports unavailable on Windows 7: {', '.join(incompatible)}")
+                if check_win7:
+                    item["win7_imports"] = image.win7_imports()
         except (ValueError, struct.error, OSError) as exc:
             errors.append(f"{relative}: {exc}")
             continue
         if item["arch"] != args.arch:
             errors.append(f"{relative}: expected {args.arch}, found {item['arch']}")
+        linker = getattr(args, "expect_client_linker", None)
+        # The SDK redistributable is copied unchanged, not linked by the client build.
+        if linker and relative.lower() != "d3dcompiler_47.dll" and item["linker"] != linker:
+            errors.append(f"{relative}: expected client linker {linker}, found {item['linker']}")
         for kind in ("imports", "delay"):
             for imported in item[kind]:
                 module = imported.replace("\\", "/").split("/")[-1].replace("_d.dll", ".dll")
@@ -300,6 +337,22 @@ def audit(args):
                     errors.append(f"{relative}: {kind} disabled {imported}")
                 if module in LOCAL_IMPORTS:
                     needed.add(module)
+    if check_win7:
+        for path, item in records.items():
+            # The executable subsystem version sets the minimum Windows
+            # version. Newer header versions on DLLs alone are inconclusive.
+            if tuple(map(int, item["subsystem"].split("."))) > (6, 1):
+                issues = errors if path.lower().endswith(".exe") else warnings
+                issues.append(f"{path}: subsystem {item['subsystem']} exceeds Windows 7 (6.1)")
+            elif tuple(map(int, item["os"].split("."))) > (6, 1):
+                warnings.append(f"{path}: PE OS version {item['os']} exceeds Windows 7 (6.1)")
+            for module, names in item.get("win7_imports", {}).items():
+                if names:
+                    errors.append(f"{path}: {module} imports unavailable on Windows 7: {', '.join(names)}")
+                elif module in present:
+                    warnings.append(f"{path}: verify bundled {module} compatibility and loading on Windows 7")
+                else:
+                    errors.append(f"{path}: imports {module}, not provided by Windows 7")
     for name in sorted(needed - present):
         errors.append(f"imported client dependency absent from root: {name}")
     for name, enabled in expected.items():
@@ -334,8 +387,10 @@ def main():
     parser.add_argument("--require", action="append", default=[], metavar="NAME", help="additional required root EXE or DLL")
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--expect-toolset")
+    parser.add_argument("--expect-client-linker",
+                        help="check EXE and DLL linker versions, excluding the SDK d3dcompiler_47.dll")
     parser.add_argument("--check-win7-imports", action="store_true",
-                        help="flag known Windows 7 incompatible static kernel32.dll imports")
+                        help="flag known Windows 7 incompatible load-time imports and PE versions")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     report = audit(args)

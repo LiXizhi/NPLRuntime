@@ -7,6 +7,7 @@
 #include <windowsx.h>
 #include <VersionHelpers.h>
 #include "webview.h"
+#include "WebViewCompatibility.h"
 
 #include <unordered_map>
 #include <vector>
@@ -14,6 +15,10 @@
 
 extern void WriteLog(const char* sFormat, ...);
 extern std::string WStringToString(std::wstring wstr);
+
+#if defined(_MSC_VER)
+extern "C" const PfnDliHook __pfnDliFailureHook2 = WebViewCompatibility::OnDelayLoadFailure;
+#endif
 
 static std::unordered_map<HWND, WebView*> s_hwndToWebView;
 static std::unordered_map<HWND, WNDPROC> s_parentOrigProc;
@@ -211,6 +216,7 @@ bool WebView::SetWnd(HWND hWnd)
 		m_webview = nullptr;
 	}
 	m_hWnd = hWnd;
+	PrepareComposition();
 	return CreateWebView(m_hWnd);
 }
 
@@ -334,6 +340,8 @@ bool WebView::Create(HINSTANCE hInstance, HWND hParentWnd, const std::wstring& u
 	static const char* s_szTitle = "ParaCraftWebView";
 	std::thread([this, hInstance, hParentWnd]() -> bool {
 		CoInitialize(NULL);
+		// Choose the regular child window before setting popup-only styles.
+		PrepareComposition();
 
 		WNDCLASSEXA wcex = {};
 		wcex.cbSize = sizeof(WNDCLASSEXA);
@@ -557,10 +565,8 @@ void WebView::SetPosition(int x, int y, int w, int h, bool bUpdateWndPosition)
 	{
 		m_webview_controller->put_Bounds(bounds);
 	}
-	if (m_dcomp_device)
-	{
-		m_dcomp_device->Commit();
-	}
+	if (auto composition = std::atomic_load(&m_composition))
+		composition->device->Commit();
 }
 
 void WebView::SetOnCreateCallback(std::function<void()> callback)
@@ -587,9 +593,7 @@ void WebView::Destroy()
 		m_webview_controller = nullptr;
 	}
 	m_composition_controller = nullptr;
-	m_dcomp_visual = nullptr;
-	m_dcomp_target = nullptr;
-	m_dcomp_device = nullptr;
+	std::atomic_store(&m_composition, std::shared_ptr<Composition>{});
 	m_webview = nullptr;
 	m_navigated_url.clear();
 	m_bShow = false;
@@ -662,42 +666,59 @@ bool WebView::CreateWebView(HWND hWnd)
 	return SUCCEEDED(ok);
 }
 
+void WebView::PrepareComposition()
+{
+	// A repeated Start may change the requested mode while this window opens.
+	// Choose its actual mode once, before selecting the window styles.
+	if (std::atomic_load(&m_composition))
+		return;
+	if (!m_requestTransparency)
+	{
+		m_bTransparent = false;
+		return;
+	}
+	auto composition = std::make_shared<Composition>();
+	composition->module.reset(LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+	m_bTransparent = WebViewCompatibility::TryCreateDevice(composition->module.get(), composition->device.put());
+	if (m_bTransparent)
+		std::atomic_store(&m_composition, std::move(composition));
+	else
+	{
+		WriteLog("ParaWebView: DirectComposition unavailable, using windowed WebView2\n");
+	}
+}
+
 bool WebView::CreateCompositionWebView(HWND hWnd)
 {
-	HRESULT hr = DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&m_dcomp_device));
-	if (FAILED(hr))
-	{
-		WriteLog("error: WebView DCompositionCreateDevice FAILED\n");
-		if (m_on_created_callback != nullptr)
-			m_on_created_callback();
+	// Destroy may release the window's reference while WebView2 is starting.
+	auto composition = std::atomic_load(&m_composition);
+	if (!composition || !composition->device)
 		return false;
-	}
-
-	hr = m_dcomp_device->CreateTargetForHwnd(hWnd, TRUE, &m_dcomp_target);
-	if (FAILED(hr))
+	HRESULT hr = composition->device->CreateTargetForHwnd(hWnd, TRUE, &composition->target);
+	if (FAILED(hr) || !composition->target)
 	{
 		WriteLog("error: WebView CreateTargetForHwnd FAILED\n");
-		if (m_on_created_callback != nullptr)
-			m_on_created_callback();
 		return false;
 	}
 
-	hr = m_dcomp_device->CreateVisual(&m_dcomp_visual);
-	if (FAILED(hr))
+	hr = composition->device->CreateVisual(&composition->visual);
+	if (FAILED(hr) || !composition->visual)
 	{
 		WriteLog("error: WebView CreateVisual FAILED\n");
-		if (m_on_created_callback != nullptr)
-			m_on_created_callback();
 		return false;
 	}
 
-	m_dcomp_target->SetRoot(m_dcomp_visual.get());
+	if (FAILED(composition->target->SetRoot(composition->visual.get())))
+		return false;
 
+	const std::weak_ptr<Composition> pending = composition;
 	std::wstring user_data_folder = m_user_data_folder.empty() ? GetCacheDirectory() : m_user_data_folder;
 	auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
 	options->put_AdditionalBrowserArguments(L"--enable-features=AllowAutoplay --autoplay-policy=no-user-gesture-required --disable-background-media-suspend --disable-features=BackgroundVideoTrackOptimization,CalculateNativeWinOcclusion");
 	hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, user_data_folder.c_str(), options.Get(),
-		Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([hWnd, this](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
+		Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([hWnd, this, pending](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
+			if (pending.expired())
+				return E_ABORT;
 			if (FAILED(result) || !env)
 			{
 				WriteLog("error: ParaWebView failed to call CreateCoreWebView2EnvironmentWithOptions\n");
@@ -711,7 +732,9 @@ bool WebView::CreateCompositionWebView(HWND hWnd)
 			if (FAILED(hr) || !env3)
 			{
 				return env->CreateCoreWebView2Controller(hWnd,
-					Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([hWnd, this](HRESULT, ICoreWebView2Controller* controller) -> HRESULT {
+					Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([hWnd, this, pending](HRESULT, ICoreWebView2Controller* controller) -> HRESULT {
+						if (pending.expired())
+							return E_ABORT;
 						if (controller == nullptr)
 						{
 							if (m_on_created_callback != nullptr)
@@ -726,8 +749,14 @@ bool WebView::CreateCompositionWebView(HWND hWnd)
 			}
 
 			return env3->CreateCoreWebView2CompositionController(hWnd,
-				Callback<ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler>([hWnd, this](HRESULT, ICoreWebView2CompositionController* compositionController) -> HRESULT {
-					if (compositionController == nullptr)
+				Callback<ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler>([hWnd, this, pending](HRESULT, ICoreWebView2CompositionController* compositionController) -> HRESULT {
+					auto active = pending.lock();
+					if (!active)
+						return E_ABORT;
+					if (!compositionController ||
+						FAILED(compositionController->put_RootVisualTarget(active->visual.get())) ||
+						FAILED(compositionController->QueryInterface(IID_PPV_ARGS(&m_webview_controller))) ||
+						!m_webview_controller || FAILED(m_webview_controller->get_CoreWebView2(&m_webview)) || !m_webview)
 					{
 						if (m_on_created_callback != nullptr)
 							m_on_created_callback();
@@ -735,9 +764,6 @@ bool WebView::CreateCompositionWebView(HWND hWnd)
 					}
 
 					m_composition_controller = compositionController;
-					m_composition_controller->put_RootVisualTarget(m_dcomp_visual.get());
-					m_composition_controller->QueryInterface(IID_PPV_ARGS(&m_webview_controller));
-					m_webview_controller->get_CoreWebView2(&m_webview);
 
 					wil::com_ptr<ICoreWebView2Controller2> controller2;
 					if (SUCCEEDED(m_webview_controller->QueryInterface(IID_PPV_ARGS(&controller2))) && controller2)
@@ -746,7 +772,7 @@ bool WebView::CreateCompositionWebView(HWND hWnd)
 						controller2->put_DefaultBackgroundColor(bgColor);
 					}
 
-					m_dcomp_device->Commit();
+					active->device->Commit();
 					s_hwndToWebView[hWnd] = this;
 
 					EventRegistrationToken cursorToken;

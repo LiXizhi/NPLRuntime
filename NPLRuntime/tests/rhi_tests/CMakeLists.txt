@@ -44,6 +44,12 @@ if(NOT EMSCRIPTEN)
 endif()
 
 if(WIN32)
+    if(MSVC AND TARGET ParaWebView)
+        add_executable(test_webview_compat test_webview_compat.cpp)
+        target_include_directories(test_webview_compat PRIVATE "${PROJECT_SOURCE_DIR}/externals/webview")
+        add_test(NAME windows_webview_compat_unit COMMAND test_webview_compat)
+    endif()
+
     find_program(NPL_POWERSHELL_EXE NAMES powershell pwsh REQUIRED)
     if(TARGET ParaApplyWaiter)
         find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
