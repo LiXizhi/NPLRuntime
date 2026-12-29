@@ -1564,7 +1564,10 @@ namespace ParaEngine
 				uint32_t time = CGlobals::GetSceneState()->GetGlobalTime();
 				float lightIntensity = 1.f;
 				if (bColorAnimate)
-					lightIntensity = abs(sin(time * 0.0015f)) * 0.4f;
+				{
+					// Smooth, slow breathing pulse (~5.2s cycle, 0.14..0.30) instead of a sharp abs(sin) flash to 0.
+					lightIntensity = 0.14f + 0.16f * (0.5f + 0.5f * sinf(time * 0.0012f));
+				}
 
 				Vector4 vLightParams(lightIntensity, 0, 0, 0);
 				pEffect->setParameter(CEffectFile::k_ConstVector0, (const void*)(&vLightParams));
