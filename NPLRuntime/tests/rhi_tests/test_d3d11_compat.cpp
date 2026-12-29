@@ -42,6 +42,18 @@ namespace ParaEngine
 				!device.Clear(true, true, false) || !device.EndScene() || !device.Present())
 				return false;
 
+			// A flip Present unbinds the back buffer. Verify the actual D3D
+			// binding across consecutive frames, including after a resize.
+			for (int i = 0; i < 3; ++i)
+			{
+				if (!device.BeginScene()) return false;
+				ComPtr<ID3D11RenderTargetView> bound;
+				device.m_context->OMGetRenderTargets(1, bound.GetAddressOf(), nullptr);
+				if (!bound || bound.Get() != device.m_defaultRTV.Get() ||
+					!device.Clear(true, true, false) || !device.EndScene() || !device.Present())
+					return false;
+			}
+
 			// Inject a failing HRESULT, never reset the user's display driver.
 			if (device.CheckDeviceLost(E_OUTOFMEMORY, "test allocation") ||
 				!device.CheckDeviceLost(error, "test removal") ||
@@ -66,8 +78,12 @@ namespace
 	class TestWindow final : public IRenderWindow
 	{
 	public:
-		HWND hwnd = CreateWindowW(L"STATIC", L"D3D11 input test", WS_POPUP, 0, 0, Side, Side,
-			nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+		explicit TestWindow(bool standalone)
+		{
+			hwnd = CreateWindowW(standalone ? L"ParaWorld" : L"STATIC", L"D3D11 input test",
+				WS_POPUP, 0, 0, Side, Side, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+		}
+		HWND hwnd = nullptr;
 		~TestWindow() { if (hwnd) DestroyWindow(hwnd); }
 		unsigned GetWidth() const override { return Side; }
 		unsigned GetHeight() const override { return Side; }
@@ -405,7 +421,9 @@ namespace
 
 	int Run(bool warp, bool prefer, unsigned latency, EffectPack* pack = nullptr)
 	{
-		TestWindow window;
+		// Exercise the native client, a foreign HWND and the legacy opt-out.
+		TestWindow window(latency != 1);
+		::SetEnvironmentVariableA("PE_D3D11_WARP_FLIP", latency == 2 ? "0" : nullptr);
 		if (!window.hwnd) return 77;
 		::SetEnvironmentVariableA("PE_D3D11_TRACE", "1");
 		::SetEnvironmentVariableA("PE_D3D11_PREFER_VRAM", prefer || warp ? "1" : nullptr);
@@ -421,6 +439,15 @@ namespace
 		if (!device) return latency ? 1 : 77;
 		auto& d3d = static_cast<RenderDeviceD3D11&>(*device);
 		if (d3d.GetCaps().isSoftwareAdapter != warp || !CheckMemory(d3d.GetD3DDevice())) return 1;
+		DXGI_SWAP_CHAIN_DESC swap = {};
+		if (FAILED(d3d.GetSwapChain()->GetDesc(&swap))) return 1;
+		const bool flip = swap.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD;
+		std::printf("swap effect=%s\n", flip ? "FLIP_DISCARD" : "DISCARD");
+		bool eligible = warp && !latency;
+#ifdef _WIN64
+		eligible = false;
+#endif
+		if (!eligible && swap.SwapEffect != DXGI_SWAP_EFFECT_DISCARD) return 1;
 		if (!CheckSelfPaint(d3d)) return 1;
 		if (pack) return CheckFL93(d3d, *pack) ? 0 : 1;
 		if (d3d.GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0) return 77;
@@ -446,6 +473,11 @@ namespace
 
 int main(int argc, char** argv)
 {
+	WNDCLASSW cls = {};
+	cls.lpfnWndProc = DefWindowProcW;
+	cls.hInstance = GetModuleHandle(nullptr);
+	cls.lpszClassName = L"ParaWorld";
+	if (!RegisterClassW(&cls)) return 1;
 	if (argc >= 5 && !std::strcmp(argv[1], "--d3d11-fl93"))
 	{
 		const bool warp = !std::strcmp(argv[2], "--warp");

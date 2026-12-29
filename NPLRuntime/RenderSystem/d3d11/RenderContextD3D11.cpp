@@ -10,7 +10,8 @@
 #endif
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_4.h>
+#include <cwchar>
 #include <wrl/client.h>
 #include "D3D11Options.h"
 #include "WindowsAdapterSelection.h"
@@ -24,6 +25,27 @@ namespace ParaEngine
 {
 	namespace
 	{
+#ifndef _WIN64
+		// Only the standalone client owns all drawing to its HWND. A flip chain
+		// cannot share presentation with GDI or another renderer in an embedder.
+		bool TryWarpFlip(HWND window, IDXGIFactory* factory)
+		{
+			if ((::GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD) ||
+				(::GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_LAYERED | WS_EX_COMPOSITED)))
+				return false;
+			char option[2] = {};
+			if (::GetEnvironmentVariableA("PE_D3D11_WARP_FLIP", option, sizeof(option)) == 1 && option[0] == '0')
+				return false;
+			WCHAR name[64] = {};
+			if (!::GetClassNameW(window, name, ARRAYSIZE(name)) || std::wcscmp(name, L"ParaWorld") != 0)
+				return false;
+
+			// FLIP_DISCARD needs DXGI 1.4. Older Windows keeps the blt model.
+			ComPtr<IDXGIFactory4> modern;
+			return SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&modern)));
+		}
+#endif
+
 		bool HasCommandLineFlag(const char* flag)
 		{
 			const char* cmd = ::GetCommandLineA();
@@ -256,40 +278,65 @@ namespace ParaEngine
 		scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 		scDesc.BufferDesc.RefreshRate.Numerator = 60;
 		scDesc.BufferDesc.RefreshRate.Denominator = 1;
-		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
 		scDesc.OutputWindow = hWnd;
 		scDesc.SampleDesc.Count = sampleCount;
 		scDesc.SampleDesc.Quality = sampleQuality;
 		scDesc.Windowed = cfg.isWindowed ? TRUE : FALSE;
-		scDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 		scDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
 
-		ComPtr<IDXGISwapChain> swapChain;
-		hr = dxgiFactory->CreateSwapChain(device.Get(), &scDesc, swapChain.GetAddressOf());
-		if (FAILED(hr))
-		{
-			// Retry without SHADER_INPUT on strict drivers / FL 9_3
-			scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		// Legacy DISCARD copies the back buffer on presentation. With WARP
+		// those copies compete with CPU rasterization. BeginScene rebinds the
+		// default RTV every frame, including after a flip has unbound it.
+		auto createChain = [&](DXGI_SWAP_EFFECT effect) -> RenderDeviceD3D11* {
+			scDesc.SwapEffect = effect;
+			scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
+			ComPtr<IDXGISwapChain> swapChain;
 			hr = dxgiFactory->CreateSwapChain(device.Get(), &scDesc, swapChain.GetAddressOf());
-		}
-		if (FAILED(hr) || !swapChain)
-		{
-			OUTPUT_LOG("ERROR: IDXGIFactory::CreateSwapChain failed (hr=0x%08X)\n", static_cast<unsigned int>(hr));
+			if (FAILED(hr) && effect == DXGI_SWAP_EFFECT_DISCARD)
+			{
+				// Retry without SHADER_INPUT on strict drivers / FL 9_3.
+				scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+				hr = dxgiFactory->CreateSwapChain(device.Get(), &scDesc, swapChain.ReleaseAndGetAddressOf());
+			}
+			if (FAILED(hr) || !swapChain)
+				return nullptr;
+
+			dxgiFactory->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER);
+			auto* result = new RenderDeviceD3D11(device.Get(), context.Get(), swapChain.Get(), achievedFL, usingWarp, adapterName);
+			if (result->ResizeSwapChain(width, height, cfg.isWindowed))
+				return result;
+			delete result;
 			return nullptr;
-		}
+		};
 
-		dxgiFactory->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER);
-
-		auto* rhiDevice = new RenderDeviceD3D11(device.Get(), context.Get(), swapChain.Get(), achievedFL, usingWarp, adapterName);
-		if (!rhiDevice->ResizeSwapChain(width, height, cfg.isWindowed))
+		RenderDeviceD3D11* rhiDevice = nullptr;
+#ifndef _WIN64
+		if (usingWarp && cfg.isWindowed && sampleCount == 1 && TryWarpFlip(hWnd, dxgiFactory.Get()))
 		{
-			delete rhiDevice;
+			rhiDevice = createChain(DXGI_SWAP_EFFECT_FLIP_DISCARD);
+			if (!rhiDevice)
+			{
+				// D3D11 defers destruction. Retire any partially created flip
+				// chain before reusing the same HWND for the compatibility path.
+				context->ClearState();
+				context->Flush();
+				OUTPUT_LOG("ParaRHI D3D11 WARP: flip initialization failed, retrying DISCARD\n");
+			}
+		}
+#endif
+		if (!rhiDevice)
+			rhiDevice = createChain(DXGI_SWAP_EFFECT_DISCARD);
+		if (!rhiDevice)
+		{
+			if (FAILED(hr))
+				OUTPUT_LOG("ERROR: IDXGIFactory::CreateSwapChain failed (hr=0x%08X)\n", static_cast<unsigned int>(hr));
 			return nullptr;
 		}
 
 		const unsigned requested = D3D11Options::Option("PE_D3D11_FRAME_LATENCY");
 		if (requested || D3D11Options::Option("PE_D3D11_TRACE") == 1)
 		{
+			OUTPUT_LOG("ParaRHI D3D11 swap effect: %s\n", scDesc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD ? "FLIP_DISCARD" : "DISCARD");
 			ComPtr<IDXGIDevice1> queue;
 			UINT before = 0, after = 0;
 			HRESULT result = device.As(&queue);
