@@ -505,6 +505,9 @@ namespace ParaEngine
 	{
 		const bool wasActive = m_bActive;
 		CParaEngineAppBase::ActivateApp(bActivate);
+#ifndef _WIN64
+		if (!bActivate) m_warpPriority.Reset();
+#endif
 
 		if (m_pGUIRoot.get())
 		{
@@ -1432,6 +1435,8 @@ namespace ParaEngine
 			::timeEndPeriod(1);
 #ifdef _WIN64
 		UpdateFrameThreadPriority(false);
+#else
+		m_warpPriority.Reset();
 #endif
 		m_graphicsRecovery->StopWatching();
 		// Closing normally before the world loads, such as at the login screen, is not a failed launch.
@@ -1527,6 +1532,19 @@ namespace ParaEngine
 #ifdef _WIN64
 		UpdateFrameThreadPriority(bHasNativeWindow && !m_bIsExternalWindow && IsAppActive() &&
 			getRenderEnabled() && !m_profileUnlimitedFPS && GetRefreshTimer() > 0.f && GetRefreshTimer() <= 0.1f);
+#else
+		static const bool enableWarpPriority = [] {
+			char value[2] = {};
+			return ::GetEnvironmentVariableA("PE_D3D11_WARP_PRIORITY", value, sizeof(value)) != 1 || value[0] != '0';
+		}();
+		const bool interactiveWarp = enableWarpPriority && bHasNativeWindow && !m_bIsExternalWindow &&
+			m_pRenderDevice && m_pRenderDevice->GetBackendType() == ERHIBackend::D3D11 &&
+			m_pRenderDevice->GetCaps().isSoftwareAdapter && getRenderEnabled() && Is3DRenderingEnabled() &&
+			!m_profileUnlimitedFPS && GetRefreshTimer() > 0.f && GetRefreshTimer() <= 0.034f && AppHasFocus();
+		const bool wasRaised = m_warpPriority.Raised();
+		m_warpPriority.Update(interactiveWarp, frameStart);
+		if (wasRaised != m_warpPriority.Raised())
+			OUTPUT_LOG("ParaRHI Win32 WARP frame priority: raised=%d\n", int(m_warpPriority.Raised()));
 #endif
 		if (m_watch)
 		{

@@ -48,6 +48,58 @@ namespace
     InjectFailure::Fault InjectFailure::fault = InjectFailure::Fault::Create;
     unsigned InjectFailure::attempts = 0;
 
+    struct TestPriority
+    {
+        static DWORD value;
+        static bool fail;
+        static DWORD Get() { return value; }
+        static bool Set(DWORD priority)
+        {
+            if (fail) return false;
+            value = priority;
+            return true;
+        }
+    };
+    DWORD TestPriority::value = NORMAL_PRIORITY_CLASS;
+    bool TestPriority::fail = false;
+
+    bool TestWarpPriority()
+    {
+        WarpFramePriority<TestPriority> policy;
+        auto tick = [&](int ms, bool active = true) {
+            policy.Update(active, Clock::time_point{} + seconds(1) + milliseconds(ms));
+            return policy.Raised();
+        };
+        // A lone stall, stable 30 FPS or time spent out of focus do not arm it.
+        if (tick(0) || tick(471) || tick(504) || tick(1600) || tick(1670, false) || tick(3000)) return false;
+        if (tick(3060) || !tick(3120) || TestPriority::value != ABOVE_NORMAL_PRIORITY_CLASS) return false;
+        for (int ms = 3140; ms < 8120; ms += 20)
+            if (!tick(ms)) return false;
+        if (tick(8120) || TestPriority::value != NORMAL_PRIORITY_CLASS) return false;
+        if (tick(8180) || !tick(8240) || tick(8250, false) || TestPriority::value != NORMAL_PRIORITY_CLASS) return false;
+
+        TestPriority::value = BELOW_NORMAL_PRIORITY_CLASS;
+        if (tick(9000) || tick(9060) || tick(9130) || TestPriority::value != BELOW_NORMAL_PRIORITY_CLASS) return false;
+        policy.Reset();
+        TestPriority::value = NORMAL_PRIORITY_CLASS;
+        TestPriority::fail = true;
+        if (tick(10000) || tick(10060) || tick(10120)) return false;
+        policy.Reset();
+        TestPriority::fail = false;
+        if (tick(11000) || tick(11060) || !tick(11120)) return false;
+        TestPriority::value = IDLE_PRIORITY_CLASS;
+        policy.Reset();
+        if (policy.Raised() || TestPriority::value != IDLE_PRIORITY_CLASS) return false;
+        TestPriority::value = NORMAL_PRIORITY_CLASS;
+        if (tick(12000) || tick(12060) || !tick(12120)) return false;
+        TestPriority::fail = true;
+        policy.Reset();
+        if (!policy.Raised()) return false;
+        TestPriority::fail = false;
+        policy.Reset();
+        return !policy.Raised() && TestPriority::value == NORMAL_PRIORITY_CLASS;
+    }
+
     bool TestClickPacing()
     {
         ClickPacing pacing;
@@ -252,7 +304,7 @@ int main(int argc, char** argv)
         return Benchmark(Mode::HighResolution);
     if (argc == 2 && std::strcmp(argv[1], "--benchmark-normal") == 0)
         return Benchmark(Mode::Normal);
-    if (!TestClickPacing() || !TestWindowsTimers() || !TestWindowsTrace())
+    if (!TestWarpPriority() || !TestClickPacing() || !TestWindowsTimers() || !TestWindowsTrace())
     {
         std::fprintf(stderr, "Windows deadline, timer failure, stop or presentation trace check failed.\n");
         return 1;
