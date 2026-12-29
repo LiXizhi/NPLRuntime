@@ -42,8 +42,7 @@ namespace ParaEngine
 				!device.Clear(true, true, false) || !device.EndScene() || !device.Present())
 				return false;
 
-			// A flip Present unbinds the back buffer. Verify the actual D3D
-			// binding across consecutive frames, including after a resize.
+			// Verify the actual D3D binding across consecutive frames after a resize.
 			for (int i = 0; i < 3; ++i)
 			{
 				if (!device.BeginScene()) return false;
@@ -421,9 +420,8 @@ namespace
 
 	int Run(bool warp, bool prefer, unsigned latency, EffectPack* pack = nullptr)
 	{
-		// Exercise the native client, a foreign HWND and the legacy opt-out.
+		// Both the standalone client and an embedded renderer must use DISCARD.
 		TestWindow window(latency != 1);
-		::SetEnvironmentVariableA("PE_D3D11_WARP_FLIP", latency == 2 ? "0" : nullptr);
 		if (!window.hwnd) return 77;
 		::SetEnvironmentVariableA("PE_D3D11_TRACE", "1");
 		::SetEnvironmentVariableA("PE_D3D11_PREFER_VRAM", prefer || warp ? "1" : nullptr);
@@ -440,14 +438,12 @@ namespace
 		auto& d3d = static_cast<RenderDeviceD3D11&>(*device);
 		if (d3d.GetCaps().isSoftwareAdapter != warp || !CheckMemory(d3d.GetD3DDevice())) return 1;
 		DXGI_SWAP_CHAIN_DESC swap = {};
-		if (FAILED(d3d.GetSwapChain()->GetDesc(&swap))) return 1;
-		const bool flip = swap.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD;
-		std::printf("swap effect=%s\n", flip ? "FLIP_DISCARD" : "DISCARD");
-		bool eligible = warp && !latency;
-#ifdef _WIN64
-		eligible = false;
-#endif
-		if (!eligible && swap.SwapEffect != DXGI_SWAP_EFFECT_DISCARD) return 1;
+		if (FAILED(d3d.GetSwapChain()->GetDesc(&swap)) || swap.SwapEffect != DXGI_SWAP_EFFECT_DISCARD)
+		{
+			std::fprintf(stderr, "D3D11 expected a DISCARD swap chain (warp=%d, latency=%u)\n", warp, latency);
+			return 1;
+		}
+		std::printf("D3D11 swap effect=DISCARD\n");
 		if (!CheckSelfPaint(d3d)) return 1;
 		if (pack) return CheckFL93(d3d, *pack) ? 0 : 1;
 		if (d3d.GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0) return 77;
