@@ -71,8 +71,9 @@ namespace WindowsFramePacing
 
 	// Win32 WARP rasterizes on CPU workers. Raising just the main thread can
 	// leave it blocked in Present, or move the stall to the next frame's wake.
-	// Require two slow frames in a second. Yield back to the normal class once
-	// the client has gone five seconds without repeated stalls.
+	// Two slow frames in a second allow one five-second boost. A slow CPU
+	// may never meet its frame budget, so give other applications at least
+	// five seconds at normal priority before measuring another burst.
 	template<class Priority = ProcessPriority>
 	class WarpFramePriority
 	{
@@ -102,7 +103,17 @@ namespace WindowsFramePacing
 		void Update(bool eligible, Clock::time_point now)
 		{
 			if (!eligible) { Reset(); return; }
-			if (optedOut) return;
+			if (optedOut || now < until) return;
+			if (raised)
+			{
+				Restore();
+				if (!raised)
+				{
+					previous = firstSlow = {};
+					until = now + std::chrono::seconds(5);
+				}
+				return;
+			}
 			const bool slow = previous != Clock::time_point{} && now - previous >= std::chrono::milliseconds(50);
 			previous = now;
 			if (slow)
@@ -112,15 +123,11 @@ namespace WindowsFramePacing
 				else
 				{
 					firstSlow = {};
-					until = now + std::chrono::seconds(5);
-					if (!raised)
-					{
-						raised = Priority::Get() == NORMAL_PRIORITY_CLASS && Priority::Set(ABOVE_NORMAL_PRIORITY_CLASS);
-						optedOut = !raised;
-					}
+					raised = Priority::Get() == NORMAL_PRIORITY_CLASS && Priority::Set(ABOVE_NORMAL_PRIORITY_CLASS);
+					optedOut = !raised;
+					if (raised) until = now + std::chrono::seconds(5);
 				}
 			}
-			if (raised && now >= until) Restore();
 		}
 	};
 

@@ -36,6 +36,26 @@ def fixture(arch="x64", normal=None, delayed=None, legacy=False):
     return data
 
 
+def named_imports(arch, names, module=b"KERNEL32.DLL", delayed=False, iat_only=False):
+    data = fixture(arch, delayed=module) if delayed else fixture(arch, normal=module)
+    thunk = struct.Struct("<I" if arch == "x86" else "<Q")
+    if delayed:
+        struct.pack_into("<I", data, 576 + 16, 0x1080)
+    else:
+        struct.pack_into("<I", data, 512, 0 if iat_only else 0x1080)
+        struct.pack_into("<I", data, 512 + 16, 0x1080)
+    cursor = 800
+    for i, name in enumerate(names):
+        if isinstance(name, int):
+            value = (1 << (8 * thunk.size - 1)) | name
+        else:
+            value = 0x1000 + cursor - 512
+            data[cursor + 2:cursor + 2 + len(name)] = name
+            cursor += (len(name) + 4) & ~1
+        thunk.pack_into(data, 640 + i * thunk.size, value)
+    return data
+
+
 class RuntimePackageTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -66,6 +86,38 @@ class RuntimePackageTests(unittest.TestCase):
         result = audit(self.args)
         self.assertFalse(result["errors"])
         self.assertTrue(any("bin64" in warning for warning in result["warnings"]))
+
+    def test_win7_imports_opt_in(self):
+        for arch in ("x86", "x64"):
+            with self.subTest(arch=arch):
+                self.args.arch = arch
+                self.client.write_bytes(named_imports(arch, [5, b"CreateFile2", b"CopyFile2"]))
+                (self.root / "Other.dll").write_bytes(named_imports(
+                    arch, [b"GetSystemTimePreciseAsFileTime"], iat_only=True))
+                self.args.check_win7_imports = False
+                self.assertFalse(audit(self.args)["errors"])
+                self.args.check_win7_imports = True
+                errors = audit(self.args)["errors"]
+                self.assertEqual(len(errors), 2)
+                self.assertTrue(any("Other.dll:" in e and "GetSystemTimePreciseAsFileTime" in e for e in errors))
+                self.assertTrue(any("ParaEngineClient.exe:" in e and "CopyFile2, CreateFile2" in e for e in errors))
+
+    def test_win7_ignores_delay_loads_and_unrelated_strings(self):
+        self.args.check_win7_imports = True
+        for data in (named_imports("x64", [b"CopyFile2"], delayed=True),
+                     named_imports("x64", [b"CreateFile2"], module=b"vendor.dll"),
+                     named_imports("x64", [6, b"CreateFile2Extra", b"GetSystemTimeAsFileTime"])):
+            data[960:969] = b"CopyFile2"
+            self.client.write_bytes(data)
+            self.assertFalse(audit(self.args)["errors"])
+
+    def test_invalid_win7_lookup_tables(self):
+        self.args.check_win7_imports = True
+        for pos, value in ((512, 0x1200), (640, 0x11ff), (640, (1 << 63) | 0x10000)):
+            data = named_imports("x64", [b"CreateFileW"])
+            struct.pack_into("<Q", data, pos, value)
+            self.client.write_bytes(data)
+            self.assertTrue(any(e.startswith("ParaEngineClient.exe:") for e in audit(self.args)["errors"]))
 
     def test_switches_and_corruption(self):
         self.args.physics = "bt"

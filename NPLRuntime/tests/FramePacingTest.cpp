@@ -76,7 +76,16 @@ namespace
         for (int ms = 3140; ms < 8120; ms += 20)
             if (!tick(ms)) return false;
         if (tick(8120) || TestPriority::value != NORMAL_PRIORITY_CLASS) return false;
-        if (tick(8180) || !tick(8240) || tick(8250, false) || TestPriority::value != NORMAL_PRIORITY_CLASS) return false;
+        // Even a computer permanently below 20 FPS must yield to classroom software.
+        for (int ms = 8220; ms <= 13120; ms += 100)
+            if (tick(ms)) return false;
+        if (tick(13220) || !tick(13320)) return false;
+        for (int ms = 13420; ms < 18320; ms += 100)
+            if (!tick(ms)) return false;
+        if (tick(18320) || TestPriority::value != NORMAL_PRIORITY_CLASS) return false;
+        for (int ms = 18420; ms <= 23320; ms += 100)
+            if (tick(ms)) return false;
+        if (tick(23420) || !tick(23520) || tick(23530, false) || TestPriority::value != NORMAL_PRIORITY_CLASS) return false;
 
         TestPriority::value = BELOW_NORMAL_PRIORITY_CLASS;
         if (tick(9000) || tick(9060) || tick(9130) || TestPriority::value != BELOW_NORMAL_PRIORITY_CLASS) return false;

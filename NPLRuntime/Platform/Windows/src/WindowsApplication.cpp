@@ -1000,12 +1000,13 @@ namespace ParaEngine
 		else if (recovery)
 			preferred = ERHIBackend::D3D11;
 		// Match System.options.isEducatePlatform after config.txt has supplied the launch channel.
+		// Recovery can pin --renderer=d3d11 or opengl. Keep the education
+		// fallback list even then. Explicit targets are still tried first.
 		const char* channel = GetAppCommandLineByParam("channelId", "");
-		const bool educationAuto = preferred == ERHIBackend::Auto &&
-			(strcmp(channel, "431") == 0 || strcmp(channel, "shenzhen_ai5") == 0);
+		const bool educationChannel = strcmp(channel, "431") == 0 || strcmp(channel, "shenzhen_ai5") == 0;
 
 #ifdef PARA_WIN_HAS_D3D12_CTX
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D12, "D3D12", CreateRenderContextD3D12, 100, !educationAuto);
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D12, "D3D12", CreateRenderContextD3D12, 100, !educationChannel);
 #endif
 #ifdef PARA_WIN_HAS_VULKAN_CTX
 		// Vulkan remains available for explicitly requested compatibility tests.
@@ -1017,7 +1018,7 @@ namespace ParaEngine
 		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D11, "D3D11", CreateRenderContextD3D11, d3d11Priority);
 #endif
 #ifdef PARA_WIN_HAS_WEBGPU_CTX
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::WebGPU, "WebGPU", CreateRenderContextWebGPU, 60, !educationAuto);
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::WebGPU, "WebGPU", CreateRenderContextWebGPU, 60, !educationChannel);
 #endif
 #ifdef PARA_RHI_HAS_OPENGL
 		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::OpenGL, "OpenGL", CreateRenderContextWGL, 50);
@@ -1037,7 +1038,7 @@ namespace ParaEngine
 
 #ifdef PARA_RHI_HAS_D3D11
 		const bool automaticBackend = preferred == ERHIBackend::Auto;
-		if (educationAuto)
+		if (automaticBackend && educationChannel)
 		{
 			preferred = ERHIBackend::D3D11;
 			OUTPUT_LOG("ParaRHI: education channel %s defaults to D3D11 with OpenGL fallback\n", channel);

@@ -12,6 +12,8 @@ The input is an unpacked directory. No input DLLs are loaded or modified.
 Release scans the full tree. Dev scans root files and plugins, allowing build
 tools and reporting stale files as warnings. Static checks cannot establish
 the minimum supported OS, signature validity, or actual runtime module paths.
+--check-win7-imports screens only known incompatible named imports from
+kernel32.dll. It skips delay loads and cannot certify Windows 7 compatibility.
 """
 
 import argparse
@@ -29,6 +31,7 @@ OPTIONAL = {"mujoco.dll", "onnxruntime.dll", "physicsjolt.dll"}
 LOCAL_IMPORTS = {"lua.dll", "libcurl.dll", "parasqlite.dll", "parawebview.dll", "caudioengine.dll",
                  "paraengineclient.dll", "physicsbt.dll"}
 TOOLS = {"buildvm.exe", "minilua.exe", "embed-resource.exe", "parafxc.exe"}
+WIN7_INCOMPATIBLE = {"CreateFile2", "CopyFile2", "GetSystemTimePreciseAsFileTime"}
 
 
 class PE:
@@ -77,29 +80,62 @@ class PE:
                     return pos
         raise ValueError(f"unmapped RVA {rva:#x}")
 
-    def imports(self, delay=False):
+    def _import_name(self, rva, hint=0):
+        text = self.offset(rva, hint + 1) + hint
+        end = self.data.find(b"\0", text, text + 4096)
+        if end <= text:
+            raise ValueError("invalid import name")
+        self.offset(rva, hint + end - text + 1)  # Terminator must also be mapped.
+        return self.data[text:end].decode("ascii")
+
+    def _import_descriptors(self, delay):
         rva, size = self.directory(13 if delay else 1)
         if not rva and not size:
-            return []
+            return
         if not rva or not size:
             raise ValueError("invalid import directory")
         width = 32 if delay else 20
-        result = set()
         for i in range(min(size // width, 65536)):
             pos = self.offset(rva + i * width, width)
             if not any(self.data[pos:pos + width]):
-                return sorted(result)
+                return
             name = self.u32(pos + (4 if delay else 12))
             if delay and not self.u32(pos) & 1:  # legacy VA descriptor
                 name -= self.base
             if name <= 0:
                 raise ValueError("invalid import name pointer")
-            text = self.offset(name)
-            end = self.data.find(b"\0", text, text + 4096)
-            if end <= text:
-                raise ValueError("invalid import name")
-            result.add(self.data[text:end].decode("ascii").lower())
+            yield self._import_name(name).lower(), pos
         raise ValueError("unterminated import directory")
+
+    def imports(self, delay=False):
+        return sorted({name for name, _ in self._import_descriptors(delay)})
+
+    def win7_imports(self):
+        thunk = struct.Struct("<I" if self.arch == "x86" else "<Q")
+        ordinal = 1 << (8 * thunk.size - 1)
+        found = set()
+        for module, pos in self._import_descriptors(False):
+            if module.replace("\\", "/").split("/")[-1] not in ("kernel32.dll", "kernel32"):
+                continue
+            # OriginalFirstThunk may be absent. Use the on-disk IAT in that case.
+            table = self.u32(pos) or self.u32(pos + 16)
+            if not table:
+                raise ValueError("missing kernel32 import lookup table")
+            for i in range(65536):
+                entry = self.offset(table + i * thunk.size, thunk.size)
+                value, = thunk.unpack_from(self.data, entry)
+                if not value:
+                    break
+                if value & ordinal:
+                    if value & ~(ordinal | 0xffff):
+                        raise ValueError("invalid kernel32 import ordinal")
+                    continue
+                name = self._import_name(value, hint=2)
+                if name in WIN7_INCOMPATIBLE:
+                    found.add(name)
+            else:
+                raise ValueError("unterminated kernel32 import lookup table")
+        return sorted(found)
 
     def version(self):
         # RT_VERSION -> resource name -> language -> VS_VERSION_INFO
@@ -244,7 +280,12 @@ def audit(args):
             stale.append(f"{relative}: client module outside root")
         try:
             with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                item = records[relative] = PE(data).record()
+                image = PE(data)
+                item = records[relative] = image.record()
+                if getattr(args, "check_win7_imports", False):
+                    incompatible = image.win7_imports()
+                    if incompatible:
+                        errors.append(f"{relative}: kernel32.dll imports unavailable on Windows 7: {', '.join(incompatible)}")
         except (ValueError, struct.error, OSError) as exc:
             errors.append(f"{relative}: {exc}")
             continue
@@ -293,6 +334,8 @@ def main():
     parser.add_argument("--require", action="append", default=[], metavar="NAME", help="additional required root EXE or DLL")
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--expect-toolset")
+    parser.add_argument("--check-win7-imports", action="store_true",
+                        help="flag known Windows 7 incompatible static kernel32.dll imports")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     report = audit(args)
