@@ -204,6 +204,8 @@ int main()
 	registry.RegisterBackend(gl, "OpenGL", CreateFake<gl>, 50);
 	registry.RegisterBackend(headless, "Null", CreateFake<headless>, -100);
 	if (!CheckSelection("430 hardware", automatic, "", false, {{dx12, hw, gpu}}, dx12) ||
+		!CheckSelection("430 D3D11 retry", dx11, "--renderer=d3d11 graphicsrestart=1", false,
+			{{dx11, hw}, {dx12, hw, gpu}}, dx12) ||
 		!CheckSelection("bad probe rejects the first device", automatic, "", false,
 			{{dx12, hw, gpu}, {dx11, hw, gpu}}, dx11, true, true) ||
 		!CheckSelection("bad probe respects explicit lock", dx12, "--d3d12-warp", false,
@@ -237,5 +239,13 @@ int main()
 	registry.RegisterBackend(dx12, "D3D12", CreateFake<dx12>, 100, false);
 	registry.RegisterBackend(web, "WebGPU", CreateFake<web>, 60, false);
 	return CheckSelection("education WGL", dx11, "", false, {{dx11, hw, cpu}, {gl, hw, gpu}}, gl) &&
-		CheckSelection("education WARP", dx11, "", false, {{dx11, hw}, {gl, hw}, {dx11, sw, cpu}}, dx11) ? 0 : 1;
+		CheckSelection("education WARP", dx11, "", false, {{dx11, hw}, {gl, hw}, {dx11, sw, cpu}}, dx11) &&
+		CheckSelection("education D3D11 retry", dx11, "--renderer=d3d11 graphicsrestart=1", false,
+			{{dx11, hw}, {gl, hw}, {dx11, sw, cpu}}, dx11) &&
+		CheckSelection("education OpenGL retry", gl, "--renderer=opengl graphicsrestart=2 graphicsrecovery=opengl", false,
+			{{gl, hw}, {dx11, hw, gpu}}, dx11) &&
+		CheckSelection("education locked recovery", dx11, "--renderer=d3d11 graphicsrecovery=d3d11", true,
+			{{dx11, hw}}, automatic) &&
+		CheckSelection("education D3D12 opt-in", dx12, "--renderer=d3d12", false, {{dx12, hw, gpu}}, dx12) &&
+		CheckSelection("education WebGPU opt-in", web, "--renderer=webgpu", false, {{web, hw, gpu}}, web) ? 0 : 1;
 }

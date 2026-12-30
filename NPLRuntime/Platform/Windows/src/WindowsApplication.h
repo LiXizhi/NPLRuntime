@@ -117,6 +117,8 @@ namespace ParaEngine
 #ifdef _WIN64
 		void UpdateFrameThreadPriority(bool foreground);
 		bool m_frameThreadPriorityRaised = false;
+#else
+		WindowsFramePacing::WarpFramePriority<> m_warpPriority;
 #endif
 		void StartWatchdog();
 		void FinishStartup(bool reachedWorld);

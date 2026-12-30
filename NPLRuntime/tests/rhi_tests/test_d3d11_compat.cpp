@@ -5,7 +5,8 @@
 #include "d3d11/RenderDeviceD3D11.h"
 #include "rhi_core/WindowsAdapterSelection.h"
 #include "renderer/VertexDeclarationOpenGL.h"
-#include <d3dcompiler.h>
+#include "shader_compiler/WindowsD3DCompiler.h"
+#include <vector>
 #include <psapi.h>
 #include <algorithm>
 #include <chrono>
@@ -42,6 +43,17 @@ namespace ParaEngine
 				!device.Clear(true, true, false) || !device.EndScene() || !device.Present())
 				return false;
 
+			// Verify the actual D3D binding across consecutive frames after a resize.
+			for (int i = 0; i < 3; ++i)
+			{
+				if (!device.BeginScene()) return false;
+				ComPtr<ID3D11RenderTargetView> bound;
+				device.m_context->OMGetRenderTargets(1, bound.GetAddressOf(), nullptr);
+				if (!bound || bound.Get() != device.m_defaultRTV.Get() ||
+					!device.Clear(true, true, false) || !device.EndScene() || !device.Present())
+					return false;
+			}
+
 			// Inject a failing HRESULT, never reset the user's display driver.
 			if (device.CheckDeviceLost(E_OUTOFMEMORY, "test allocation") ||
 				!device.CheckDeviceLost(error, "test removal") ||
@@ -66,8 +78,12 @@ namespace
 	class TestWindow final : public IRenderWindow
 	{
 	public:
-		HWND hwnd = CreateWindowW(L"STATIC", L"D3D11 input test", WS_POPUP, 0, 0, Side, Side,
-			nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+		explicit TestWindow(bool standalone)
+		{
+			hwnd = CreateWindowW(standalone ? L"ParaWorld" : L"STATIC", L"D3D11 input test",
+				WS_POPUP, 0, 0, Side, Side, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+		}
+		HWND hwnd = nullptr;
 		~TestWindow() { if (hwnd) DestroyWindow(hwnd); }
 		unsigned GetWidth() const override { return Side; }
 		unsigned GetHeight() const override { return Side; }
@@ -405,7 +421,8 @@ namespace
 
 	int Run(bool warp, bool prefer, unsigned latency, EffectPack* pack = nullptr)
 	{
-		TestWindow window;
+		// Both the standalone client and an embedded renderer must use DISCARD.
+		TestWindow window(latency != 1);
 		if (!window.hwnd) return 77;
 		::SetEnvironmentVariableA("PE_D3D11_TRACE", "1");
 		::SetEnvironmentVariableA("PE_D3D11_PREFER_VRAM", prefer || warp ? "1" : nullptr);
@@ -421,6 +438,13 @@ namespace
 		if (!device) return latency ? 1 : 77;
 		auto& d3d = static_cast<RenderDeviceD3D11&>(*device);
 		if (d3d.GetCaps().isSoftwareAdapter != warp || !CheckMemory(d3d.GetD3DDevice())) return 1;
+		DXGI_SWAP_CHAIN_DESC swap = {};
+		if (FAILED(d3d.GetSwapChain()->GetDesc(&swap)) || swap.SwapEffect != DXGI_SWAP_EFFECT_DISCARD)
+		{
+			std::fprintf(stderr, "D3D11 expected a DISCARD swap chain (warp=%d, latency=%u)\n", warp, latency);
+			return 1;
+		}
+		std::printf("D3D11 swap effect=DISCARD\n");
 		if (!CheckSelfPaint(d3d)) return 1;
 		if (pack) return CheckFL93(d3d, *pack) ? 0 : 1;
 		if (d3d.GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0) return 77;
@@ -444,8 +468,39 @@ namespace
 	}
 }
 
+static bool CheckCompilerFallback()
+{
+	wchar_t system[MAX_PATH] = {};
+	UINT length = GetSystemDirectoryW(system, MAX_PATH);
+	if (!length || length >= MAX_PATH) return false;
+	std::vector<std::wstring> paths;
+	std::vector<std::wstring> expected;
+	for (auto name : {L"d3dcompiler_47.dll", L"d3dcompiler_46.dll", L"d3dcompiler_43.dll"})
+	{
+		expected.emplace_back(name);
+		expected.emplace_back(std::wstring(system) + L"\\" + name);
+	}
+	for (size_t success = 0; success <= expected.size(); ++success)
+	{
+		paths.clear();
+		bool found = WindowsD3DCompiler::Find([&](const wchar_t* path) {
+			paths.emplace_back(path);
+			return paths.size() == success;
+		});
+		if (found != (success != 0) || paths.size() != (success ? success : expected.size()) ||
+			!std::equal(paths.begin(), paths.end(), expected.begin())) return false;
+	}
+	return true;
+}
+
 int main(int argc, char** argv)
 {
+	if (!CheckCompilerFallback()) return 1;
+	WNDCLASSW cls = {};
+	cls.lpfnWndProc = DefWindowProcW;
+	cls.hInstance = GetModuleHandle(nullptr);
+	cls.lpszClassName = L"ParaWorld";
+	if (!RegisterClassW(&cls)) return 1;
 	if (argc >= 5 && !std::strcmp(argv[1], "--d3d11-fl93"))
 	{
 		const bool warp = !std::strcmp(argv[2], "--warp");

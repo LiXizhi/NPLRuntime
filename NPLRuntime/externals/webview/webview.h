@@ -8,15 +8,17 @@
 #include <locale>
 #include <string>
 #include <thread>
+#include <atomic>
+#include <memory>
 #include <functional>
 #include <wrl.h>
 #include <wil/com.h>
+#include <wil/resource.h>
 #include <Urlmon.h>
 #include <dcomp.h>
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
 #pragma comment(lib, "urlmon.lib")
-#pragma comment(lib, "dcomp.lib")
 
 using namespace Microsoft::WRL;
 
@@ -80,7 +82,7 @@ public:
     void SendShow();
     void SendHide();
     void SendDebug(bool debug);
-    void SetTransparentFlag(bool transparent) { m_bTransparent = transparent; }
+    void SetTransparentFlag(bool transparent) { m_requestTransparency = transparent; }
     bool IsInitialized();
     void SendSetPositionMessage(int x, int y, int w, int h);
     void AsyncSendWebMessage(const std::wstring& msg);
@@ -112,6 +114,8 @@ public:
     std::wstring GetCacheDirectory();
 
 protected:
+    void PrepareComposition();
+
     HWND m_hWnd;
     HWND m_hParentWnd;
     std::string m_id;
@@ -121,6 +125,7 @@ protected:
     int m_height;
     bool m_bShow;
     bool m_bDebug;
+    std::atomic<bool> m_requestTransparency{ false };
     bool m_bTransparent;
     WEBVIEW_STATE m_nWndState;
     std::wstring m_url;
@@ -129,9 +134,15 @@ protected:
     wil::com_ptr<ICoreWebView2Controller> m_webview_controller;
     wil::com_ptr<ICoreWebView2> m_webview;
     wil::com_ptr<ICoreWebView2CompositionController> m_composition_controller;
-    wil::com_ptr<IDCompositionDevice> m_dcomp_device;
-    wil::com_ptr<IDCompositionTarget> m_dcomp_target;
-    wil::com_ptr<IDCompositionVisual> m_dcomp_visual;
+    // Release COM objects before the DLL, including during asynchronous creation.
+    struct Composition
+    {
+        wil::unique_hmodule module;
+        wil::com_ptr<IDCompositionDevice> device;
+        wil::com_ptr<IDCompositionTarget> target;
+        wil::com_ptr<IDCompositionVisual> visual;
+    };
+    std::shared_ptr<Composition> m_composition;
 
     std::function<void()> m_on_created_callback;
     std::function<void(const std::wstring&)> m_on_message_callback;

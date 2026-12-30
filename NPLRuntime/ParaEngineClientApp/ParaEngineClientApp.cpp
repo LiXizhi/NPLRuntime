@@ -14,6 +14,7 @@
 #include "util/EnumProcess.hpp"
 #include "CommandLineParser.hpp"
 #include "WindowsSingleInstance.h"
+#include <string_view>
 
 using namespace ParaEngine;
 
@@ -100,6 +101,36 @@ bool CMyApp::CheckLoad()
 	return m_ParaEngine_plugin.IsValid();
 }
 
+// The education launcher supplies these three options only for a staged update.
+// Read them before Run, while the original startup parameters are still in place.
+static bool IsEducationUpdateTrial(IParaEngineApp& app)
+{
+	const char* guard = app.GetAppCommandLineByParam("educationUpdateGuard", nullptr);
+	if (!guard || strcmp(guard, "1") != 0)
+		return false;
+	const char* token = app.GetAppCommandLineByParam("educationUpdateTrial", nullptr);
+	const char* target = app.GetAppCommandLineByParam("educationUpdateTarget", nullptr);
+	if (!token || !target)
+		return false;
+	const std::string_view trial(token);
+	if (trial.size() != 32 || trial.find_first_not_of("0123456789abcdefABCDEF") != trial.npos)
+		return false;
+
+	// Match the launcher's three or four decimal components of up to nine digits.
+	unsigned parts = 1, digits = 0;
+	for (const char c : std::string_view(target))
+	{
+		if (c == '.' && digits && parts < 4)
+		{
+			++parts;
+			digits = 0;
+		}
+		else if (c < '0' || c > '9' || ++digits > 9)
+			return false;
+	}
+	return parts >= 3 && digits != 0;
+}
+
 int CMyApp::Run( HINSTANCE hInst,const char* lpCmdLine )
 {
 	if(!CheckLoad())
@@ -115,14 +146,24 @@ int CMyApp::Run( HINSTANCE hInst,const char* lpCmdLine )
 	if(m_pParaEngineApp == 0)
 		return E_FAIL;
 
-	m_pParaEngineApp->InitApp(m_pParaEngineRenderWindow, lpCmdLine);
+	const bool initialized = m_pParaEngineApp->InitApp(m_pParaEngineRenderWindow, lpCmdLine);
+	const bool updateTrial = IsEducationUpdateTrial(*m_pParaEngineApp);
 	WindowsSingleInstance::MarkWindow(reinterpret_cast<HWND>(m_pParaEngineRenderWindow->GetNativeHandle()),
 		m_pParaEngineApp->GetAppCommandLineByParam("mc", nullptr),
 		m_pParaEngineApp->GetAppCommandLineByParam("channelId", nullptr));
 
-	m_pParaEngineApp->Run(hInst);
+	const int result = m_pParaEngineApp->Run(hInst);
+	if (!updateTrial)
+		return 0; // Preserve the historical host exit code for other launches.
 
-	return 0;
+	// An engine error must take precedence over an NPL exit receipt. Reserve
+	// PCUX for an accepted native WM_CLOSE that stopped the loop before NPL ran.
+	constexpr int nativeUserClose = 0x50435558;
+	if (result != EXIT_SUCCESS)
+		return result == nativeUserClose ? EXIT_FAILURE : result;
+	if (!initialized)
+		return EXIT_FAILURE;
+	return m_pParaEngineApp->HasClosingRequest() ? nativeUserClose : EXIT_SUCCESS;
 }
 
 #pragma region autoupdater app

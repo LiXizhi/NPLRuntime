@@ -505,6 +505,9 @@ namespace ParaEngine
 	{
 		const bool wasActive = m_bActive;
 		CParaEngineAppBase::ActivateApp(bActivate);
+#ifndef _WIN64
+		if (!bActivate) m_warpPriority.Reset();
+#endif
 
 		if (m_pGUIRoot.get())
 		{
@@ -997,12 +1000,13 @@ namespace ParaEngine
 		else if (recovery)
 			preferred = ERHIBackend::D3D11;
 		// Match System.options.isEducatePlatform after config.txt has supplied the launch channel.
+		// Recovery can pin --renderer=d3d11 or opengl. Keep the education
+		// fallback list even then. Explicit targets are still tried first.
 		const char* channel = GetAppCommandLineByParam("channelId", "");
-		const bool educationAuto = preferred == ERHIBackend::Auto &&
-			(strcmp(channel, "431") == 0 || strcmp(channel, "shenzhen_ai5") == 0);
+		const bool educationChannel = strcmp(channel, "431") == 0 || strcmp(channel, "shenzhen_ai5") == 0;
 
 #ifdef PARA_WIN_HAS_D3D12_CTX
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D12, "D3D12", CreateRenderContextD3D12, 100, !educationAuto);
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D12, "D3D12", CreateRenderContextD3D12, 100, !educationChannel);
 #endif
 #ifdef PARA_WIN_HAS_VULKAN_CTX
 		// Vulkan remains available for explicitly requested compatibility tests.
@@ -1014,7 +1018,7 @@ namespace ParaEngine
 		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D11, "D3D11", CreateRenderContextD3D11, d3d11Priority);
 #endif
 #ifdef PARA_WIN_HAS_WEBGPU_CTX
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::WebGPU, "WebGPU", CreateRenderContextWebGPU, 60, !educationAuto);
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::WebGPU, "WebGPU", CreateRenderContextWebGPU, 60, !educationChannel);
 #endif
 #ifdef PARA_RHI_HAS_OPENGL
 		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::OpenGL, "OpenGL", CreateRenderContextWGL, 50);
@@ -1034,7 +1038,7 @@ namespace ParaEngine
 
 #ifdef PARA_RHI_HAS_D3D11
 		const bool automaticBackend = preferred == ERHIBackend::Auto;
-		if (educationAuto)
+		if (automaticBackend && educationChannel)
 		{
 			preferred = ERHIBackend::D3D11;
 			OUTPUT_LOG("ParaRHI: education channel %s defaults to D3D11 with OpenGL fallback\n", channel);
@@ -1432,6 +1436,8 @@ namespace ParaEngine
 			::timeEndPeriod(1);
 #ifdef _WIN64
 		UpdateFrameThreadPriority(false);
+#else
+		m_warpPriority.Reset();
 #endif
 		m_graphicsRecovery->StopWatching();
 		// Closing normally before the world loads, such as at the login screen, is not a failed launch.
@@ -1527,6 +1533,19 @@ namespace ParaEngine
 #ifdef _WIN64
 		UpdateFrameThreadPriority(bHasNativeWindow && !m_bIsExternalWindow && IsAppActive() &&
 			getRenderEnabled() && !m_profileUnlimitedFPS && GetRefreshTimer() > 0.f && GetRefreshTimer() <= 0.1f);
+#else
+		static const bool enableWarpPriority = [] {
+			char value[2] = {};
+			return ::GetEnvironmentVariableA("PE_D3D11_WARP_PRIORITY", value, sizeof(value)) != 1 || value[0] != '0';
+		}();
+		const bool interactiveWarp = enableWarpPriority && bHasNativeWindow && !m_bIsExternalWindow &&
+			m_pRenderDevice && m_pRenderDevice->GetBackendType() == ERHIBackend::D3D11 &&
+			m_pRenderDevice->GetCaps().isSoftwareAdapter && getRenderEnabled() && Is3DRenderingEnabled() &&
+			!m_profileUnlimitedFPS && GetRefreshTimer() > 0.f && GetRefreshTimer() <= 0.034f && AppHasFocus();
+		const bool wasRaised = m_warpPriority.Raised();
+		m_warpPriority.Update(interactiveWarp, frameStart);
+		if (wasRaised != m_warpPriority.Raised())
+			OUTPUT_LOG("ParaRHI Win32 WARP frame priority: raised=%d\n", int(m_warpPriority.Raised()));
 #endif
 		if (m_watch)
 		{
