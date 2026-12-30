@@ -8,6 +8,9 @@
 #include "ParaEngine.h"
 #include "ShapeAABB.h"
 #include "TerrainTile.h"
+#include "ParaXEntity.h"
+#include "ParaXModel/ParaXModel.h"
+#include "ShapeOBB.h"
 
 using namespace ParaEngine;
 
@@ -80,6 +83,20 @@ bool CTerrainTile::RemoveVisitor(IGameObject* pObject)
 
 void CTerrainTile::Cleanup()
 {
+	// Retained NPL objects may outlive their tile. Drop the back pointer before
+	// releasing the lists, without changing visitor lists during iteration.
+	auto clearTile = [this](CBaseObject* obj) {
+		// Global objects are owned by the root but can point to any descendant.
+		if (obj && (!m_parentTile || obj->GetTileContainer() == this))
+			obj->CBaseObject::SetTileContainer(nullptr);
+	};
+	for (auto& obj : m_listVisitors)
+		clearTile(obj.get());
+	for (auto* obj : m_listFreespace)
+		clearTile(obj);
+	for (auto* obj : m_listSolidObj)
+		clearTile(obj);
+	m_renderPadding = 0.f;
 	m_listFreespace.clear();
 	m_listFreespace.shrink_to_fit();
 	m_listSolidObj.clear();
@@ -154,6 +171,60 @@ void CTerrainTile::GetPosition(Vector3 *pV)
 	(*pV).x  = m_fX;
 	(*pV).z  = m_fY;
 	(*pV).y  = 0;
+}
+
+void CTerrainTile::InvalidateRenderPadding()
+{
+	for (auto* tile = this; tile && tile->m_renderPadding >= 0.f; tile = tile->m_parentTile)
+		tile->m_renderPadding = -1.f;
+}
+
+float CTerrainTile::GetRenderPadding()
+{
+	if (m_renderPadding >= 0.f)
+		return m_renderPadding;
+
+	// Keep the maximum XZ reach relative to the attachment point, so movement
+	// inside the same tile never requires rebuilding the cache.
+	float padding = 0.f;
+	auto include = [&](CBaseObject* obj) {
+		if (!obj || (obj->GetType() != CBaseObject::BipedObject && obj->GetType() != CBaseObject::CadObject))
+			return;
+		if (obj->IsGeometryDirty())
+		{
+			// Do not call UpdateGeometry here: it can start I/O or unload physics
+			// for characters in a rejected subtree. Only inspect resident data.
+			auto* asset = obj->GetPrimaryAsset();
+			if (!asset || asset->GetType() != AssetEntity::parax)
+				return;
+			auto* model = static_cast<ParaXEntity*>(asset)->TryGetModel();
+			if (!model)
+				return;
+			Matrix4 transform;
+			obj->GetLocalTransform(&transform);
+			const auto& header = model->GetHeader();
+			CShapeBox box;
+			box.Extend(CShapeOBB(CShapeBox(header.minExtent, header.maxExtent), transform));
+			const auto& lo = box.GetMin();
+			const auto& hi = box.GetMax();
+			padding = (std::max)(padding, (std::max)((std::max)(-lo.x, hi.x), (std::max)(-lo.z, hi.z)));
+			return;
+		}
+		const Vector3 center = obj->GetLocalAABBCenter();
+		padding = (std::max)(padding, (std::max)(fabsf(center.x) + obj->GetWidth() * .5f,
+			fabsf(center.z) + obj->GetDepth() * .5f));
+	};
+	for (auto& visitor : m_listVisitors)
+		include(visitor.get());
+	for (auto* obj : m_listFreespace)
+		include(obj);
+	for (auto* obj : m_listSolidObj)
+		include(obj);
+	for (auto* child : m_subtiles)
+		if (child)
+			padding = (std::max)(padding, child->GetRenderPadding());
+	m_renderPadding = padding;
+	return padding;
 }
 
 bool CTerrainTile::TestCollisionSphere(const Vector3* pvCenter, FLOAT radius)
@@ -335,6 +406,8 @@ CTerrainTile*	CTerrainTile::CreateSubTile(int nIndex)
 		default:
 			break;
 		}
+		if (m_subtiles[nIndex])
+			m_subtiles[nIndex]->m_parentTile = this;
 	}
 	return m_subtiles[nIndex];
 }
