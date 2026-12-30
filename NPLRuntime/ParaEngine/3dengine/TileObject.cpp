@@ -8,8 +8,15 @@
 #include "ParaEngine.h"
 #include "math/ShapeOBB.h"
 #include "TileObject.h"
+#include "TerrainTile.h"
 
 using namespace ParaEngine;
+
+static void InvalidateTilePadding(CTileObject* obj)
+{
+	if (auto* tile = obj->GetTileContainer())
+		tile->InvalidateRenderPadding();
+}
 
 ParaEngine::CTileObject::CTileObject()
 	:m_vPos(0, 0, 0), m_fRadius(0), m_fYaw(0), m_aabb(Vector3::ZERO, Vector3::ZERO)
@@ -28,6 +35,7 @@ void CTileObject::SetBoundingBox(float fOBB_X, float fOBB_Y, float fOBB_Z, float
 	m_aabb.SetWidth(fOBB_X);
 	m_aabb.SetHeight(fOBB_Y);
 	m_aabb.SetDepth(fOBB_Z);
+	InvalidateTilePadding(this);
 	m_aabb.GetCenter().y = fOBB_Y * 0.5f;
 	m_fRadius = m_aabb.GetRadius();
 	m_fYaw = fFacing;
@@ -47,6 +55,7 @@ void CTileObject::SetBoundRect(float fWidth, float fHeight, float fFacing)
 	m_aabb.SetWidth(fWidth);
 	m_aabb.SetHeight(0.f);
 	m_aabb.SetDepth(fHeight);
+	InvalidateTilePadding(this);
 	m_aabb.GetCenter().y = 0;
 	m_fRadius = m_aabb.GetRadius();
 	m_fYaw = fFacing;
@@ -63,6 +72,7 @@ void CTileObject::SetRadius(float fRadius)
 {
 	SetObjectShape(_ObjectShape_Sphere);
 	m_aabb.SetExtents(Vector3(fRadius, fRadius, fRadius));
+	InvalidateTilePadding(this);
 	m_aabb.GetCenter().y = fRadius;
 	m_fRadius = fRadius;
 }
@@ -94,6 +104,7 @@ void ParaEngine::CTileObject::SetWidth(float fWidth)
 {
 	SetObjectShape(_ObjectShape_Box);
 	m_aabb.SetWidth(fWidth);
+	InvalidateTilePadding(this);
 	m_fRadius = m_aabb.GetRadius();
 }
 
@@ -106,6 +117,7 @@ void ParaEngine::CTileObject::SetDepth(float fDepth)
 {
 	SetObjectShape(_ObjectShape_Box);
 	m_aabb.SetDepth(fDepth);
+	InvalidateTilePadding(this);
 	m_fRadius = m_aabb.GetRadius();
 }
 
@@ -123,6 +135,7 @@ void ParaEngine::CTileObject::SetAABB(const Vector3 *vMin, const Vector3 *vMax)
 {
 	m_aabb.SetMinMax(*vMin, *vMax);
 	m_fRadius = m_aabb.GetRadius();
+	InvalidateTilePadding(this);
 }
 
 ParaEngine::Vector3 ParaEngine::CTileObject::GetLocalAABBCenter()

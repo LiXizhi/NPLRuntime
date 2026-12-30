@@ -1870,6 +1870,16 @@ void CSceneObject::PrepareTileObjects(CBaseCamera* pCamera, SceneState& sceneSta
 					// ensure all sub tiles with potential shadow casters are enabled.
 					queueTiles.push(pTile->m_subtiles[i]);
 				}
+				else
+				{
+					// Point-attached models can extend into the view even when the
+					// whole anchor tile is behind the camera. Keep the regular per-object
+					// frustum tests and visit each tile at most once per camera.
+					auto* child = pTile->m_subtiles[i];
+					const float padding = child->GetRenderPadding();
+					if (padding > 0.f && child->TestCollisionSphere(&vViewCenter, fViewRadius + padding))
+						queueTiles.push(child);
+				}
 			}
 		}
 

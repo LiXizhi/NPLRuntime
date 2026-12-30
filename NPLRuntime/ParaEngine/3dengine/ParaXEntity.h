@@ -7,7 +7,7 @@
 namespace ParaEngine
 {
 	class CParaXModel;
-	class CBipedObject;
+	class CBaseObject;
 	namespace RealWorld { class ModelCache; struct ModelSlot; struct CharacterProfiles; }
 
 	struct ParaXEntity : public AssetEntity
@@ -173,9 +173,10 @@ namespace ParaEngine
 		virtual HRESULT RendererRecreated();
 	private:
 		friend class CBipedObject;
+		friend class BMaxObject;
 		// Non-owning. Each instance holds the asset until it unbinds. Accessed
 		// only on scene changes and on the render-thread load completion path.
-		std::unordered_set<CBipedObject*> m_boundInstances;
+		std::unordered_set<CBaseObject*> m_boundInstances;
 		void InvalidateInstanceBounds();
 
 		/// mesh objects in LOD list. each mesh may contain materials and textures, but you can simply 

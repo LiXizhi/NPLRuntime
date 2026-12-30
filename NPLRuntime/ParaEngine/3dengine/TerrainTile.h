@@ -58,6 +58,9 @@ public:
 	/// get object position in the world space
 	void GetPosition(Vector3 *pV);
 	bool TestCollisionSphere(const Vector3* pvCenter, FLOAT radius);
+	// Only the render traversal needs to account for models overhanging their tile.
+	void InvalidateRenderPadding();
+	float GetRenderPadding();
 	bool TestCollisionObject(CBaseObject* pObj);
 	float GetSphereCollisionDepth(Vector3* pvCenter, FLOAT radius, bool bSolveDepth = false);
 	float GetObjectCollisionDepth(CBaseObject* pObj);
@@ -110,6 +113,10 @@ public:
 	void AddVisitor(IGameObject* pObj, bool bCheckDuplicate= false);
 	/** delete a visitor to the terrain tile. Return true if found and removed. */
 	bool RemoveVisitor(IGameObject* pObj);
+
+private:
+	CTerrainTile* m_parentTile = nullptr;
+	float m_renderPadding = 0.f;
 };
 
 }
