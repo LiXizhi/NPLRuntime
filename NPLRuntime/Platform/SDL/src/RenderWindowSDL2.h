@@ -63,6 +63,9 @@ namespace ParaEngine
 		void SetScreenOrientation(int orientation) { m_screen_orientation = orientation; SetSDLWindowSize(m_sdl_window_width, m_sdl_window_height); }
 		int GetScreenOrientation() { return m_screen_orientation; }
 		void SetSDLWindowSize(int width, int height, bool resizeWindow = true);
+#ifdef __EMSCRIPTEN__
+		void ResizeToBrowserViewport();
+#endif
 		int GetSDLWindowWidth() const { return m_sdl_window_width; }
 		int GetSDLWindowHeight() const { return m_sdl_window_height; }
     	void WindowXYToRenderXY(int window_x, int window_y, int& render_x, int& render_y);

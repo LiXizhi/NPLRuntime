@@ -437,12 +437,7 @@ int main(int argc, char* argv[])
                 CGlobals::GetViewportManager()->SetLayout(VIEW_LAYOUT_DEFAULT);
 
                 isWebXRinited = false;
-                static_cast<EmscriptenApplication*>(userData)->
-                    GetRenderWindowDelegate()->
-                    SetSDLWindowSize(
-                        EM_ASM_INT({ return document.documentElement.clientWidth * window.devicePixelRatio; }),
-                        EM_ASM_INT({ return document.documentElement.clientHeight * window.devicePixelRatio; })
-                    );
+                static_cast<EmscriptenApplication*>(userData)->GetRenderWindowDelegate()->ResizeToBrowserViewport();
             },
             [](void* userData, int error) {
                 std::cout << "webxr_error_callback_func" << std::endl;

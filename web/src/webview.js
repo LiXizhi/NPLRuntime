@@ -61,7 +61,7 @@ class WebViewItem {
     }
 
     SetPosition(x, y, width, height) {
-        const dpr = window.devicePixelRatio || 1;
+        const dpr = window.getEffectiveDevicePixelRatio?.() || window.devicePixelRatio || 1;
         if (!this.m_fullscreen) {
             if (width <= 0 || height <= 0) {
                 this.m_iframe.style.left = "auto";
@@ -272,6 +272,8 @@ class WebView {
                         item.m_iframe.style.height = window.innerHeight + "px";
                         item.m_iframe.width = window.innerWidth;
                         item.m_iframe.height = window.innerHeight;
+                    } else if (item.m_iframe && item.m_width > 0 && item.m_height > 0) {
+                        item.SetPosition(item.m_x, item.m_y, item.m_width, item.m_height);
                     }
                 }
             }

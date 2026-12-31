@@ -1,6 +1,40 @@
+window.getParacraftLaunchParams = function () {
+    // Only expose game options. The full query can contain credentials and local paths.
+    const query = new URLSearchParams(window.location.search);
+    const params = {};
+    for (const key of ["pid", "mode", "level", "track", "seed", "phys", "zone", "maxDpr", "maxdpr", "ai", "group"]) {
+        const value = query.get(key);
+        if (value) params[key] = value;
+    }
+    return params;
+};
+
+function parseDprLimit(value) {
+    const limit = typeof value === "string" ? Number(value) : value;
+    return Number.isFinite(limit) && limit >= 0.5 && limit <= 4 ? limit : Infinity;
+}
+
+// A game's automatic quality setting can lower, but never lift, the launch limit.
+const launchDprLimit = (() => {
+    const params = window.getParacraftLaunchParams();
+    return parseDprLimit(params.maxDpr || params.maxdpr);
+})();
+let runtimeDprLimit = Infinity;
+window.getEffectiveDevicePixelRatio = function () {
+    return Math.min(window.devicePixelRatio || 1, launchDprLimit, runtimeDprLimit);
+};
+
+window.setParacraftMaxDpr = function (value) {
+    const before = window.getEffectiveDevicePixelRatio();
+    runtimeDprLimit = parseDprLimit(value);
+    const dpr = window.getEffectiveDevicePixelRatio();
+    if (before !== dpr) window.applyGameCanvasLayout({ immediate: true, keepTop: true });
+    return dpr;
+};
 
 let g_window_width = document.documentElement.clientWidth;
 let g_window_height = document.documentElement.clientHeight;
+let g_canvas_dpr = window.getEffectiveDevicePixelRatio();
 const canvas = document.getElementById('canvas');
 canvas.style.margin = "0px";
 canvas.style.padding = "0px";
@@ -9,8 +43,8 @@ canvas.style.left = "0px";
 canvas.style.top = "0px";
 canvas.style.width = g_window_width + 'px';
 canvas.style.height = g_window_height + 'px';
-canvas.width = Math.ceil(g_window_width * window.devicePixelRatio);
-canvas.height = Math.ceil(g_window_height * window.devicePixelRatio);
+canvas.width = Math.ceil(g_window_width * g_canvas_dpr);
+canvas.height = Math.ceil(g_window_height * g_canvas_dpr);
 
 // A desynchronized canvas may expose the clear or a partially drawn frame.
 // Only opt in when the engine can present a completed WebGL2 frame.
@@ -104,10 +138,12 @@ window.getNplWikiDockWidth = function () {
     if (!widthDesc || !widthDesc.set || !widthDesc.get) return;
 
     function expectedBufferSize() {
-        if (!window.__gameViewCssW || !window.__gameViewCssH) return null;
+        if (Module?.webxr_session) return null;
+        const dpr = window.getEffectiveDevicePixelRatio();
+        if (!window.__gameViewCssW && dpr === (window.devicePixelRatio || 1)) return null;
         return {
-            w: Math.ceil(window.__gameViewCssW * window.devicePixelRatio),
-            h: Math.ceil(window.__gameViewCssH * window.devicePixelRatio),
+            w: Math.ceil((window.__gameViewCssW || g_window_width) * dpr),
+            h: Math.ceil((window.__gameViewCssH || g_window_height) * dpr),
         };
     }
 
@@ -150,19 +186,22 @@ window.getNplWikiDockWidth = function () {
 })();
 
 var g_canvas_layout_timer = null;
-var g_canvas_buf_w = 0;
-var g_canvas_buf_h = 0;
 var g_last_notify_w = 0;
 var g_last_notify_h = 0;
 
-function notifyEngineWindowSize(cssW, cssH) {
-    var bufW = Math.ceil(cssW * window.devicePixelRatio);
-    var bufH = Math.ceil(cssH * window.devicePixelRatio);
-    if (g_last_notify_w === cssW && g_last_notify_h === cssH) {
-        canvas.style.width = cssW + "px";
-        canvas.style.height = cssH + "px";
-        return;
+function commitGameCanvasBuffer(cssW, cssH) {
+    // During presentation the XR runtime owns the stereo framebuffer size.
+    if (Module.webxr_session) return;
+    const dpr = window.getEffectiveDevicePixelRatio();
+    const bufW = Math.ceil(cssW * dpr);
+    const bufH = Math.ceil(cssH * dpr);
+    const changed = canvas.width !== bufW || canvas.height !== bufH;
+    if (changed) {
+        canvas.width = bufW;
+        canvas.height = bufH;
     }
+    if (!changed && g_last_notify_w === cssW && g_last_notify_h === cssH && g_canvas_dpr === dpr) return;
+    g_canvas_dpr = dpr;
     g_last_notify_w = cssW;
     g_last_notify_h = cssH;
     if (typeof Module.setCanvasSize === "function") {
@@ -174,21 +213,6 @@ function notifyEngineWindowSize(cssW, cssH) {
     requestAnimationFrame(function () {
         window.dispatchEvent(new Event("resize"));
     });
-}
-
-function commitGameCanvasBuffer(cssW, cssH) {
-    var bufW = Math.ceil(cssW * window.devicePixelRatio);
-    var bufH = Math.ceil(cssH * window.devicePixelRatio);
-    var sizeChanged = !(canvas.width === bufW && canvas.height === bufH && g_canvas_buf_w === bufW);
-    g_canvas_buf_w = bufW;
-    g_canvas_buf_h = bufH;
-    if (sizeChanged) {
-        canvas.width = bufW;
-        canvas.height = bufH;
-    }
-    canvas.style.width = cssW + "px";
-    canvas.style.height = cssH + "px";
-    notifyEngineWindowSize(cssW, cssH);
 }
 
 window.applyGameCanvasLayout = function (opts) {
@@ -567,10 +591,8 @@ Module.ParaCraftFileSystemInited = function() {
 }
 
 const input_info = {};
-window.addEventListener("resize", function () {
+window.addEventListener("resize", function (event) {
     if (Module.canvas == undefined) return;
-    // Module.canvas.width = document.documentElement.clientWidth * window.devicePixelRatio;
-    // Module.canvas.height = document.documentElement.clientHeight * window.devicePixelRatio;
     console.log("========================window resize============================", input_info.inputing, input_info.window_height, document.documentElement.clientHeight)
     if (input_info.inputing && !((getOperatingSystem() == "win32" || getOperatingSystem() == "mac"))) {
         const ime_height = input_info.window_height - document.documentElement.clientHeight;
@@ -584,15 +606,15 @@ window.addEventListener("resize", function () {
         }
     }
     else {
-        if (g_window_width != window.nativeViewportWidth() || g_window_height != window.nativeViewportHeight()) {
+        if (g_window_width != window.nativeViewportWidth() || g_window_height != window.nativeViewportHeight()
+                || g_canvas_dpr !== window.getEffectiveDevicePixelRatio()) {
             window.applyGameCanvasLayout();
             console.log("==============set canvas size====================", g_window_width, g_window_height);
         }
     }
 
-    const cur_timestamp = new Date().getTime();
-    const use_timestamp = cur_timestamp - input_info.timestamp;
-    if (input_info.inputing && document.documentElement.clientHeight == input_info.window_height) {
+    // A backing-store notification does not mean the soft keyboard was dismissed.
+    if (event.isTrusted && input_info.inputing && document.documentElement.clientHeight == input_info.window_height) {
         input_info.inputing = false;
         canvas.style.top = '0px';
     }
@@ -721,7 +743,7 @@ Module.StartTextInput = function (view_bottom, params) {
     input_info.window_width = document.documentElement.clientWidth;
     input_info.window_height = document.documentElement.clientHeight;
     input_info.timestamp = new Date().getTime();
-    input_info.view_bottom = (view_bottom || 0) / window.devicePixelRatio;
+    input_info.view_bottom = (view_bottom || 0) / window.getEffectiveDevicePixelRatio();
 
     if (input) {
         if (!wasInputing && isTouchOrMobileMode() && document.activeElement === input) {
