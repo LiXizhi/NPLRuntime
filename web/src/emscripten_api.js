@@ -7,6 +7,50 @@ EmscriptenInstanceApi.OnMsg("GetParentWindowURL", function (msgdata, msgid) {
     EmscriptenInstanceApi.SendMsg("GetParentWindowURLReply", { url: url }, msgid);
 })
 
+EmscriptenInstanceApi.OnMsg("GetLaunchParams", function (msgdata, msgid) {
+    EmscriptenInstanceApi.SendMsg("GetLaunchParamsReply", {
+        params: window.getParacraftLaunchParams?.() || {},
+        dpr: window.getEffectiveDevicePixelRatio?.() || window.devicePixelRatio || 1,
+        rawDpr: window.devicePixelRatio || 1,
+        touch: navigator.maxTouchPoints > 0,
+    }, msgid);
+});
+
+EmscriptenInstanceApi.OnMsg("SetMaxDpr", function (msgdata, msgid) {
+    const dpr = window.setParacraftMaxDpr?.(msgdata?.maxDpr) || window.devicePixelRatio || 1;
+    EmscriptenInstanceApi.SendMsg("SetMaxDprReply", { dpr }, msgid);
+});
+
+async function copyGameText(text) {
+    if (typeof text !== "string" || !text || navigator.userActivation?.isActive === false) return false;
+    if (navigator.clipboard?.writeText) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch (e) {
+            // Some embedded browsers only support copying a selected text field.
+        }
+    }
+    const previous = document.activeElement;
+    const field = document.createElement("textarea");
+    field.style.cssText = "position:fixed;left:0;top:0;opacity:0;pointer-events:none";
+    field.readOnly = true;
+    field.value = text;
+    try {
+        document.body.appendChild(field);
+        field.select();
+        return !!document.execCommand("copy");
+    } finally {
+        field.remove();
+        previous?.focus({ preventScroll: true });
+    }
+}
+
+EmscriptenInstanceApi.OnMsg("CopyTextToClipboard", async function (msgdata, msgid) {
+    const ok = await copyGameText(msgdata?.text).catch(() => false);
+    EmscriptenInstanceApi.SendMsg("CopyTextToClipboardReply", { ok }, msgid);
+});
+
 EmscriptenInstanceApi.OnMsg("OpenFileDialog", function (msgdata, msgid) {
     msgdata = msgdata || {};
     const input = document.createElement("input");

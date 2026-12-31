@@ -426,6 +426,20 @@ namespace ParaEngine
 		// SDL_SetWindowSize(m_sdl2_window, m_sdl_window_width, m_sdl_window_height);
 	}
 
+#ifdef __EMSCRIPTEN__
+	void RenderWindowSDL2::ResizeToBrowserViewport()
+	{
+		// Match the shell's backing store, including a docked view and a runtime DPR cap.
+		const double dpr = EM_ASM_DOUBLE({
+			return typeof window.getEffectiveDevicePixelRatio === "function"
+				? window.getEffectiveDevicePixelRatio() : (window.devicePixelRatio || 1);
+		});
+		SetSDLWindowSize(
+			EM_ASM_INT({ return Math.ceil(document.documentElement.clientWidth * $0); }, dpr),
+			EM_ASM_INT({ return Math.ceil(document.documentElement.clientHeight * $0); }, dpr));
+	}
+#endif
+
 	void RenderWindowSDL2::SetSDLWindowSize(int width, int height, bool resizeWindow)
 	{
 		if (width <= 0 || height <= 0)
@@ -672,9 +686,7 @@ namespace ParaEngine
 					}
 					else
 					{
-						SetSDLWindowSize(
-							EM_ASM_INT({ return Math.ceil(document.documentElement.clientWidth * (window.devicePixelRatio || 1)); }),
-							EM_ASM_INT({ return Math.ceil(document.documentElement.clientHeight * (window.devicePixelRatio || 1)); }));
+						ResizeToBrowserViewport();
 					}
 #elif defined(__linux__) && !defined(ANDROID)
 					{
