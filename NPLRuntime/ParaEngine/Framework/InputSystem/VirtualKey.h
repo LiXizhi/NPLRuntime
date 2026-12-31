@@ -213,10 +213,11 @@ namespace ParaEngine
 	class DeviceMouseEvent
 	{
 	public:
-		DeviceMouseEvent():m_timestamp(0) {
-			m_timestamp = (uint32_t)std::time(nullptr);
-		}
+		explicit DeviceMouseEvent(bool simulated = false)
+			: m_timestamp((uint32_t)std::time(nullptr)), m_simulated(simulated) {}
 
+		// Touch and script events carry their own positions even during mouse lock.
+		bool IsSimulated() const { return m_simulated; }
 		virtual EMouseEventType GetEventType() const { return EMouseEventType::Unknown; }
 		virtual int GetX() const { return -10000; };
 		virtual int GetY() const { return -10000; };
@@ -225,6 +226,7 @@ namespace ParaEngine
 		virtual std::string ToString();
 	private:
 		uint32_t m_timestamp;
+		bool m_simulated;
 	};
 
 	using DeviceMouseEventPtr = std::shared_ptr<DeviceMouseEvent>;
@@ -233,7 +235,8 @@ namespace ParaEngine
 	{
 
 	public:
-		DeviceMouseMoveEvent(int x,int y):m_x(x),m_y(y) {};
+		DeviceMouseMoveEvent(int x, int y, bool simulated = false)
+			: DeviceMouseEvent(simulated), m_x(x), m_y(y) {}
 		virtual int GetX() const { return m_x; };
 		virtual int GetY() const { return m_y; };
 		virtual EMouseEventType GetEventType()const override { return EMouseEventType::Move; };
@@ -248,10 +251,11 @@ namespace ParaEngine
 	{
 	public:
 		DeviceMouseButtonEvent(const EMouseButton button, const EKeyState state, int x, int y, bool bSimulated = false)
-			: m_button(button)
-			, m_state(state) 
+			: DeviceMouseEvent(bSimulated)
+			, m_button(button)
+			, m_state(state)
 			, m_x(x)
-			, m_y(y), m_bFromTouchInput(bSimulated){};
+			, m_y(y) {}
 
         inline EMouseButton GetButton() const { return m_button; };
 		void SetButton(EMouseButton btn) { m_button = btn; }
@@ -261,7 +265,7 @@ namespace ParaEngine
 		virtual int GetY() const { return m_y; };
 
 		virtual EMouseEventType GetEventType() const { return EMouseEventType::Button; };
-		inline bool IsFromTouchInput() const { return m_bFromTouchInput; };
+		inline bool IsFromTouchInput() const { return IsSimulated(); }
 
 		virtual std::string ToString();
 	private:
@@ -269,8 +273,6 @@ namespace ParaEngine
 		EKeyState m_state;
 		int m_x;
 		int m_y;
-		// whether this is simulated from touch input
-		bool m_bFromTouchInput;
 	};
 
 	class DeviceMouseWheelEvent : public DeviceMouseEvent
