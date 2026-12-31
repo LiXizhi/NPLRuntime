@@ -13,9 +13,74 @@
 #include "PreparedTextureImage.h"
 #include "IO/DeviceWorkBudget.h"
 #include "RHISoftwareS3TC.h"
+#include <algorithm>
 #include <new>
+#include <vector>
 
 using namespace ParaEngine;
+
+namespace
+{
+	// Only the device thread touches weak references. A later download can be
+	// made by an unrelated caller, or even by a replacement manifest entry.
+	struct FailedTexture
+	{
+		ParaEngine::weak_ptr<IObject, TextureEntity> texture;
+		unsigned generation;
+		std::string filename;
+	};
+
+	std::vector<FailedTexture> failedTextures;
+	size_t checkedTextures = 0;
+	size_t nextCleanup = 64;
+	unsigned checkedRevision = 0;
+
+	void WatchFailedDownload(TextureEntity* texture, const std::string& filename)
+	{
+		if (texture->SurfaceType == TextureEntity::StaticTexture && !filename.empty())
+			failedTextures.push_back({ParaEngine::weak_ptr<IObject, TextureEntity>(texture), texture->GetLoadGeneration(), filename});
+	}
+}
+
+bool CTextureLoader::RecoverDownloadedTextures()
+{
+	if (failedTextures.empty())
+		return false;
+	// Check new failures once even if a second request finished before the
+	// device received the first failure. Never poll the filesystem each frame.
+	const unsigned revision = CAssetManifest::GetCacheRevision();
+	// Also prune stale generations during extended outages, when there may
+	// be many manual retries but no successful cache writes.
+	if (checkedRevision != revision || failedTextures.size() >= nextCleanup)
+	{
+		checkedRevision = revision;
+		checkedTextures = 0;
+	}
+	if (checkedTextures == failedTextures.size())
+		return false;
+	bool recovered = false;
+	auto first = failedTextures.begin() + checkedTextures;
+	auto end = std::remove_if(first, failedTextures.end(), [&recovered](const FailedTexture& item) {
+		auto* texture = item.texture.get();
+		if (!texture || texture->GetLoadGeneration() != item.generation ||
+			texture->SurfaceType != TextureEntity::StaticTexture ||
+			texture->GetState() != AssetEntity::ASSET_STATE_FAILED_TO_LOAD)
+			return true;
+		auto* entry = CAssetManifest::GetSingleton().GetFile(item.filename, true, true);
+		if (!entry)
+			return true;
+		if (entry->GetStatus() != AssetFileEntry::AssetFileStatus_Downloaded)
+			return false;
+		texture->Refresh(nullptr, false);
+		recovered = true;
+		return true;
+	});
+	failedTextures.erase(end, failedTextures.end());
+	if (!checkedTextures)
+		nextCleanup = 64 + 2 * failedTextures.size();
+	checkedTextures = failedTextures.size();
+	return recovered;
+}
 
 ParaEngine::CTextureLoader::CTextureLoader(asset_ptr<TextureEntity>& pAsset, const char* sFileName)
 	:m_pData(NULL), m_cBytes(0), m_ppTexture(NULL), m_dwTextureFormat(PixelFormat::Unknown), m_nMipLevels(D3DX_DEFAULT), m_dwColorKey(0)
@@ -91,9 +156,13 @@ HRESULT ParaEngine::CTextureLoader::CleanUp()
 
 HRESULT ParaEngine::CTextureLoader::Destroy()
 {
-	if (m_loadFailed && m_asset.get() && m_asset->GetLoadGeneration() == m_loadGeneration &&
+	if (m_failure != Failure::None && m_asset.get() && m_asset->GetLoadGeneration() == m_loadGeneration &&
 		(m_asset->SurfaceType != TextureEntity::TextureSequence || m_sFileName.empty() || m_sFileName == m_asset->GetLocalFileName()))
+	{
 		m_asset->SetState(AssetEntity::ASSET_STATE_FAILED_TO_LOAD);
+		if (m_failure == Failure::Download && !m_ppTexture)
+			WatchFailedDownload(m_asset.get(), m_sFileName);
+	}
 	if (m_pAssetFileEntry && m_asset->GetLoadGeneration() == m_loadGeneration)
 	{
 		if (m_asset->GetState() == AssetEntity::ASSET_STATE_NORMAL)
@@ -117,7 +186,7 @@ HRESULT ParaEngine::CTextureLoader::Destroy()
 			// the last request handle into the queue without touching the slot.
 			if (result != 0)
 			{
-				static_cast<CTextureLoader*>(request->m_pDataLoader)->m_loadFailed = true;
+				static_cast<CTextureLoader*>(request->m_pDataLoader)->m_failure = Failure::Download;
 				request->m_bError = true;
 				request->m_last_error_code = E_FAIL;
 			}
@@ -130,6 +199,8 @@ HRESULT ParaEngine::CTextureLoader::Destroy()
 			pending->reset();
 			m_asset->m_manifestPending = false;
 			m_asset->SetState(AssetEntity::ASSET_STATE_FAILED_TO_LOAD);
+			if (!m_ppTexture)
+				WatchFailedDownload(m_asset.get(), m_sFileName);
 		}
 		return hr;
 	}
@@ -168,7 +239,7 @@ HRESULT ParaEngine::CTextureLoader::Load()
 			// if no entry in the manifest, we will load locally in the normal way. 
 			return S_OK;
 		}
-		m_loadFailed = true;
+		m_failure = Failure::File;
 	}
 	return E_FAIL;
 }

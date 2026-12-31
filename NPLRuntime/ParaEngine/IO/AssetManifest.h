@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <map>
 #include <boost/enable_shared_from_this.hpp>
 #include <unordered_map>
@@ -56,7 +57,7 @@ namespace ParaEngine
 		SyncFile_Callback_t* m_sync_callback;
 
 		/** asset file status. */
-		AssetFileStatus m_nStatus;
+		std::atomic<AssetFileStatus> m_nStatus;
 	public:
 		AssetFileEntry();
 		~AssetFileEntry();
@@ -273,6 +274,9 @@ namespace ParaEngine
 	public:
 		/** get the global singleton object */
 		static CAssetManifest& GetSingleton();
+
+		// Changed only after a verified download has been published to the cache.
+		static unsigned GetCacheRevision();
 
 		/* load all "Assets_manifest*.txt" manifest file under the root directory */
 		void LoadManifest();

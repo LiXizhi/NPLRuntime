@@ -43,7 +43,8 @@ namespace ParaEngine
 		/** the loader failed because the asset file the following file needs to be downloaded from the asset web server. */
 		boost::shared_ptr<AssetFileEntry> m_pAssetFileEntry;
 		unsigned m_loadGeneration;
-		bool m_loadFailed = false;
+		enum class Failure { None, File, Download };
+		Failure m_failure = Failure::None;
 	public:
 		/**
 		* @param sFileName: if this is "", m_asset->GetLocalFileName() is used.
@@ -54,6 +55,9 @@ namespace ParaEngine
 		// retains the original generation and cannot initialize caller memory.
 		void Enqueue(CAsyncLoader& queue, IRenderDevice* device, bool manifestRetry);
 		ResourceRequest_ptr MakeRequest(IRenderDevice* device, bool manifestRetry);
+
+		// Device thread only. Returns true if a failed static texture was requeued.
+		static bool RecoverDownloadedTextures();
 
 		/** clean up everything */
 		HRESULT CleanUp();
