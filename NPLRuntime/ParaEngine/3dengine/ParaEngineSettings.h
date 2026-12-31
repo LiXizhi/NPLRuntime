@@ -163,6 +163,17 @@ namespace ParaEngine
         ATTRIBUTE_METHOD1(ParaEngineSettings, GetVertexShaderVersion_s, int*)	{*p1 = cls->GetVertexShaderVersion(); return S_OK;}
         ATTRIBUTE_METHOD1(ParaEngineSettings, GetPixelShaderVersion_s, int*)	{*p1 = cls->GetPixelShaderVersion(); return S_OK;}
         
+        // Older NPL scripts only control IsWindowClosingAllowed. Retain
+        // their close guard until a script explicitly reports its first state.
+        bool HasUnsavedWork(bool legacyGuard = false) const
+        {
+            const auto state = m_hasUnsavedWork.load();
+            return state < 0 ? legacyGuard : state != 0;
+        }
+        void SetHasUnsavedWork(bool value) { m_hasUnsavedWork = value; }
+        ATTRIBUTE_METHOD1(ParaEngineSettings, HasUnsavedWork_s, bool*) { *p1 = cls->HasUnsavedWork(); return S_OK; }
+        ATTRIBUTE_METHOD1(ParaEngineSettings, SetHasUnsavedWork_s, bool) { cls->SetHasUnsavedWork(p1); return S_OK; }
+
         bool GetProfileUnlimitedFPS() const { return m_profileUnlimitedFPS; }
         void SetProfileUnlimitedFPS(bool enabled) { m_profileUnlimitedFPS = enabled; }
         ATTRIBUTE_METHOD1(ParaEngineSettings, GetProfileUnlimitedFPS_s, bool*) { *p1 = cls->GetProfileUnlimitedFPS(); return S_OK; }
@@ -834,6 +845,7 @@ namespace ParaEngine
         float m_ctorHeight;
         float m_ctorSpeed;
         std::atomic<bool> m_profileUnlimitedFPS{false};
+        std::atomic<signed char> m_hasUnsavedWork{-1};
         bool m_bEditingMode;
         /** if true, IO is restricted to current working directory and writable directory.  Under win32, this is true by default. */
         static bool m_bSandboxMode;

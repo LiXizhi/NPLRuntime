@@ -1,4 +1,4 @@
-#include "BlockEngine/RealWorldGeometry.h"
+#include "BlockEngine/StyleGeometry.h"
 #include "BlockEngine/RealWorldCity.h"
 #include "Framework/Interface/Render/IBlockSkyRayTracer.h"
 #include <cstdio>
@@ -677,5 +677,76 @@ int main()
     cell.at(0,1,0)=232;
     b.build(cell,1,slab);
     CHECK(b.faces.size()==1);
+    // Optional looks: reshape plain blocks, leave partial shapes alone, and
+    // keep canopy vertices shared between neighbouring blocks.
+    CHECK(styled(Enabled|Paper) && styled(Enabled|Craft) && !styled(Enabled|High|Near|Ray));
+    for(int look : {int(Paper),int(Craft)})
+    {
+        StyleBuilder s;
+        Cell plain{10,10,10,Enabled|Near|look};
+        plain.at(0,0,0)=10;
+        s.build(plain,1,top);
+        CHECK(s.faces.size()==(look==Paper ? 4u : 9u) && s.faces[0].kind==Plain);
+        // The pieces must cover one texture tile in the original winding,
+        // even when the tile is flipped or occupies only part of an atlas.
+        auto coversFace=[&]() {
+            float area=0;
+            for(const auto& q:s.faces)
+            {
+                if(!q.hasFaceUV) return false;
+                for(int j=0;j<4;++j)
+                {
+                    auto a=s.facePoint(q,j),b=s.facePoint(q,(j+1)%4);
+                    if(a.x<0 || a.x>1 || a.y<0 || a.y>1) return false;
+                    area+=a.x*b.y-a.y*b.x;
+                }
+            }
+            return std::abs(area-2)<1.e-5f;
+        };
+        CHECK(coversFace());
+        if(look==Paper)
+        {
+            struct Vertex { float texcoord[2]; };
+            Vertex tile[]={{{.75f,.5f}},{{.75f,.25f}},{{.5f,.25f}},{{.5f,.5f}}};
+            for(int i=0;i<4;++i)
+            {
+                auto a=s.facePoint(s.faces[i],0),b=s.facePoint(s.faces[i],2);
+                auto cornerUV=faceUV(tile,a.x,a.y),centerUV=faceUV(tile,b.x,b.y);
+                CHECK(cornerUV.x==tile[i].texcoord[0] && cornerUV.y==tile[i].texcoord[1]);
+                CHECK(centerUV.x==.625f && centerUV.y==.375f);
+            }
+        }
+        for(const auto& q:s.faces) for(auto p:q.p)
+            CHECK(p.x>=0 && p.x<=1 && p.z>=0 && p.z<=1 && p.y<=1 && p.y>.85f);
+        s.build(plain,1,[](int){auto q=top(0);for(auto& v:q.p)v.y=.5f;return q;});
+        CHECK(s.faces.empty());
+        plain.at(0,0,0)=95;
+        s.build(plain,1,front);
+        CHECK(s.faces.empty()); // preserve textured glass
+        if(look==Paper)
+        {
+            plain.at(0,0,0)=62;
+            for(int x : {10,11})
+            {
+                plain.x=x;
+                s.build(plain,1,top);
+                CHECK(s.faces.size()==2 && coversFace());
+            }
+        }
+        for(int id : {86,91})
+        {
+            Cell l{20,30,40,Enabled|Near|look},r{21,30,40,Enabled|Near|look};
+            l.at(0,0,0)=l.at(1,0,0)=r.at(0,0,0)=r.at(-1,0,0)=id;
+            s.build(l,1,top);
+            CHECK(s.faces.size()==4 && coversFace());
+            Point n{};
+            for(float z : {0.f,1.f})
+            {
+                Point a=StyleBuilder::canopy(l,{1,1,z},look==Paper,id==91,n);
+                Point c=StyleBuilder::canopy(r,{0,1,z},look==Paper,id==91,n);
+                CHECK(std::abs(a.x-c.x-1)<1e-5f && std::abs(a.y-c.y)<1e-5f && std::abs(a.z-c.z)<1e-5f);
+            }
+        }
+    }
     std::puts("RealWorld surface, layout, reconstruction, cache and geometry tests passed");
 }

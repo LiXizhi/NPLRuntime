@@ -17,10 +17,11 @@
 #include "BlockWorld.h"
 #include "BlockCommon.h"
 #include "BlockTessellators.h"
-#include "RealWorldGeometry.h"
+#include "StyleGeometry.h"
 #include "VertexFVF.h"
 #include "ChunkVertexBuilderManager.h"
 #include "ChunkUploadTrace.h"
+#include "util/ParaTime.h"
 
 
 namespace ParaEngine
@@ -190,6 +191,8 @@ namespace ParaEngine
 		else
 			m_pWorld = pOwnerBlockRegion->GetBlockWorld();
 
+		if (m_retryUploadAfterMs && GetTimeMS() < m_retryUploadAfterMs)
+			return false;
 		return ((bNewBuffer && m_isDirty) ||
 			(bUpdatedBuffer && ((m_retained && DetailPending()) || pOwnerBlockRegion->IsChunkDirty(m_packedChunkID)))) && !IsBuildingBuffer();
 	}
@@ -206,10 +209,10 @@ namespace ParaEngine
 			else
 			{
 				BuildRenderGroup();
-				UploadFromMemoryToDeviceBuffer();
 				m_isDirty = false;
 				if (IsMainRenderer())
 					pOwnerBlockRegion->SetChunkDirty(m_packedChunkID, false);
+				UploadFromMemoryToDeviceBuffer();
 				SetChunkBuildState(RenderableChunk::ChunkBuild_Ready);
 				return true;
 			}
@@ -407,7 +410,8 @@ namespace ParaEngine
 		using namespace RealWorld;
 		auto& tess = GetBlockTessellator();
 		auto origin = chunk->m_minBlockId_ws;
-		Builder builder;
+		StyleBuilder builder;
+		const bool style = styled(mode);
 		std::vector<BlockVertexCompressed> batch;
 		// Rounding a log exposes the previously culled top of its support.
 		// Group these quads by the support's actual material, not by tree.
@@ -440,6 +444,7 @@ namespace ParaEngine
 			BlockRenderTask* task = nullptr;
 			const auto id = group->m_pTemplate->GetID();
 			const Kind kind = classify(id);
+			const bool plain = style && kind == Original;
 			for (uint16_t packed : group->instances)
 			{
 				if (reads && !reads->YieldToWriter(chunk))
@@ -455,7 +460,7 @@ namespace ParaEngine
 				Block* support = nullptr;
 				RootTile tile;
 				const auto pass = group->m_pTemplate->GetRenderPass();
-				if (kind != Original && group->m_materialId <= 0 && !chunk->HasBlockMaterial(packed) &&
+				if ((kind != Original || plain) && group->m_materialId <= 0 && !chunk->HasBlockMaterial(packed) &&
 					!group->m_pTemplate->IsMatchAttribute(BlockTemplate::batt_twoTexture) &&
 					(pass == BlockRenderPass_Opaque || (pass == BlockRenderPass_AlphaTest && (kind == Crown || kind == Pane))))
 				{
@@ -504,7 +509,7 @@ namespace ParaEngine
 					}
 					cell.at(0,0,0)=id;
 					post=cell.timberPost();
-					builder.build(cell,count,[&](int f) {
+					auto source = [&](int f) {
 						Quad q{};
 						for (int j=0;j<4;++j)
 						{
@@ -513,7 +518,9 @@ namespace ParaEngine
 							q.n[j]={v.normal[0],v.normal[1],v.normal[2]};
 						}
 						return q;
-					});
+					};
+					if (style) builder.build(cell,count,source);
+					else builder.Builder::build(cell,count,source);
 				}
 				const bool generated=!builder.faces.empty();
 				TrunkLight lighting;
@@ -607,10 +614,12 @@ namespace ParaEngine
 							if ((earth || herb(q.kind)) && (mode & Autumn)) flags|=128;
 							if (kind==Pane && q.variation) flags|=128; // narrow shopfront mullions
 							if (q.kind==Crown) flags=(flags&~64)|((mode & Autumn) ? 64 : 0);
-							const uint16_t mix=earth || q.kind==Crown || q.kind==Frond || builtSurface(q.kind) ? q.mix[j] : cardUV(corner);
+							const uint16_t mix=!q.hasFaceUV && (earth || q.kind==Crown || q.kind==Frond || builtSurface(q.kind)) ? q.mix[j] : cardUV(corner);
 							auto* src=vertices+4*q.source;
 							PackedUV st=groundUV(q.patch,corner);
-							if (blend && (!terrain(q.kind) || herb(q.kind)))
+							if (q.hasFaceUV)
+								st=StyleBuilder::facePoint(q,j);
+							else if (blend && (!terrain(q.kind) || herb(q.kind)))
 								st={dot(p-start,u),dot(p-start,vAxis)};
 							else if(q.kind==Crown)
 								st={1.f-(mix%128)/127.f,(mix/128)/127.f};
@@ -1514,6 +1523,7 @@ namespace ParaEngine
 			ClearBuilderBuffer();
 			return;
 		}
+		m_retryUploadAfterMs = 0;
 		PrepareMeshUpload();
 		ReleaseVertexBuffers();
 		ClearRenderTasks();
@@ -1545,6 +1555,15 @@ namespace ParaEngine
 						trace->copyUs += ChunkUploadTrace::Us(allocated, ChunkUploadTrace::Clock::now());
 					}
 					bufferRemap[idx] = (int32)m_vertexBuffers.size() - 1;
+				}
+				else
+				{
+					// Do not publish a partial mesh or rebuild it every frame under pressure.
+					ReleaseVertexBuffers();
+					ClearBuilderBuffer();
+					SetChunkDirty(true);
+					m_retryUploadAfterMs = GetTimeMS() + 200;
+					return;
 				}
 			}
 
@@ -1724,6 +1743,7 @@ namespace ParaEngine
 
 	void RenderableChunk::ClearChunkData()
 	{
+		m_retryUploadAfterMs = 0;
 		m_retryMesh = false;
 		DropCachedMesh();
 		m_retained.reset();

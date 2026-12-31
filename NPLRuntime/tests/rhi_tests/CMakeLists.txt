@@ -44,6 +44,12 @@ if(NOT EMSCRIPTEN)
 endif()
 
 if(WIN32)
+    if(MSVC AND TARGET ParaWebView)
+        add_executable(test_webview_compat test_webview_compat.cpp)
+        target_include_directories(test_webview_compat PRIVATE "${PROJECT_SOURCE_DIR}/externals/webview")
+        add_test(NAME windows_webview_compat_unit COMMAND test_webview_compat)
+    endif()
+
     find_program(NPL_POWERSHELL_EXE NAMES powershell pwsh REQUIRED)
     if(TARGET ParaApplyWaiter)
         find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
@@ -56,7 +62,12 @@ if(WIN32)
     endif()
 
     add_executable(test_active_app_count test_active_app_count.cpp)
+    # The counter matches by executable name. RUN_SERIAL only covers one
+    # CTest invocation, so simultaneous build trees need distinct fixtures.
+    string(SHA256 app_count_id "${CMAKE_CURRENT_BINARY_DIR}")
+    string(SUBSTRING "${app_count_id}" 0 10 app_count_id)
     set_target_properties(test_active_app_count PROPERTIES
+        OUTPUT_NAME "test_active_app_count_${app_count_id}"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/client-cleanup"
         RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/client-cleanup/Release")
     target_include_directories(test_active_app_count PRIVATE "${PROJECT_SOURCE_DIR}/ParaEngine")
@@ -109,6 +120,12 @@ if(WIN32)
     endif()
 
     if(NOT NPLRUNTIME_SERVER AND TARGET WindowsApplication)
+        add_executable(test_windows_asset_cdn test_windows_asset_cdn.cpp)
+        target_include_directories(test_windows_asset_cdn PRIVATE "${PROJECT_SOURCE_DIR}/Platform/Windows/src")
+        target_link_libraries(test_windows_asset_cdn PRIVATE libcurl)
+        target_compile_features(test_windows_asset_cdn PRIVATE cxx_std_17)
+        add_test(NAME windows_asset_cdn_unit COMMAND test_windows_asset_cdn)
+
         add_executable(test_windows_single_instance test_windows_single_instance.cpp)
         target_include_directories(test_windows_single_instance PRIVATE "${PROJECT_SOURCE_DIR}/Platform/Windows/src")
         add_test(NAME windows_single_instance_unit COMMAND test_windows_single_instance)
@@ -118,14 +135,6 @@ if(WIN32)
         target_include_directories(test_windows_graphics_recovery PRIVATE "${PROJECT_SOURCE_DIR}/Platform/Windows/src")
         target_link_libraries(test_windows_graphics_recovery PRIVATE setupapi)
         add_test(NAME windows_graphics_recovery_unit COMMAND test_windows_graphics_recovery)
-
-        add_test(
-            NAME rhi_multi_backend_and_subsystems
-            COMMAND "${NPL_POWERSHELL_EXE}" -NoProfile -ExecutionPolicy Bypass
-                    -File "${CMAKE_CURRENT_SOURCE_DIR}/test_rhi_and_subsystems.ps1"
-                    -BinDir "${CMAKE_BINARY_DIR}/bin"
-        )
-        set_tests_properties(rhi_multi_backend_and_subsystems PROPERTIES TIMEOUT 180)
     endif()
 else()
     if(TARGET parafxc)
@@ -226,6 +235,26 @@ if(TARGET test_world_perf_optimizations)
         add_executable(test_robotics_runtime test_robotics_runtime.cpp headless_platform_stubs.cpp)
         target_link_libraries(test_robotics_runtime PRIVATE ${texture_test_libraries})
         add_test(NAME robotics_runtime_unit COMMAND test_robotics_runtime)
+        if(TARGET WindowsApplication AND TARGET RenderSystemRHICore)
+            add_executable(test_backend_switch test_backend_switch.cpp headless_platform_stubs.cpp)
+            target_link_libraries(test_backend_switch PRIVATE RenderSystemRHICore RenderSystemNull ${texture_test_libraries})
+            foreach(backend IN ITEMS D3D11 D3D12 Vulkan WebGPU)
+                if(TARGET RenderSystem${backend})
+                    string(TOUPPER "${backend}" backend_id)
+                    target_compile_definitions(test_backend_switch PRIVATE TEST_${backend_id})
+                    target_link_libraries(test_backend_switch PRIVATE RenderSystem${backend})
+                endif()
+            endforeach()
+            if(TARGET RenderSystemOpenGL AND TARGET glad_ext_wgl)
+                set(wgl_dir "${PROJECT_SOURCE_DIR}/Platform/Windows/src/Render/context/wgl")
+                target_sources(test_backend_switch PRIVATE "${wgl_dir}/RenderContextWGL.cpp" "${wgl_dir}/RenderDeviceWGL.cpp")
+                target_include_directories(test_backend_switch PRIVATE "${wgl_dir}")
+                target_compile_definitions(test_backend_switch PRIVATE TEST_OPENGL)
+                target_link_libraries(test_backend_switch PRIVATE RenderSystemOpenGL glad_ext_wgl opengl32)
+            endif()
+            add_test(NAME rhi_backend_switch_gpu COMMAND test_backend_switch)
+            set_tests_properties(rhi_backend_switch_gpu PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+        endif()
         if(TARGET RenderSystemWebGPU)
             add_executable(test_webgpu_startup test_webgpu_startup.cpp headless_platform_stubs.cpp)
             target_include_directories(test_webgpu_startup PRIVATE "${PROJECT_SOURCE_DIR}/RenderSystem")

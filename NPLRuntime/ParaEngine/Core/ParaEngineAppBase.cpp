@@ -9,6 +9,9 @@
 
 #include "ParaEngine.h"
 #include "ParaEngineSettings.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include "util/os_calls.h"
 #include "util/StringHelper.h"
 #include "ObjectAutoReleasePool.h"
@@ -694,6 +697,17 @@ bool ParaEngine::CParaEngineAppBase::FrameMove(double fTime)
 	double fElapsedGameTime = CGlobals::GetFrameRateController(FRC_GAME)->FrameMove(fTime);
 	PERF_BEGIN("Main FrameMove");
 	double fElapsedEnvSimTime = CGlobals::GetFrameRateController(FRC_SIM)->FrameMove(fTime);
+	auto processInput = [this, fTime]() {
+		const double elapsed = CGlobals::GetFrameRateController(FRC_IO)->FrameMove(fTime);
+		if (elapsed > 0)
+			HandleUserInput();
+		return elapsed;
+	};
+#ifdef __EMSCRIPTEN__
+	// SDL has already polled the browser events for this animation frame.
+	// Queue the GUI scripts before the NPL pass so they can affect this paint.
+	const double fElapsedIOTime = processInput();
+#endif
 	if (fElapsedEnvSimTime > 0)
 	{
 		PERF_BEGIN("Script&Net FrameMove");
@@ -722,12 +736,9 @@ bool ParaEngine::CParaEngineAppBase::FrameMove(double fTime)
 		}
 	}
 
-	double fElapsedIOTime = CGlobals::GetFrameRateController(FRC_IO)->FrameMove(fTime);
-	//OUTPUT_LOG("curTime %f: elapsedIO: %f, simtTime: %f\n", fTime, fElapsedIOTime, fElapsedEnvSimTime);
-	if (fElapsedIOTime > 0)
-	{
-		HandleUserInput();
-	}
+#ifndef __EMSCRIPTEN__
+	const double fElapsedIOTime = processInput();
+#endif
 	FrameStageTrace::Mark("audioInput");
 
 	if (fElapsedEnvSimTime > 0 || fElapsedIOTime > 0)
@@ -1060,6 +1071,56 @@ bool ParaEngine::CParaEngineAppBase::IsSlateMode()
 	return false;
 }
 
+#ifdef __EMSCRIPTEN__
+// Keep simulation and input on the browser clock even if the GPU is behind.
+// Only gate the main canvas. XR owns its presentation loop.
+static bool WebGPUFrameQueueFull()
+{
+    return EM_ASM_INT({
+        var state = Module['paraFrameQueue'];
+        if (!state || state.pending < 2) return 0;
+        // A device loss or a stalled completion callback must not freeze rendering.
+        if (performance.now() - state.progress > 500) {
+            Module['paraFrameQueue'] = null;
+            return 0;
+        }
+        return 1;
+    }) != 0;
+}
+
+static void TrackWebGPUPresent()
+{
+    EM_ASM({
+        var state = Module['paraFrameQueue'];
+        if (state === false) return;
+        try {
+            if (!state) {
+                var ctx = Module['canvas'].getContext('webgpu');
+                var config = ctx && ctx.getConfiguration && ctx.getConfiguration();
+                if (!config || !config.device.queue.onSubmittedWorkDone) {
+                    Module['paraFrameQueue'] = false;
+                    return;
+                }
+                state = Module['paraFrameQueue'] = ({queue: config.device.queue, pending: 0});
+                config.device.lost.then(function() {
+                    if (Module['paraFrameQueue'] === state) Module['paraFrameQueue'] = null;
+                });
+            }
+            if (state.pending === 0) state.progress = performance.now();
+            state.pending++;
+            state.queue.onSubmittedWorkDone().then(function() {
+                state.pending--;
+                state.progress = performance.now();
+            }, function() {
+                if (Module['paraFrameQueue'] === state) Module['paraFrameQueue'] = null;
+            });
+        } catch (error) {
+            Module['paraFrameQueue'] = false;
+        }
+    });
+}
+#endif
+
 HRESULT ParaEngine::CParaEngineAppBase::DoWork()
 {
 #ifdef EMSCRIPTEN_SINGLE_THREAD
@@ -1090,12 +1151,19 @@ HRESULT ParaEngine::CParaEngineAppBase::DoWork()
 		FrameStageTrace::Mark("frameEnd");
         if (getRenderEnabled() && Is3DRenderingEnabled() && m_pRenderDevice)
         {
-			if (!Render()) return E_FAIL;
+#ifdef __EMSCRIPTEN__
+            const bool xr = static_cast<IParaWebXR*>(CGlobals::GetViewportManager()->GetChildAttributeObject("WebXR"))->GetIsXR();
+            const bool pace = !xr && !unlimited && m_pRenderDevice->GetBackendType() == ERHIBackend::WebGPU;
+            if (pace && WebGPUFrameQueueFull())
+                return S_OK;
+#endif
+            if (!Render()) return E_FAIL;
 			FrameStageTrace::Mark("postUI");
 #ifdef __EMSCRIPTEN__
-            if (!((IParaWebXR *)CGlobals::GetViewportManager()->GetChildAttributeObject("WebXR"))->GetIsXR())
+            if (!xr)
             {
-                m_pRenderDevice->Present();
+                const bool presented = m_pRenderDevice->Present();
+                if (presented && pace) TrackWebGPUPresent();
             }
 #else
             if (!m_pRenderDevice->Present()) return E_FAIL;

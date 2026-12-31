@@ -329,7 +329,8 @@ bool CanvasAttachment::animate(SceneState * sceneState, CharacterPose* pPose, bo
 				if (owner && owner->IsBiped() && owner->GetPrimaryAsset()==model.get() && !owner->GetModelLook())
 				{
 					auto* actor = static_cast<CBipedObject*>(owner);
-					int tier = sceneState->characterBatch.tier(actor->SelectCharacterLod(sceneState->GetCameraToCurObjectDistance(),true));
+					const float distance = sceneState->GetCameraToCurObjectDistance();
+					int tier = sceneState->characterBatch.tier(actor->SelectCharacterLod(distance,true),distance);
 					if (tier >= 2 && sceneState->GetGlobalTime() != 0)
 						sampled = RealWorld::ModelCache::sampleDistantPose(*model, *pModel, tier, sceneState->GetRenderFrameCount());
 				}
@@ -466,7 +467,7 @@ void CanvasAttachment::draw(SceneState * sceneState, ParaXModelCanvas *c, CParam
 				const bool useLod=sceneState->IsLODEnabled();
 				int requested=actor->SelectCharacterLod(fCameraToObjectDist,useLod);
 				int rendered;
-				pModel=RealWorld::ModelCache::character(*model,pModel,sceneState->GetRenderFrameCount(),sceneState->characterBatch.tier(requested),rendered);
+				pModel=RealWorld::ModelCache::character(*model,pModel,sceneState->GetRenderFrameCount(),sceneState->characterBatch.tier(requested,fCameraToObjectDist),rendered);
 				if (!reflection && !sceneState->IsShadowPass())
 				{
 					const int triangles = pModel->GetObjectNum().nIndices/3;

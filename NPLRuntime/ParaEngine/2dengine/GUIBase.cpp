@@ -2525,12 +2525,11 @@ HRESULT ParaEngine::CGUIBase::DoSelfPaint(GUIState* pGUIState, float fElapsedTim
 		{
 			if (pRenderTarget->IsDirty() || IsDirtyRecursive())
 			{
-				pRenderTarget->SetDirty(false);
-
 				if (pRenderTarget->GetPrimaryAsset())
 				{
-					if (pRenderTarget->Begin())
+					if (pRenderTarget->BeginSelfPaint())
 					{
+						pRenderTarget->SetDirty(false);
 						// change the paint device. 
 						auto pLastPainter = pGUIState->painter;
 						// fixed self-paint GUI in rotate screen, set render target so that we are not rendering to rotated screen.

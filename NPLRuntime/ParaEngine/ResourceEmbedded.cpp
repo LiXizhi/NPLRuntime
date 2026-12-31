@@ -65,10 +65,15 @@ CStaticInitRes::CStaticInitRes()
 	ADD_RESOURCE(":IDR_FX_MRT_BLOCKS", mrt_blocks_fx);
 #ifdef PARA_REALWORLD_GLSL120
 	ADD_RESOURCE(":IDR_FX_MRT_REALWORLD", mrt_realworld_pfxz);
+	ADD_RESOURCE(":IDR_FX_MRT_PAPER", mrt_paper_pfxz);
+	ADD_RESOURCE(":IDR_FX_MRT_CRAFT", mrt_craft_pfxz);
 	ADD_RESOURCE(":IDR_FX_MRT_REALWORLD_BMAX", mrt_realworld_bmax_pfxz);
 	ADD_RESOURCE(":IDR_FX_MRT_REALWORLD_BMAX_SKINNED", mrt_realworld_bmax_skinned_pfxz);
 #else
 	ADD_RESOURCE(":IDR_FX_MRT_REALWORLD", mrt_realworld_fx);
+	ADD_RESOURCE(":IDR_FX_MRT_PAPER", mrt_paper_fx);
+	ADD_RESOURCE(":IDR_FX_MRT_CRAFT", mrt_craft_fx);
+	ADD_RESOURCE(":IDR_SHADER_INC_STYLE_DETAIL", style_detail_h);
 	ADD_RESOURCE(":IDR_FX_MRT_REALWORLD_BMAX", mrt_realworld_bmax_fx);
 	ADD_RESOURCE(":IDR_FX_MRT_REALWORLD_BMAX_SKINNED", mrt_realworld_bmax_skinned_fx);
 	ADD_RESOURCE(":IDR_SHADER_INC_REALWORLD_DETAIL", realworld_detail_h);

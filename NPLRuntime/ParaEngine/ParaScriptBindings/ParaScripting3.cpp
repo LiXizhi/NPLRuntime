@@ -283,6 +283,7 @@ void CNPLScriptingState::LoadHAPI_SceneManager()
 				def("GetBlockUserData",&ParaTerrain::GetBlockUserData),
 				def("GetBlockUserDataByIdx",&ParaTerrain::GetBlockUserDataByIdx),
 
+				def("SetRailSpan", &ParaTerrain::SetRailSpan),
 				def("SetBlockMaterial", &ParaTerrain::SetBlockMaterial),
 				def("GetBlockMaterial", &ParaTerrain::GetBlockMaterial),
 

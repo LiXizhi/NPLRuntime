@@ -5,7 +5,7 @@
 #include "renderer/VertexDeclarationOpenGL.h"
 #include "RHISoftwareS3TC.h"
 
-#include <d3dcompiler.h>
+#include "../shader_compiler/WindowsD3DCompiler.h"
 #include <algorithm>
 #include <cstring>
 #include <cmath>
@@ -16,40 +16,6 @@ namespace ParaEngine
 {
 	namespace
 	{
-		using PFN_D3DCompileDyn = HRESULT(WINAPI*)(
-			LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
-		using PFN_D3DReflectDyn = HRESULT(WINAPI*)(
-			LPCVOID, SIZE_T, REFIID, void**);
-
-		struct D3D11CompilerLoader
-		{
-			HMODULE hCompiler = nullptr;
-			PFN_D3DCompileDyn pfnCompile = nullptr;
-			PFN_D3DReflectDyn pfnReflect = nullptr;
-
-			D3D11CompilerLoader()
-			{
-				const char* compilerDlls[] = { "d3dcompiler_47.dll", "d3dcompiler_46.dll", "d3dcompiler_43.dll" };
-				for (const char* name : compilerDlls)
-				{
-					hCompiler = ::LoadLibraryA(name);
-					if (hCompiler)
-						break;
-				}
-				if (hCompiler)
-				{
-					pfnCompile = reinterpret_cast<PFN_D3DCompileDyn>(::GetProcAddress(hCompiler, "D3DCompile"));
-					pfnReflect = reinterpret_cast<PFN_D3DReflectDyn>(::GetProcAddress(hCompiler, "D3DReflect"));
-				}
-			}
-		};
-
-		const D3D11CompilerLoader& GetD3D11Compiler()
-		{
-			static D3D11CompilerLoader s_compiler;
-			return s_compiler;
-		}
-
 		inline void HashCombineU64(uint64_t& h, uint64_t v)
 		{
 			h ^= v;
@@ -472,6 +438,7 @@ namespace ParaEngine
 			, m_isIndexBuffer(isIndexBuffer)
 			, m_legacyVertex(!isIndexBuffer && owner->GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0)
 			, m_isDynamic(HasFlag(usage, ERHIBufferUsage::Dynamic) || HasFlag(usage, ERHIBufferUsage::Stream))
+			, m_writeOnly(HasFlag(usage, ERHIBufferUsage::WriteOnly))
 			, m_mappedHardware(false)
 			, m_mappedShadow(false)
 			, m_mapOffset(0)
@@ -509,7 +476,7 @@ namespace ParaEngine
 				}
 				pInit = &initSub;
 
-				if (m_legacyVertex || !HasFlag(usage, ERHIBufferUsage::WriteOnly))
+				if (m_legacyVertex || !m_writeOnly)
 				{
 					m_cpuShadow.resize(byteSize);
 					std::memcpy(m_cpuShadow.data(), initialData, byteSize);
@@ -642,8 +609,16 @@ namespace ParaEngine
 
 		virtual bool UpdateData(uint32_t offset, uint32_t size, const void* data) override
 		{
-			if (!data || size == 0 || offset + size > m_byteSize || !m_context || !m_buffer)
+			if (!data || size == 0 || offset >= m_byteSize || size > m_byteSize - offset || !m_context || !m_buffer)
 				return false;
+
+			// Static terrain uploads need no CPU copy. Keep existing mapped shadows coherent.
+			if (m_writeOnly && !m_legacyVertex && !m_isDynamic && m_cpuShadow.empty() && !m_mappedShadow && m_byteSize >= 16u)
+			{
+				D3D11_BOX box = { offset, 0, 0, offset + size, 1, 1 };
+				m_context->UpdateSubresource(m_buffer.Get(), 0, &box, data, 0, 0);
+				return true;
+			}
 
 			if (!m_legacyVertex && m_isDynamic && offset == 0 && size == m_byteSize && m_cpuShadow.empty())
 			{
@@ -680,6 +655,7 @@ namespace ParaEngine
 		bool m_isIndexBuffer;
 		bool m_legacyVertex;
 		bool m_isDynamic;
+		bool m_writeOnly;
 		bool m_mappedHardware;
 		bool m_mappedShadow;
 		uint32_t m_mapOffset;
@@ -967,7 +943,7 @@ namespace ParaEngine
 			std::memcpy(m_vsBytecode.data(), desc.vsBytecode, desc.vsBytecodeSize);
 			m_vsHash = ComputeByteHash64(desc.vsBytecode, desc.vsBytecodeSize);
 
-			const auto& d3dc = GetD3D11Compiler();
+			const auto& d3dc = WindowsD3DCompiler::Get();
 			ComPtr<ID3D11ShaderReflection> refl;
 			if (d3dc.pfnReflect && SUCCEEDED(d3dc.pfnReflect(desc.vsBytecode, desc.vsBytecodeSize, IID_ID3D11ShaderReflection, reinterpret_cast<void**>(refl.GetAddressOf()))) && refl)
 			{
@@ -1977,7 +1953,7 @@ namespace ParaEngine
 				"VSOut BlitVS(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; return o; }\n"
 				"float4 BlitPS(VSOut i) : SV_Target { return gTex.Sample(gSamp, i.uv); }\n";
 
-			const auto& d3dc = GetD3D11Compiler();
+			const auto& d3dc = WindowsD3DCompiler::Get();
 			if (!d3dc.pfnCompile)
 				return false;
 			const char* vsProf = (m_featureLevel >= D3D_FEATURE_LEVEL_10_0) ? "vs_4_0" : "vs_4_0_level_9_3";

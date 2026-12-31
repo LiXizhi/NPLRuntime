@@ -53,7 +53,14 @@ float DetailKind(float key)
     float tag=floor(key+.5);
     return tag-32*floor(tag/32);
 }
-float DetailSeed(float key) { return (key-floor(key+.5))*2; }
+float DetailSeed(float key)
+{
+    // Recover the original byte before hashing. Perspective interpolation
+    // can nudge even a constant key as a card sways, rerolling its blades
+    // independently in the visible and shadow passes.
+    float variation=floor((key-floor(key+.5))*512+.5);
+    return variation/256;
+}
 bool IsSpray(float kind) { return kind==16 || kind==17 || (kind>=20 && kind<=23); }
 
 // The shared composite lights both sides of foliage equally. Keep that

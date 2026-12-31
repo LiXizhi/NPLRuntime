@@ -18,6 +18,7 @@
 #include "ParaWorldAsset.h"
 #include "util/regularexpression.h"
 #include <fstream>
+#include <new>
 #include <boost/make_shared.hpp>
 /** we will load these files as assets manifest file. such as "assets_manifest*.txt" */
 #define ASSETS_MANIFEST_FILE_PATTERN		"assets_manifest*.txt"
@@ -373,7 +374,7 @@ DWORD AssetFileEntry_Request_Signal_CallBack(int nResult, CUrlProcessor* pReques
 			}
 			else
 			{
-				OUTPUT_LOG("warn: %s curl return code", sTmp.c_str(), nResult);
+				OUTPUT_LOG("warn: %s curl=%d http=%ld\n", sTmp.c_str(), nResult, pRequest->m_responseCode);
 			}
 		}
 
@@ -542,6 +543,7 @@ std::string AssetFileEntry::GetFullFilePath()
 
 
 bool AssetFileEntry::SaveToDisk(const char* buffer, int nSize, bool bCheckMD5)
+try
 {
 	if (bCheckMD5 && !CheckMD5AndSize(buffer, nSize))
 	{
@@ -588,11 +590,15 @@ bool AssetFileEntry::SaveToDisk(const char* buffer, int nSize, bool bCheckMD5)
 		CParaFile file;
 		// save file to temp/cache directory.
 		if (file.CreateNewFile(tmpName.c_str(), false))
-		{	
-			file.write(buffer, nSize);
-			file.close();
-			
-			if (CParaFile::MoveFile(tmpName.c_str(), GetLocalFileName().c_str()))
+		{
+			// A buffered write can first report disk full when the file closes.
+			const int written = file.write(buffer, nSize);
+			if (!file.CloseChecked() || written != nSize)
+			{
+				CFileUtils::DeleteFile(tmpName.c_str());
+				CAsyncLoader::GetSingleton().log(string("Failed To WriteFile:") + m_url + "\n");
+			}
+			else if (CParaFile::MoveFile(tmpName.c_str(), GetLocalFileName().c_str()))
 			{
 				m_nStatus = AssetFileStatus_Downloaded;
 				return true;
@@ -609,6 +615,14 @@ bool AssetFileEntry::SaveToDisk(const char* buffer, int nSize, bool bCheckMD5)
 			CAsyncLoader::GetSingleton().log(sTmp);
 		}
 	}
+	m_nStatus = AssetFileStatus_Unknown;
+	return false;
+}
+
+catch (const std::bad_alloc&)
+{
+	// Decompression still needs memory after curl has finished. Return to
+	// the normal completion path so pending requests can be notified.
 	m_nStatus = AssetFileStatus_Unknown;
 	return false;
 }

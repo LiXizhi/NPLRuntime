@@ -428,7 +428,7 @@ namespace ParaEngine { namespace RealWorld
         // Independent of the graphics preset, including ordinary block mode.
         distant=true;
         style=Surface::Auto;
-        limit=16*1024*1024;
+        limit=24*1024*1024;
     }
 
     void ModelCache::configure(int mode, bool enabled, int cacheMB)
@@ -617,11 +617,15 @@ namespace ParaEngine { namespace RealWorld
         return mesh;
     }
 
-    // -1 denotes the unmodified, animated source. Distant tiers work in
-    // ordinary worlds too. A style override never enables the detailed tiers.
+    // Whether RealWorld replaces models on its own, without a style override.
+    bool ModelCache::automatic() { return active && active->style==Surface::Auto; }
+
+    // -1 denotes the unmodified, animated source. Every tier past the close
+    // range works in ordinary worlds too. Only automatic models replace the
+    // close mesh.
     static int characterTier(int requested, bool automatic)
     {
-        if (requested>=2) return requested;
+        if (requested>=1) return requested;
         return automatic ? requested : -1;
     }
 
@@ -644,7 +648,7 @@ namespace ParaEngine { namespace RealWorld
 
     CParaXModel* ModelCache::readyCharacter(ParaXEntity& asset,int requested)
     {
-        int tier=characterTier(requested,active && active->style==Surface::Auto);
+        int tier=characterTier(requested,automatic());
         if (tier<0 || tier>4 || !asset.m_characterProfiles) return nullptr;
         auto slot=(tier ? asset.m_characterProfiles->surfaces[tier-1] : asset.m_realWorldSurface).lock();
         if (!slot || !slot->mesh) slot=fallbackCharacter(*asset.m_characterProfiles,tier);
@@ -696,12 +700,15 @@ namespace ParaEngine { namespace RealWorld
 
     int ModelCache::crowdBias(SceneState& scene, int remaining)
     {
-        if (!active || active->style!=Surface::Auto || !scene.IsGlobalLODEnabled() ||
-            scene.listPRBiped.size()+scene.listPRTransparentBiped.size()<24 || scene.IsShadowPass()) return 0;
+        const bool ordinary = !automatic();
+        const size_t crowd = ordinary ? 8 : 24;
+        scene.characterBatch.ordinary = ordinary;
+        if (!scene.IsGlobalLODEnabled() ||
+            scene.listPRBiped.size()+scene.listPRTransparentBiped.size()<crowd || scene.IsShadowPass()) return 0;
         const int previous = scene.characterBatch.bias;
         scene.characterBatch.bias = 0;
         CrowdBudget budget;
-        int generated = 0;
+        size_t generated = 0;
         auto collect = [&](SceneState::List_PostRenderObject_Type& list) {
             for (auto& item : list)
             {
@@ -720,25 +727,34 @@ namespace ParaEngine { namespace RealWorld
                 // Cold estimates only decide which tier to prepare. The
                 // regular draw plan still charges the mesh actually ready.
                 int costs[] = {12800,4100,414,200,96};
-                for (int tier=preferred; tier<=(preferred ? 4 : 0); ++tier)
+                if (ordinary)
+                {
+                    if (auto* source=rig->TryGetModel(0)) costs[0]=source->GetPolyCount();
+                    costs[1]=2500;
+                }
+                for (int tier=preferred ? preferred : ordinary ? 1 : 0; tier<=(preferred || ordinary ? 4 : 0); ++tier)
                 {
                     // Estimate the finished tier, never its temporary fallback.
                     auto slot=(tier ? rig->m_characterProfiles->surfaces[tier-1] : rig->m_realWorldSurface).lock();
                     if (slot && slot->mesh) costs[tier]=slot->mesh->GetPolyCount();
                 }
-                budget.add(preferred,costs);
+                if (ordinary) budget.addOrdinary(preferred,distance,costs);
+                else budget.add(preferred,costs);
             }
         };
         collect(scene.listPRBiped);
         collect(scene.listPRTransparentBiped);
-        return generated>=24 ? budget.choose(remaining,previous) : 0;
+        // The close mesh is several times heavier than its replacements. Step
+        // down early in ordinary worlds, which also run on slow devices.
+        if (ordinary) remaining = remaining/3*2;
+        return generated>=crowd ? budget.choose(remaining,previous) : 0;
     }
 
     ModelSlot* ModelCache::requestCharacter(ParaXEntity& asset, CParaXModel* source, int frameNumber, int tier)
     {
         auto& lods=*asset.m_characterProfiles;
         ModelCache* cache=active;
-        if (tier>=2)
+        if (tier>=2 || (tier==1 && !automatic()))
         {
             auto* world=BlockWorldClient::GetInstance();
             if (!world || !world->IsInBlockWorld()) return nullptr;
@@ -766,15 +782,14 @@ namespace ParaEngine { namespace RealWorld
     void ModelCache::prepareCharacter(ParaXEntity& asset, CParaXModel* source, int frame, int tier)
     {
         // Reserve one worker slot for visible close actors during a cold spawn.
-        if (tier>=2 && tier<=4 && asset.m_characterProfiles && source->IsBmaxModel() && !source->m_pVoxelModel &&
+        if (tier>=(automatic() ? 2 : 1) && tier<=4 && asset.m_characterProfiles && source->IsBmaxModel() && !source->m_pVoxelModel &&
             (outstanding.load()==0 || asset.m_characterProfiles->profiles[tier-1].expired()))
             requestCharacter(asset,source,frame,tier);
     }
 
     CParaXModel* ModelCache::character(ParaXEntity& asset,CParaXModel* source,int frameNumber,int requested,int& rendered)
     {
-        bool automatic=active && active->style==Surface::Auto;
-        int tier=characterTier(requested,automatic);
+        int tier=characterTier(requested,automatic());
         rendered=tier < 0 ? requested : -1; // original mesh while a requested surface loads
         if (tier<0 || tier>4 || !asset.m_characterProfiles) return source;
         auto* slot=requestCharacter(asset,source,frameNumber,tier);
@@ -893,11 +908,11 @@ void ParaEngine::ParaXEntity::SetCharacterProfile(int tier,const char* text)
 {
     const auto& key=GetKey();
     if (GetBMaxRenderMode(key) != BMaxRenderMode::FileDefault || key.find("://")!=std::string::npos) return;
-    if (tier==1)
+    if (tier==1 && RealWorld::ModelCache::automatic())
     {
-        if (RealWorld::ModelCache::active) RealWorld::ModelCache::active->bind(*this,text,tier);
+        RealWorld::ModelCache::active->bind(*this,text,tier);
     }
-    else if (tier>=2 && tier<=4)
+    else if (tier>=1 && tier<=4)
     {
         auto* world=BlockWorldClient::GetInstance();
         if (world && world->IsInBlockWorld()) world->GetDistantCharacters()->bind(*this,text,tier);

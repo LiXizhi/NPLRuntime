@@ -308,6 +308,7 @@ namespace ParaEngine
 		/** how many render ticks that this chunk has been delayed from buffer rebuilding. 
 		If a chunk has been delayed for too long, we will force it to rebuild even it is farther from the camera than other dirty chunks with smaller delayed ticks. */
 		int32 m_nDelayedRebuildTick;
+		int64 m_retryUploadAfterMs = 0;
 		/** distance to current camera in chunk space. */
 		int16 m_nChunkViewDistance;
 		uint16_t m_pendingMode = 0;

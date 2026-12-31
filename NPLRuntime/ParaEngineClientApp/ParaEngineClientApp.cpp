@@ -14,6 +14,7 @@
 #include "util/EnumProcess.hpp"
 #include "CommandLineParser.hpp"
 #include "WindowsSingleInstance.h"
+#include <string_view>
 
 using namespace ParaEngine;
 
@@ -100,6 +101,36 @@ bool CMyApp::CheckLoad()
 	return m_ParaEngine_plugin.IsValid();
 }
 
+// The education launcher supplies these three options only for a staged update.
+// Read them before Run, while the original startup parameters are still in place.
+static bool IsEducationUpdateTrial(IParaEngineApp& app)
+{
+	const char* guard = app.GetAppCommandLineByParam("educationUpdateGuard", nullptr);
+	if (!guard || strcmp(guard, "1") != 0)
+		return false;
+	const char* token = app.GetAppCommandLineByParam("educationUpdateTrial", nullptr);
+	const char* target = app.GetAppCommandLineByParam("educationUpdateTarget", nullptr);
+	if (!token || !target)
+		return false;
+	const std::string_view trial(token);
+	if (trial.size() != 32 || trial.find_first_not_of("0123456789abcdefABCDEF") != trial.npos)
+		return false;
+
+	// Match the launcher's three or four decimal components of up to nine digits.
+	unsigned parts = 1, digits = 0;
+	for (const char c : std::string_view(target))
+	{
+		if (c == '.' && digits && parts < 4)
+		{
+			++parts;
+			digits = 0;
+		}
+		else if (c < '0' || c > '9' || ++digits > 9)
+			return false;
+	}
+	return parts >= 3 && digits != 0;
+}
+
 int CMyApp::Run( HINSTANCE hInst,const char* lpCmdLine )
 {
 	if(!CheckLoad())
@@ -115,14 +146,24 @@ int CMyApp::Run( HINSTANCE hInst,const char* lpCmdLine )
 	if(m_pParaEngineApp == 0)
 		return E_FAIL;
 
-	m_pParaEngineApp->InitApp(m_pParaEngineRenderWindow, lpCmdLine);
+	const bool initialized = m_pParaEngineApp->InitApp(m_pParaEngineRenderWindow, lpCmdLine);
+	const bool updateTrial = IsEducationUpdateTrial(*m_pParaEngineApp);
 	WindowsSingleInstance::MarkWindow(reinterpret_cast<HWND>(m_pParaEngineRenderWindow->GetNativeHandle()),
 		m_pParaEngineApp->GetAppCommandLineByParam("mc", nullptr),
 		m_pParaEngineApp->GetAppCommandLineByParam("channelId", nullptr));
 
-	m_pParaEngineApp->Run(hInst);
+	const int result = m_pParaEngineApp->Run(hInst);
+	if (!updateTrial)
+		return 0; // Preserve the historical host exit code for other launches.
 
-	return 0;
+	// An engine error must take precedence over an NPL exit receipt. Reserve
+	// PCUX for an accepted native WM_CLOSE that stopped the loop before NPL ran.
+	constexpr int nativeUserClose = 0x50435558;
+	if (result != EXIT_SUCCESS)
+		return result == nativeUserClose ? EXIT_FAILURE : result;
+	if (!initialized)
+		return EXIT_FAILURE;
+	return m_pParaEngineApp->HasClosingRequest() ? nativeUserClose : EXIT_SUCCESS;
 }
 
 #pragma region autoupdater app
@@ -327,12 +368,47 @@ int CreateHostApp(HINSTANCE hInst, const std::string& sAppCmdLine)
 }
 
 /** create a standalone app */
+static std::string GetUtf8CommandLineArgs(const std::string& fallback)
+{
+	const WCHAR* p = ::GetCommandLineW();
+	if (!p || !*p)
+		return fallback;
+
+	// Skip the executable, preserving quotes and spaces in the arguments.
+	while (*p == L' ' || *p == L'\t')
+		++p;
+	if (*p == L'"')
+	{
+		++p;
+		while (*p && *p != L'"')
+			++p;
+		if (*p) ++p;
+	}
+	else
+	{
+		while (*p && *p != L' ' && *p != L'\t')
+			++p;
+	}
+	while (*p == L' ' || *p == L'\t')
+		++p;
+
+	const int size = ::WideCharToMultiByte(CP_UTF8, 0, p, -1, nullptr, 0, nullptr, nullptr);
+	if (size <= 0)
+		return fallback;
+	std::string args(size, '\0');
+	if (!::WideCharToMultiByte(CP_UTF8, 0, p, -1, &args[0], size, nullptr, nullptr))
+		return fallback;
+	args.pop_back();
+	return args;
+}
+
 int CreateStandAloneApp(HINSTANCE hInst, const std::string& sAppCmdLine)
 {
-	const auto target = WindowsSingleInstance::ProtocolTarget(sAppCmdLine);
+	const auto args = GetUtf8CommandLineArgs(sAppCmdLine);
+	const auto target = WindowsSingleInstance::ProtocolTarget(args);
 	const bool single = WindowsSingleInstance::IsParacraft(target)
-		? WindowsSingleInstance::HasSingleInstanceFlag(sAppCmdLine)
-		: sAppCmdLine.find("single=\"true\"") != std::string::npos;
+		? WindowsSingleInstance::HasSingleInstanceFlag(args)
+		: args.find("single=\"true\"") != std::string::npos;
 	if (single)
 	{
 		// only prevent multiple instance if single is true.
@@ -349,10 +425,11 @@ int CreateStandAloneApp(HINSTANCE hInst, const std::string& sAppCmdLine)
 			// send ID_GAME_COMMANDLINE message to the existing instance. We will write the current command line to a temp/cmdline.txt for reference.
 			COPYDATASTRUCT MyCDS;
 			MyCDS.dwData = ID_GAME_COMMANDLINE; // function identifier
-			MyCDS.cbData = sAppCmdLine.size() + 1; // size of data
-			MyCDS.lpData = (void*)(sAppCmdLine.c_str());           // data structure
+			MyCDS.cbData = static_cast<DWORD>(args.size() + 1); // size of data
+			MyCDS.lpData = const_cast<char*>(args.c_str());           // data structure
 
-			::SendMessage(hWnd, WM_COPYDATA, 0, (LPARAM) (LPVOID) &MyCDS);
+			DWORD_PTR result = 0;
+			::SendMessageTimeoutW(hWnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&MyCDS), SMTO_ABORTIFHUNG, 3000, &result);
 			return 0;
 		}
 	}
@@ -366,7 +443,7 @@ int CreateStandAloneApp(HINSTANCE hInst, const std::string& sAppCmdLine)
 			return 0;
 		}
 	}
-	return myApp.Run(0, sAppCmdLine.c_str());
+	return myApp.Run(0, args.c_str());
 }
 //-----------------------------------------------------------------------------
 // Name: WinMain()

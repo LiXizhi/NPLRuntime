@@ -78,7 +78,13 @@ CBaseCamera::CBaseCamera()
 	m_bEnablePositionMovement = true;
 
 	m_vMouseDelta = Vector2(0, 0);
+#ifdef __EMSCRIPTEN__
+	// Browser pointer events are already coalesced to the animation frame.
+	// Keep short drags responsive even at low refresh rates.
+	m_fFramesToSmoothMouseData = 1.0f;
+#else
 	m_fFramesToSmoothMouseData = 2.0f;
+#endif
 
 	m_bClipToBoundary = false;
 	m_vMinBoundary = DVector3(-1, -1, -1);

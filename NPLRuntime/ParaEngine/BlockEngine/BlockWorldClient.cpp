@@ -8,7 +8,7 @@
 #include "ParaEngine.h"
 #include "BlockIndex.h"
 #include "Core/FrameStageTrace.h"
-#include "RealWorldGeometry.h"
+#include "StyleGeometry.h"
 #include "RealWorldCity.h"
 #include "BMaxModel/RealWorldModels.h"
 #include <bitset>
@@ -787,8 +787,10 @@ namespace ParaEngine
 				const bool detailPass = bFancyEffect && pEffect == m_block_effect_real.get();
 				const bool detailMaterial = writeSurfaceCodes && detailPass;
 				// The transparent pass reserves y for rain and wind.
-				if (detailMaterial) v4.y = .01f * m_realWorldWear;
-				else if (detailPass) v4.z = .01f * m_realWorldWear;
+				// Authored materials keep their finish in the paper and handmade looks.
+				const float wear = m_blockEffectLook ? 0.f : .01f * m_realWorldWear;
+				if (detailMaterial) v4.y = wear;
+				else if (detailPass) v4.z = wear;
 				if (glazing || (detailPass && nRenderPass == BlockRenderPass_AlphaTest))
 				{
 					auto& light = CGlobals::GetScene()->GetSunLight();
@@ -1562,7 +1564,10 @@ namespace ParaEngine
 				uint32_t time = CGlobals::GetSceneState()->GetGlobalTime();
 				float lightIntensity = 1.f;
 				if (bColorAnimate)
-					lightIntensity = abs(sin(time * 0.0015f)) * 0.4f;
+				{
+					// Smooth, slow breathing pulse (~5.2s cycle, 0.14..0.30) instead of a sharp abs(sin) flash to 0.
+					lightIntensity = 0.14f + 0.16f * (0.5f + 0.5f * sinf(time * 0.0012f));
+				}
 
 				Vector4 vLightParams(lightIntensity, 0, 0, 0);
 				pEffect->setParameter(CEffectFile::k_ConstVector0, (const void*)(&vLightParams));
@@ -2504,7 +2509,7 @@ namespace ParaEngine
 	{
 		m_realWorldCacheMB = (std::min)(64, (std::max)(0, mb));
 		if (m_realWorldModels)
-			m_realWorldModels->configure(m_realWorldModelStyle, m_realWorldMode != 0, m_realWorldCacheMB);
+			m_realWorldModels->configure(m_realWorldModelStyle, m_realWorldMode && !RealWorld::styled(m_realWorldMode), m_realWorldCacheMB);
 		if (m_realWorldCache)
 		{
 			auto& cache = *m_realWorldCache;
@@ -2600,10 +2605,10 @@ namespace ParaEngine
 	{
 		if (style < 0 || style > 3) return;
 		m_realWorldModelStyle = style;
-		if (m_realWorldMode && style && !m_realWorldModels)
+		if (m_realWorldMode && !RealWorld::styled(m_realWorldMode) && style && !m_realWorldModels)
 			m_realWorldModels = std::make_shared<RealWorld::ModelCache>();
 		if (m_realWorldModels)
-			m_realWorldModels->configure(style, m_realWorldMode != 0, m_realWorldCacheMB);
+			m_realWorldModels->configure(style, m_realWorldMode && !RealWorld::styled(m_realWorldMode), m_realWorldCacheMB);
 	}
 
 	int BlockWorldClient::GetRealWorldModelStat(int stat) const
@@ -2620,20 +2625,31 @@ namespace ParaEngine
 
 	void BlockWorldClient::SetRealWorldMode(int mode)
 	{
-		if (mode < 0 || mode > 255 || (mode && !(mode & RealWorld::Enabled)) || mode == m_realWorldMode)
+		const int look = mode & (RealWorld::Paper | RealWorld::Craft);
+		if (mode < 0 || (mode & ~look) > 255 || (mode && !(mode & RealWorld::Enabled)) ||
+			look == (RealWorld::Paper | RealWorld::Craft) || mode == m_realWorldMode)
 			return;
+		asset_ptr<CEffectFile> previous;
+		if (mode && look != m_blockEffectLook)
+		{
+			previous = m_block_effect_real;
+			m_block_effect_real.reset();
+		}
 		if (mode && !m_block_effect_real)
 		{
 			// Load this variant only on demand. Block-only games compile and
 			// render the original shader without the extra varying or branches.
-			m_block_effect_real = CGlobals::GetAssetManager()->LoadEffectFile("blockRealWorld", ":IDR_FX_MRT_REALWORLD");
-			if (!m_block_effect_real) return;
+			m_block_effect_real = CGlobals::GetAssetManager()->LoadEffectFile(
+				look == RealWorld::Paper ? "blockPaper" : look ? "blockCraft" : "blockRealWorld",
+				look == RealWorld::Paper ? ":IDR_FX_MRT_PAPER" : look ? ":IDR_FX_MRT_CRAFT" : ":IDR_FX_MRT_REALWORLD");
+			if (!m_block_effect_real) { m_block_effect_real = previous; return; }
 			m_block_effect_real->LoadAsset();
 			if (!m_block_effect_real->IsValid())
 			{
-				m_block_effect_real.reset();
+				m_block_effect_real = previous;
 				return;
 			}
+			m_blockEffectLook = look;
 		}
 		if (mode && !m_realWorldCache)
 		{
@@ -3082,7 +3098,7 @@ namespace ParaEngine
 				}
 				if (IsInBlockWorld())
 					RenderDynamicBlocks();
-				if (m_drawRealWorld && m_block_effect_real && !(m_realWorldMode & (RealWorld::Semantics | RealWorld::Geometry)))
+				if (m_drawRealWorld && m_block_effect_real && !m_blockEffectLook && !(m_realWorldMode & (RealWorld::Semantics | RealWorld::Geometry)))
 				{
 					// Reuse the existing pane vertices after deferred lighting.
 					// Draw the thin reflective surface over the visible interior.
@@ -5491,6 +5507,7 @@ namespace ParaEngine
 		pClass->AddField("UpdateWaterView", FieldType_Vector4, NULL, (void*)UpdateWaterView_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldMode", FieldType_Int, (void*)SetRealWorldMode_s, (void*)GetRealWorldMode_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldModels", FieldType_Int, (void*)SetRealWorldModels_s, (void*)GetRealWorldModels_s, NULL, NULL, bOverride);
+		pClass->AddField("BlockLooks", FieldType_Int, NULL, (void*)GetBlockLooks_s, NULL, NULL, bOverride);
 		pClass->AddField("RealWorldModelVersion", FieldType_Int, NULL, (void*)GetRealWorldModelVersion_s, NULL, NULL, bOverride);
 		pClass->AddField("RefinedModelCount", FieldType_Int, NULL, (void*)GetRefinedModelCount_s, NULL, NULL, bOverride);
 		pClass->AddField("RefinedModelPending", FieldType_Int, NULL, (void*)GetRefinedModelPending_s, NULL, NULL, bOverride);

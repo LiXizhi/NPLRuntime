@@ -65,6 +65,7 @@ IndirectServerAddress=http://patch.paraengine.com/assets/
 
 #include "AsyncLoader.h"
 #include "DeviceWorkBudget.h"
+#include <new>
 #if !defined(USE_NULL_RENDERER) && !defined(NPLRUNTIME_SERVER) && !defined(EMSCRIPTEN_SINGLE_THREAD) && !defined(PARAENGINE_MOBILE)
 #define PE_THREADED_TEXTURE_PREPARATION
 #include "Core/ContentLoaderTexture.h"
@@ -683,6 +684,26 @@ CGDIEngine* CAsyncLoader::GetGDIEngine()
 }
 #endif
 
+// Convert only allocation failures in a worker stage to the existing request
+// error path so cleanup and outstanding-resource accounting still run.
+template<class Work>
+static HRESULT RunWorkerStage(Work work)
+{
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+	try { return work(); }
+	catch (const std::bad_alloc&)
+	{
+#ifdef E_OUTOFMEMORY
+		return E_OUTOFMEMORY;
+#else
+		return static_cast<HRESULT>(0x8007000Eu);
+#endif
+	}
+#else
+	return work();
+#endif
+}
+
 int CAsyncLoader::FileIOThreadProc_HandleRequest(ResourceRequest_ptr& ResourceRequest)
 {
 	HRESULT hr = S_OK;
@@ -695,7 +716,7 @@ int CAsyncLoader::FileIOThreadProc_HandleRequest(ResourceRequest_ptr& ResourceRe
 		if (!ResourceRequest->m_bError)
 		{
 			// Load the data
-			hr = ResourceRequest->m_pDataLoader->Load();
+			hr = RunWorkerStage([&] { return ResourceRequest->m_pDataLoader->Load(); });
 
 			if (FAILED(hr))
 			{
@@ -860,12 +881,12 @@ CO_ASYNC CAsyncLoader::ProcessingCorountineThreadProc(CoroutineThread* co_thread
 		{
 			void* pData = NULL;
 			int cDataSize = 0;
-			hr = ResourceRequest->m_pDataLoader->Decompress( &pData, &cDataSize );
+			hr = RunWorkerStage([&] { return ResourceRequest->m_pDataLoader->Decompress(&pData, &cDataSize); });
 			if( SUCCEEDED( hr ) )
 			{
 				// Process the data
 				ResourceRequest->m_pDataProcessor->SetProcessorWorkerData(pThreadData);
-				hr = ResourceRequest->m_pDataProcessor->Process( pData, cDataSize );
+				hr = RunWorkerStage([&] { return ResourceRequest->m_pDataProcessor->Process(pData, cDataSize); });
 			}
 		}
 
@@ -955,7 +976,7 @@ int CAsyncLoader::ProcessingThreadProc(ProcessorWorkerThread* pThreadData)
 			}
 			else
 #endif
-				hr = ResourceRequest->m_pDataLoader->Decompress(&pData, &cDataSize);
+				hr = RunWorkerStage([&] { return ResourceRequest->m_pDataLoader->Decompress(&pData, &cDataSize); });
 			if (SUCCEEDED(hr))
 			{
 #ifdef PE_THREADED_TEXTURE_PREPARATION
@@ -969,7 +990,7 @@ int CAsyncLoader::ProcessingThreadProc(ProcessorWorkerThread* pThreadData)
 				}
 #endif
 				processor->SetProcessorWorkerData(pThreadData);
-				hr = processor->Process(pData, cDataSize);
+				hr = RunWorkerStage([&] { return processor->Process(pData, cDataSize); });
 #ifdef PE_THREADED_TEXTURE_PREPARATION
 				if (texture && texture->HasPreparedImage())
 					if (auto* loader = dynamic_cast<CTextureLoader*>(ResourceRequest->m_pDataLoader))

@@ -224,6 +224,29 @@ static void checkAnatomy()
     CHECK(feather>wool && wool>detailed);
 }
 
+static void checkWingSlices()
+{
+    // Uniform mass puts the centre at 8.5. Reversing the head should
+    // mirror both wings' attachment points along the 17-slice spine.
+    struct Cell { bool solid; };
+    const int dims[]={17,11,9},stride[]={1,17,187};
+    std::vector<Cell> cells(17*11*9,Cell{true});
+    for (int direction : {-1,1})
+    {
+        AnimalAnatomy graph;
+        graph.trace(cells,dims,stride,2,{8.5f+direction*4.f,8.5f,4.5f});
+        CHECK(graph.winged && graph.limbs.size()==2);
+        CHECK(graph.slice(-1.f)==0 && graph.slice(17.f)==16);
+        for (const auto& wing : graph.limbs)
+        {
+            CHECK(wing.part==AnimalAnatomy::Wing);
+            CHECK(wing.root.x==8.5f);
+            CHECK(wing.middle.x==8.5f-direction*2.f);
+            CHECK(wing.tip.x==8.5f-direction*5.f);
+        }
+    }
+}
+
 static void checkFalsePositives()
 {
     // Furniture with exactly two pairs of vertical supports. Painting a
@@ -452,6 +475,7 @@ int main(int argc,char** argv)
 {
     checkVoxelBoundary();
     checkAnatomy();
+    checkWingSlices();
     checkAnimals();
     checkFalsePositives();
     checkAppearance();
@@ -481,6 +505,20 @@ int main(int argc,char** argv)
     CHECK(budget.choose(340000,1)==0 && budget.choose(8000000,0)==0);
     for (int bias=0; bias<4; ++bias) CHECK(ParaEngine::RealWorld::crowdTier(0,bias)==0);
     CHECK(ParaEngine::RealWorld::crowdTier(1,1)==2 && ParaEngine::RealWorld::crowdTier(3,2)==4);
+    {
+        // Ordinary worlds keep faces in conversation range and step the rest
+        // of a close crowd down before anyone is hidden.
+        using ParaEngine::RealWorld::ordinaryCrowdTier;
+        for (int bias=0; bias<4; ++bias) CHECK(ordinaryCrowdTier(0,bias,2.9f)==0);
+        CHECK(ordinaryCrowdTier(0,1,3.5f)==0 && ordinaryCrowdTier(0,2,3.5f)==1);
+        CHECK(ordinaryCrowdTier(0,0,7.f)==0 && ordinaryCrowdTier(0,1,7.f)==1 && ordinaryCrowdTier(0,3,7.f)==2);
+        CHECK(ordinaryCrowdTier(1,2,12.f)==2 && ordinaryCrowdTier(3,3,60.f)==4);
+        ParaEngine::RealWorld::CrowdBudget crowd;
+        const int people[] = {5700,2500,414,200,96};
+        for (int i=0; i<150; ++i) crowd.addOrdinary(i<45 ? 0 : i<97 ? 1 : 2,i<8 ? 2.f : 6.f,people);
+        const int bias=crowd.choose(150000,0);
+        CHECK(bias>0 && crowd.totals[bias]<=150000);
+    }
     // A 25 Hz simulation on a 100 Hz display. The planted sole must
     // travel continuously between ticks, including the loop boundary.
     {

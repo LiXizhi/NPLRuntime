@@ -176,6 +176,8 @@ CBipedObject::CBipedObject() :
 //-----------------------------------------------------------------------------
 CBipedObject::~CBipedObject()
 {
+	if (auto* asset = GetParaXEntity())
+		asset->m_boundInstances.erase(this);
 	UnloadPhysics();
 	UnloadDynamicPhysics();
 	SAFE_DELETE(m_pBipedStateManager);
@@ -1833,7 +1835,7 @@ int CBipedObject::GetCharacterTechnique(SceneState* sceneState)
 	auto* asset = GetParaXEntity();
 	if (!asset || !asset->HasCharacterProfiles()) return primary;
 	const float distance = sceneState->GetCameraToCurObjectDistance();
-	const int tier = sceneState->characterBatch.tier(SelectCharacterLod(distance, true));
+	const int tier = sceneState->characterBatch.tier(SelectCharacterLod(distance, true), distance);
 	if (!tier || asset->GetLodIndex(distance, GetScaling())) return primary;
 
 	// This shortcut only applies to a single, fully visible root. If its
@@ -5094,8 +5096,6 @@ float ParaEngine::CBipedObject::GetAssetHeight()
 	return m_fAssetHeight;
 }
 
-// TODO: update for roll, pitch, yaw in additional to size
-// TODO: override GetAABB and GetOBB in IViewClippingObject to provide more accurate size due to bmax model.
 void ParaEngine::CBipedObject::UpdateGeometry()
 {
 	SetGeometryDirty(false);
@@ -5798,13 +5798,13 @@ int CBipedObject::EstimateDrawTriangles(const SceneState& sceneState, float dist
 	if (asset && !lod && asset->HasCharacterProfiles() && !GetModelLook())
 	{
 		const int preferred = SelectCharacterLod(distance,sceneState.IsGlobalLODEnabled() && IsLODEnabled());
-		const int tier = sceneState.characterBatch.tier(preferred);
+		const int tier = sceneState.characterBatch.tier(preferred,distance);
 		if (auto* mesh=RealWorld::ModelCache::readyCharacter(*asset,tier)) return mesh->GetPolyCount();
 		if (auto* model=asset->TryGetModel(0))
 		{
 			// A large original can be culled before Draw. Request its cheaper
 			// replacement here or that actor might never enter the queue.
-			if (sceneState.characterBatch.bias && tier>=2)
+			if (tier>=1)
 				RealWorld::ModelCache::prepareCharacter(*asset,model,sceneState.m_nRenderCount,tier);
 			return model->GetPolyCount();
 		}
@@ -6271,6 +6271,15 @@ AssetEntity* ParaEngine::CBipedObject::GetPrimaryAsset()
 	return m_pMultiAnimationEntity.get();
 }
 
+void CBipedObject::BindModelAsset(AssetEntity* asset)
+{
+	if (auto* previous = GetParaXEntity())
+		previous->m_boundInstances.erase(this);
+	m_pMultiAnimationEntity = asset;
+	if (auto* current = GetParaXEntity())
+		current->m_boundInstances.insert(this);
+}
+
 void CBipedObject::ResetBaseModel(AssetEntity* assetCharBaseModel)
 {
 	if (m_pMultiAnimationEntity != assetCharBaseModel)
@@ -6279,7 +6288,7 @@ void CBipedObject::ResetBaseModel(AssetEntity* assetCharBaseModel)
 		// 2009.9.5: I delete old instance and create a new one. This will lose all CCS info in the old instance. So we will not be able to 
 		// change from female to male model, etc without losing CCS like before. However, the new code is simpler and less error prone. 
 		DeleteAnimInstance();
-		m_pMultiAnimationEntity = assetCharBaseModel;
+		BindModelAsset(assetCharBaseModel);
 		RecordCharacterLod(-1,-1,0);
 		m_characterWalk.reset();
 		m_lastDrawTriangles = 0;
@@ -6309,7 +6318,7 @@ void ParaEngine::CBipedObject::SetAssetFileName(const std::string& sFilename)
 			ResetBaseModel(pNewModel);
 		else
 		{
-			m_pMultiAnimationEntity = pNewModel;
+			BindModelAsset(pNewModel);
 			RecordCharacterLod(-1,-1,0);
 			m_lastDrawTriangles = 0;
 			SetPrimaryTechniqueHandle(pNewModel->GetPrimaryTechniqueHandle());

@@ -1870,6 +1870,16 @@ void CSceneObject::PrepareTileObjects(CBaseCamera* pCamera, SceneState& sceneSta
 					// ensure all sub tiles with potential shadow casters are enabled.
 					queueTiles.push(pTile->m_subtiles[i]);
 				}
+				else
+				{
+					// Point-attached models can extend into the view even when the
+					// whole anchor tile is behind the camera. Keep the regular per-object
+					// frustum tests and visit each tile at most once per camera.
+					auto* child = pTile->m_subtiles[i];
+					const float padding = child->GetRenderPadding();
+					if (padding > 0.f && child->TestCollisionSphere(&vViewCenter, fViewRadius + padding))
+						queueTiles.push(child);
+				}
 			}
 		}
 
@@ -5209,6 +5219,7 @@ int CSceneObject::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("MaxCharTriangles", FieldType_Int, (void*)SetMaxCharTriangles_s, (void*)GetMaxCharTriangles_s, NULL, NULL, bOverride);
 	pClass->AddField("EffectiveMaxCharTriangles", FieldType_Int, NULL, (void*)GetEffectiveMaxCharTriangles_s, NULL, NULL, bOverride);
 	pClass->AddField("CharacterTriangleBudgetCulled", FieldType_Int, NULL, (void*)GetCharacterTriangleBudgetCulled_s, NULL, NULL, bOverride);
+	pClass->AddField("CharacterCrowdDetail", FieldType_Bool, NULL, (void*)HasCharacterCrowdDetail_s, NULL, "generated people use every detail level in ordinary worlds", bOverride);
 	pClass->AddField("AdaptiveCharTriangleBudget", FieldType_Bool, (void*)SetAdaptiveCharTriangleBudget_s, (void*)GetAdaptiveCharTriangleBudget_s, NULL, NULL, bOverride);
 
 	pClass->AddField("CapeSystemVersion", FieldType_Int, NULL, (void*)GetCapeSystemVersion_s, NULL, NULL, bOverride);

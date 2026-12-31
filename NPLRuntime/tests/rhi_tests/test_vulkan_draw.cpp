@@ -2,7 +2,7 @@
 #include "renderer/VertexDeclarationOpenGL.h"
 #include "vulkan/RenderContextVulkan.h"
 #include "vulkan/RenderDeviceVulkan.h"
-#include "test_vulkan_window.h"
+#include "test_hidden_window.h"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -212,7 +212,7 @@ int main()
 		std::puts("SKIP Vulkan runtime unavailable");
 		return 77;
 	}
-	VulkanTestWindow window;
+	HiddenTestWindow window;
 	if (!window.GetNativeHandle()) return 1;
 	RenderConfiguration cfg;
 	cfg.renderWindow = &window;

@@ -1,5 +1,48 @@
 # Browser tests
 
+## Mouse input
+
+Serve the [local WebAssembly build](../../docs/web-dev-workflow.md) and run
+the following commands with Python Playwright and Chromium. Use a plain
+world with the default camera and no modal dialogs.
+
+```powershell
+$url = "http://127.0.0.1:8088/npl/webparacraft/index.html?searchroot=C:/lxzsrc/ParaEngine/ParaWorld/&searchpath=script/&world=worlds/MyWorlds/flatgrassland/"
+python tests/web/test_mouse_drag.py $url
+python tests/web/test_mouse_drag.py $url --half-rate
+python tests/web/test_mouse_drag.py "$url&renderer=opengl&lowLatency=1"
+```
+
+Each isolated right drag should rotate the camera for one frame. Dispatching
+the press and first move in one task should yield the same angle as a press
+followed by a move on a later frame. The test
+also measures time from DOM mousemove dispatch to a ParaUI callback in NPL.
+This excludes hardware, browser input scheduling and display latency.
+The half-rate run skips every second animation callback to simulate slower
+rendering. It checks for repeated movement without imposing a timing limit.
+
+The last command requests a desynchronized WebGL 2 canvas on engines with
+buffered presentation. A direct clear can briefly show the fog color.
+The engine draws the scene and UI offscreen and blits the completed frame
+to the canvas. When the browser accepts the hint, the test checks for
+final blits and rejects color clears on the visible canvas during drags.
+For a visual comparison, drag continuously and resize the window, then
+repeat with only `&renderer=opengl` for standard WebGL.
+
+## WebGPU frame pacing
+
+Run the following against the same plain world in a WebGPU-enabled browser.
+
+```powershell
+python tests/web/test_webgpu_pacing.py "$url&renderer=webgpu" --executable "$env:LOCALAPPDATA/Google/Chrome/Bin/chrome.exe"
+```
+
+The test delays queue completion notifications and checks that no more than
+two frames accumulate while a right drag still changes the camera. It verifies
+recovery both on completion and after a lost notification. For timing tests,
+measure queue submissions separately from animation callbacks. A callback can
+process input without presenting a new frame.
+
 ## Paracraft shader presets
 
 Serve the local [WebAssembly build](../../docs/web-dev-workflow.md) and open Project 530 through Python Playwright. With Chromium installed for Playwright, run the following from the repository root.

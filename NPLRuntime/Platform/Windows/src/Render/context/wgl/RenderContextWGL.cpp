@@ -7,7 +7,7 @@
 #include <glad/glad_wgl.h>
 #include <glad/glad.h>
 
-#include "RenderWindowWin32.h"
+#include "Framework/Interface/Render/IRenderWindow.h"
 #include "RenderContextWGL.h"
 #include "RenderDeviceWGL.h"
 
@@ -143,8 +143,7 @@ namespace ParaEngine
 		if (!cfg.renderWindow)
 			return nullptr;
 
-		RenderWindowWin32* pWindow = static_cast<RenderWindowWin32*>(cfg.renderWindow);
-		HWND hWnd = pWindow->GetHandle();
+		HWND hWnd = reinterpret_cast<HWND>(cfg.renderWindow->GetNativeHandle());
 		if (!hWnd)
 			return nullptr;
 
@@ -271,6 +270,14 @@ namespace ParaEngine
 			OUTPUT_LOG("ParaRHI: WGL software renderer rejected in hardware pass\n");
 			return nullptr;
 		}
+		// GL texture binding and deletion require an active GL device. The
+		// dispatcher publishes this one only after the framebuffer probe.
+		struct DeviceScope
+		{
+			IRenderDevice* previous = CGlobals::GetRenderDevice();
+			~DeviceScope() { CGlobals::SetRenderDevice(previous); }
+		} scope;
+		CGlobals::SetRenderDevice(pDevice.get());
 		// Exercise the same color and packed depth/stencil attachments used by real draws.
 		auto* probe = pDevice->CreateRenderTarget(2, 2, PixelFormat::A8R8G8B8, PixelFormat::D24S8, 1, 0);
 		if (!probe)

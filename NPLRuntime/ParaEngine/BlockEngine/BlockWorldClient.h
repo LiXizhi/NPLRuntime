@@ -267,6 +267,8 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(BlockWorldClient, SetRealWorldModels_s, int) { cls->SetRealWorldModels(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModels_s, int*) { *p1 = cls->m_realWorldModelStyle; return S_OK; }
 		// Capability for profiles, editable volumes and their render passes.
+		// Paper and handmade bits of RealWorldMode understood by this client.
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetBlockLooks_s, int*) { *p1 = 1024 | 2048; return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelVersion_s, int*) { *p1 = 2; return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelCount_s, int*) { *p1 = cls->GetRealWorldModelStat(0); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, GetRealWorldModelPending_s, int*) { *p1 = cls->GetRealWorldModelStat(1); return S_OK; }
@@ -459,6 +461,7 @@ namespace ParaEngine
 		int m_realWorldCacheMB = 48;
 		int m_realWorldWear = 100;
 		bool m_drawRealWorld = false, m_canopyLoaded = false;
+		int m_blockEffectLook = 0;
 		std::shared_ptr<RealWorldMeshCache> m_realWorldCache;
 		std::shared_ptr<RealWorld::ModelCache> m_realWorldModels;
 		std::shared_ptr<RealWorld::ModelCache> m_refinedModels, m_distantCharacters;

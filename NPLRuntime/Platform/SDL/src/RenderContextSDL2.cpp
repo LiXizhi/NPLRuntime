@@ -4,6 +4,12 @@
 #endif
 #include "RenderContextSDL2.h"
 #include "RenderWindowSDL2.h"
+#ifdef __EMSCRIPTEN__
+#include "emscripten.h"
+#include "ViewportManager.h"
+#include "Globals.h"
+#include "IParaWebXR.h"
+#endif
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
 #include "LinuxDesktop.h"
 #include "Core/FrameStageTrace.h"
@@ -77,11 +83,54 @@ namespace ParaEngine
 	RenderDeviceSDL2::RenderDeviceSDL2(SDL_Window* window)
 		: m_window(window)
 	{
+#ifdef __EMSCRIPTEN__
+		m_bufferedPresent = EM_ASM_INT({
+			const attrs = GLctx.getContextAttributes();
+			return attrs && attrs.desynchronized && typeof GLctx.blitFramebuffer === 'function' ? 1 : 0;
+		}) != 0;
+#endif
 	}
 
 	RenderDeviceSDL2::~RenderDeviceSDL2()
 	{
+#ifdef __EMSCRIPTEN__
+		if (m_webFrame)
+			m_webFrame->ReleaseRHIResource();
+#endif
 	}
+
+#ifdef __EMSCRIPTEN__
+	bool RenderDeviceSDL2::BeginScene()
+	{
+		if (!RenderDeviceOpenGL::BeginScene())
+			return false;
+		if (!m_bufferedPresent)
+			return true;
+		auto* xr = static_cast<IParaWebXR*>(CGlobals::GetViewportManager()->GetChildAttributeObject("WebXR"));
+		if (xr && xr->GetIsXR())
+			return true;
+
+		// The canvas can be scanned out during any GL call. Redirect the
+		// default target, including restores after shadow and UI passes.
+		const auto w = GetBackBufferWidth(), h = GetBackBufferHeight();
+		if (!w || !h)
+			return false;
+		if (m_webFrame && (m_webFrame->GetWidth() != w || m_webFrame->GetHeight() != h))
+		{
+			m_webFrame->ReleaseRHIResource();
+			m_webFrame = nullptr;
+		}
+		if (!m_webFrame)
+			m_webFrame = CreateRenderTarget(w, h);
+		if (!m_webFrame)
+		{
+			OUTPUT_LOG("Cannot allocate WebGL presentation target, using direct rendering.\n");
+			m_bufferedPresent = false;
+			return true;
+		}
+		return ImportExternalFramebuffer(reinterpret_cast<uintptr_t>(m_webFrame->GetNativeHandle()), w, h);
+	}
+#endif
 
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
 	// Compare the three intervals on the same slow frames. Per-stage peaks
@@ -135,6 +184,20 @@ namespace ParaEngine
 
 	bool RenderDeviceSDL2::Present()
 	{
+#ifdef __EMSCRIPTEN__
+		if (m_webFrame)
+		{
+			ImportExternalFramebuffer(0, m_webFrame->GetWidth(), m_webFrame->GetHeight());
+			const auto scissor = GetRenderState(ERenderState::SCISSORTESTENABLE);
+			if (scissor)
+				SetRenderState(ERenderState::SCISSORTESTENABLE, 0);
+			const bool presented = BlitRenderTarget(m_webFrame, nullptr, nullptr, nullptr, false);
+			if (scissor)
+				SetRenderState(ERenderState::SCISSORTESTENABLE, scissor);
+			if (!presented)
+				return false;
+		}
+#endif
 #if defined(__linux__) && !defined(ANDROID) && !defined(__EMSCRIPTEN__)
 		auto& pacer = LinuxSwapPacer::Current();
 		FrameStageTrace::Mark("drawEnd");

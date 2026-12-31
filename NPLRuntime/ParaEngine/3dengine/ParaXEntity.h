@@ -2,10 +2,12 @@
 
 #include "MeshEntity.h"
 #include <memory>
+#include <unordered_set>
 
 namespace ParaEngine
 {
 	class CParaXModel;
+	class CBaseObject;
 	namespace RealWorld { class ModelCache; struct ModelSlot; struct CharacterProfiles; }
 
 	struct ParaXEntity : public AssetEntity
@@ -170,6 +172,13 @@ namespace ParaEngine
 		*/
 		virtual HRESULT RendererRecreated();
 	private:
+		friend class CBipedObject;
+		friend class BMaxObject;
+		// Non-owning. Each instance holds the asset until it unbinds. Accessed
+		// only on scene changes and on the render-thread load completion path.
+		std::unordered_set<CBaseObject*> m_boundInstances;
+		void InvalidateInstanceBounds();
+
 		/// mesh objects in LOD list. each mesh may contain materials and textures, but you can simply 
 		/// ignore them. The default setting is rendering with materials. See CParaXStaticMesh for more details
 		std::vector<MeshLOD> m_MeshLODs;

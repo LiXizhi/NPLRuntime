@@ -15,6 +15,7 @@
 #include "TextureEntity.h"
 #include "util/StringHelper.h"
 #include "RenderTarget.h"
+#include <utility>
 
 /** @def default canvas map width in pixels */
 #define DEFAULT_CANVAS_MAP_WIDTH	512
@@ -86,6 +87,7 @@ HRESULT ParaEngine::CRenderTarget::InitDeviceObjects()
 
 HRESULT ParaEngine::CRenderTarget::RestoreDeviceObjects()
 {
+	ReleaseRHIResource(m_selfPaintScratch);
 	if (m_pCanvasTexture == 0)
 		return S_OK;
 	m_bInitialized = true;
@@ -123,6 +125,7 @@ HRESULT ParaEngine::CRenderTarget::RestoreDeviceObjects()
 
 HRESULT ParaEngine::CRenderTarget::InvalidateDeviceObjects()
 {
+	ReleaseRHIResource(m_selfPaintScratch);
 	if (m_pCanvasTexture == 0 && m_rhiRenderTarget == nullptr)
 		return S_OK;
 	m_bInitialized = false;
@@ -401,6 +404,7 @@ const std::string& ParaEngine::CRenderTarget::GetCanvasTextureName()
 
 HRESULT ParaEngine::CRenderTarget::RendererRecreated()
 {
+	ReleaseRHIResource(m_selfPaintScratch);
 	m_bInitialized = false;
 	if (m_pCanvasTexture)
 	{
@@ -454,6 +458,16 @@ bool ParaEngine::CRenderTarget::Begin(int x, int y, int w, int h)
 
 bool ParaEngine::CRenderTarget::Begin()
 {
+	return BeginInternal(false);
+}
+
+bool ParaEngine::CRenderTarget::BeginSelfPaint()
+{
+	return BeginInternal(true);
+}
+
+bool ParaEngine::CRenderTarget::BeginInternal(bool selfPaint)
+{
 	auto pRenderDevice = CGlobals::GetRenderDevice();
 	if (!pRenderDevice)
 		return false;
@@ -466,12 +480,44 @@ bool ParaEngine::CRenderTarget::Begin()
 	m_oldViewport = pRenderDevice->GetViewport();
 
 	// save old render origin
-	m_vOldRenderOrigin = CGlobals::GetScene()->GetRenderOrigin();
+	if (auto* scene = CGlobals::GetScene())
+		m_vOldRenderOrigin = scene->GetRenderOrigin();
 
 	if (m_pCanvasTexture)
 		m_pCanvasTexture->SetHitCount(0);
 
-	pRenderDevice->PushRenderTarget(m_rhiRenderTarget);
+	// The GUI has just sampled this window's cache. Never write to that texture
+	// in the same D3D11 pass, even with a copy after the transparent clear.
+	if (selfPaint && pRenderDevice->GetBackendType() == ERHIBackend::D3D11)
+	{
+		if (!m_selfPaintScratch)
+		{
+			auto* depth = m_rhiRenderTarget->GetDepthTexture();
+			m_selfPaintScratch = pRenderDevice->CreateRenderTarget(m_nTextureWidth, m_nTextureHeight,
+				m_rhiRenderTarget->GetFormat(), depth ? depth->GetFormat() : PixelFormat::Unknown);
+			if (m_selfPaintScratch)
+			{
+				auto* color = m_selfPaintScratch->GetColorTexture(0);
+				if (!color || !color->GetNativeHandle() || (depth && !m_selfPaintScratch->GetDepthTexture()))
+					ReleaseRHIResource(m_selfPaintScratch);
+			}
+		}
+		// Preserve pixels outside the clip and accumulated drawing on windows without auto-clear.
+		if (m_selfPaintScratch && !pRenderDevice->BlitRenderTarget(m_rhiRenderTarget, m_selfPaintScratch))
+			return false;
+		// Fall back to the original single buffer on allocation failure.
+		if (!pRenderDevice->PushRenderTarget(m_selfPaintScratch ? m_selfPaintScratch : m_rhiRenderTarget))
+		{
+			// Push records the old binding even on failure.
+			pRenderDevice->PopRenderTarget();
+			return false;
+		}
+	}
+	else
+	{
+		ReleaseRHIResource(m_selfPaintScratch);
+		pRenderDevice->PushRenderTarget(m_rhiRenderTarget);
+	}
 	pRenderDevice->BeginRenderTarget(static_cast<uint32_t>(m_nTextureWidth), static_cast<uint32_t>(m_nTextureHeight));
 
 	ParaViewport vp;
@@ -498,12 +544,28 @@ void ParaEngine::CRenderTarget::End()
 	}
 	RenderDevicePtr pRenderDevice = CGlobals::GetRenderDevice();
 	// restore render origin
-	CGlobals::GetScene()->RegenerateRenderOrigin(m_vOldRenderOrigin);
+	if (auto* scene = CGlobals::GetScene())
+		scene->RegenerateRenderOrigin(m_vOldRenderOrigin);
 	if (pRenderDevice)
 	{
 		pRenderDevice->EndRenderTarget();
-		pRenderDevice->PopRenderTarget();
+		const bool restored = pRenderDevice->PopRenderTarget();
 		pRenderDevice->SetViewport(m_oldViewport);
+		if (m_selfPaintScratch)
+		{
+			if (!restored)
+			{
+				SetDirty(true);
+				return;
+			}
+			// Publish the completed buffer without changing the texture asset held by GUI controls.
+			std::swap(m_selfPaintScratch, m_rhiRenderTarget);
+			if (m_pCanvasTexture)
+			{
+				m_pCanvasTexture->AttachRHITexture(m_rhiRenderTarget->GetColorTexture(0), m_nTextureWidth, m_nTextureHeight);
+				m_pCanvasTexture->SetAliasTexParameters();
+			}
+		}
 	}
 }
 

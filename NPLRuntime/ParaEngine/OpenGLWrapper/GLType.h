@@ -69,6 +69,8 @@ enum class GlyphCollection {
 
 class GL {
 public:
+	static bool clearErrors();
+	static GLuint createBoundTexture2D();
 	static void bindTexture2D(GLuint textureId);
 	// Return the displaced 2D binding for draw-scoped use of secondary units.
 	static GLuint bindTexture2DN(GLuint textureUnit, GLuint textureId);

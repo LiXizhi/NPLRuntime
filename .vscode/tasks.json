@@ -294,8 +294,10 @@
                 "--config",
                 "Debug",
                 "--parallel",
+                "2",
                 "--",
-                "/v:minimal"
+                "/v:minimal",
+                "/p:CL_MPCount=4"
             ],
             "group": {
                 "kind": "build",
@@ -319,8 +321,10 @@
                 "--config",
                 "Release",
                 "--parallel",
+                "2",
                 "--",
-                "/v:minimal"
+                "/v:minimal",
+                "/p:CL_MPCount=4"
             ],
             "group": "build",
             "problemMatcher": "$msCompile",
@@ -340,8 +344,10 @@
                 "Debug",
                 "--clean-first",
                 "--parallel",
+                "2",
                 "--",
-                "/v:minimal"
+                "/v:minimal",
+                "/p:CL_MPCount=4"
             ],
             "group": "build",
             "problemMatcher": "$msCompile",
@@ -361,8 +367,10 @@
                 "Release",
                 "--clean-first",
                 "--parallel",
+                "2",
                 "--",
-                "/v:minimal"
+                "/v:minimal",
+                "/p:CL_MPCount=4"
             ],
             "group": "build",
             "problemMatcher": "$msCompile",
@@ -416,8 +424,10 @@
                 "--config",
                 "Release",
                 "--parallel",
+                "2",
                 "--",
-                "/v:minimal"
+                "/v:minimal",
+                "/p:CL_MPCount=4"
             ],
             "osx": {
                 "command": "${workspaceFolder}/build_linux.sh",

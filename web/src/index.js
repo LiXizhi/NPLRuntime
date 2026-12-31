@@ -12,6 +12,19 @@ canvas.style.height = g_window_height + 'px';
 canvas.width = Math.ceil(g_window_width * window.devicePixelRatio);
 canvas.height = Math.ceil(g_window_height * window.devicePixelRatio);
 
+// A desynchronized canvas may expose the clear or a partially drawn frame.
+// Only opt in when the engine can present a completed WebGL2 frame.
+if (new URLSearchParams(window.location.search).get("lowLatency") === "1") {
+    const getContext = canvas.getContext;
+    canvas.getContext = function (type, options) {
+        if (type === "webgl2" && this.paraBufferedPresent) {
+            options = { ...options, desynchronized: true, preserveDrawingBuffer: true,
+                antialias: false, alpha: false, powerPreference: "high-performance" };
+        }
+        return getContext.call(this, type, options);
+    };
+}
+
 (function installNativeInnerSize() {
     function wrap(prop, nativeStore) {
         var desc = Object.getOwnPropertyDescriptor(Window.prototype, prop)
@@ -431,6 +444,11 @@ let isWPS = /WpsOfficeApp/i.test(navigator.userAgent);
 let isTouchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0 || navigator.msMaxTouchPoints > 0;
 let isMobile = /iPhone|iPad|iPod|Android|OpenHarmony|HarmonyOS|Windows Phone|Mobile/i.test(navigator.userAgent);
 var isiOS = /iPad|iPhone|iPod/i.test(navigator.userAgent) && !window.MSStream;
+
+if ((isTouchDevice || isMobile) && GetQueryString("IsTouchDevice") === "" && !/IsTouchDevice=/i.test(cmdline || "")) {
+    const search = (window.location.search || "") + (window.location.search ? "&" : "?") + "IsTouchDevice=true";
+    window.history.replaceState({}, "", window.location.pathname + search);
+}
 
 // tricky: when mouse down, let the input capture key event, otherwise the web paracraft will not get key event 
 var canvasElem = document.getElementById('canvas');

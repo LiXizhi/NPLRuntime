@@ -54,6 +54,7 @@
 #include "DynamicAttributeField.h"
 #include "ParaEngineInfo.h"
 #include "OSWindows.h"
+#include <timeapi.h>
 #include "GuiConsole.h"
 #include "RHIBackendRegistry.h"
 #include "FxCompiler.h"
@@ -504,6 +505,9 @@ namespace ParaEngine
 	{
 		const bool wasActive = m_bActive;
 		CParaEngineAppBase::ActivateApp(bActivate);
+#ifndef _WIN64
+		if (!bActivate) m_warpPriority.Reset();
+#endif
 
 		if (m_pGUIRoot.get())
 		{
@@ -996,12 +1000,13 @@ namespace ParaEngine
 		else if (recovery)
 			preferred = ERHIBackend::D3D11;
 		// Match System.options.isEducatePlatform after config.txt has supplied the launch channel.
+		// Recovery can pin --renderer=d3d11 or opengl. Keep the education
+		// fallback list even then. Explicit targets are still tried first.
 		const char* channel = GetAppCommandLineByParam("channelId", "");
-		const bool educationAuto = preferred == ERHIBackend::Auto &&
-			(strcmp(channel, "431") == 0 || strcmp(channel, "shenzhen_ai5") == 0);
+		const bool educationChannel = strcmp(channel, "431") == 0 || strcmp(channel, "shenzhen_ai5") == 0;
 
 #ifdef PARA_WIN_HAS_D3D12_CTX
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D12, "D3D12", CreateRenderContextD3D12, 100, !educationAuto);
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D12, "D3D12", CreateRenderContextD3D12, 100, !educationChannel);
 #endif
 #ifdef PARA_WIN_HAS_VULKAN_CTX
 		// Vulkan remains available for explicitly requested compatibility tests.
@@ -1013,7 +1018,7 @@ namespace ParaEngine
 		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::D3D11, "D3D11", CreateRenderContextD3D11, d3d11Priority);
 #endif
 #ifdef PARA_WIN_HAS_WEBGPU_CTX
-		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::WebGPU, "WebGPU", CreateRenderContextWebGPU, 60, !educationAuto);
+		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::WebGPU, "WebGPU", CreateRenderContextWebGPU, 60, !educationChannel);
 #endif
 #ifdef PARA_RHI_HAS_OPENGL
 		RHIBackendRegistry::GetInstance().RegisterBackend(ERHIBackend::OpenGL, "OpenGL", CreateRenderContextWGL, 50);
@@ -1033,7 +1038,7 @@ namespace ParaEngine
 
 #ifdef PARA_RHI_HAS_D3D11
 		const bool automaticBackend = preferred == ERHIBackend::Auto;
-		if (educationAuto)
+		if (automaticBackend && educationChannel)
 		{
 			preferred = ERHIBackend::D3D11;
 			OUTPUT_LOG("ParaRHI: education channel %s defaults to D3D11 with OpenGL fallback\n", channel);
@@ -1168,8 +1173,12 @@ namespace ParaEngine
 		if (interactive && initialized && m_pRenderDevice && m_pRenderDevice->GetCaps().isSoftwareAdapter &&
 			verifiedCmd.find("-d3d11-warp") == std::string::npos && verifiedCmd.find("-d3d12-warp") == std::string::npos)
 		{
-			GraphicsMessage(GetMainWindow(), L"当前使用处理器绘制画面，运行可能较慢。建议安装或更新显卡驱动后重新启动。",
-				L"Software rendering is active and may run slowly. Install or update your graphics driver and restart.");
+			const char* adapter = m_pRenderDevice->GetCaps().adapterName;
+			if (m_graphicsRecovery->TakeSoftwareWarning(StringHelper::MultiByteToWideChar(adapter ? adapter : "", CP_UTF8)))
+			{
+				GraphicsMessage(GetMainWindow(), L"当前使用处理器绘制画面，运行可能较慢。建议安装或更新显卡驱动后重新启动。",
+					L"Software rendering is active and may run slowly. Install or update your graphics driver and restart.");
+			}
 		}
 		if (m_startupPending && initialized && m_pRenderDevice && !recovery)
 		{
@@ -1249,6 +1258,34 @@ namespace ParaEngine
 		return false;
 	}
 
+	void CWindowsApplication::StagePendingWorldEdits(int eventType)
+	{
+		// There may be no next frame. Only this event must run before teardown.
+		struct RecoveryEvent final : SystemEvent
+		{
+			explicit RecoveryEvent(int type) : SystemEvent(type, "") {}
+			bool IsAsyncMode() const override { return false; }
+		};
+		try
+		{
+			auto* app = CGlobals::GetApp();
+			auto* world = BlockWorldClient::GetInstance();
+			auto* events = CGlobals::GetEventsCenter();
+			if (app && world && events && app->GetAppState() != PEAppState_Exiting && !app->HasClosingRequest() &&
+				!CGlobals::GetAISim()->IsCleanedUp() && CGlobals::GetNPLRuntime()->GetMainRuntimeState())
+			{
+				// Outside FrameMove, acquire the same world lock for the synchronous NPL handler.
+				Scoped_WriteLock<BlockReadWriteLock> lock(world->GetReadWriteLock(), __func__);
+				RecoveryEvent event(eventType);
+				events->FireEvent(event);
+			}
+		}
+		catch (...)
+		{
+			OUTPUT_LOG("Local recovery event failed; continuing shutdown\n");
+		}
+	}
+
 	bool CWindowsApplication::HandleGraphicsDeviceLost()
 	{
 		m_deviceLossHandled = true;
@@ -1260,6 +1297,7 @@ namespace ParaEngine
 			// An external host owns its window and process lifetime.
 			return false;
 		}
+		StagePendingWorldEdits(SystemEvent::SYS_GRAPHICS_LOST);
 #ifdef PARA_RHI_HAS_D3D11
 		const bool lostD3D11 = m_pRenderDevice->GetBackendType() == ERHIBackend::D3D11;
 		bool useOpenGL = false;
@@ -1377,21 +1415,29 @@ namespace ParaEngine
 		(void)hInstance;
 		if (m_recoveryStartupFailed)
 			return EXIT_FAILURE;
-		// Normal timers are an explicit experiment. Unsupported high-resolution timers
-		// retain the original asynchronous feedback loop without changing clock precision.
+		COSInfo::DumpSystemInfo();
 		using WindowsFramePacing::Mode;
 		char option[16] = {};
 		const DWORD length = ::GetEnvironmentVariableA("PE_WINDOWS_FRAME_TIMER", option, sizeof(option));
 		const Mode mode = length < sizeof(option) && strcmp(option, "feedback") == 0 ? Mode::Feedback :
 			length < sizeof(option) && strcmp(option, "normal") == 0 ? Mode::Normal : Mode::HighResolution;
-		const bool available = m_frameTimer.Open(mode);
+		// Simulate the missing high-resolution timer on pre-1803 Windows.
+		const bool legacy = length < sizeof(option) && strcmp(option, "legacy") == 0;
+		bool available = !legacy && m_frameTimer.Open(mode);
+		const bool raised = !available && mode == Mode::HighResolution && ::timeBeginPeriod(1) == TIMERR_NOERROR;
+		if (raised)
+			available = m_frameTimer.Open(Mode::Normal);
 		OUTPUT_LOG("Windows frame timer: %s, arch=%u\n",
-			available ? (mode == Mode::Normal ? "normal" : "high-resolution") :
+			available ? (raised ? "normal, 1 ms" : mode == Mode::Normal ? "normal" : "high-resolution") :
 			(mode == Mode::Feedback ? "feedback" : "feedback (timer unavailable)"), unsigned(sizeof(void*) * 8));
 		NextLoop(1, &CWindowsApplication::handle_mainloop_timer, this);
 		MainLoopRun();
+		if (raised)
+			::timeEndPeriod(1);
 #ifdef _WIN64
 		UpdateFrameThreadPriority(false);
+#else
+		m_warpPriority.Reset();
 #endif
 		m_graphicsRecovery->StopWatching();
 		// Closing normally before the world loads, such as at the login screen, is not a failed launch.
@@ -1487,6 +1533,19 @@ namespace ParaEngine
 #ifdef _WIN64
 		UpdateFrameThreadPriority(bHasNativeWindow && !m_bIsExternalWindow && IsAppActive() &&
 			getRenderEnabled() && !m_profileUnlimitedFPS && GetRefreshTimer() > 0.f && GetRefreshTimer() <= 0.1f);
+#else
+		static const bool enableWarpPriority = [] {
+			char value[2] = {};
+			return ::GetEnvironmentVariableA("PE_D3D11_WARP_PRIORITY", value, sizeof(value)) != 1 || value[0] != '0';
+		}();
+		const bool interactiveWarp = enableWarpPriority && bHasNativeWindow && !m_bIsExternalWindow &&
+			m_pRenderDevice && m_pRenderDevice->GetBackendType() == ERHIBackend::D3D11 &&
+			m_pRenderDevice->GetCaps().isSoftwareAdapter && getRenderEnabled() && Is3DRenderingEnabled() &&
+			!m_profileUnlimitedFPS && GetRefreshTimer() > 0.f && GetRefreshTimer() <= 0.034f && AppHasFocus();
+		const bool wasRaised = m_warpPriority.Raised();
+		m_warpPriority.Update(interactiveWarp, frameStart);
+		if (wasRaised != m_warpPriority.Raised())
+			OUTPUT_LOG("ParaRHI Win32 WARP frame priority: raised=%d\n", int(m_warpPriority.Raised()));
 #endif
 		if (m_watch)
 		{
@@ -1547,6 +1606,9 @@ namespace ParaEngine
 
 		FrameStageTrace::Mark("screen");
 		const HRESULT frame = DoWork();
+		// NPL can call Exit during DoWork, destroying the window. Probing
+		// the lost Vulkan surface then triggers a restart on normal exit.
+		if (GetAppState() == PEAppState_Exiting) return;
 		if (CheckGraphicsDeviceLost(false)) return;
 		// A scene can advance its frame number before Present reports removal.
 		if (frame == S_OK && getRenderEnabled() && m_pRootScene && m_pRootScene->GetFrameNumber() > 0)

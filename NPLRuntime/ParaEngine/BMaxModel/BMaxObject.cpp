@@ -33,6 +33,8 @@ namespace ParaEngine
 
 	BMaxObject::~BMaxObject()
 	{
+		if (m_pAnimatedMesh)
+			m_pAnimatedMesh->m_boundInstances.erase(this);
 		UnloadPhysics();
 		UnloadDynamicPhysics();
 		SAFE_DELETE(m_pLocalTransform);
@@ -153,7 +155,11 @@ namespace ParaEngine
 		if (m_pAnimatedMesh != pNewModel)
 		{
 			UnloadPhysics();
+			if (m_pAnimatedMesh)
+				m_pAnimatedMesh->m_boundInstances.erase(this);
 			m_pAnimatedMesh = pNewModel;
+			if (m_pAnimatedMesh)
+				m_pAnimatedMesh->m_boundInstances.insert(this);
 			m_CurrentAnim.MakeInvalid();
 			SetGeometryDirty(true);
 		}

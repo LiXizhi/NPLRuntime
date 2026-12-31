@@ -63,6 +63,74 @@ namespace WindowsFramePacing
 		return remaining > std::chrono::milliseconds(1) ? remaining : Tick(std::chrono::milliseconds(1));
 	}
 
+	struct ProcessPriority
+	{
+		static DWORD Get() { return ::GetPriorityClass(::GetCurrentProcess()); }
+		static bool Set(DWORD value) { return ::SetPriorityClass(::GetCurrentProcess(), value) != FALSE; }
+	};
+
+	// Win32 WARP rasterizes on CPU workers. Raising just the main thread can
+	// leave it blocked in Present, or move the stall to the next frame's wake.
+	// Two slow frames in a second allow one five-second boost. A slow CPU
+	// may never meet its frame budget, so give other applications at least
+	// five seconds at normal priority before measuring another burst.
+	template<class Priority = ProcessPriority>
+	class WarpFramePriority
+	{
+		Clock::time_point previous{}, firstSlow{}, until{};
+		bool raised = false;
+		bool optedOut = false;
+
+		void Restore()
+		{
+			if (!raised) return;
+			const DWORD current = Priority::Get();
+			if (!current) return;
+			if (current != ABOVE_NORMAL_PRIORITY_CLASS || Priority::Set(NORMAL_PRIORITY_CLASS))
+				raised = false;
+		}
+	public:
+		~WarpFramePriority() { Restore(); }
+		bool Raised() const { return raised; }
+
+		void Reset()
+		{
+			Restore();
+			previous = firstSlow = until = {};
+			optedOut = false;
+		}
+
+		void Update(bool eligible, Clock::time_point now)
+		{
+			if (!eligible) { Reset(); return; }
+			if (optedOut || now < until) return;
+			if (raised)
+			{
+				Restore();
+				if (!raised)
+				{
+					previous = firstSlow = {};
+					until = now + std::chrono::seconds(5);
+				}
+				return;
+			}
+			const bool slow = previous != Clock::time_point{} && now - previous >= std::chrono::milliseconds(50);
+			previous = now;
+			if (slow)
+			{
+				if (firstSlow == Clock::time_point{} || now - firstSlow > std::chrono::seconds(1))
+					firstSlow = now;
+				else
+				{
+					firstSlow = {};
+					raised = Priority::Get() == NORMAL_PRIORITY_CLASS && Priority::Set(ABOVE_NORMAL_PRIORITY_CLASS);
+					optedOut = !raised;
+					if (raised) until = now + std::chrono::seconds(5);
+				}
+			}
+		}
+	};
+
 	enum class Mode { HighResolution, Normal, Feedback };
 	enum class Wake { Timer, Stop, Disabled, ArmFailed, WaitFailed };
 	struct Result

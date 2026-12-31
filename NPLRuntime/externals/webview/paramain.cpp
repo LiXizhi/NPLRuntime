@@ -370,7 +370,7 @@ CORE_EXPORT_DECL void LibActivate(int nType, void* pVoid)
 			});
 			webview->OnWebMessage(g_webview_on_msg_callback);
 			webview->OnProtoSendMsgCallBack(g_webview_on_msg_callback);
-			webview->Create(g_hInstance, parent_handle);
+			webview->Create(g_hInstance, parent_handle, StringToWString(tabMsg["user_data_folder"]));
 		}
 		else
 		{

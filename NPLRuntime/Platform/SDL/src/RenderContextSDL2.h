@@ -22,8 +22,15 @@ namespace ParaEngine
 		~RenderDeviceSDL2();
 
 		virtual bool Present() override;
+#ifdef __EMSCRIPTEN__
+		bool BeginScene() override;
+#endif
 	private:
 		SDL_Window* m_window;
+#ifdef __EMSCRIPTEN__
+		bool m_bufferedPresent = false;
+		IRHIRenderTarget* m_webFrame = nullptr;
+#endif
 
 	};
 }

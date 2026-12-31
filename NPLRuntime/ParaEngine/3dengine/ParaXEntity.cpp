@@ -51,6 +51,14 @@ void ParaXEntity::SetPrimaryTechniqueHandle(int nHandle)
 	m_nTechniqueHandle = nHandle;
 }
 
+void ParaXEntity::InvalidateInstanceBounds()
+{
+	// ViewTouch runs after culling. A model whose origin is outside the
+	// frustum may never get there until its actual bounds are available.
+	for (auto* instance : m_boundInstances)
+		instance->SetGeometryDirty();
+}
+
 HRESULT ParaXEntity::InitDeviceObjects()
 {
 	if(m_bIsInitialized)

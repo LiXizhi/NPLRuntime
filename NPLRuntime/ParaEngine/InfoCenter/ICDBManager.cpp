@@ -440,6 +440,15 @@ void DBEntity::OpenDB(const char* dbname)
 		SetCreateFile(true);
 	}
 
+#ifdef WIN32
+	// Seed a writable copy from the installation before resolving the relative database path.
+	if ((m_nSQLite_OpenFlags & SQLITE_OPEN_READWRITE) && diskfileName != ":memory:" &&
+		!ParaEngine::CFileUtils::IsAbsolutePath(diskfileName))
+	{
+		auto seeded = ParaEngine::CFileUtils::OpenFile(diskfileName.c_str(), ParaEngine::DiskFileMode::Append);
+		if (seeded.IsValid()) ParaEngine::CFileUtils::CloseFile(seeded);
+	}
+#endif
 	diskfileName = ParaEngine::CFileUtils::GetWritableFullPathForFilename(diskfileName);
 	string UTF8_Name = ParaEngine::StringHelper::AnsiToUTF8(diskfileName.c_str());
 	

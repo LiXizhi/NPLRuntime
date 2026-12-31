@@ -301,6 +301,10 @@ namespace ParaEngine
 #endif
 		}
 
+#ifdef __EMSCRIPTEN__
+		// Advertise support before SDL makes its first canvas.getContext call.
+		EM_ASM({ Module['canvas']['paraBufferedPresent'] = true; });
+#endif
 		m_gl_context = SDL_GL_CreateContext(m_sdl2_window);
 #ifdef __EMSCRIPTEN__
 		if (!m_gl_context)
@@ -697,6 +701,10 @@ namespace ParaEngine
 			}
 			else if (sdl_event.type == SDL_MOUSEMOTION)
 			{
+#ifdef SDL_TOUCH_MOUSEID
+				if (sdl_event.motion.which == SDL_TOUCH_MOUSEID)
+					continue;
+#endif
 				m_mouse_x = sdl_event.motion.x;
 				m_mouse_y = sdl_event.motion.y;
 				WindowXYToRenderXY(m_mouse_x, m_mouse_y, m_mouse_x, m_mouse_y);
@@ -704,6 +712,10 @@ namespace ParaEngine
 			}
 			else if (sdl_event.type == SDL_MOUSEBUTTONDOWN)
 			{
+#ifdef SDL_TOUCH_MOUSEID
+				if (sdl_event.button.which == SDL_TOUCH_MOUSEID)
+					continue;
+#endif
 				// SetTouchInputting(false);
 				m_mouse_x = sdl_event.button.x;
 				m_mouse_y = sdl_event.button.y;
@@ -727,6 +739,10 @@ namespace ParaEngine
 			}
 			else if (sdl_event.type == SDL_MOUSEBUTTONUP)
 			{
+#ifdef SDL_TOUCH_MOUSEID
+				if (sdl_event.button.which == SDL_TOUCH_MOUSEID)
+					continue;
+#endif
 				m_mouse_x = sdl_event.button.x;
 				m_mouse_y = sdl_event.button.y;
 				WindowXYToRenderXY(m_mouse_x, m_mouse_y, m_mouse_x, m_mouse_y);

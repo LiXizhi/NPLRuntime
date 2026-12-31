@@ -22,6 +22,10 @@
 #include <algorithm>
 #include <cstring>
 #include <zlib.h>
+#include <jpeglib.h>
+#ifdef _MSC_VER
+#include <malloc.h>
+#endif
 
 using namespace ParaEngine;
 
@@ -112,6 +116,50 @@ static void TestDynamicUploads()
 		Check(upload(1) && matches(92) && upload(2) && texture.GetWidth() == 2, "dynamic update and resize retry");
 	}
 	CGlobals::SetRenderDevice(previous);
+}
+
+static void TestJpegSize()
+{
+	jpeg_compress_struct encoder = {};
+	jpeg_error_mgr errors = {};
+	encoder.err = jpeg_std_error(&errors);
+	jpeg_create_compress(&encoder);
+	unsigned char* encoded = nullptr;
+	unsigned long length = 0;
+	jpeg_mem_dest(&encoder, &encoded, &length);
+	encoder.image_width = encoder.image_height = 1;
+	encoder.input_components = 3;
+	encoder.in_color_space = JCS_RGB;
+	jpeg_set_defaults(&encoder);
+	jpeg_start_compress(&encoder, TRUE);
+	JSAMPLE pixel[] = { 30, 60, 90 };
+	JSAMPROW row = pixel;
+	jpeg_write_scanlines(&encoder, &row, 1);
+	jpeg_finish_compress(&encoder);
+	jpeg_destroy_compress(&encoder);
+	std::vector<unsigned char> jpeg(encoded, encoded + length);
+	std::free(encoded);
+	ParaImage valid;
+	Check(valid.initWithImageData(jpeg.data(), jpeg.size()) && valid.getDataLen() == 3 &&
+		valid.getWidth() == 1 && valid.getHeight() == 1, "RGB JPEG decodes normally");
+
+#if defined(_MSC_VER) && !defined(__SANITIZE_ADDRESS__)
+	// The legacy signed byte count becomes -4. The Windows CRT rejects this
+	// size before allocating or writing pixels, even with the old decoder.
+	constexpr unsigned width = 32767, height = 43692;
+	static_assert(uint64_t(width) * height * 3 == 0xfffffffcULL);
+	static_assert(static_cast<size_t>(-4) > _HEAP_MAXREQ);
+	const unsigned char sof[] = { 0xff, 0xc0, 0, 17, 8, 0, 1, 0, 1, 3 };
+	auto frame = std::search(jpeg.begin(), jpeg.end(), std::begin(sof), std::end(sof));
+	Check(frame != jpeg.end(), "found baseline JPEG frame");
+	frame[5] = height >> 8;
+	frame[6] = height & 255;
+	frame[7] = width >> 8;
+	frame[8] = width & 255;
+	ParaImage oversized;
+	Check(!oversized.initWithImageData(jpeg.data(), jpeg.size()) && !oversized.getData() &&
+		oversized.getDataLen() == 0, "reject oversized JPEG before assigning a signed size");
+#endif
 }
 
 static std::vector<uint8_t> MakeDDS()
@@ -756,6 +804,7 @@ int main(int argc, char** argv)
 		return 0;
 	}
 	TestDynamicUploads();
+	TestJpegSize();
 	RecordingDevice device;
 	auto* previous = CGlobals::GetRenderDevice();
 	CGlobals::SetRenderDevice(&device);

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <new>
 
 using namespace ParaEngine;
 
@@ -142,6 +143,19 @@ int main()
 			Check(!c.Begin(1) && Reservation::PendingBytes() == 2 * bytes, "Win32 pending byte cap");
 	}
 	Check(!Reservation::PendingBytes(), "cancelled request releases all reservations");
+	try
+	{
+		Reservation active;
+		Check(active.Begin(bytes), "reserve before worker allocation");
+		throw std::bad_alloc();
+	}
+	catch (const std::bad_alloc&)
+	{
+		Reservation next, second;
+		Check(!Reservation::PendingBytes() && next.Begin(bytes) && second.Begin(bytes),
+			"allocation failure frees both worker slot and reserved bytes");
+	}
+
 	{
 		Reservation a, b, c;
 		Check(a.Begin(bytes / 2) && b.Begin(bytes / 2) && !c.Begin(bytes / 2), "worker cap below byte cap");

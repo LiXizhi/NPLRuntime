@@ -61,6 +61,8 @@ namespace ParaEngine
 		/** starts rendering to texture. /sa ScopedPaintOnRenderTarget */
 		virtual bool Begin();
 		virtual bool Begin(int x, int y, int w, int h);
+		/** Repaint a cached GUI window without exposing the intermediate clear and draws. */
+		bool BeginSelfPaint();
 
 		void CheckInit();
 
@@ -161,6 +163,10 @@ namespace ParaEngine
 		virtual HRESULT RendererRecreated() override;
 
 		void RunCommandList(const char* cmd);
+	private:
+		bool BeginInternal(bool selfPaint);
+		IRHIRenderTarget* m_selfPaintScratch = nullptr;
+
 	protected:
 		// whether device is created.
 		bool		m_bInitialized;

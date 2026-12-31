@@ -83,7 +83,7 @@
 typedef struct dir_data {
 	int  closed;
 #ifdef _WIN32
-	long hFile;
+	intptr_t hFile; /* _findfirst returns a pointer-sized handle on Win64. */
 	char pattern[MAX_PATH+1];
 #else
 	DIR *dir;

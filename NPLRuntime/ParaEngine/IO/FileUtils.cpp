@@ -248,7 +248,17 @@ namespace
 			if (!ValidUserName(name)) return {}; // Includes '..' and its Win32 aliases.
 			if (mode != Lookup::Mask)
 			{
-				if (ProgramName(name)) return {};
+				if (ProgramName(name))
+				{
+					if (end == std::string::npos) return {};
+					// A trailing slash or "/." is stripped below. Only a real directory may use this spelling.
+					if (path.find_first_not_of("/.", end) == std::string::npos)
+					{
+						const auto dir = NativePath(CFileUtils::GetWritablePath() + normalized + "/" + name);
+						const DWORD attr = GetFileAttributesW(ParaEngine::WindowsLongPath(dir).c_str());
+						if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return {};
+					}
+				}
 				if (WorldSourceName(name) && !(world && mode == Lookup::WorldData && end == std::string::npos)) return {};
 				if (!world && (!_stricmp(name.c_str(), "windows-update.xml") || name.find('~') != std::string::npos)) return {};
 			}
@@ -1336,7 +1346,8 @@ static bool FindFiles_Recursive(ParaEngine::CSearchResult& result, fs::path root
 				// Pin the actual profile file for backup and Save As without
 				// enabling script or shader shadowing in the asset loader.
 				physicalSource = world && WorldSourceName(sEntryName) && fs::is_regular_file(iter->status());
-				if (!physicalSource && (WorldSourceName(sEntryName) || ProgramName(sEntryName) ||
+				if (!physicalSource && (WorldSourceName(sEntryName) ||
+					(ProgramName(sEntryName) && !fs::is_directory(iter->status())) ||
 					(!world && (sEntryName.find('~') != std::string::npos || !_stricmp(sEntryName.c_str(), "windows-update.xml")))))
 				{
 					if (strict) return false;

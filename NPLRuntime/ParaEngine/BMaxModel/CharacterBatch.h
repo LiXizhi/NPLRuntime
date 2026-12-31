@@ -31,7 +31,11 @@ namespace ParaEngine {
             };
 
             int bias = 0, previousLimit = 0;
-            int tier(int preferred) const { return crowdTier(preferred,bias); }
+            bool ordinary = false;
+            int tier(int preferred, float distance) const
+            {
+                return ordinary ? ordinaryCrowdTier(preferred,bias,distance) : crowdTier(preferred,bias);
+            }
             bool collecting = false;
             std::vector<Group> groups;
             void flush(SceneState& scene);

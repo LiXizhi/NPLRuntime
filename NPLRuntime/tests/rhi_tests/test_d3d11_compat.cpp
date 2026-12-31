@@ -1,10 +1,14 @@
 #include "ParaEngine.h"
+#include "3dengine/RenderTarget.h"
 #include "rhi_core/StartupRenderProbe.h"
 #include "d3d11/RenderContextD3D11.h"
 #include "d3d11/RenderDeviceD3D11.h"
 #include "rhi_core/WindowsAdapterSelection.h"
 #include "renderer/VertexDeclarationOpenGL.h"
-#include <d3dcompiler.h>
+#include "shader_compiler/WindowsD3DCompiler.h"
+#include <vector>
+#include <psapi.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -39,6 +43,17 @@ namespace ParaEngine
 				!device.Clear(true, true, false) || !device.EndScene() || !device.Present())
 				return false;
 
+			// Verify the actual D3D binding across consecutive frames after a resize.
+			for (int i = 0; i < 3; ++i)
+			{
+				if (!device.BeginScene()) return false;
+				ComPtr<ID3D11RenderTargetView> bound;
+				device.m_context->OMGetRenderTargets(1, bound.GetAddressOf(), nullptr);
+				if (!bound || bound.Get() != device.m_defaultRTV.Get() ||
+					!device.Clear(true, true, false) || !device.EndScene() || !device.Present())
+					return false;
+			}
+
 			// Inject a failing HRESULT, never reset the user's display driver.
 			if (device.CheckDeviceLost(E_OUTOFMEMORY, "test allocation") ||
 				!device.CheckDeviceLost(error, "test removal") ||
@@ -63,8 +78,12 @@ namespace
 	class TestWindow final : public IRenderWindow
 	{
 	public:
-		HWND hwnd = CreateWindowW(L"STATIC", L"D3D11 input test", WS_POPUP, 0, 0, Side, Side,
-			nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+		explicit TestWindow(bool standalone)
+		{
+			hwnd = CreateWindowW(standalone ? L"ParaWorld" : L"STATIC", L"D3D11 input test",
+				WS_POPUP, 0, 0, Side, Side, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+		}
+		HWND hwnd = nullptr;
 		~TestWindow() { if (hwnd) DestroyWindow(hwnd); }
 		unsigned GetWidth() const override { return Side; }
 		unsigned GetHeight() const override { return Side; }
@@ -112,6 +131,120 @@ namespace
 			unsigned(desc.AdapterLuid.LowPart), std::uint64_t(desc.DedicatedVideoMemory), bytes);
 		return bytes >= desc.DedicatedVideoMemory &&
 			(sizeof(SIZE_T) == 4 || bytes == desc.DedicatedVideoMemory);
+	}
+
+	bool CheckStaticWriteOnlyBuffers(RenderDeviceD3D11& device)
+	{
+		constexpr uint32_t bytes = 720000;
+		auto* context = device.GetD3DContext();
+		D3D11_BUFFER_DESC desc = {};
+		desc.ByteWidth = bytes;
+		desc.Usage = D3D11_USAGE_STAGING;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		ComPtr<ID3D11Buffer> staging;
+		if (FAILED(device.GetD3DDevice()->CreateBuffer(&desc, nullptr, &staging))) return false;
+		std::vector<uint8_t> expected(bytes, 0);
+		auto matches = [&](IRHIBuffer& buffer) {
+			context->CopyResource(staging.Get(), static_cast<ID3D11Buffer*>(buffer.GetNativeHandle()));
+			D3D11_MAPPED_SUBRESOURCE mapped = {};
+			if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+			const bool equal = !std::memcmp(mapped.pData, expected.data(), bytes);
+			context->Unmap(staging.Get(), 0);
+			return equal;
+		};
+		auto privateBytes = [] {
+			PROCESS_MEMORY_COUNTERS_EX counters = {};
+			counters.cb = sizeof(counters);
+			return GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+				sizeof(counters)) ? counters.PrivateUsage : SIZE_T(0);
+		};
+
+		// Allocate and touch GPU storage before sampling, including WARP's host memory.
+		// Synchronous readback keeps transient driver uploads out of the retained total.
+		std::unique_ptr<IRHIBuffer> buffers[64];
+		for (auto& buffer : buffers)
+		{
+			buffer.reset(device.CreateBuffer(bytes, false, ERHIBufferUsage::Static | ERHIBufferUsage::WriteOnly));
+			if (!buffer) return false;
+			context->UpdateSubresource(static_cast<ID3D11Buffer*>(buffer->GetNativeHandle()), 0, nullptr, expected.data(), 0, 0);
+			if (!matches(*buffer)) return false;
+		}
+		const auto before = privateBytes();
+		uint8_t pattern = 0;
+		for (auto& buffer : buffers)
+		{
+			std::fill(expected.begin(), expected.end(), ++pattern);
+			if (!buffer->UpdateData(0, bytes, expected.data())) return false;
+			std::fill_n(expected.data() + 128, 64, 0xa5);
+			if (!buffer->UpdateData(128, 64, expected.data() + 128) || !matches(*buffer)) return false;
+		}
+		const auto after = privateBytes();
+		const auto growth = after > before ? after - before : 0;
+		std::printf("D3D11 64 static write-only buffers: private growth=%zu bytes\n", growth);
+		return before && after && growth < 4u * 1024 * 1024;
+	}
+
+	bool CheckSelfPaint(RenderDeviceD3D11& device)
+	{
+		// Use the real render target lifecycle without the scene or texture asset manager.
+		struct WindowTarget : CRenderTarget
+		{
+			IRHIRenderTarget* Display() const { return m_rhiRenderTarget; }
+			IRHIRenderTarget* Resize(IRenderDevice& device, int w, int h)
+			{
+				SetRenderTargetSize(w, h);
+				m_rhiRenderTarget = device.CreateRenderTarget(w, h);
+				m_bInitialized = m_rhiRenderTarget != nullptr;
+				return m_rhiRenderTarget;
+			}
+		};
+		struct DeviceScope
+		{
+			IRenderDevice* previous = CGlobals::GetRenderDevice();
+			~DeviceScope() { CGlobals::SetRenderDevice(previous); }
+		} scope;
+		CGlobals::SetRenderDevice(&device);
+		WindowTarget window;
+		const auto viewport = device.GetViewport();
+		for (int width : {256, 128})
+		{
+			auto* display = window.Resize(device, width, 64);
+			if (!display || !window.Begin()) return false;
+			device.SetClearColor(Color4f(1, 1, 1, 1));
+			device.Clear(true, false, false);
+			window.End();
+
+			std::vector<uint32_t> pixels(width * 64);
+			auto matches = [&](IRHIRenderTarget* target, uint32_t expected) {
+				return target->GetWidth() == static_cast<uint32_t>(width) && target->GetHeight() == 64 &&
+					device.ReadTexturePixels(target->GetColorTexture(), pixels.data()) &&
+					std::all_of(pixels.begin(), pixels.end(), [expected](uint32_t v) { return v == expected; });
+			};
+			if (!window.BeginSelfPaint()) return false;
+			const auto binding = device.GetCurrentRenderTargetBinding();
+			auto* scratch = binding.targets[0];
+			if (!scratch || scratch == display || window.Display() != display ||
+				!!scratch->GetDepthTexture() != !!display->GetDepthTexture() ||
+				!matches(scratch, 0xffffffff)) return false;
+			device.SetClearColor(Color4f(0, 0, 0, 0));
+			device.Clear(true, false, false);
+			if (!matches(display, 0xffffffff)) return false;
+			device.SetClearColor(Color4f(0, 0, 0, 1));
+			device.Clear(true, false, false);
+			window.End();
+			if (window.Display() != scratch || !matches(scratch, 0xff000000) ||
+				!matches(display, 0xffffffff) || device.GetViewport() != viewport) return false;
+
+			// No automatic clear: an incremental pass starts from the last completed pixels.
+			if (!window.BeginSelfPaint() || device.GetCurrentRenderTargetBinding().targets[0] != display ||
+				!matches(display, 0xff000000)) return false;
+			window.End();
+			if (window.Display() != display) return false;
+		}
+		if (!window.Begin() || device.GetCurrentRenderTargetBinding().targets[0] != window.Display()) return false;
+		window.End();
+		std::printf("D3D11 SelfPaint isolation, publication, reuse and resize passed\n");
+		return true;
 	}
 
 	bool CheckDraws(RenderDeviceD3D11& device, bool dedup)
@@ -288,7 +421,8 @@ namespace
 
 	int Run(bool warp, bool prefer, unsigned latency, EffectPack* pack = nullptr)
 	{
-		TestWindow window;
+		// Both the standalone client and an embedded renderer must use DISCARD.
+		TestWindow window(latency != 1);
 		if (!window.hwnd) return 77;
 		::SetEnvironmentVariableA("PE_D3D11_TRACE", "1");
 		::SetEnvironmentVariableA("PE_D3D11_PREFER_VRAM", prefer || warp ? "1" : nullptr);
@@ -304,8 +438,17 @@ namespace
 		if (!device) return latency ? 1 : 77;
 		auto& d3d = static_cast<RenderDeviceD3D11&>(*device);
 		if (d3d.GetCaps().isSoftwareAdapter != warp || !CheckMemory(d3d.GetD3DDevice())) return 1;
+		DXGI_SWAP_CHAIN_DESC swap = {};
+		if (FAILED(d3d.GetSwapChain()->GetDesc(&swap)) || swap.SwapEffect != DXGI_SWAP_EFFECT_DISCARD)
+		{
+			std::fprintf(stderr, "D3D11 expected a DISCARD swap chain (warp=%d, latency=%u)\n", warp, latency);
+			return 1;
+		}
+		std::printf("D3D11 swap effect=DISCARD\n");
+		if (!CheckSelfPaint(d3d)) return 1;
 		if (pack) return CheckFL93(d3d, *pack) ? 0 : 1;
 		if (d3d.GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0) return 77;
+		if (!latency && !CheckStaticWriteOnlyBuffers(d3d)) return 1;
 		std::printf("adapter=%s software=%d prefer=%d dedup=%d\n", d3d.GetCaps().adapterName, warp, prefer, latency != 0);
 		const auto viewport = d3d.GetViewport();
 		const ParaViewport large(0, 0, 1280, 720);
@@ -325,8 +468,39 @@ namespace
 	}
 }
 
+static bool CheckCompilerFallback()
+{
+	wchar_t system[MAX_PATH] = {};
+	UINT length = GetSystemDirectoryW(system, MAX_PATH);
+	if (!length || length >= MAX_PATH) return false;
+	std::vector<std::wstring> paths;
+	std::vector<std::wstring> expected;
+	for (auto name : {L"d3dcompiler_47.dll", L"d3dcompiler_46.dll", L"d3dcompiler_43.dll"})
+	{
+		expected.emplace_back(name);
+		expected.emplace_back(std::wstring(system) + L"\\" + name);
+	}
+	for (size_t success = 0; success <= expected.size(); ++success)
+	{
+		paths.clear();
+		bool found = WindowsD3DCompiler::Find([&](const wchar_t* path) {
+			paths.emplace_back(path);
+			return paths.size() == success;
+		});
+		if (found != (success != 0) || paths.size() != (success ? success : expected.size()) ||
+			!std::equal(paths.begin(), paths.end(), expected.begin())) return false;
+	}
+	return true;
+}
+
 int main(int argc, char** argv)
 {
+	if (!CheckCompilerFallback()) return 1;
+	WNDCLASSW cls = {};
+	cls.lpfnWndProc = DefWindowProcW;
+	cls.hInstance = GetModuleHandle(nullptr);
+	cls.lpszClassName = L"ParaWorld";
+	if (!RegisterClassW(&cls)) return 1;
 	if (argc >= 5 && !std::strcmp(argv[1], "--d3d11-fl93"))
 	{
 		const bool warp = !std::strcmp(argv[2], "--warp");

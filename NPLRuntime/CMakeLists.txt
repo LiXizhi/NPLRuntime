@@ -295,8 +295,10 @@ if (NPLRUNTIME_STATIC_LIB OR NPLRUNTIME_SERVER OR ANDROID OR IOS)
 	set(AUDIO_STATICLIB TRUE)
 endif ()
 
-# This is the directory to keep all binary
-if (CMAKE_SIZEOF_VOID_P EQUAL 8)
+# Keep POST_BUILD copies in the build tree for isolated packaging jobs.
+if (NPLRUNTIME_ISOLATE_CLIENT_OUTPUT)
+	set(OUTPUT_BIN_DIR "${CMAKE_BINARY_DIR}/client-copy/")
+elseif (CMAKE_SIZEOF_VOID_P EQUAL 8)
 	set(OUTPUT_BIN_DIR ${PROJECT_SOURCE_DIR}/../ParaWorld/bin64/)
 else ()
 	set(OUTPUT_BIN_DIR ${PROJECT_SOURCE_DIR}/../ParaWorld/bin32/)

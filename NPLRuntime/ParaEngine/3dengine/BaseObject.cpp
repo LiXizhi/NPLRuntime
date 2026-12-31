@@ -10,6 +10,7 @@
 #include "NPLHelper.h"
 #include "terrain/GlobalTerrain.h"
 #include "SceneObject.h"
+#include "TerrainTile.h"
 #include "ParaWorldAsset.h"
 #include "ZoneNode.h"
 #include "PortalNode.h"
@@ -423,6 +424,13 @@ CTerrainTile* CBaseObject::GetTileContainer()
 
 void ParaEngine::CBaseObject::SetTileContainer(CTerrainTile* val)
 {
+	if (m_tileContainer != val)
+	{
+		if (m_tileContainer)
+			m_tileContainer->InvalidateRenderPadding();
+		if (val)
+			val->InvalidateRenderPadding();
+	}
 	m_tileContainer = val;
 }
 
@@ -914,6 +922,8 @@ IAttributeFields* ParaEngine::CBaseObject::GetChildAttributeObject(const char* s
 
 void ParaEngine::CBaseObject::SetGeometryDirty(bool bDirty /*= true*/)
 {
+	if (bDirty && m_tileContainer)
+		m_tileContainer->InvalidateRenderPadding();
 	m_bGeometryDirty = bDirty;
 }
 
