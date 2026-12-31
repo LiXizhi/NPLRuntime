@@ -2466,13 +2466,28 @@ HRESULT ParaEngine::CGUIBase::DoRender(GUIState* pGUIState, float fElapsedTime)
 					// The painter modulates alpha by opacity; scale the cached premultiplied RGB to match.
 					const uint8 opacity = static_cast<uint8>(255 * pGUIState->painter->opacity());
 					pGUIState->painter->setPen(Color(opacity, opacity, opacity));
+					auto painter = pGUIState->painter;
+					const auto oldTransform = painter->worldTransform();
 					QRect destRect(rect);
-					pGUIState->painter->setWorldTransform(QTransform());
+					QTransform transform;
+					if ((fScaleX != 1.f || fScaleY != 1.f) && fScaleX > 0.f && fScaleY > 0.f
+						&& !painter->IsUse3DTransform() && !painter->IsSpriteUseWorldMatrix()
+						&& painter->UIScaling() == QPointF(fScaleX, fScaleY))
 					{
-						CompositionModeStack composite(pGUIState->painter, CPainter::CompositionMode_SourceOver);
-						pGUIState->painter->drawTexture(destRect, pRenderTarget->GetTexture(), QRect(0, 0, nPixelWidth, nPixelHeight));
+						// Match DoSelfPaint's viewport. A logical rectangle can put the
+						// whole cache half a pixel off, or stretch an odd-sized surface.
+						// Blit exactly one texel per device pixel, independent of layout.
+						destRect = QRect(static_cast<int>(std::lround(rect.left * fScaleX)),
+							static_cast<int>(std::lround(rect.top * fScaleY)), nPixelWidth, nPixelHeight);
+						transform = QTransform::fromScale(1.f / fScaleX, 1.f / fScaleY);
 					}
-					pGUIState->painter->setPen(oldPen);
+					painter->setWorldTransform(transform);
+					{
+						CompositionModeStack composite(painter, CPainter::CompositionMode_SourceOver);
+						painter->drawTexture(destRect, pRenderTarget->GetTexture(), QRect(0, 0, nPixelWidth, nPixelHeight));
+					}
+					painter->setWorldTransform(oldTransform);
+					painter->setPen(oldPen);
 
 					CGUIBase* pFocus = CGUIRoot::GetInstance()->GetUIKeyFocus();
 					if (pFocus != nullptr && pFocus->GetVisibleRecursive())
@@ -2945,6 +2960,9 @@ int ParaEngine::CGUIBase::GetY()
 }
 
 
+// Older clients need a layout workaround at fractional UI scales.
+ATTRIBUTE_METHOD1(CGUIBase, SelfPaintPixelAligned_s, bool*) { *p1 = true; return S_OK; }
+
 int ParaEngine::CGUIBase::InstallFields(CAttributeClass* pClass, bool bOverride)
 {
 	// install parent fields if there are any. Please replace __super with your parent class name.
@@ -2992,6 +3010,7 @@ int ParaEngine::CGUIBase::InstallFields(CAttributeClass* pClass, bool bOverride)
 	pClass->AddField("OwnerDraw", FieldType_Bool, (void*)SetOwnerDraw_s, (void*)IsOwnerDraw_s, NULL, NULL, bOverride);
 	pClass->AddField("IsDirty", FieldType_Bool, (void*)SetDirty_s, (void*)IsDirty_s, NULL, NULL, bOverride);
 	pClass->AddField("SelfPaint", FieldType_Bool, (void*)EnableSelfPaint_s, (void*)IsSelfPaintEnabled_s, NULL, NULL, bOverride);
+	pClass->AddField("SelfPaintPixelAligned", FieldType_Bool, NULL, (void*)SelfPaintPixelAligned_s, NULL, NULL, bOverride);
 	pClass->AddField("SelfPaintInParent", FieldType_Bool, NULL, (void*)IsSelfPaintInParent_s, NULL, NULL, bOverride);
 	pClass->AddField("HasKeyFocus", FieldType_Bool, NULL, (void*)HasKeyFocus_s, NULL, NULL, bOverride);
 	pClass->AddField("CanHaveFocus", FieldType_Bool, (void*)SetCanHaveFocus_s, (void*)CanHaveFocus_s, NULL, NULL, bOverride);

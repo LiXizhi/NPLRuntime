@@ -15,6 +15,7 @@
 #include "OpenGLWrapper/GLFontAtlas.h"
 #include "OpenGLWrapper/GLFontAtlasCache.h"
 #include "GUIBase.h"
+#include "GUIRoot.h"
 #include "TextureEntity.h"
 #include "StringHelper.h"
 #include "EffectManager.h"
@@ -733,27 +734,16 @@ bool ParaEngine::CFontRendererOpenGL::DrawTextShadowedW(CSpriteRenderer* pSprite
 		Matrix4 matOld;
 		pSprite->GetTransform(matOld);
 		int targetRealFontSize = m_nRealFontSize;
+		float nativeScale = 0.f;
 		if (!pSprite->IsUseObjectSpaceTransform() && !_clipEnabled)
-		{
-			const float scaleX = std::sqrt(matOld._11 * matOld._11 + matOld._12 * matOld._12);
-			const float scaleY = std::sqrt(matOld._21 * matOld._21 + matOld._22 * matOld._22);
-			const float spriteScale = (std::max)(scaleX, scaleY);
-			if (spriteScale > 0.01f)
-			{
-				const float screenFontSize = static_cast<float>(m_nFontSize) * spriteScale;
-				if (std::fabs(screenFontSize - static_cast<float>(m_nRealFontSize)) < 0.08f)
-					targetRealFontSize = m_nRealFontSize;
-				else
-					targetRealFontSize = SelectRenderFontSize(screenFontSize);
-			}
-		}
+			targetRealFontSize = SelectRenderFontSize(matOld, nativeScale);
 
 		const uint8_t step = static_cast<uint8_t>((std::max)(1, static_cast<int>(std::floor(
 			static_cast<float>(targetRealFontSize) / static_cast<float>((std::max)(1, m_nFontSize)) + 0.5f))));
 		GLFontAtlas* shadowAtlas = GetShadowFontAtlas(targetRealFontSize, bakedQuality, unscaledShadowAlpha, step, pSprite);
 		if (shadowAtlas)
 		{
-			DoRenderShadowAtlas(pSprite, shadowAtlas, targetRealFontSize, textColor);
+			DoRenderShadowAtlas(pSprite, shadowAtlas, targetRealFontSize, nativeScale, textColor);
 			return true;
 		}
 	}
@@ -879,14 +869,33 @@ void ParaEngine::CFontRendererOpenGL::ReleaseScaledFontAtlases()
 	m_shadowFontAtlases.clear();
 }
 
-int ParaEngine::CFontRendererOpenGL::SelectRenderFontSize(float screenFontSize)
+int ParaEngine::CFontRendererOpenGL::SelectRenderFontSize(const Matrix4& transform, float& nativeScale) const
 {
+	const float scaleX = std::sqrt(transform._11 * transform._11 + transform._12 * transform._12);
+	const float scaleY = std::sqrt(transform._21 * transform._21 + transform._22 * transform._22);
+	const float spriteScale = (std::max)(scaleX, scaleY);
+	const float screenFontSize = m_nFontSize * spriteScale;
+	if (spriteScale <= 0.01f || std::fabs(screenFontSize - m_nRealFontSize) < 0.08f)
+		return m_nRealFontSize;
 #if !defined(PARAENGINE_MOBILE)
 	if (screenFontSize >= 8.0f && screenFontSize <= 50.0f)
 	{
 		const int nearestSize = static_cast<int>(std::floor(screenFontSize + 0.5f));
 		if (std::fabs(screenFontSize - static_cast<float>(nearestSize)) < 0.08f)
 			return nearestSize;
+		// At fractional desktop DPI, rasterize at the nearest physical size
+		// (e.g. 13px at 150% -> 20px). Keep zooms and rotations continuous.
+		if (spriteScale > 1.f && std::fabs(transform._12) < 1e-4f && std::fabs(transform._21) < 1e-4f
+			&& std::fabs(transform._11 - spriteScale) < 1e-4f && std::fabs(transform._22 - spriteScale) < 1e-4f)
+		{
+			auto root = CGlobals::GetGUI();
+			if (root && std::fabs(root->GetUIScalingX() - spriteScale) < 1e-4f
+				&& std::fabs(root->GetUIScalingY() - spriteScale) < 1e-4f)
+			{
+				nativeScale = spriteScale;
+				return nearestSize;
+			}
+		}
 	}
 #endif
 	if (std::fabs(screenFontSize - 12.0f) < 0.08f)
@@ -991,7 +1000,7 @@ GLFontAtlas* ParaEngine::CFontRendererOpenGL::GetShadowFontAtlas(int nRealFontSi
 	return nullptr;
 }
 
-void ParaEngine::CFontRendererOpenGL::DoRenderShadowAtlas(CSpriteRenderer* pSprite, GLFontAtlas* shadowAtlas, int targetRealFontSize, DWORD color)
+void ParaEngine::CFontRendererOpenGL::DoRenderShadowAtlas(CSpriteRenderer* pSprite, GLFontAtlas* shadowAtlas, int targetRealFontSize, float nativeScale, DWORD color)
 {
 	if (!shadowAtlas || !_fontAtlas || _limitShowCount <= 0)
 		return;
@@ -1004,8 +1013,8 @@ void ParaEngine::CFontRendererOpenGL::DoRenderShadowAtlas(CSpriteRenderer* pSpri
 	Matrix4 matOld;
 	pSprite->GetTransform(matOld);
 
-	const float fRenderScaling = static_cast<float>(m_nFontSize) / static_cast<float>(targetRealFontSize);
-	const float fLayoutToRender = static_cast<float>(targetRealFontSize) / static_cast<float>(m_nRealFontSize);
+	const float fRenderScaling = nativeScale > 0.f ? 1.f / nativeScale : static_cast<float>(m_nFontSize) / targetRealFontSize;
+	const float fLayoutToRender = (nativeScale > 0.f ? m_nFontSize * nativeScale : targetRealFontSize) / m_nRealFontSize;
 
 	Matrix4 matTransform;
 	Vector2 vScaling(fRenderScaling, fRenderScaling);
@@ -1098,20 +1107,9 @@ void ParaEngine::CFontRendererOpenGL::DoRender(CSpriteRenderer* pSprite, DWORD c
 	pSprite->GetTransform(matOld);
 
 	int targetRealFontSize = m_nRealFontSize;
+	float nativeScale = 0.f;
 	if (!pSprite->IsUseObjectSpaceTransform() && !_useDistanceField && !_clipEnabled && _fontConfig.outlineSize == 0 && !_fontConfig.fontFilePath.empty())
-	{
-		const float scaleX = std::sqrt(matOld._11 * matOld._11 + matOld._12 * matOld._12);
-		const float scaleY = std::sqrt(matOld._21 * matOld._21 + matOld._22 * matOld._22);
-		const float spriteScale = (std::max)(scaleX, scaleY);
-		if (spriteScale > 0.01f)
-		{
-			const float screenFontSize = static_cast<float>(m_nFontSize) * spriteScale;
-			if (std::fabs(screenFontSize - static_cast<float>(m_nRealFontSize)) < 0.08f)
-				targetRealFontSize = m_nRealFontSize;
-			else
-				targetRealFontSize = SelectRenderFontSize(screenFontSize);
-		}
-	}
+		targetRealFontSize = SelectRenderFontSize(matOld, nativeScale);
 
 	GLFontAtlas* renderAtlas = GetScaledFontAtlas(targetRealFontSize, pSprite);
 	if (!renderAtlas)
@@ -1139,8 +1137,10 @@ void ParaEngine::CFontRendererOpenGL::DoRender(CSpriteRenderer* pSprite, DWORD c
 	{
 		renderAtlas->prepareLetterDefinitions(_currentUTF16String);
 		const auto& textures = renderAtlas->getTextures();
-		const float fRenderScaling = static_cast<float>(m_nFontSize) / static_cast<float>(targetRealFontSize);
-		const float fLayoutToRender = static_cast<float>(targetRealFontSize) / static_cast<float>(m_nRealFontSize);
+		// Snap each original pen position separately. Rounding the advance of
+		// every glyph would change line length and move the text away from the caret.
+		const float fRenderScaling = nativeScale > 0.f ? 1.f / nativeScale : static_cast<float>(m_nFontSize) / targetRealFontSize;
+		const float fLayoutToRender = (nativeScale > 0.f ? m_nFontSize * nativeScale : targetRealFontSize) / m_nRealFontSize;
 
 		Matrix4 matTransform;
 		Vector2 vScaling(fRenderScaling, fRenderScaling);
