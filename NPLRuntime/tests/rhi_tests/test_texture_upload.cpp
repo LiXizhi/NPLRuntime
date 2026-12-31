@@ -8,6 +8,7 @@
 #include "Core/UrlLoaders.h"
 #include "IO/AsyncLoader.h"
 #include "IO/AssetManifest.h"
+#include "util/MD5.h"
 #include "IO/DeviceWorkBudget.h"
 #include "OpenGLWrapper/GLTexture2D.h"
 #include "renderer/EffectManager.h"
@@ -486,6 +487,80 @@ static void TestManifestRetry(CAsyncLoader& loader)
 	}
 }
 
+static void TestManifestRecovery(CAsyncLoader& loader)
+{
+	// Only the network is simulated. Use the normal file, callback, device
+	// queue and texture paths, including the case where a resync wins the race.
+	auto& manifest = CAssetManifest::GetSingleton();
+	const auto png = MakePng(64, 32, true);
+	MD5 digest;
+	digest.feed(png.data(), int(png.size()));
+	const std::string checksum = digest.hex();
+	for (bool early : {false, true})
+	{
+		const std::string name = early ? "test/early.png" : "test/late.png";
+		const auto line = name + ".p," + checksum + "," + std::to_string(png.size());
+		manifest.AddEntry(line.c_str());
+		auto* entry = manifest.GetFile(name);
+		Check(entry != nullptr, "recovery manifest entry");
+		entry->SetStatus(AssetFileEntry::AssetFileStatus_Downloading);
+		entry->m_sync_callback = new AssetFileEntry::SyncFile_Callback_t();
+		asset_ptr<TextureEntity> texture(new TextureEntityOpenGL(name));
+		asset_ptr<TextureEntity> cancelled(new TextureEntityOpenGL(name));
+		asset_ptr<TextureEntity> retired(new TextureEntityOpenGL(name));
+		texture->LoadAsset();
+		cancelled->LoadAsset();
+		retired->LoadAsset();
+		loader.WaitForAllItems();
+		Check(texture->GetState() == AssetEntity::ASSET_STATE_SYNC_START, "texture awaiting download");
+		std::thread failure([entry] { entry->SignalComplete(-1); });
+		failure.join();
+		loader.WaitForAllItems();
+		Check(texture->GetState() == AssetEntity::ASSET_STATE_FAILED_TO_LOAD && !texture->IsValid(),
+			"transfer failure is visible before resync");
+		// Cover both an explicit retry with a fresh record and a resync on
+		// the original entry before the next frame.
+		if (!early)
+		{
+			manifest.AddEntry(line.c_str());
+			entry = manifest.GetFile(name);
+		}
+		const auto directory = "temp/recovery-" + std::to_string(DeviceWork::NowUs()) + "/";
+		entry->m_localFileName = directory + entry->m_localFileName.substr(entry->m_localFileName.find_last_of('/') + 1);
+		CParaFile::CreateDirectory(entry->m_localFileName.c_str());
+		if (!early)
+		{
+			const unsigned revision = CAssetManifest::GetCacheRevision();
+			Check(!entry->SaveToDisk("bad", 3) && revision == CAssetManifest::GetCacheRevision(),
+				"failed integrity check does not publish a download");
+			loader.ProcessFrameDeviceWork();
+			Check(!loader.GetItemsLeft() && !texture->IsValid(), "failed asset stays idle until saved");
+		}
+		ParaEngine::weak_ptr<IObject, TextureEntity> original(retired.get());
+		retired = asset_ptr<TextureEntity>();
+		Check(!original.get(), "a failed download does not retain a released texture");
+		asset_ptr<TextureEntity> replacement(new TextureEntityOpenGL(name));
+		const auto replacementGeneration = replacement->GetLoadGeneration();
+		cancelled->DeleteDeviceObjects();
+		const auto generation = cancelled->GetLoadGeneration();
+		std::thread success([&] {
+			Check(entry->SaveToDisk(reinterpret_cast<const char*>(png.data()), int(png.size())), "verified resync");
+		});
+		success.join();
+		Check(!texture->IsValid(), "download thread does not touch texture");
+		loader.ProcessFrameDeviceWork();
+		loader.WaitForAllItems();
+		Check(texture->IsValid() && texture->IsLoaded() && texture->GetWidth() == 64 && texture->GetHeight() == 32,
+			"same texture becomes usable after resync without manual refresh");
+		Check(cancelled->GetLoadGeneration() == generation && !cancelled->IsInitialized(),
+			"cancelled texture is not reloaded");
+		Check(replacement->GetLoadGeneration() == replacementGeneration && !replacement->IsInitialized(),
+			"resync cannot target a new object with the same name");
+		Check(!CTextureLoader::RecoverDownloadedTextures(), "success only requeues once");
+		CParaFile::DeleteFile(directory);
+	}
+}
+
 static void TestDamagedPng(CAsyncLoader& loader, RecordingDevice& device)
 {
 	if (!TexturePreparation::Enabled()) return;
@@ -696,6 +771,7 @@ static void TestLoader(RecordingDevice& device)
 	TestEmbeddedPng(loader, device);
 #endif
 	TestManifestRetry(loader);
+	TestManifestRecovery(loader);
 	TestDamagedPng(loader, device);
 	TestStream(loader, device);
 	TestTexturePressure(loader, device);

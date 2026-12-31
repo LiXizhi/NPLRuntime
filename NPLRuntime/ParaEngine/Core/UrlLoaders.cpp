@@ -424,7 +424,16 @@ bool ParaEngine::CUrlProcessor::AsyncProcess(std::function<void()> callback)
 		};
 	}
 
-	emscripten_fetch(&attr, m_url.c_str());
+	if (!emscripten_fetch(&attr, m_url.c_str()))
+	{
+		// A fetch that could not start has no completion event. Report the
+		// transport failure so the caller can retry or release its waiters.
+		m_responseCode = 0;
+		m_bAsyncCompleted = true;
+		m_nStatus = URL_REQUEST_COMPLETED;
+		auto cb = std::move(m_async_callback);
+		if (cb) cb();
+	}
 	return true;
 }
 #endif

@@ -30,6 +30,9 @@ if(NOT EMSCRIPTEN)
     target_include_directories(test_async_device_work PRIVATE "${PROJECT_SOURCE_DIR}/ParaEngine")
     add_test(NAME async_device_work_unit COMMAND test_async_device_work)
 
+    add_executable(test_web_asset_retry "../WebAssetRetryTest.cpp")
+    add_test(NAME web_asset_retry_unit COMMAND test_web_asset_retry)
+
     if(TARGET luabind)
         get_property(LUABIND_TEST_LUA_LIBS GLOBAL PROPERTY "LUA_LIB_LIST")
         add_executable(LuabindOptimizationTest

@@ -66,9 +66,12 @@ IndirectServerAddress=http://patch.paraengine.com/assets/
 #include "AsyncLoader.h"
 #include "DeviceWorkBudget.h"
 #include <new>
+#if !defined(USE_NULL_RENDERER) && !defined(NPLRUNTIME_SERVER)
+#include "Core/ContentLoaderTexture.h"
+#include "2dengine/GUIRoot.h"
+#endif
 #if !defined(USE_NULL_RENDERER) && !defined(NPLRUNTIME_SERVER) && !defined(EMSCRIPTEN_SINGLE_THREAD) && !defined(PARAENGINE_MOBILE)
 #define PE_THREADED_TEXTURE_PREPARATION
-#include "Core/ContentLoaderTexture.h"
 #include "Core/TexturePreparation.h"
 #endif
 
@@ -1292,6 +1295,16 @@ void ParaEngine::CAsyncLoader::ProcessFrameDeviceWork()
 	guardPrepared = enabled;
 #endif
 	DrainDeviceQueue(100, false, DeviceWork::FrameBudgetMs(), guardPrepared);
+#if !defined(USE_NULL_RENDERER) && !defined(NPLRUNTIME_SERVER)
+	// A SelfPaint window stops repainting once the original request failed.
+	// Wake cached windows once per recovered batch. Pending uploads then keep
+	// their own windows dirty until the image is actually available.
+	if (CTextureLoader::RecoverDownloadedTextures())
+	{
+		if (auto* gui = CGlobals::GetGUI())
+			gui->SetDirtyRecursive(true);
+	}
+#endif
 }
 
 void ParaEngine::CAsyncLoader::DrainDeviceQueue(int count, bool retryLoads, int budgetMs, bool guardPrepared)

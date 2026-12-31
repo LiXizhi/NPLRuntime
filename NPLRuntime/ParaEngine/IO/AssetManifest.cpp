@@ -20,6 +20,10 @@
 #include <fstream>
 #include <new>
 #include <boost/make_shared.hpp>
+#ifdef __EMSCRIPTEN__
+#include "WebAssetRetry.h"
+#include <emscripten.h>
+#endif
 /** we will load these files as assets manifest file. such as "assets_manifest*.txt" */
 #define ASSETS_MANIFEST_FILE_PATTERN		"assets_manifest*.txt"
 
@@ -34,6 +38,13 @@ extern "C" void npl_exclude_manifest_file(const char* relativePath);
 
 /** how many times we will try to download a given asset file. */
 #define MAX_DOWNLOAD_RETRY_COUNT	1
+
+static std::atomic<unsigned> s_cacheRevision{0};
+
+unsigned CAssetManifest::GetCacheRevision()
+{
+	return s_cacheRevision.load();
+}
 
 /** make a string valid file name, by converting to lower case and replace \\ with / */
 void MakeValidFileName(string& inout)
@@ -219,6 +230,58 @@ bool AssetFileEntry::SyncFile()
 
 namespace ParaEngine
 {
+#ifdef __EMSCRIPTEN__
+	// Keep the same URL, manifest revision and subscribers until the final
+	// response. Network retries must not consume the explicit resync budget.
+	class CManifestUrlProcessor final : public CUrlProcessor
+	{
+	public:
+		bool AsyncProcess(std::function<void()> callback) override
+		{
+			m_complete = std::move(callback);
+			StartAttempt();
+			return true;
+		}
+
+	private:
+		void StartAttempt()
+		{
+			CUrlProcessor::AsyncProcess([this]() {
+				const int delay = m_responseCode == 200 || IsAborted() ? 0 :
+					WebAssetRetryDelayMs(m_responseCode, m_retries, emscripten_random());
+				if (delay == 0)
+				{
+					Finish();
+					return;
+				}
+
+				++m_retries;
+				OUTPUT_LOG("Web asset retry %u http=%ld delayMs=%d\n", m_retries, m_responseCode, delay);
+				// The loader takes ownership only once m_complete queues this
+				// processor. The timer replaces the outstanding fetch until then.
+				emscripten_async_call([](void* context) {
+					auto* request = static_cast<CManifestUrlProcessor*>(context);
+					if (request->IsAborted())
+						request->Finish();
+					else
+						request->StartAttempt();
+				}, this, delay);
+			});
+		}
+
+		void Finish()
+		{
+			auto complete = std::move(m_complete);
+			complete();
+		}
+
+		std::function<void()> m_complete;
+		unsigned m_retries = 0;
+	};
+#else
+	using CManifestUrlProcessor = CUrlProcessor;
+#endif
+
 	class CAssetFileEntryUserData : public CUrlProcessorUserData
 	{
 	public:
@@ -327,7 +390,7 @@ HRESULT AssetFileEntry::SyncFile_Async(URL_LOADER_CALLBACK pFuncCallback, CUrlPr
 
 	CUrlLoader* pLoader = new CUrlLoader();
 	pLoader->SetEstimatedSizeInBytes(m_nFileSize);
-	CUrlProcessor* pProcessor = new CUrlProcessor();
+	CUrlProcessor* pProcessor = new CManifestUrlProcessor();
 
 	pLoader->SetUrl(url.c_str());
 	pProcessor->SetUrl(url.c_str());
@@ -413,7 +476,7 @@ HRESULT AssetFileEntry::SyncFile_AsyncRetry()
 
 			CUrlLoader* pLoader = new CUrlLoader();
 			pLoader->SetEstimatedSizeInBytes(m_nFileSize);
-			CUrlProcessor* pProcessor = new CUrlProcessor();
+			CUrlProcessor* pProcessor = new CManifestUrlProcessor();
 
 			pLoader->SetUrl(url.c_str());
 			pProcessor->SetUrl(url.c_str());
@@ -448,6 +511,11 @@ HRESULT AssetFileEntry::SyncFile_Async(const SyncFile_Callback_t::slot_type& slo
 		// start downloading the file.  
 		if (!HasReachedMaxRetryCount())
 		{
+			// No request can own the signal when shutdown has already begun.
+			CAsyncLoader* pAsyncLoader = &(CAsyncLoader::GetSingleton());
+			if (pAsyncLoader->interruption_requested())
+				return E_FAIL;
+
 			AddDownloadCount();
 
 			m_sync_callback = new SyncFile_Callback_t();
@@ -456,18 +524,12 @@ HRESULT AssetFileEntry::SyncFile_Async(const SyncFile_Callback_t::slot_type& slo
 			// start the download. 
 			string url = GetAbsoluteUrl();
 
-			// we need to download from the web server. 
-			CAsyncLoader* pAsyncLoader = &(CAsyncLoader::GetSingleton());
-
-			if (pAsyncLoader->interruption_requested())
-				return E_FAIL;
-
 			string sTmp = string("AssetFile ASync Started:") + url + "\n";
 			pAsyncLoader->log(sTmp);
 
 			CUrlLoader* pLoader = new CUrlLoader();
 			pLoader->SetEstimatedSizeInBytes(m_nFileSize);
-			CUrlProcessor* pProcessor = new CUrlProcessor();
+			CUrlProcessor* pProcessor = new CManifestUrlProcessor();
 
 			pLoader->SetUrl(url.c_str());
 			pProcessor->SetUrl(url.c_str());
@@ -571,6 +633,7 @@ try
 			if (CParaFile::MoveFile(tmpName.c_str(), GetLocalFileName().c_str()))
 			{
 				m_nStatus = AssetFileStatus_Downloaded;
+				++s_cacheRevision;
 				return true;
 			}
 			else
@@ -601,6 +664,7 @@ try
 			else if (CParaFile::MoveFile(tmpName.c_str(), GetLocalFileName().c_str()))
 			{
 				m_nStatus = AssetFileStatus_Downloaded;
+				++s_cacheRevision;
 				return true;
 			}
 			else
