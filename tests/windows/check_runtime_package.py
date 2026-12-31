@@ -30,7 +30,7 @@ ARCH = {0x014C: "x86", 0x8664: "x64", 0xAA64: "arm64"}
 OPTIONAL = {"mujoco.dll", "onnxruntime.dll", "physicsjolt.dll"}
 LOCAL_IMPORTS = {"lua.dll", "libcurl.dll", "parasqlite.dll", "parawebview.dll", "caudioengine.dll",
                  "paraengineclient.dll", "physicsbt.dll"}
-TOOLS = {"buildvm.exe", "minilua.exe", "embed-resource.exe", "parafxc.exe"}
+TOOLS = {"buildvm.exe", "minilua.exe", "embed-resource.exe", "parafxc.exe", "webview.exe"}
 # Selected Windows 8+ entry points from the client, its toolchain and plugins.
 # Match each function to its actual provider, never to strings in the image.
 WIN7_INCOMPATIBLE = {

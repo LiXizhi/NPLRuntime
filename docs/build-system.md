@@ -95,6 +95,10 @@ Only one should be ON.
 | `NPLRUNTIME_HAQI_LAUNCHER` | Windows only | — |
 | `NPLRUNTIME_WEBVIEW` | Windows only | — |
 
+Windows clients use `ParaWebView.dll`. To debug the standalone WebView sample,
+run `cmake --build build-win64 --config Debug --target webview`. The sample
+stays in `build-win64/webview/Debug/` and is excluded from client builds and deployment.
+
 ### Platform flags
 
 | Flag | Effect |

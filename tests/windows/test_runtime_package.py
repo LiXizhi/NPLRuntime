@@ -87,6 +87,20 @@ class RuntimePackageTests(unittest.TestCase):
         self.assertFalse(result["errors"])
         self.assertTrue(any("bin64" in warning for warning in result["warnings"]))
 
+    def test_webview_sample_is_dev_only(self):
+        self.args.require = ["ParaWebView.dll"]
+        (self.root / "ParaWebView.dll").write_bytes(fixture())
+        self.assertFalse(audit(self.args)["errors"])
+        (self.root / "WebView.EXE").write_bytes(fixture())
+        plugins = self.root / "plugins"
+        plugins.mkdir()
+        (plugins / "webview_d.exe").write_bytes(fixture())
+        errors = audit(self.args)["errors"]
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all("debug/test/build artifact" in error for error in errors))
+        self.args.mode = "dev"
+        self.assertFalse(audit(self.args)["errors"])
+
     def test_win7_imports_opt_in(self):
         for arch in ("x86", "x64"):
             with self.subTest(arch=arch):
