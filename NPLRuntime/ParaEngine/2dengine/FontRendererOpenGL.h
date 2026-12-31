@@ -66,9 +66,9 @@ namespace ParaEngine
 		bool PrepareTextLayout(const char16_t* strText, RECT& rect, DWORD dwTextFormat, bool& outHandledCalcRect);
 		GLFontAtlas* GetScaledFontAtlas(int nRealFontSize, CSpriteRenderer* pSprite);
 		GLFontAtlas* GetShadowFontAtlas(int nRealFontSize, uint8_t quality, uint8_t alpha, uint8_t step, CSpriteRenderer* pSprite);
-		void DoRenderShadowAtlas(CSpriteRenderer* pSprite, GLFontAtlas* shadowAtlas, int targetRealFontSize, DWORD color);
+		void DoRenderShadowAtlas(CSpriteRenderer* pSprite, GLFontAtlas* shadowAtlas, int targetRealFontSize, float nativeScale, DWORD color);
 		void ReleaseScaledFontAtlases();
-		static int SelectRenderFontSize(float screenFontSize);
+		int SelectRenderFontSize(const Matrix4& transform, float& nativeScale) const;
 
 	protected:
 		int m_nFontSize;
