@@ -1281,9 +1281,15 @@ int CGUIRoot::HandleUserInput()
 			newMsg.message = EM_NONE;
 			int mouseX = e->GetX();
 			int mouseY = e->GetY();
-			if (mouseX > -999) 
+			bool useEventPosition = mouseX > -999;
+#if defined(WIN32) && !defined(NPLRUNTIME_SERVER)
+			// Windows recenters the hardware cursor. Keep both clicks and motion
+			// at the logical crosshair so a recenter event cannot move it.
+			if (m_pMouse->IsLocked() && !e->IsSimulated())
+				useEventPosition = false;
+#endif
+			if (useEventPosition)
 			{
-				// if not mouse wheel, translate the mouse position to the GUI coordinate system
 				TranslateMousePos(mouseX, mouseY);
 			}
 			else
@@ -2575,7 +2581,7 @@ void ParaEngine::CGUIRoot::TranslateTouchEvent(const TouchEvent& touch)
 				}
 				Vector2 mousePos((float)mouse_x, (float)mouse_y);
 				mousePos -= pTouchSession->GetMouseMoveOffset();
-				CGUIRoot::GetInstance()->GetMouse()->PushMouseEvent(DeviceMouseEventPtr(new DeviceMouseMoveEvent((int)mousePos.x, (int)mousePos.y)));
+				CGUIRoot::GetInstance()->GetMouse()->PushMouseEvent(DeviceMouseEventPtr(new DeviceMouseMoveEvent((int)mousePos.x, (int)mousePos.y, true)));
 
 			}
 		}
@@ -2897,7 +2903,7 @@ void ParaEngine::CGUIRoot::SendMouseButtonEvent(float x, float y, EMouseButton b
 
 void ParaEngine::CGUIRoot::SendMouseMoveEvent(float x, float y)
 {
-	GetMouse()->PushMouseEvent(DeviceMouseEventPtr(new DeviceMouseMoveEvent((int)x, (int)y)));
+	GetMouse()->PushMouseEvent(DeviceMouseEventPtr(new DeviceMouseMoveEvent((int)x, (int)y, true)));
 }
 
 void ParaEngine::CGUIRoot::SendMouseWheelEvent(int delta)
