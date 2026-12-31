@@ -1579,6 +1579,15 @@ int CGUIRoot::HandleUserInput()
 		{
 			m_pMouse->SetCursorFromFile(sCursorFile.c_str(), nHotSpotX, nHotSpotY);
 		}
+#if defined(WIN32)
+		else
+		{
+			// The desktop theme sets the root cursor, even when no UI has received OnMouseEnter.
+			const std::string& rootCursor = GetCursor(&nHotSpotX, &nHotSpotY);
+			if (!rootCursor.empty())
+				m_pMouse->SetCursorFromFile(rootCursor.c_str(), nHotSpotX, nHotSpotY);
+		}
+#endif
 	}
 #endif
 	return 0;
