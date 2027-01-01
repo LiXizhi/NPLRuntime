@@ -4,10 +4,23 @@
 #include "NPLRuntime.h"
 #include "ParaWorldAsset.h"
 #include "TextureEntity.h"
+#include "FileManager.h"
 #include "3dengine/Scene3D/Runtime.h"
+#ifdef SUPPORT_FBX_MODEL_FILE
+#include <assimp/Importer.hpp>
+#include <assimp/Exporter.hpp>
+#include <assimp/IOSystem.hpp>
+#include <assimp/IOStream.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+#include <assimp/pbrmaterial.h>
+#endif
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <unordered_map>
 extern "C"
 {
 #include "lua.h"
@@ -537,13 +550,14 @@ int nodeMeta(lua_State *L, Node &n)
     getBool("fog", n.useFog);
     getBool("useBlockLight", n.useBlockLight);
     getBool("wireframe", n.wireframe);
+    getBool("clipping", n.clipping);
 
     float fVal = float(n.shaderMode);
     lua_getfield(L, 4, "shaderMode");
     if (lua_isnumber(L, -1))
     {
         fVal = number(L, -1);
-        n.shaderMode = uint8_t((std::max)(0.f, (std::min)(5.f, fVal)));
+        n.shaderMode = uint8_t((std::max)(0.f, (std::min)(7.f, fVal)));
     }
     else if (n.unlit && n.shaderMode == SHADER_DEFAULT)
     {
@@ -1076,6 +1090,630 @@ int dispatch(lua_State *L)
     if (!strcmp(op, "geometryLOD"))
     {
         s.geometryLOD = lua_toboolean(L, 3) != 0;
+        return 0;
+    }
+#ifdef SUPPORT_FBX_MODEL_FILE
+    if (!strcmp(op, "importModel"))
+    {
+        // importModel(handle, dataOrPath, hint, startGeoId, opts)
+        size_t dataLen = 0;
+        const char *dataPtr = luaL_checklstring(L, 3, &dataLen);
+        std::string hint;
+        if (lua_isstring(L, 4))
+            hint = lua_tostring(L, 4);
+        for (char &ch : hint)
+            ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        unsigned nextGeoId = lua_isnumber(L, 5) ? index(L, number(L, 5), 65536) : 1u;
+
+        bool fromFileSet = false, fromFile = false, flat = false;
+        std::string mtlText;
+        std::unordered_map<std::string, std::string> extraFiles;
+        auto normKey = [](const std::string &raw) {
+            std::string k = raw;
+            for (char &c : k)
+            {
+                if (c == '\\')
+                    c = '/';
+                else
+                    c = char(std::tolower(static_cast<unsigned char>(c)));
+            }
+            return k;
+        };
+        auto baseName = [](const std::string &k) {
+            auto p = k.find_last_of('/');
+            return p == std::string::npos ? k : k.substr(p + 1);
+        };
+        if (lua_istable(L, 6))
+        {
+            lua_getfield(L, 6, "fromFile");
+            if (!lua_isnil(L, -1))
+            {
+                fromFileSet = true;
+                fromFile = lua_toboolean(L, -1) != 0;
+            }
+            lua_pop(L, 1);
+
+            lua_getfield(L, 6, "flat");
+            flat = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+
+            lua_getfield(L, 6, "mtl");
+            if (lua_isstring(L, -1))
+            {
+                size_t ml = 0;
+                const char *mp = lua_tolstring(L, -1, &ml);
+                mtlText.assign(mp, ml);
+            }
+            lua_pop(L, 1);
+
+            lua_getfield(L, 6, "files");
+            if (lua_istable(L, -1))
+            {
+                lua_pushnil(L);
+                while (lua_next(L, -2))
+                {
+                    if (lua_isstring(L, -2) && lua_isstring(L, -1))
+                    {
+                        size_t fl = 0;
+                        const char *fp = lua_tolstring(L, -1, &fl);
+                        extraFiles[normKey(lua_tostring(L, -2))] = std::string(fp, fl);
+                    }
+                    lua_pop(L, 1);
+                }
+            }
+            lua_pop(L, 1);
+        }
+
+        if (!fromFileSet)
+        {
+            bool looksLikePath = (dataLen > 0 && dataLen < 512 && std::memchr(dataPtr, '\0', dataLen) == nullptr &&
+                                  std::memchr(dataPtr, '\n', dataLen) == nullptr && std::memchr(dataPtr, '\r', dataLen) == nullptr);
+            if (looksLikePath)
+            {
+                std::string cand(dataPtr, dataLen);
+                if (CParaFile::DoesFileExist(cand.c_str(), true, true))
+                    fromFile = true;
+            }
+        }
+
+        class BufferIOStream final : public Assimp::IOStream
+        {
+        public:
+            std::string buf;
+            size_t pos = 0;
+            BufferIOStream(std::string b) : buf(std::move(b)) {}
+            size_t Read(void *pvBuffer, size_t pSize, size_t pCount) override
+            {
+                if (!pSize || !pCount || pos >= buf.size())
+                    return 0;
+                size_t avail = (buf.size() - pos) / pSize;
+                size_t cnt = (std::min)(pCount, avail);
+                if (cnt > 0)
+                {
+                    std::memcpy(pvBuffer, buf.data() + pos, cnt * pSize);
+                    pos += cnt * pSize;
+                }
+                return cnt;
+            }
+            size_t Write(const void *, size_t, size_t) override { return 0; }
+            aiReturn Seek(size_t pOffset, aiOrigin pOrigin) override
+            {
+                size_t target = pos;
+                if (pOrigin == aiOrigin_SET)
+                    target = pOffset;
+                else if (pOrigin == aiOrigin_CUR)
+                    target = pos + pOffset;
+                else if (pOrigin == aiOrigin_END)
+                    target = buf.size() + pOffset;
+                if (target > buf.size())
+                    return aiReturn_FAILURE;
+                pos = target;
+                return aiReturn_SUCCESS;
+            }
+            size_t Tell() const override { return pos; }
+            size_t FileSize() const override { return buf.size(); }
+            void Flush() override {}
+        };
+
+        class Scene3DIOSystem final : public Assimp::IOSystem
+        {
+        public:
+            std::unordered_map<std::string, std::string> mem;
+            static std::string norm(const char *p)
+            {
+                std::string s = p ? p : "";
+                for (char &c : s)
+                {
+                    if (c == '\\')
+                        c = '/';
+                    else
+                        c = char(std::tolower(static_cast<unsigned char>(c)));
+                }
+                while (s.size() >= 2 && s[0] == '.' && s[1] == '/')
+                    s.erase(0, 2);
+                return s;
+            }
+            const std::string *findMem(const char *p) const
+            {
+                std::string k = norm(p);
+                auto it = mem.find(k);
+                if (it != mem.end())
+                    return &it->second;
+                auto slash = k.find_last_of('/');
+                if (slash != std::string::npos)
+                {
+                    auto it2 = mem.find(k.substr(slash + 1));
+                    if (it2 != mem.end())
+                        return &it2->second;
+                }
+                return nullptr;
+            }
+            bool Exists(const char *pFile) const override
+            {
+                if (findMem(pFile))
+                    return true;
+                return pFile && CParaFile::DoesFileExist(pFile, true, true);
+            }
+            char getOsSeparator() const override { return '/'; }
+            Assimp::IOStream *Open(const char *pFile, const char *) override
+            {
+                if (const std::string *m = findMem(pFile))
+                    return new BufferIOStream(*m);
+                if (!pFile)
+                    return nullptr;
+                CParaFile f(pFile);
+                if (!f.isEof() && f.getSize() > 0 && f.getBuffer())
+                    return new BufferIOStream(std::string(f.getBuffer(), size_t(f.getSize())));
+                return nullptr;
+            }
+            void Close(Assimp::IOStream *pFile) override { delete pFile; }
+        };
+
+        Assimp::Importer importer;
+        auto *ioSys = new Scene3DIOSystem();
+        for (auto &kv : extraFiles)
+        {
+            ioSys->mem[kv.first] = kv.second;
+            ioSys->mem[baseName(kv.first)] = kv.second;
+        }
+        if (!mtlText.empty())
+            ioSys->mem["__scene3d_mem__.mtl"] = mtlText;
+
+        std::string targetPath;
+        if (fromFile)
+        {
+            targetPath.assign(dataPtr, dataLen);
+        }
+        else
+        {
+            if (hint.empty())
+            {
+                if (dataLen >= 4 && std::memcmp(dataPtr, "glTF", 4) == 0)
+                    hint = "glb";
+                else if (dataLen >= 3 && std::memcmp(dataPtr, "ply", 3) == 0)
+                    hint = "ply";
+                else if (dataLen >= 1 && dataPtr[0] == '{')
+                    hint = "gltf";
+                else if (dataLen >= 5 && std::memcmp(dataPtr, "solid", 5) == 0)
+                    hint = "stl";
+                else
+                    hint = "obj";
+            }
+            std::string body(dataPtr, dataLen);
+            if (hint == "obj" && !mtlText.empty())
+            {
+                // If OBJ already references `mtllib <name>`, map that name to mtlText too; otherwise prepend mtllib.
+                size_t mtlPos = body.find("mtllib ");
+                if (mtlPos != std::string::npos)
+                {
+                    size_t eol = body.find_first_of("\r\n", mtlPos + 7);
+                    std::string ref = body.substr(mtlPos + 7, eol == std::string::npos ? std::string::npos : eol - (mtlPos + 7));
+                    while (!ref.empty() && std::isspace(static_cast<unsigned char>(ref.back())))
+                        ref.pop_back();
+                    if (!ref.empty())
+                        ioSys->mem[normKey(ref)] = mtlText;
+                }
+                else
+                {
+                    body = std::string("mtllib __scene3d_mem__.mtl\n") + body;
+                }
+            }
+            targetPath = "__scene3d_mem__." + hint;
+            ioSys->mem[normKey(targetPath)] = std::move(body);
+        }
+
+        importer.SetIOHandler(ioSys);
+        importer.SetPropertyInteger(AI_CONFIG_PP_SLM_VERTEX_LIMIT, 65000);
+        unsigned ppFlags = aiProcess_Triangulate | aiProcess_SortByPType | aiProcess_SplitLargeMeshes;
+        if (flat)
+        {
+            importer.SetPropertyInteger(AI_CONFIG_PP_RVC_FLAGS, aiComponent_NORMALS);
+            ppFlags |= aiProcess_RemoveComponent | aiProcess_GenNormals;
+        }
+        else
+        {
+            ppFlags |= aiProcess_JoinIdenticalVertices | aiProcess_GenSmoothNormals;
+        }
+
+        const aiScene *aiSc = importer.ReadFile(targetPath, ppFlags);
+        if (!aiSc || !aiSc->mRootNode)
+            return luaL_error(L, "Scene3D: Assimp import failed: %s", importer.GetErrorString());
+
+        auto toByte = [](float c) -> uint8_t {
+            float clamped = (std::max)(0.f, (std::min)(1.f, c));
+            return uint8_t(clamped * 255.f + 0.5f);
+        };
+
+        lua_createtable(L, 0, 4);
+
+        // 1. Upload every triangle mesh directly into native Scene3D::Scene::shapes (zero Lua vertex marshaling)
+        lua_createtable(L, int(aiSc->mNumMeshes), 0);
+        for (unsigned mi = 0; mi < aiSc->mNumMeshes; ++mi)
+        {
+            const aiMesh *m = aiSc->mMeshes[mi];
+            if (!m || m->mNumVertices == 0 || m->mNumFaces == 0 || m->mNumVertices > 65535)
+                continue;
+            unsigned triCount = 0;
+            for (unsigned fi = 0; fi < m->mNumFaces; ++fi)
+                if (m->mFaces[fi].mNumIndices == 3)
+                    ++triCount;
+            if (!triCount)
+                continue;
+
+            while (nextGeoId <= 65536 && s.shapes.count(nextGeoId))
+                ++nextGeoId;
+            if (nextGeoId > 65536)
+                return luaL_error(L, "Scene3D: geometry id limit exceeded");
+            unsigned gid = nextGeoId++;
+
+            Geometry &g = s.shapes[gid];
+            g.topology = TOPOLOGY_TRIANGLES;
+            g.closed = false;
+            g.dynamic = false;
+            g.hasVertexColor = m->HasVertexColors(0);
+            g.bounds.reset();
+            g.vertices.reserve(m->mNumVertices);
+            const bool hasNormals = m->HasNormals();
+            const bool hasUv = m->HasTextureCoords(0);
+            const bool hasCol = m->HasVertexColors(0);
+            for (unsigned vi = 0; vi < m->mNumVertices; ++vi)
+            {
+                const aiVector3D &p = m->mVertices[vi];
+                Vector3 pos(p.x, p.y, p.z);
+                Vector3 nrm(0.f, 1.f, 0.f);
+                if (hasNormals)
+                {
+                    const aiVector3D &n = m->mNormals[vi];
+                    nrm = Vector3(n.x, n.y, n.z);
+                    if (nrm.normalise() < 1e-6f)
+                        nrm = Vector3(0.f, 1.f, 0.f);
+                }
+                Vector2 uv(0.f, 0.f);
+                if (hasUv)
+                    uv = Vector2(m->mTextureCoords[0][vi].x, m->mTextureCoords[0][vi].y);
+                Vertex vtx;
+                vtx.p = pos;
+                vtx.n = nrm;
+                vtx.uv = uv;
+                if (hasCol)
+                {
+                    const aiColor4D &c = m->mColors[0][vi];
+                    vtx.color[0] = toByte(c.r);
+                    vtx.color[1] = toByte(c.g);
+                    vtx.color[2] = toByte(c.b);
+                    vtx.color[3] = toByte(c.a);
+                }
+                g.vertices.push_back(vtx);
+                g.bounds.add(pos);
+            }
+            g.indices.reserve(triCount * 3);
+            for (unsigned fi = 0; fi < m->mNumFaces; ++fi)
+            {
+                const aiFace &f = m->mFaces[fi];
+                if (f.mNumIndices == 3)
+                {
+                    g.indices.push_back(uint16_t(f.mIndices[0]));
+                    g.indices.push_back(uint16_t(f.mIndices[1]));
+                    g.indices.push_back(uint16_t(f.mIndices[2]));
+                }
+            }
+
+            lua_createtable(L, 0, 5);
+            lua_pushinteger(L, int(gid));
+            lua_setfield(L, -2, "id");
+            lua_pushinteger(L, int(triCount));
+            lua_setfield(L, -2, "triangles");
+            lua_pushinteger(L, int(m->mNumVertices));
+            lua_setfield(L, -2, "vertexCount");
+            lua_pushinteger(L, int(m->mMaterialIndex + 1));
+            lua_setfield(L, -2, "materialIndex");
+            lua_pushstring(L, m->mName.C_Str());
+            lua_setfield(L, -2, "name");
+            lua_rawseti(L, -2, int(mi + 1));
+        }
+        lua_setfield(L, -2, "meshes");
+
+        // 2. Extract PBR / classic materials
+        lua_createtable(L, int(aiSc->mNumMaterials), 0);
+        for (unsigned mi = 0; mi < aiSc->mNumMaterials; ++mi)
+        {
+            const aiMaterial *mat = aiSc->mMaterials[mi];
+            lua_createtable(L, 0, 10);
+            aiString mname;
+            if (mat->Get(AI_MATKEY_NAME, mname) == AI_SUCCESS)
+            {
+                lua_pushstring(L, mname.C_Str());
+                lua_setfield(L, -2, "name");
+            }
+            aiColor4D baseCol(0.85f, 0.85f, 0.88f, 1.f);
+            bool hasBase = (mat->Get(AI_MATKEY_GLTF_PBRMETALLICROUGHNESS_BASE_COLOR_FACTOR, baseCol) == AI_SUCCESS);
+            if (!hasBase)
+            {
+                aiColor3D kd(0.85f, 0.85f, 0.88f);
+                if (mat->Get(AI_MATKEY_COLOR_DIFFUSE, kd) == AI_SUCCESS)
+                    baseCol = aiColor4D(kd.r, kd.g, kd.b, 1.f);
+            }
+            lua_createtable(L, 3, 0);
+            lua_pushnumber(L, (std::max)(0.f, (std::min)(1.f, baseCol.r))); lua_rawseti(L, -2, 1);
+            lua_pushnumber(L, (std::max)(0.f, (std::min)(1.f, baseCol.g))); lua_rawseti(L, -2, 2);
+            lua_pushnumber(L, (std::max)(0.f, (std::min)(1.f, baseCol.b))); lua_rawseti(L, -2, 3);
+            lua_setfield(L, -2, "color");
+
+            float opacity = baseCol.a;
+            float matOp = 1.f;
+            if (mat->Get(AI_MATKEY_OPACITY, matOp) == AI_SUCCESS)
+                opacity = (std::min)(opacity, matOp);
+            lua_pushnumber(L, (std::max)(0.f, (std::min)(1.f, opacity)));
+            lua_setfield(L, -2, "opacity");
+
+            float metal = 0.1f, rough = 0.52f;
+            bool hasPbrM = (mat->Get(AI_MATKEY_GLTF_PBRMETALLICROUGHNESS_METALLIC_FACTOR, metal) == AI_SUCCESS);
+            bool hasPbrR = (mat->Get(AI_MATKEY_GLTF_PBRMETALLICROUGHNESS_ROUGHNESS_FACTOR, rough) == AI_SUCCESS);
+            if (!hasPbrR)
+            {
+                float shininess = 0.f;
+                if (mat->Get(AI_MATKEY_SHININESS, shininess) == AI_SUCCESS && shininess > 0.f)
+                    rough = (std::max)(0.06f, (std::min)(0.95f, 1.f - std::sqrt((std::min)(1000.f, shininess) / 1000.f) * 0.88f));
+            }
+            if (!hasPbrM)
+            {
+                aiColor3D ks(0.f, 0.f, 0.f);
+                if (mat->Get(AI_MATKEY_COLOR_SPECULAR, ks) == AI_SUCCESS)
+                {
+                    float spec = (ks.r + ks.g + ks.b) / 3.f;
+                    if (spec > 0.55f)
+                    {
+                        lua_pushnumber(L, (std::min)(1.f, (spec - 0.5f) * 1.6f));
+                        lua_setfield(L, -2, "clearcoat");
+                    }
+                }
+            }
+            lua_pushnumber(L, (std::max)(0.f, (std::min)(1.f, metal)));
+            lua_setfield(L, -2, "metalness");
+            lua_pushnumber(L, (std::max)(0.f, (std::min)(1.f, rough)));
+            lua_setfield(L, -2, "roughness");
+
+            aiColor3D ke(0.f, 0.f, 0.f);
+            if (mat->Get(AI_MATKEY_COLOR_EMISSIVE, ke) == AI_SUCCESS && (ke.r + ke.g + ke.b) > 0.001f)
+            {
+                float peak = (std::max)(1.f, (std::max)(ke.r, (std::max)(ke.g, ke.b)));
+                lua_createtable(L, 3, 0);
+                lua_pushnumber(L, (std::min)(1.f, ke.r / peak)); lua_rawseti(L, -2, 1);
+                lua_pushnumber(L, (std::min)(1.f, ke.g / peak)); lua_rawseti(L, -2, 2);
+                lua_pushnumber(L, (std::min)(1.f, ke.b / peak)); lua_rawseti(L, -2, 3);
+                lua_setfield(L, -2, "emissive");
+                lua_pushnumber(L, peak > 1.001f ? peak : 1.6f);
+                lua_setfield(L, -2, "emissiveIntensity");
+            }
+            int twoSided = 0;
+            if (mat->Get(AI_MATKEY_TWOSIDED, twoSided) == AI_SUCCESS && twoSided)
+            {
+                lua_pushstring(L, "double");
+                lua_setfield(L, -2, "side");
+            }
+            lua_rawseti(L, -2, int(mi + 1));
+        }
+        lua_setfield(L, -2, "materials");
+
+        // 3. Extract hierarchical node tree with decomposed TRS transforms
+        std::function<void(const aiNode *)> pushNode = [&](const aiNode *an) {
+            lua_createtable(L, 0, 6);
+            lua_pushstring(L, an->mName.C_Str());
+            lua_setfield(L, -2, "name");
+            aiVector3D sc, pos;
+            aiQuaternion rot;
+            an->mTransformation.Decompose(sc, rot, pos);
+            lua_createtable(L, 3, 0);
+            lua_pushnumber(L, pos.x); lua_rawseti(L, -2, 1);
+            lua_pushnumber(L, pos.y); lua_rawseti(L, -2, 2);
+            lua_pushnumber(L, pos.z); lua_rawseti(L, -2, 3);
+            lua_setfield(L, -2, "translation");
+            lua_createtable(L, 4, 0);
+            lua_pushnumber(L, rot.x); lua_rawseti(L, -2, 1);
+            lua_pushnumber(L, rot.y); lua_rawseti(L, -2, 2);
+            lua_pushnumber(L, rot.z); lua_rawseti(L, -2, 3);
+            lua_pushnumber(L, rot.w); lua_rawseti(L, -2, 4);
+            lua_setfield(L, -2, "rotation");
+            lua_createtable(L, 3, 0);
+            lua_pushnumber(L, sc.x); lua_rawseti(L, -2, 1);
+            lua_pushnumber(L, sc.y); lua_rawseti(L, -2, 2);
+            lua_pushnumber(L, sc.z); lua_rawseti(L, -2, 3);
+            lua_setfield(L, -2, "scale");
+
+            lua_createtable(L, int(an->mNumMeshes), 0);
+            for (unsigned i = 0; i < an->mNumMeshes; ++i)
+            {
+                lua_pushinteger(L, int(an->mMeshes[i] + 1));
+                lua_rawseti(L, -2, int(i + 1));
+            }
+            lua_setfield(L, -2, "meshes");
+
+            lua_createtable(L, int(an->mNumChildren), 0);
+            for (unsigned i = 0; i < an->mNumChildren; ++i)
+            {
+                pushNode(an->mChildren[i]);
+                lua_rawseti(L, -2, int(i + 1));
+            }
+            lua_setfield(L, -2, "children");
+        };
+        pushNode(aiSc->mRootNode);
+        lua_setfield(L, -2, "root");
+
+        lua_pushinteger(L, int(nextGeoId));
+        lua_setfield(L, -2, "nextGeoId");
+        return 1;
+    }
+
+    if (!strcmp(op, "exportModel"))
+    {
+        // exportModel(handle, formatId, itemsTable) -> exported bytes string
+        // formatId: "stl", "stlb", "obj", "ply", "gltf2", "glb2" (aliases: "glb"->"glb2", "gltf"->"gltf2")
+        // itemsTable: array of {geoId = id, nodeId = optionalNodeId, name = optionalName}
+        const char *rawFmt = luaL_checkstring(L, 3);
+        std::string fmt(rawFmt);
+        for (char &c : fmt)
+            c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (fmt == "glb")
+            fmt = "glb2";
+        else if (fmt == "gltf")
+            fmt = "gltf2";
+
+        luaL_checktype(L, 4, LUA_TTABLE);
+        unsigned itemCount = unsigned(lua_objlen(L, 4));
+        if (!itemCount)
+            return luaL_error(L, "Scene3D: exportModel requires at least one geometry/node item");
+
+        s.update(0, false);
+
+        aiScene outScene;
+        outScene.mNumMaterials = 1;
+        outScene.mMaterials = new aiMaterial *[1];
+        outScene.mMaterials[0] = new aiMaterial();
+        aiString defMatName("scene3d_default");
+        outScene.mMaterials[0]->AddProperty(&defMatName, AI_MATKEY_NAME);
+
+        std::vector<aiMesh *> builtMeshes;
+        builtMeshes.reserve(itemCount);
+        for (unsigned k = 1; k <= itemCount; ++k)
+        {
+            lua_rawgeti(L, 4, int(k));
+            if (!lua_istable(L, -1))
+            {
+                lua_pop(L, 1);
+                continue;
+            }
+            lua_getfield(L, -1, "geoId");
+            unsigned gid = lua_isnumber(L, -1) ? unsigned(lua_tonumber(L, -1)) : 0u;
+            lua_pop(L, 1);
+
+            lua_getfield(L, -1, "nodeId");
+            unsigned nid = lua_isnumber(L, -1) ? unsigned(lua_tonumber(L, -1)) : 0u;
+            lua_pop(L, 1);
+
+            std::string mname = "mesh_" + std::to_string(k);
+            lua_getfield(L, -1, "name");
+            if (lua_isstring(L, -1))
+                mname = lua_tostring(L, -1);
+            lua_pop(L, 1);
+            lua_pop(L, 1);
+
+            if (!gid && nid > 0 && nid < s.nodes.size())
+                gid = s.nodes[nid].geometry;
+            auto git = s.shapes.find(gid);
+            if (git == s.shapes.end() || git->second.topology != TOPOLOGY_TRIANGLES || git->second.indices.size() < 3)
+                continue;
+            const Geometry &g = git->second;
+            Matrix4 worldM = Matrix4::IDENTITY;
+            bool hasWorld = (nid > 0 && nid < s.nodes.size() && s.nodes[nid].parent >= 0);
+            if (hasWorld)
+                worldM = s.nodes[nid].world;
+
+            auto *am = new aiMesh();
+            am->mName = aiString(mname.c_str());
+            am->mPrimitiveTypes = aiPrimitiveType_TRIANGLE;
+            am->mMaterialIndex = 0;
+            am->mNumVertices = unsigned(g.vertices.size());
+            am->mVertices = new aiVector3D[am->mNumVertices];
+            am->mNormals = new aiVector3D[am->mNumVertices];
+            am->mTextureCoords[0] = new aiVector3D[am->mNumVertices];
+            am->mNumUVComponents[0] = 2;
+            if (g.hasVertexColor)
+                am->mColors[0] = new aiColor4D[am->mNumVertices];
+            for (unsigned vi = 0; vi < am->mNumVertices; ++vi)
+            {
+                Vector3 p = g.vertices[vi].p;
+                Vector3 n = g.vertices[vi].n;
+                if (hasWorld)
+                {
+                    p = p * worldM;
+                    Vector3 n0 = Vector3(0.f, 0.f, 0.f) * worldM;
+                    n = (n * worldM) - n0;
+                    if (n.normalise() < 1e-6f)
+                        n = Vector3(0.f, 1.f, 0.f);
+                }
+                am->mVertices[vi] = aiVector3D(p.x, p.y, p.z);
+                am->mNormals[vi] = aiVector3D(n.x, n.y, n.z);
+                am->mTextureCoords[0][vi] = aiVector3D(g.vertices[vi].uv.x, g.vertices[vi].uv.y, 0.f);
+                if (g.hasVertexColor)
+                {
+                    const uint8_t *c = g.vertices[vi].color;
+                    am->mColors[0][vi] = aiColor4D(
+                        float(c[0]) / 255.f, float(c[1]) / 255.f,
+                        float(c[2]) / 255.f, float(c[3]) / 255.f);
+                }
+            }
+            unsigned triCount = unsigned(g.indices.size() / 3);
+            am->mNumFaces = triCount;
+            am->mFaces = new aiFace[triCount];
+            for (unsigned fi = 0; fi < triCount; ++fi)
+            {
+                am->mFaces[fi].mNumIndices = 3;
+                am->mFaces[fi].mIndices = new unsigned int[3];
+                am->mFaces[fi].mIndices[0] = g.indices[fi * 3 + 0];
+                am->mFaces[fi].mIndices[1] = g.indices[fi * 3 + 1];
+                am->mFaces[fi].mIndices[2] = g.indices[fi * 3 + 2];
+            }
+            builtMeshes.push_back(am);
+        }
+        if (builtMeshes.empty())
+            return luaL_error(L, "Scene3D: exportModel found no triangle meshes");
+
+        outScene.mNumMeshes = unsigned(builtMeshes.size());
+        outScene.mMeshes = new aiMesh *[outScene.mNumMeshes];
+        for (unsigned i = 0; i < outScene.mNumMeshes; ++i)
+            outScene.mMeshes[i] = builtMeshes[i];
+
+        outScene.mRootNode = new aiNode("scene3d_root");
+        outScene.mRootNode->mNumMeshes = outScene.mNumMeshes;
+        outScene.mRootNode->mMeshes = new unsigned int[outScene.mNumMeshes];
+        for (unsigned i = 0; i < outScene.mNumMeshes; ++i)
+            outScene.mRootNode->mMeshes[i] = i;
+
+        Assimp::Exporter exporter;
+        const aiExportDataBlob *blob = exporter.ExportToBlob(&outScene, fmt.c_str());
+        if (!blob || !blob->data || !blob->size)
+            return luaL_error(L, "Scene3D: Assimp export (%s) failed: %s", fmt.c_str(), exporter.GetErrorString());
+        lua_pushlstring(L, static_cast<const char *>(blob->data), blob->size);
+        return 1;
+    }
+#endif
+    if (!strcmp(op, "fog"))
+    {
+        // fog(handle, nil) clears override; fog(handle, r, g, b, near, far) sets per-scene fog
+        if (lua_isnoneornil(L, 3) || (lua_isboolean(L, 3) && !lua_toboolean(L, 3)))
+        {
+            s.fogOverride = false;
+            return 0;
+        }
+        s.fogColorOverride = Vector3(
+            (std::max)(0.f, (std::min)(1.f, number(L, 3))),
+            (std::max)(0.f, (std::min)(1.f, number(L, 4))),
+            (std::max)(0.f, (std::min)(1.f, number(L, 5))));
+        float nearD = (std::max)(0.f, number(L, 6));
+        float farD = (std::max)(nearD + 0.01f, number(L, 7));
+        s.fogStartOverride = nearD;
+        s.fogEndOverride = farD;
+        s.fogOverride = true;
         return 0;
     }
     if (!strcmp(op, "stats"))

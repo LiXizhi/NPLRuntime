@@ -258,7 +258,8 @@ def main() -> int:
         timeout=30,
     )
     if args.filter:
-        examples = [e for e in examples if args.filter in e["id"] or args.filter == e["category"]]
+        tokens = [tok.strip() for tok in args.filter.split(",") if tok.strip()]
+        examples = [e for e in examples if any(tok in e["id"] or tok == e["category"] for tok in tokens)]
     print(f"[three_examples] Running {len(examples)} Three.js aligned examples...", flush=True)
 
     before_scenes = client.run_npl(

@@ -278,6 +278,7 @@ static uint8_t makeBatchFlags(const Node &n, bool isLine)
     if (n.useFog) f |= 16u;
     if (isLine) f |= 32u;
     if (n.wireframe) f |= 64u;
+    if (n.clipping) f |= 128u;
     return f;
 }
 
@@ -328,7 +329,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         }
     }
     const bool hasClip = activeClipPlanes > 0;
-    const bool sharedPoints = deferred && !shadow && blocks->UsesDeferredPoints() && !hasNonPointLight && !hasClip;
+    const bool sharedPoints = deferred && !shadow && blocks->UsesDeferredPoints() && !hasNonPointLight && !hasClip && !fogOverride;
     const int basePass = shadow ? 2 : (deferred ? 1 : 0);
 
     struct AlphaItem
@@ -362,7 +363,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         BatchKey k;
         k.mesh = mesh;
         k.pass = pass;
-        k.flags = 1u | 2u | 16u; // depthWrite | depthTest | useFog
+        k.flags = 1u | 2u | 16u | 128u; // depthWrite | depthTest | useFog | clipping
         return k;
     };
     auto sphereBatch = [&](unsigned sides, unsigned rings) {
@@ -643,23 +644,23 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
 
     auto sun = -scene->GetSunLight().GetSunDirection();
     const auto e = eye - scene->GetRenderOrigin();
-    const bool fogOn = scene->IsFogEnabled();
-    const LinearColor fogCol = scene->GetFogColor();
-    const float fogStart = scene->GetFogStart();
-    const float fogEnd = scene->GetFogEnd();
+    const bool fogOn = fogOverride ? true : scene->IsFogEnabled();
+    const float fogModeFlag = fogOverride ? 2.f : (fogOn ? 1.f : 0.f);
+    const LinearColor fogCol = fogOverride
+        ? LinearColor(fogColorOverride.x, fogColorOverride.y, fogColorOverride.z, 1.f)
+        : scene->GetFogColor();
+    const float fogStart = fogOverride ? (fogStartOverride * unit) : scene->GetFogStart();
+    const float fogEnd = fogOverride ? (fogEndOverride * unit) : scene->GetFogEnd();
     TextureEntity *whiteTex = CGlobals::GetAssetManager()->GetDefaultTexture(0);
 
-    auto setCommonUniforms = [&]() {
-        fx->SetMatrix("shapesVP", vp);
-        fx->SetMatrix("shapesView", view);
-        fx->SetVector4("shapesEye", {e.x, e.y, e.z, fogEnd});
-        fx->SetVector4("shapesSun", {sun.x, sun.y, sun.z, blocks ? blocks->GetSunIntensity() : 1.f});
+    bool currentClipEnabled = true;
+    auto setClipUniforms = [&](bool enableClip) {
         static const char *clipNames[MAX_CLIP_PLANES] = {
             "shapesClipPlane0", "shapesClipPlane1", "shapesClipPlane2", "shapesClipPlane3"};
-        const bool useIntersect = activeClipPlanes > 0 && clipIntersection;
+        const bool useIntersect = enableClip && activeClipPlanes > 0 && clipIntersection;
         for (unsigned cp = 0; cp < MAX_CLIP_PLANES; ++cp)
         {
-            if (cp < activeClipPlanes)
+            if (enableClip && cp < activeClipPlanes)
             {
                 const auto &pl = clipPlanes[cp];
                 float dWorld = pl.w * unit - (pl.x * base.x + pl.y * base.y + pl.z * base.z);
@@ -671,6 +672,15 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             }
         }
         fx->SetVector4("shapesFogColor", {fogCol.r, fogCol.g, fogCol.b, useIntersect ? -1.f : 1.f});
+        currentClipEnabled = enableClip;
+    };
+
+    auto setCommonUniforms = [&]() {
+        fx->SetMatrix("shapesVP", vp);
+        fx->SetMatrix("shapesView", view);
+        fx->SetVector4("shapesEye", {e.x, e.y, e.z, fogEnd});
+        fx->SetVector4("shapesSun", {sun.x, sun.y, sun.z, blocks ? blocks->GetSunIntensity() : 1.f});
+        setClipUniforms(true);
         if (!shadow)
         {
             static const char *posNames[MAX_LIGHTS] = {
@@ -744,7 +754,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                 }
             }
             fx->SetVector4("shapesSky", {skyColor.x, skyColor.y, skyColor.z, fogStart});
-            fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, fogOn ? 1.f : 0.f});
+            fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, fogModeFlag});
         }
     };
 
@@ -897,7 +907,13 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             float hasE = shadow ? 0.f : bindTex(3, range.key.emissiveTex);
             fx->SetVector4("shapesTexFlags", {hasC, hasN, hasO, hasE});
             if (!shadow)
-                fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, (fogOn && useFog) ? 1.f : 0.f});
+                fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, useFog ? fogModeFlag : 0.f});
+        }
+        if (activeClipPlanes > 0)
+        {
+            const bool wantClip = (range.key.flags & 128u) != 0;
+            if (currentClipEnabled != wantClip)
+                setClipUniforms(wantClip);
         }
         fx->CommitChanges();
         if (!shadow || range.key.pass == 3)

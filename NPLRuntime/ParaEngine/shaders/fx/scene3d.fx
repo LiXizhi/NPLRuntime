@@ -482,6 +482,105 @@ float3 EvalMatCap(float3 n, float3 worldPos, float3 tintRGB)
     return (shapesTexFlags.x > 0.5 ? tex2D(colorSampler, muv).rgb : float3(muv.x, muv.y, 0.65)) * tintRGB;
 }
 
+float3 SkySunDir()
+{
+    if (shapesLightColor0.w > 0.0 && shapesLightPos0.w < -0.5 && shapesLightPos0.w > -1.5)
+        return normalize(shapesLightPos0.xyz);
+    return normalize(shapesSun.xyz);
+}
+
+float3 EvalSkyDir(float3 d, float3 sunDir)
+{
+    float h = saturate(d.y);
+    float sunElev = saturate(sunDir.y * 1.8 + 0.08);
+    // Preetham-inspired Rayleigh gradient: rich cerulean zenith -> luminous warm/sky horizon
+    float3 zenith = lerp(float3(0.05, 0.14, 0.38), float3(0.11, 0.34, 0.78), sunElev);
+    float3 midSky = lerp(float3(0.32, 0.42, 0.64), float3(0.42, 0.66, 0.94), sunElev);
+    float3 horizon = lerp(float3(0.98, 0.62, 0.36), float3(0.76, 0.88, 0.97), sunElev);
+    float3 sky = lerp(midSky, zenith, pow(max(h, 1e-4), 0.52));
+    float haze = exp(-h * 7.5);
+    sky = lerp(sky, horizon, haze);
+    // Subtle dark reflection below horizon
+    float below = saturate(-d.y * 4.0);
+    sky = lerp(sky, lerp(horizon * 0.42, float3(0.05, 0.08, 0.14), below), below);
+    // Tight realistic Mie solar halo + crisp solar disc (never washes out the sky dome)
+    float cosS = saturate(dot(d, sunDir));
+    float mie = pow(max(cosS, 1e-5), 48.0) * lerp(0.55, 0.24, sunElev) + pow(max(cosS, 1e-5), 240.0) * 0.85;
+    float disc = smoothstep(0.9991, 0.99975, cosS) * 3.5;
+    float3 sunCol = lerp(float3(1.0, 0.68, 0.38), float3(1.0, 0.97, 0.90), sunElev);
+    return saturate(sky + sunCol * (mie + disc));
+}
+
+float3 EvalSky(float3 worldPos, float3 tintRGB)
+{
+    float3 d = normalize(worldPos - shapesEye.xyz);
+#ifdef PARA_FL_9_3
+    float3 sky = lerp(shapesFogColor.rgb, shapesSky.rgb * 1.5, sqrt(saturate(d.y)));
+    float cosS = saturate(dot(d, shapesSun.xyz));
+    float c4 = cosS * cosS; c4 = c4 * c4; c4 = c4 * c4;
+    return saturate((sky + c4 * c4 * 0.5) * tintRGB);
+#else
+    return EvalSkyDir(d, SkySunDir()) * tintRGB;
+#endif
+}
+
+float3 EvalWater(float3 worldPos, float3 n, float2 uv, float3 tintRGB, float normScale)
+{
+    float3 toEye = shapesEye.xyz - worldPos;
+    float dist = length(toEye);
+    float3 v = toEye / max(dist, 1e-4);
+#ifdef PARA_FL_9_3
+    float2 w = (abs(frac(worldPos.xz * 0.25 + uv) - 0.5) - 0.25) * 0.25;
+    float3 wn = normalize(float3(n.x + w.x, max(0.35, n.y), n.z + w.y));
+    float f = 1.0 - saturate(dot(wn, v));
+    float3 water = lerp(tintRGB * 0.25, shapesSky.rgb, 0.04 + 0.75 * f * f);
+    float nh = saturate(dot(wn, normalize(shapesSun.xyz + v)));
+    float s = nh * nh; s = s * s; s = s * s;
+    return saturate(water + s * s);
+#else
+    float3 sunDir = SkySunDir();
+    float2 p = worldPos.xz;
+    float2 flow = uv;
+    float2 slope;
+    if (shapesTexFlags.y > 0.5)
+    {
+        // Authentic Three.js Water.js 4-tap non-harmonic counter-scrolling normal map sampling in world XZ
+        float2 n0 = tex2D(normalSampler, p * 0.071 + float2( flow.x * 0.14,  flow.y * 0.09)).xy * 2.0 - 1.0;
+        float2 n1 = tex2D(normalSampler, p * 0.123 + float2(-flow.x * 0.11,  flow.y * 0.16)).xy * 2.0 - 1.0;
+        float2 n2 = tex2D(normalSampler, p * 0.257 + float2( flow.x * 0.19, -flow.y * 0.13)).xy * 2.0 - 1.0;
+        float2 n3 = tex2D(normalSampler, p * 0.521 + float2(-flow.x * 0.15, -flow.y * 0.18)).xy * 2.0 - 1.0;
+        slope = (n0 * 0.42 + n1 * 0.34 + n2 * 0.22 + n3 * 0.14) * (0.48 * normScale);
+    }
+    else
+    {
+        // Fallback rotated non-grid multi-octave ripples if no normalMap bound
+        float a1 = dot(p, float2( 0.86,  0.51)) * 1.4 + flow.x * 2.1;
+        float a2 = dot(p, float2(-0.42,  0.91)) * 2.3 - flow.y * 2.6;
+        float a3 = dot(p, float2( 0.31, -0.95)) * 4.1 + flow.x * 3.4;
+        slope = float2(cos(a1) * 0.86 - cos(a2) * 0.42 + cos(a3) * 0.31,
+                       cos(a1) * 0.51 + cos(a2) * 0.91 - cos(a3) * 0.95) * (0.07 * normScale);
+    }
+    // Attenuate distant high-frequency slopes to eliminate horizon shimmering
+    float distFade = saturate(1.0 / (1.0 + dist * 0.016));
+    slope *= (0.25 + 0.75 * distFade);
+    float3 wn = normalize(float3(n.x + slope.x, max(0.35, n.y), n.z + slope.y));
+    float theta = max(dot(wn, v), 0.0);
+    float rf0 = 0.03;
+    float fres = rf0 + (1.0 - rf0) * pow(max(1.0 - theta, 1e-5), 5.0);
+    float3 refl = reflect(-v, wn);
+    float3 reflCol = EvalSkyDir(normalize(float3(refl.x, max(0.015, refl.y), refl.z)), sunDir);
+    float sunElev = saturate(sunDir.y * 1.8 + 0.08);
+    float3 sunCol = lerp(float3(1.0, 0.72, 0.42), float3(1.0, 0.97, 0.90), sunElev);
+    float3 deepCol = tintRGB * lerp(float3(0.03, 0.14, 0.22), float3(0.07, 0.26, 0.36), saturate(dot(wn, sunDir) * 0.5 + 0.5));
+    float3 scatter = saturate(dot(wn, v)) * tintRGB * float3(0.04, 0.15, 0.20);
+    float3 water = lerp(deepCol + scatter, reflCol * 0.94, saturate(fres * 1.08 + 0.08));
+    // Crisp specular sun glitter path across wave facets
+    float rDotS = saturate(dot(refl, sunDir));
+    float spec = pow(max(rDotS, 1e-5), 320.0) * 3.4 + pow(max(rDotS, 1e-5), 36.0) * 0.32;
+    return saturate(water + sunCol * spec);
+#endif
+}
+
 float4 ForwardPS(ShapeOut i) : COLOR0
 {
     ApplyClipPlanes(i.worldU.xyz);
@@ -511,7 +610,18 @@ float4 ForwardPS(ShapeOut i) : COLOR0
         return float4(ApplyFog(col, i.normalDepth.w), alpha);
     }
 
-    float3 n = PerturbNormal(normalize(i.normalDepth.xyz), i.worldU.xyz, uv, normScale);
+    float3 geoN = normalize(i.normalDepth.xyz);
+    if (mode > 7.5)
+    {
+        float3 wc = EvalWater(i.worldU.xyz, geoN, uv, srgbBase, normScale);
+        return float4(ApplyFog(wc, i.normalDepth.w), alpha);
+    }
+    if (mode > 6.5)
+    {
+        float3 sc = EvalSky(i.worldU.xyz, i.color.rgb);
+        return float4(sc, alpha);
+    }
+    float3 n = PerturbNormal(geoN, i.worldU.xyz, uv, normScale);
     if (mode > 5.5)
     {
         float d = saturate(1.0 - i.normalDepth.w * 0.055);
@@ -609,7 +719,8 @@ ShapeMRT DeferredPS(ShapeOut i)
     float mode = i.pbrB.z;
     float normScale = i.pbrB.y;
 #endif
-    float3 n = PerturbNormal(normalize(i.normalDepth.xyz), i.worldU.xyz, uv, normScale);
+    float3 geoN = normalize(i.normalDepth.xyz);
+    float3 n = mode > 6.5 ? geoN : PerturbNormal(geoN, i.worldU.xyz, uv, normScale);
     float2 rm = i.surface.xy;
     float aoMap = 1.0;
     if (shapesTexFlags.z > 0.5)
@@ -623,6 +734,13 @@ ShapeMRT DeferredPS(ShapeOut i)
     if (i.color.a < 1.5 && mode > 1.5)
     {
         float3 srgbOut;
+#ifndef PARA_FL_9_3
+        if (mode > 7.5)
+            srgbOut = EvalWater(i.worldU.xyz, geoN, uv, srgbBase, normScale);
+        else if (mode > 6.5)
+            srgbOut = EvalSky(i.worldU.xyz, i.color.rgb);
+        else
+#endif
         if (mode > 5.5)
         {
             float d = saturate(1.0 - i.normalDepth.w * 0.055);
@@ -636,6 +754,10 @@ ShapeMRT DeferredPS(ShapeOut i)
             srgbOut = n * 0.5 + 0.5;
         else
             srgbOut = srgbBase;
+#ifndef PARA_FL_9_3
+        if (shapesGround.w > 1.5 && (mode < 6.5 || mode > 7.5))
+            srgbOut = ApplyFog(srgbOut, i.normalDepth.w);
+#endif
         float3 outLin = pow(max(saturate(srgbOut), 1e-7), 2.2) + (mode < 2.5 ? emissive : float3(0.0, 0.0, 0.0));
         // Sentinel slot 1023 (code=254, color.a=1.0): pre-lit in scene3d.fx, bypasses composite PointData lookup.
         o.color = float4(sqrt(saturate(outLin * 0.125)), 1.0);
@@ -648,7 +770,15 @@ ShapeMRT DeferredPS(ShapeOut i)
     {
         float3 baseLin = pow(max(saturate(srgbBase), 1e-7), 2.2);
         float4 lighting = PhysicalRadiance(i, n, baseLin, rm, aoMap, emissive);
-        o.color = float4(sqrt(saturate(lighting.rgb * 0.125)), 1.0);
+        float3 outLin = lighting.rgb;
+#ifndef PARA_FL_9_3
+        if (shapesGround.w > 1.5)
+        {
+            float3 srgbFogged = ApplyFog(pow(max(saturate(outLin), 1e-7), 1.0 / 2.2), i.normalDepth.w);
+            outLin = pow(max(saturate(srgbFogged), 1e-7), 2.2);
+        }
+#endif
+        o.color = float4(sqrt(saturate(outLin * 0.125)), 1.0);
         o.info = float4(1.0, i.surface.z, lighting.w, 254.0 / 255.0);
         float ssr = floor(i.layer.w * 31.0 + 0.5) * 8.0 + floor(rm.x * 7.0 + 0.5);
         o.normal = float4(n * 0.5 + 0.5, 1.0 - ssr / 255.0);
@@ -656,7 +786,12 @@ ShapeMRT DeferredPS(ShapeOut i)
     }
 
     float code = 128.0 + floor(rm.y * 7.0 + 0.5) * 15.0 + floor(rm.x * 14.0 + 0.5);
-    o.color = float4(i.color.a > 1.5 ? srgbBase * aoMap : srgbBase * (1.0 + LampSimple(i.worldU.xyz, n)) * aoMap, 1.0);
+    float3 baseCol = i.color.a > 1.5 ? srgbBase * aoMap : srgbBase * (1.0 + LampSimple(i.worldU.xyz, n)) * aoMap;
+#ifndef PARA_FL_9_3
+    if (shapesGround.w > 1.5)
+        baseCol = ApplyFog(baseCol, i.normalDepth.w);
+#endif
+    o.color = float4(baseCol, 1.0);
     o.info = float4(1.0, i.surface.z, i.surface.w, code / 255.0);
     o.normal = float4(n * 0.5 + 0.5, 1.0);
     return o;

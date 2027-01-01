@@ -316,7 +316,7 @@ mark.src-hit { background: #facc15; color: #0f172a; border-radius: 2px; padding:
 
         <div id="controls-row">
             <div class="search-wrap">
-                <input id="filterInput" type="text" placeholder="Filter 80 examples… (/)" autocomplete="off" spellcheck="false" />
+                <input id="filterInput" type="text" placeholder="Filter 120 examples… (/)" autocomplete="off" spellcheck="false" />
                 <button id="clearFilter" title="Clear filter">×</button>
             </div>
         </div>
@@ -326,7 +326,7 @@ mark.src-hit { background: #facc15; color: #0f172a; border-radius: 2px; padding:
 
         <div id="footer">
             <div class="footer-btns">
-                <button id="verifyAllBtn" class="btn primary" style="flex:1;" disabled>Verify All (80)</button>
+                <button id="verifyAllBtn" class="btn primary" style="flex:1;" disabled>Verify All (120)</button>
                 <button id="coreTestBtn" class="btn" disabled title="Run TestScene3D.run() core engine & NPL assertions">Core Tests</button>
             </div>
             <div id="footerStatus">Waiting for world entry…</div>
@@ -401,6 +401,9 @@ mark.src-hit { background: #facc15; color: #0f172a; border-radius: 2px; padding:
         { id: "misc", title: "Clipping & Helpers", file: "script/test/Scene3D/Examples_Misc.lua" },
         { id: "effects", title: "Effects & Marching Cubes", file: "script/test/Scene3D/Examples_Effects.lua" },
         { id: "physics_camera_post", title: "Physics, Camera & Post", file: "script/test/Scene3D/Examples_PhysicsCameraPost.lua" },
+        { id: "loaders", title: "Loaders & Exporters", file: "script/test/Scene3D/Examples_LoadersExporters.lua" },
+        { id: "shaders", title: "Shaders, Sky & Water", file: "script/test/Scene3D/Examples_ShadersSkyWater.lua" },
+        { id: "modifiers_sim", title: "Modifiers & Simulation", file: "script/test/Scene3D/Examples_ModifiersSimulation.lua" },
     ];
 
     const CAT_FILE = Object.fromEntries(CATEGORIES.filter(c => c.file).map(c => [c.id, c.file]));
@@ -506,6 +509,54 @@ mark.src-hit { background: #facc15; color: #0f172a; border-radius: 2px; padding:
         { id: "webgl_camera", title: "camera", category: "physics_camera_post", quality: 5, sourceFile: "script/test/Scene3D/Examples_PhysicsCameraPost.lua", desc: "Dual perspective & ortho CameraHelper frustums orbiting a wireframe planet & starfield." },
         { id: "webgl_postprocessing_unreal_bloom", title: "postprocessing / unreal / bloom", category: "physics_camera_post", quality: 9, sourceFile: "script/test/Scene3D/Examples_PhysicsCameraPost.lua", desc: "HDR emissive neon sculpture (emissiveIntensity 2.5..5.0) + soft additive bloom halos." },
         { id: "webgl_postprocessing_dof", title: "postprocessing / dof", category: "physics_camera_post", quality: 5, sourceFile: "script/test/Scene3D/Examples_PhysicsCameraPost.lua", desc: "Depth-of-Field colonnade with bokeh focus sweep, fog & live MeshDepthMaterial preview." },
+
+        // Loaders & Exporters (7)
+        { id: "webgl_loader_obj", title: "loader / obj", category: "loaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_LoadersExporters.lua", desc: "Native C++ Assimp Wavefront OBJ loader parsing a multi-group n-gon rocket." },
+        { id: "webgl_loader_obj_mtl", title: "loader / obj / mtl", category: "loaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_LoadersExporters.lua", desc: "Native C++ Assimp OBJ + MTL material library loader parsing Kd, Ks, Ke & Ns into PBR." },
+        { id: "webgl_loader_stl", title: "loader / stl", category: "loaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_LoadersExporters.lua", desc: "Side-by-side ASCII STL and IEEE-754 Binary STL parsed natively via Assimp + C lua_pack." },
+        { id: "webgl_loader_ply", title: "loader / ply", category: "loaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_LoadersExporters.lua", desc: "Native C++ Assimp PLY loader reading positions & per-vertex RGBA colors into a nautilus." },
+        { id: "webgl_loader_svg", title: "loader / svg", category: "loaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_LoadersExporters.lua", desc: "MCML2 SvgEngine + SvgGeometry extruding rounded rect, Bezier path, polygon & circles into 3D." },
+        { id: "webgl_loader_gltf", title: "loader / gltf", category: "loaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_LoadersExporters.lua", desc: "Native C++ Assimp glTF 2.0 / GLB loader + ParaMisc.base64 building a PBR orbital satellite." },
+        { id: "misc_exporter_stl", title: "exporter / stl & obj", category: "loaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_LoadersExporters.lua", desc: "Native C++ Assimp round-trip exporter (OBJ, Binary STL & Binary GLB) re-imported side by side." },
+
+        // Shaders, Sky & Water (8)
+        { id: "webgl_shaders_sky", title: "shaders / sky", category: "shaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_ShadersSkyWater.lua", desc: "Hardware Rayleigh + Mie atmospheric sky dome (shaderMode=sky) with animated sun elevation." },
+        { id: "webgl_shaders_ocean", title: "shaders / ocean", category: "shaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_ShadersSkyWater.lua", desc: "Animated Fresnel wave-glitter ocean (shaderMode=water) under an atmospheric sky dome." },
+        { id: "webgl_water", title: "water", category: "shaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_ShadersSkyWater.lua", desc: "Translucent tropical lagoon cove with animated Fresnel water over sandy pool bed & coral." },
+        { id: "webgl_water_flowmap", title: "water / flowmap", category: "shaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_ShadersSkyWater.lua", desc: "Directional river channel with multi-stream scrolling water currents around mossy boulders." },
+        { id: "webgl_shader_lava", title: "shader / lava", category: "shaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_ShadersSkyWater.lua", desc: "Volcanic incandescent magma torus with scrolling lava emissive map & pulsing light." },
+        { id: "webgl_shaders_tonemapping", title: "shaders / tonemapping", category: "shaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_ShadersSkyWater.lua", desc: "HDR exposure & highlight roll-off ramp across 7 glowing emissive spheres (0.25x to 6.2x)." },
+        { id: "webgl_panorama_equirectangular", title: "panorama / equirectangular", category: "shaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_ShadersSkyWater.lua", desc: "360-degree equirectangular alpine sunset panorama around a levitating chrome orb." },
+        { id: "webgl_panorama_cube", title: "panorama / cube", category: "shaders", quality: 9, sourceFile: "script/test/Scene3D/Examples_ShadersSkyWater.lua", desc: "6-face procedural skybox cube framing a rotating iridescent octahedron crystal." },
+
+        // Modifiers & Simulation (10)
+        { id: "webgl_modifier_subdivision", title: "modifier / subdivision", category: "modifiers_sim", quality: 9, sourceFile: "script/test/Scene3D/Examples_ModifiersSimulation.lua", desc: "Loop smooth triangle subdivision across levels 0, 1, 2 & 3 with wireframe edge overlays." },
+        { id: "webgl_modifier_simplify", title: "modifier / simplify", category: "modifiers_sim", quality: 9, sourceFile: "script/test/Scene3D/Examples_ModifiersSimulation.lua", desc: "Spatial vertex-clustering mesh decimation comparing 100%, 50%, 25% & 10% budgets." },
+        { id: "webgl_modifier_tessellation", title: "modifier / tessellation", category: "modifiers_sim", quality: 9, sourceFile: "script/test/Scene3D/Examples_ModifiersSimulation.lua", desc: "TessellateModifier subdividing an icosahedron into exploding animated rainbow shards." },
+        { id: "webgl_modifier_curve", title: "modifier / curve", category: "modifiers_sim", quality: 9, sourceFile: "script/test/Scene3D/Examples_ModifiersSimulation.lua", desc: "CurveModifier / Flow bending extruded 3D text smoothly around a closed 3D Catmull-Rom loop." },
+        { id: "webgl_modifier_edgesplit", title: "modifier / edgesplit", category: "modifiers_sim", quality: 9, sourceFile: "script/test/Scene3D/Examples_ModifiersSimulation.lua", desc: "EdgeSplitModifier comparing smooth normals, 42-degree crease split & 12-degree facets." },
+        { id: "webgl_gpgpu_birds", title: "gpgpu / birds", category: "modifiers_sim", quality: 9, sourceFile: "script/test/Scene3D/Examples_ModifiersSimulation.lua", desc: "160-bird Boids flocking simulation rendered in 1 draw call via InstancedMesh." },
+        { id: "webgl_gpgpu_water", title: "gpgpu / water", category: "modifiers_sim", quality: 9, sourceFile: "script/test/Scene3D/Examples_ModifiersSimulation.lua", desc: "Interactive 2D shallow-water wave PDE heightfield with live dynamic normals & click ripples." },
+        { id: "webgl_gpgpu_protoplanet", title: "gpgpu / protoplanet", category: "modifiers_sim", quality: 9, sourceFile: "script/test/Scene3D/Examples_ModifiersSimulation.lua", desc: "600-particle Keplerian spiral accretion disk orbiting a radiant protostar core." },
+        { id: "physics_ammo_cloth", title: "physics / ammo / cloth", category: "modifiers_sim", quality: 9, sourceFile: "script/test/Scene3D/Examples_ModifiersSimulation.lua", desc: "14x14 Verlet cloth curtain fluttering in breeze and draping over a moving collider sphere." },
+        { id: "physics_ammo_rope", title: "physics / ammo / rope", category: "modifiers_sim", quality: 9, sourceFile: "script/test/Scene3D/Examples_ModifiersSimulation.lua", desc: "Verlet chain pendulum swinging a metallic wrecking sphere through stacked blocks." },
+
+        // Wave 3 Cross-Category Additions (15)
+        { id: "webgl_materials_texture_canvas", title: "materials / texture / canvas", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "Live procedural 2D pixel-buffer DataTexture redrawn dynamically on a rotating cube & screen." },
+        { id: "webgl_materials_texture_anisotropy", title: "materials / texture / anisotropy", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "Grazing-angle checkerboard runways contrasting crisp filtering vs softened horizon tiling." },
+        { id: "webgl_materials_modified", title: "materials / modified", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "Animated vertex-twisted metallic pillar with live helical torsion & dynamic normals." },
+        { id: "webgl_materials_cubemap_refraction", title: "materials / cubemap / refraction", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "High-IOR refractive crystal & diamond prisms inside a 6-face skybox." },
+        { id: "webgl_materials_subsurface_scattering", title: "materials / subsurface / scattering", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "Backlit translucent jade, rose-quartz & beeswax figurines with warm wrap-sheen rim light." },
+        { id: "webgl_geometry_birds", title: "geometry / birds", category: "geometries", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "16 origami paper birds with live flapping wing geometry soaring in spiral formation." },
+        { id: "webgl_geometry_normals", title: "geometry / normals", category: "geometries", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "VertexNormalsHelper displaying per-vertex normal vectors on a torus knot & icosahedron." },
+        { id: "webgl_geometry_extrude_shapes2", title: "geometry / extrude / shapes2", category: "geometries", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "Architectural arched window, pierced gear & starburst medallion extruded with interior holes." },
+        { id: "webgl_lights_luma", title: "lights / luma", category: "lights", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "Museum gallery showcasing 2700K-to-6500K Kelvin spotlight pools over plinth sculptures." },
+        { id: "webgl_fog", title: "fog / atmosphere", category: "misc", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "Per-scene hardware linear fog (scene:fog) fading a lantern colonnade into teal mist." },
+        { id: "webgl_multiple_scenes", title: "multiple / elements", category: "physics_camera_post", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "2x2 diorama showcase displaying 4 spinning mini-worlds (Pyramid, Pine, Reef, Orbital)." },
+        { id: "webgl_effects_peppersghost", title: "effects / peppersghost", category: "effects", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "4-way holographic Pepper's Ghost stage reflecting 4 synchronized 90-degree avatars." },
+        { id: "webgl_effects_ascii", title: "effects / ascii", category: "effects", quality: 5, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "Retro green-phosphor dot-matrix ASCII projection rendering a lit sphere via glyph density." },
+        { id: "webgl_interactive_buffergeometry", title: "interactive / buffergeometry", category: "interactive", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "2,400 vertex-colored floating triangles in one BufferGeometry with animated raycast picker." },
+        { id: "webgl_animation_walk", title: "animation / walk", category: "animation", quality: 9, sourceFile: "script/test/Scene3D/Examples_Wave3Extras.lua", desc: "Procedural bipedal character walking on an illuminated scrolling treadmill." },
     ];
 
     const query = new URLSearchParams(window.location.search || "");
@@ -545,6 +596,7 @@ mark.src-hit { background: #facc15; color: #0f172a; border-radius: 2px; padding:
         { id: "Scene3D.lua", label: "Scene3D.lua", kind: "npl", path: "script/ide/System/Scene/Scene3D/Scene3D.lua", lang: "lua" },
         { id: "Geometry.lua", label: "Geometry.lua", kind: "npl", path: "script/ide/System/Scene/Scene3D/Geometry.lua", lang: "lua" },
         { id: "ProceduralGeometry.lua", label: "ProcGeo.lua", kind: "npl", path: "script/ide/System/Scene/Scene3D/ProceduralGeometry.lua", lang: "lua" },
+        { id: "Loaders.lua", label: "Loaders.lua", kind: "npl", path: "script/ide/System/Scene/Scene3D/Loaders.lua", lang: "lua" },
         { id: "Animation.lua", label: "Animation.lua", kind: "npl", path: "script/ide/System/Scene/Scene3D/Animation.lua", lang: "lua" },
         { id: "Textures.lua", label: "Textures.lua", kind: "npl", path: "script/test/Scene3D/ProceduralTextures.lua", lang: "lua" },
         { id: "Registry.lua", label: "Registry.lua", kind: "npl", path: "script/test/Scene3D/ThreeExamplesRegistry.lua", lang: "lua" },
@@ -1078,7 +1130,7 @@ mark.src-hit { background: #facc15; color: #0f172a; border-radius: 2px; padding:
                     setTimeout(poll, 600);
                     return;
                 }
-                bootText.textContent = "Preloading 80 Three.js example modules into RAM…";
+                bootText.textContent = "Preloading 120 Three.js example modules into RAM…";
                 const list = await runNpl(`
                     NPL.load("(gl)script/test/Scene3D/TestScene3DThreeExamples.lua")
                     TestScene3DThreeExamples.origin = nil

@@ -172,7 +172,9 @@ enum ShaderMode : uint8_t
     SHADER_NORMAL = 2,
     SHADER_TOON = 3,
     SHADER_MATCAP = 4,
-    SHADER_DEPTH = 5
+    SHADER_DEPTH = 5,
+    SHADER_SKY = 6,
+    SHADER_WATER = 7
 };
 
 struct BatchKey
@@ -185,7 +187,7 @@ struct BatchKey
     TextureEntity *emissiveTex = nullptr;
     uint8_t side = SIDE_AUTO;
     uint8_t blending = BLEND_NORMAL;
-    uint8_t flags = 0; // bit0: depthWrite, bit1: depthTest, bit2: alphaTest, bit3: unlit, bit4: fog, bit5: line, bit6: wireframe
+    uint8_t flags = 0; // bit0: depthWrite, bit1: depthTest, bit2: alphaTest, bit3: unlit, bit4: fog, bit5: line, bit6: wireframe, bit7: clipping
     int16_t renderOrder = 0;
 
     bool operator<(const BatchKey &o) const
@@ -224,7 +226,7 @@ struct Node
     Bounds bounds, localBounds;
     bool dirty = true, moved = false, enabled = true, visible = true;
     bool casts = true, pickable = true, positiveWinding = true;
-    bool depthWrite = true, depthTest = true, unlit = false, useFog = true, useBlockLight = true, wireframe = false;
+    bool depthWrite = true, depthTest = true, unlit = false, useFog = true, useBlockLight = true, wireframe = false, clipping = true;
     uint8_t side = SIDE_AUTO, blending = BLEND_NORMAL, billboard = 0, shaderMode = SHADER_DEFAULT;
     int16_t renderOrder = 0;
     uint32_t layerMask = 1u;
@@ -251,7 +253,7 @@ struct Node
     bool isSpecialState() const
     {
         return hasTextures() || side != SIDE_AUTO || blending != BLEND_NORMAL || !depthWrite || !depthTest ||
-               unlit || shaderMode != SHADER_DEFAULT || wireframe || !useFog || renderOrder != 0 ||
+               unlit || shaderMode != SHADER_DEFAULT || wireframe || !useFog || !clipping || renderOrder != 0 ||
                extra.y > 0.f || billboard != 0 || morph != nullptr ||
                (source && (source->topology != TOPOLOGY_TRIANGLES || source->hasVertexColor));
     }
@@ -285,6 +287,7 @@ struct Node
         useFog = true;
         useBlockLight = true;
         wireframe = false;
+        clipping = true;
         side = SIDE_AUTO;
         blending = BLEND_NORMAL;
         billboard = 0;
@@ -358,6 +361,9 @@ struct Scene
     std::string followObject;
     Vector3 followOffset = Vector3::ZERO;
     Vector3 skyColor{.57f, .64f, .82f}, groundColor{.33f, .23f, .22f};
+    bool fogOverride = false;
+    Vector3 fogColorOverride{.72f, .80f, .88f};
+    float fogStartOverride = 8.f, fogEndOverride = 40.f;
     float unit = 1;
     std::vector<Node> nodes{1};
     std::map<unsigned, Geometry> shapes;
