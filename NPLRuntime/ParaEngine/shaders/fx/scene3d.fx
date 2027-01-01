@@ -1,160 +1,585 @@
-// Runtime shapes. Positions are relative to the same floating origin as the block world.
+// Runtime shapes with Three.js-grade PBR, textures, 8 scene lights, lines, and billboards.
+// Positions are relative to the same floating origin as the block world.
 float4x4 shapesVP;
 float4x4 shapesView;
 float4 shapesSun;
-float4 shapesEye;
-float4 shapesLamp;
-float4 shapesLampColor;
-float4 shapesLamp2;
-float4 shapesLampColor2;
-float4 shapesLamp3;
-float4 shapesLampColor3;
-float4 shapesLamp4;
-float4 shapesLampColor4;
-float4 shapesSky;
-float4 shapesGround;
+float4 shapesEye;      // xyz = eye, w = fogEnd
+float4 shapesSky;      // rgb = sky, w = fogStart
+float4 shapesGround;   // rgb = ground, w = fogEnabled
+float4 shapesFogColor; // rgb = fog color
+float4 shapesTexFlags; // x = colorMap, y = normalMap, z = ormMap, w = emissiveMap
+
+float4 shapesLightPos0;
+float4 shapesLightColor0;
+float4 shapesLightDir0;
+float4 shapesLightPos1;
+float4 shapesLightColor1;
+float4 shapesLightDir1;
+float4 shapesLightPos2;
+float4 shapesLightColor2;
+float4 shapesLightDir2;
+float4 shapesLightPos3;
+float4 shapesLightColor3;
+float4 shapesLightDir3;
+float4 shapesLightPos4;
+float4 shapesLightColor4;
+float4 shapesLightDir4;
+float4 shapesLightPos5;
+float4 shapesLightColor5;
+float4 shapesLightDir5;
+float4 shapesLightPos6;
+float4 shapesLightColor6;
+float4 shapesLightDir6;
+float4 shapesLightPos7;
+float4 shapesLightColor7;
+float4 shapesLightDir7;
+
+texture tex0 : TEXTURE;
+sampler colorSampler : register(s0) = sampler_state
+{
+    Texture = <tex0>;
+    AddressU = Wrap;
+    AddressV = Wrap;
+    MinFilter = Linear;
+    MagFilter = Linear;
+    MipFilter = Linear;
+};
+texture tex1 : TEXTURE;
+sampler normalSampler : register(s1) = sampler_state
+{
+    Texture = <tex1>;
+    AddressU = Wrap;
+    AddressV = Wrap;
+    MinFilter = Linear;
+    MagFilter = Linear;
+    MipFilter = Linear;
+};
+texture tex2 : TEXTURE;
+sampler ormSampler : register(s2) = sampler_state
+{
+    Texture = <tex2>;
+    AddressU = Wrap;
+    AddressV = Wrap;
+    MinFilter = Linear;
+    MagFilter = Linear;
+    MipFilter = Linear;
+};
+texture tex3 : TEXTURE;
+sampler emissiveSampler : register(s3) = sampler_state
+{
+    Texture = <tex3>;
+    AddressU = Wrap;
+    AddressV = Wrap;
+    MinFilter = Linear;
+    MagFilter = Linear;
+    MipFilter = Linear;
+};
 
 struct ShapeOut {
     float4 pos : POSITION;
-    float4 normalDepth : TEXCOORD0;
-    float4 color : TEXCOORD1;
-    float4 surface : TEXCOORD2;
-    float3 world : TEXCOORD3;
-    float4 radiance : TEXCOORD4;
-    float4 layer : TEXCOORD5;
+    float4 normalDepth : TEXCOORD0; // xyz = world normal, w = view depth
+    float4 color : TEXCOORD1;       // rgba tint
+    float4 surface : TEXCOORD2;     // roughness, metalness, sky, torch
+    float4 worldU : TEXCOORD3;      // xyz = world pos, w = uv.x
+    float4 radianceV : TEXCOORD4;   // xyz = linear emissive, w = uv.y
+    float4 layer : TEXCOORD5;       // clearcoat, clearcoatRough, sheen, reflection
+#ifdef PARA_FL_9_3
+    float4 pbrA : TEXCOORD6;        // x = ior, y = alphaTest, z = transmission, w = mode (0/1/2)
+#else
+    float4 pbrA : TEXCOORD6;        // ior, alphaTest, iridescence, sheenRough
+    float4 pbrB : TEXCOORD7;        // transmission, normalScale, mode (0=light,1=phys,2=unlit), packedSheenRGB
+#endif
 };
-ShapeOut ShapeVS(float3 p : POSITION, float3 n : NORMAL,
-    float4 x : TEXCOORD0, float4 y : TEXCOORD1, float4 z : TEXCOORD2,
-    float4 tint : TEXCOORD3, float4 surface : BLENDWEIGHT, float4 finish : BLENDINDICES)
+
+ShapeOut ShapeVS(float3 p : POSITION, float3 n : NORMAL, float2 uv : TEXCOORD0,
+    float4 x : TEXCOORD1, float4 y : TEXCOORD2, float4 z : TEXCOORD3,
+    float4 tint : TEXCOORD4, float4 surface : BLENDWEIGHT, float4 finish : BLENDINDICES,
+    float4 uvTransform : TEXCOORD5, float4 extra : TANGENT)
 {
     ShapeOut o;
-    float4 v = float4(p,1);
-    float4 wp = float4(dot(x,v),dot(y,v),dot(z,v),1);
-    o.pos = mul(wp,shapesVP);
-    // Cofactors give the inverse transpose, including nonuniform parent scales.
-    float3 nx = cross(y.xyz,z.xyz);
-    float3 ny = cross(z.xyz,x.xyz);
-    float3 nz = cross(x.xyz,y.xyz);
-    float3 normal = normalize(float3(dot(n,nx),dot(n,ny),dot(n,nz)));
-    o.normalDepth = float4(dot(x.xyz,nx) < 0 ? -normal : normal, mul(wp,shapesView).z);
-    o.world = wp.xyz;
+    float pe = max(0.0, extra.z);
+    float bIridescence = (pe - 32.0 * floor(pe / 32.0)) / 31.0;
+    float pe1 = floor(pe / 32.0);
+    float bSheenRough = (pe1 - 32.0 * floor(pe1 / 32.0)) / 31.0;
+    float pe2 = floor(pe1 / 32.0);
+    float bTrans = (pe2 - 32.0 * floor(pe2 / 32.0)) / 31.0;
+    float pe3 = floor(pe2 / 32.0);
+    float bNormScale = (pe3 - 32.0 * floor(pe3 / 32.0)) / 15.5;
+    float pe4 = floor(pe3 / 32.0);
+    float bUnlit = pe4 - 2.0 * floor(pe4 / 2.0);
+    float pe5 = floor(pe4 / 2.0);
+    float bBillboard = pe5 - 4.0 * floor(pe5 / 4.0);
+    if (pe < 0.5)
+    {
+        bSheenRough = 0.5;
+        bNormScale = 1.0;
+    }
+
+    float4 wp;
+    float3 normal;
+    if (bBillboard > 0.5)
+    {
+        // Camera-facing billboard using view matrix right and up axes
+        float3 center = float3(x.w, y.w, z.w);
+        float sx = length(float3(x.x, y.x, z.x));
+        float sy = length(float3(x.y, y.y, z.y));
+        float3 right = float3(shapesView._11, shapesView._21, shapesView._31);
+        float3 up = bBillboard > 1.5 ? float3(0.0, 1.0, 0.0) : float3(shapesView._12, shapesView._22, shapesView._32);
+        float3 fwd = normalize(shapesEye.xyz - center);
+        if (bBillboard > 1.5)
+            right = normalize(cross(up, fwd));
+        wp = float4(center + right * (p.x * sx) + up * (p.y * sy), 1.0);
+        normal = fwd;
+    }
+    else
+    {
+        float4 v = float4(p, 1.0);
+        wp = float4(dot(x, v), dot(y, v), dot(z, v), 1.0);
+        // Cofactors give the inverse transpose, including nonuniform parent scales.
+        float3 nx = cross(y.xyz, z.xyz);
+        float3 ny = cross(z.xyz, x.xyz);
+        float3 nz = cross(x.xyz, y.xyz);
+        normal = normalize(float3(dot(n, nx), dot(n, ny), dot(n, nz)));
+        if (dot(x.xyz, nx) < 0.0)
+            normal = -normal;
+    }
+
+    o.pos = mul(wp, shapesVP);
+    o.normalDepth = float4(normal, mul(wp, shapesView).z);
     o.color = tint;
     o.surface = surface;
-    o.radiance = float4(finish.xyz, step(.5,finish.w));
-    // Decode layer amounts before interpolation, including the +1 presence bit.
-    float4 fields = floor(max(0.0,finish.w-1.0)/float4(1,32,1024,32768));
-    o.layer = (fields - 32.0*floor(fields/32.0))/31.0;
+    float2 tuv = uv * uvTransform.xy + uvTransform.zw;
+    o.worldU = float4(wp.xyz, tuv.x);
+    o.radianceV = float4(finish.xyz, tuv.y);
+
+    float4 fields = floor(max(0.0, finish.w - 1.0) / float4(1.0, 32.0, 1024.0, 32768.0));
+    o.layer = (fields - 32.0 * floor(fields / 32.0)) / 31.0;
+
+    float mode = bUnlit > 0.5 ? 2.0 : (finish.w > 0.5 ? 1.0 : 0.0);
+#ifdef PARA_FL_9_3
+    o.pbrA = float4(max(1.0, extra.x), extra.y, bTrans, mode);
+#else
+    o.pbrA = float4(max(1.0, extra.x), extra.y, bIridescence, max(0.04, bSheenRough));
+    o.pbrB = float4(bTrans, bNormScale, mode, extra.w);
+#endif
     return o;
 }
-float3 Lamp(ShapeOut i)
+
+float3 PerturbNormal(float3 n, float3 worldPos, float2 uv, float normalScale)
 {
-    float3 delta = shapesLamp.xyz - i.world;
-    float a = saturate(1.0-length(delta)*shapesLamp.w);
-    return shapesLampColor.xyz*a*a*saturate(dot(normalize(delta),i.normalDepth.xyz));
+#ifdef PARA_FL_9_3
+    return n;
+#else
+    if (shapesTexFlags.y < 0.5)
+        return n;
+    float3 mapN = tex2D(normalSampler, uv).xyz * 2.0 - 1.0;
+    mapN.xy *= normalScale;
+    float3 dp1 = ddx(worldPos);
+    float3 dp2 = ddy(worldPos);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+    float3 dp2perp = cross(dp2, n);
+    float3 dp1perp = cross(n, dp1);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float invMax = rsqrt(max(1e-8, max(dot(T, T), dot(B, B))));
+    return normalize(T * (mapN.x * invMax) + B * (mapN.y * invMax) + n * mapN.z);
+#endif
 }
-#include "surface_lighting.h"
-float3 LocalRadiance(ShapeOut i, float3 n, float3 v, float3 base, float4 lightPos, float4 lightColor)
+
+float3 IridescenceFresnel(float3 f0, float cosTheta, float strength)
 {
-    float3 delta = lightPos.xyz-i.world;
-    float dist = length(delta);
-    float fade = saturate(1.0-dist*lightPos.w);
-    if (fade <= 0.0) return 0;
-    float3 l = delta/max(dist,0.0001);
-    return ShapeLight(n,v,l,base,i.surface.xy,i.layer.xyz) * lightColor.rgb * (fade * fade);
+#ifdef PARA_FL_9_3
+    return f0;
+#else
+    if (strength <= 0.001)
+        return f0;
+    float phase = 6.283185 * (1.0 - cosTheta) * 1.6;
+    float3 rainbow = 0.5 + 0.5 * cos(phase + float3(0.0, 2.094, 4.188));
+    return lerp(f0, max(f0, rainbow * 0.92), strength);
+#endif
 }
-// xyz is the combined radiance. w estimates the direct fraction so the
+
+float3 LampSimple(float3 worldPos, float3 n)
+{
+    if (shapesLightColor0.w <= 0.0)
+        return float3(0.0, 0.0, 0.0);
+    if (shapesLightPos0.w < 0.0)
+        return shapesLightColor0.xyz * saturate(dot(normalize(shapesLightPos0.xyz), n));
+    float3 delta = shapesLightPos0.xyz - worldPos;
+    float a = saturate(1.0 - length(delta) * shapesLightPos0.w);
+    return shapesLightColor0.xyz * a * a * saturate(dot(normalize(delta), n));
+}
+
+float ShapeLobe(float nh, float roughness)
+{
+    float a = max(0.035, roughness * roughness);
+    float a2 = a * a;
+    float d = nh * nh * (a2 - 1.0) + 1.0;
+    return a2 / max(0.00001, 3.141593 * d * d);
+}
+
+float CharlieLobe(float nh, float roughness)
+{
+    float invR = 1.0 / max(0.07, roughness * roughness);
+    float sin2h = max(1e-4, 1.0 - nh * nh);
+    return (2.0 + invR) * pow(sin2h, invR * 0.5) / 6.283185;
+}
+
+float3 ShapeLight(float3 n, float3 v, float3 l, float3 base, float2 rm, float3 coat,
+                  float3 f0Base, float3 sheenCol, float sheenRough)
+{
+    float3 h = (l + v) * rsqrt(max(1e-6, dot(l + v, l + v)));
+    float nl = dot(n, l);
+    float nv = max(0.06, saturate(dot(n, v)));
+    float nh = saturate(dot(n, h));
+    float vh = saturate(dot(v, h));
+    float k = (rm.x + 1.0) * (rm.x + 1.0) * 0.125;
+    float visibility = 0.25 * saturate(nl) / (lerp(saturate(nl), 1.0, k) * lerp(nv, 1.0, k));
+    float grazing = 1.0 - vh;
+    float g2 = grazing * grazing;
+    float f = g2 * g2 * grazing;
+    float3 spec = lerp(f0Base, float3(1.0, 1.0, 1.0), f) * ShapeLobe(nh, rm.x);
+    float coatF = 0.04 + 0.96 * f;
+    float coatSpec = coat.x * coatF * ShapeLobe(nh, coat.y);
+    float coatAtten = 1.0 - coat.x * coatF;
+    float wrap = 0.05 + coat.z * 0.48;
+    float diffuse = saturate((nl + wrap) / (1.0 + wrap));
+#ifdef PARA_FL_9_3
+    return (base * (1.0 - rm.y) * diffuse + min(5.0, spec * visibility)) * coatAtten + min(5.0, coatSpec * visibility);
+#else
+    float3 sheenTerm = sheenCol * (coat.z * CharlieLobe(nh, sheenRough) * saturate(nl) * 0.25);
+    return (base * (1.0 - rm.y) * diffuse + min(5.0, spec * visibility) + sheenTerm) * coatAtten + min(5.0, coatSpec * visibility);
+#endif
+}
+
+float3 EvalSceneLight(float3 worldPos, float3 n, float3 v, float3 base, float2 rm, float3 coat,
+                      float3 f0Base, float3 sheenCol, float sheenRough,
+                      float4 lightPos, float4 lightColor, float4 lightDir)
+{
+    if (lightColor.w <= 0.0)
+        return float3(0.0, 0.0, 0.0);
+    float3 l;
+    float atten = 1.0;
+    if (lightPos.w < 0.0)
+    {
+        l = normalize(lightPos.xyz);
+    }
+    else
+    {
+        float3 delta = lightPos.xyz - worldPos;
+        float dist = length(delta);
+        float fade = saturate(1.0 - dist * lightPos.w);
+        if (fade <= 0.0)
+            return float3(0.0, 0.0, 0.0);
+        l = delta / max(dist, 0.0001);
+        atten = fade * fade;
+        if (lightDir.w > -1.5)
+        {
+            float invDelta = length(lightDir.xyz);
+            float3 sd = lightDir.xyz / max(invDelta, 0.0001);
+            float cone = saturate((dot(-l, sd) - lightDir.w) * invDelta);
+            atten *= cone * cone * (3.0 - 2.0 * cone);
+            if (atten <= 0.0)
+                return float3(0.0, 0.0, 0.0);
+        }
+    }
+    return ShapeLight(n, v, l, base, rm, coat, f0Base, sheenCol, sheenRough) * lightColor.rgb * atten;
+}
+
+float3 DecodeSheenColor(float packedVal, float3 base)
+{
+#ifdef PARA_FL_9_3
+    return sqrt(base);
+#else
+    if (packedVal < 0.5)
+        return sqrt(base);
+    float c = floor(packedVal - 0.5);
+    float r = (c - 32.0 * floor(c / 32.0)) / 31.0;
+    float c1 = floor(c / 32.0);
+    float g = (c1 - 32.0 * floor(c1 / 32.0)) / 31.0;
+    float c2 = floor(c1 / 32.0);
+    float b = (c2 - 32.0 * floor(c2 / 32.0)) / 31.0;
+    return pow(float3(r, g, b), 2.2);
+#endif
+}
+
+// xyz is the combined linear radiance. w estimates the direct sun fraction so the
 // world shadow map attenuates sun light without extinguishing local lights.
-float4 PhysicalRadiance(ShapeOut i)
+float4 PhysicalRadiance(ShapeOut i, float3 n, float3 base, float2 rm, float aoMap, float3 emissive)
 {
-    float3 n = normalize(i.normalDepth.xyz);
-    float3 v = normalize(shapesEye.xyz-i.world);
-    float3 base = pow(saturate(i.color.rgb),2.2);
-    float3 sun;
-    float3 ambient = LayeredSurface(n,v,base,i.surface,i.layer.xyz,shapesGround.rgb,shapesSky.rgb,shapesSun,sun);
-    float3 light = 0;
-    if (shapesLampColor.w>0) light += LocalRadiance(i,n,v,base,shapesLamp,shapesLampColor);
-    if (shapesLampColor2.w>0) light += LocalRadiance(i,n,v,base,shapesLamp2,shapesLampColor2);
-    if (shapesLampColor3.w>0) light += LocalRadiance(i,n,v,base,shapesLamp3,shapesLampColor3);
-    if (shapesLampColor4.w>0) light += LocalRadiance(i,n,v,base,shapesLamp4,shapesLampColor4);
-    float3 total = ambient + sun + light + i.radiance.rgb;
-    float3 weights = float3(.2126,.7152,.0722);
-    return float4(total,dot(weights,sun)/max(.0001,dot(weights,total)));
+    float3 worldPos = i.worldU.xyz;
+    float3 v = normalize(shapesEye.xyz - worldPos);
+    float nv = saturate(dot(n, v));
+    float3 reflection = reflect(-v, n);
+    float rough = rm.x;
+    float metal = rm.y;
+    float sky = i.surface.z;
+
+    float ior = i.pbrA.x;
+    float dielectricF0 = (ior - 1.0) / (ior + 1.0);
+    dielectricF0 = dielectricF0 * dielectricF0;
+    float3 f0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), base, metal);
+#ifdef PARA_FL_9_3
+    float3 sheenCol = sqrt(base);
+    float sheenRough = 0.5;
+#else
+    f0 = IridescenceFresnel(f0, nv, i.pbrA.z);
+    float3 sheenCol = DecodeSheenColor(i.pbrB.w, base);
+    float sheenRough = i.pbrA.w;
+#endif
+
+    float3 fill = lerp(shapesGround.rgb, shapesSky.rgb, n.y * 0.5 + 0.5);
+    float3 ambient = base * (1.0 - metal) * (fill * sky + i.surface.w * float3(1.0, 0.65, 0.36)) * aoMap;
+    float3 env = lerp(shapesGround.rgb, shapesSky.rgb, smoothstep(-0.28, 0.26, reflection.y));
+    float edge = (1.0 - nv) * (1.0 - nv);
+    float rim = edge * edge;
+    float3 fresnel = f0 + (1.0 - f0) * rim;
+    float coatAtten = 1.0 - i.layer.x * (0.04 + 0.96 * rim);
+    ambient += env * (fresnel * (1.0 - 0.85 * rough) * coatAtten + i.layer.x * (0.04 + 0.48 * rim) * (1.0 - i.layer.y)) * sky * aoMap;
+    ambient += sheenCol * (i.layer.z * edge) * fill * sky * aoMap;
+
+    float3 sun = ShapeLight(n, v, shapesSun.xyz, base, rm, i.layer.xyz, f0, sheenCol, sheenRough);
+    sun *= float3(1.12, 1.01, 0.92) * (shapesSun.w * sky);
+
+    float3 light = float3(0.0, 0.0, 0.0);
+    light += EvalSceneLight(worldPos, n, v, base, rm, i.layer.xyz, f0, sheenCol, sheenRough, shapesLightPos0, shapesLightColor0, shapesLightDir0);
+#ifndef PARA_FL_9_3
+    light += EvalSceneLight(worldPos, n, v, base, rm, i.layer.xyz, f0, sheenCol, sheenRough, shapesLightPos1, shapesLightColor1, shapesLightDir1);
+    light += EvalSceneLight(worldPos, n, v, base, rm, i.layer.xyz, f0, sheenCol, sheenRough, shapesLightPos2, shapesLightColor2, shapesLightDir2);
+    light += EvalSceneLight(worldPos, n, v, base, rm, i.layer.xyz, f0, sheenCol, sheenRough, shapesLightPos3, shapesLightColor3, shapesLightDir3);
+    light += EvalSceneLight(worldPos, n, v, base, rm, i.layer.xyz, f0, sheenCol, sheenRough, shapesLightPos4, shapesLightColor4, shapesLightDir4);
+    light += EvalSceneLight(worldPos, n, v, base, rm, i.layer.xyz, f0, sheenCol, sheenRough, shapesLightPos5, shapesLightColor5, shapesLightDir5);
+    light += EvalSceneLight(worldPos, n, v, base, rm, i.layer.xyz, f0, sheenCol, sheenRough, shapesLightPos6, shapesLightColor6, shapesLightDir6);
+    light += EvalSceneLight(worldPos, n, v, base, rm, i.layer.xyz, f0, sheenCol, sheenRough, shapesLightPos7, shapesLightColor7, shapesLightDir7);
+#endif
+
+    float3 total = ambient + sun + light + emissive;
+    float3 weights = float3(0.2126, 0.7152, 0.0722);
+    return float4(total, dot(weights, sun) / max(0.0001, dot(weights, total)));
 }
+
+float3 ApplyFog(float3 srgbCol, float viewDepth)
+{
+    if (shapesGround.w < 0.5)
+        return srgbCol;
+    float span = max(0.001, shapesEye.w - shapesSky.w);
+    float f = saturate((viewDepth - shapesSky.w) / span);
+    return lerp(srgbCol, shapesFogColor.rgb, f);
+}
+
 float4 ForwardPS(ShapeOut i) : COLOR0
 {
-    if (i.radiance.w > .5)
-        return float4(pow(PhysicalRadiance(i).rgb,1.0/2.2),i.color.a);
-    float3 n = normalize(i.normalDepth.xyz);
+    float2 uv = float2(i.worldU.w, i.radianceV.w);
+    float4 texC = shapesTexFlags.x > 0.5 ? tex2D(colorSampler, uv) : float4(1.0, 1.0, 1.0, 1.0);
+    float alpha = i.color.a * texC.a;
+    if (i.pbrA.y > 0.001)
+        clip(alpha - i.pbrA.y);
+
+    float3 srgbBase = i.color.rgb * texC.rgb;
+    float3 emissive = i.radianceV.xyz;
+    if (shapesTexFlags.w > 0.5)
+        emissive *= pow(saturate(tex2D(emissiveSampler, uv).rgb), 2.2);
+
+#ifdef PARA_FL_9_3
+    float mode = i.pbrA.w;
+    float trans = i.pbrA.z;
+    float normScale = 1.0;
+#else
+    float mode = i.pbrB.z;
+    float trans = i.pbrB.x;
+    float normScale = i.pbrB.y;
+#endif
+    if (mode > 1.5)
+    {
+        float3 col = srgbBase + pow(max(emissive, 0.0), 1.0 / 2.2);
+        return float4(ApplyFog(col, i.normalDepth.w), alpha);
+    }
+
+    float3 n = PerturbNormal(normalize(i.normalDepth.xyz), i.worldU.xyz, uv, normScale);
+    float2 rm = i.surface.xy;
+    float aoMap = 1.0;
+    if (shapesTexFlags.z > 0.5)
+    {
+        float3 orm = tex2D(ormSampler, uv).rgb;
+        aoMap = orm.r;
+        rm.x = saturate(rm.x * orm.g);
+        rm.y = saturate(rm.y * orm.b);
+    }
+
+    if (mode > 0.5)
+    {
+        float3 baseLin = pow(saturate(srgbBase), 2.2);
+        float3 rad = PhysicalRadiance(i, n, baseLin, rm, aoMap, emissive).rgb;
+        if (trans > 0.001)
+        {
+            float3 v = normalize(shapesEye.xyz - i.worldU.xyz);
+            float fres = pow(1.0 - saturate(dot(n, v)), 4.0);
+            alpha = saturate(lerp(alpha, 0.14 + 0.86 * fres, trans));
+        }
+        float3 srgb = pow(max(rad, 0.0), 1.0 / 2.2);
+        return float4(ApplyFog(srgb, i.normalDepth.w), alpha);
+    }
+
     float3 l = shapesSun.xyz;
-    float3 h = normalize(l + normalize(shapesEye.xyz-i.world));
-    float rough = i.surface.x;
-    float metal = i.surface.y;
-    float lit = i.surface.z*shapesSun.w;
-    float3 base = i.color.rgb;
-    float3 diffuse = base * (0.25 + 0.16*n.y + 0.76*saturate(dot(n,l))*lit + i.surface.w*0.5 + Lamp(i));
-    float3 spec = lerp(float3(0.22,0.22,0.22),base,metal);
-    spec *= pow(saturate(dot(n,h)),lerp(140.0,6.0,rough))*lit*(1.0-rough);
-    return float4(diffuse + spec, i.color.a);
+    float3 h = normalize(l + normalize(shapesEye.xyz - i.worldU.xyz));
+    float rough = rm.x;
+    float metal = rm.y;
+    float lit = i.surface.z * shapesSun.w;
+    float3 diffuse = srgbBase * (0.25 + 0.16 * n.y + 0.76 * saturate(dot(n, l)) * lit + i.surface.w * 0.5 + LampSimple(i.worldU.xyz, n)) * aoMap;
+    float3 spec = lerp(float3(0.22, 0.22, 0.22), srgbBase, metal);
+    spec *= pow(saturate(dot(n, h)), lerp(140.0, 6.0, rough)) * lit * (1.0 - rough);
+    return float4(ApplyFog(diffuse + spec, i.normalDepth.w), alpha);
 }
+
 struct ShapeMRT {
     float4 color : COLOR0;
     float4 depth : COLOR1;
     float4 info : COLOR2;
     float4 normal : COLOR3;
 };
+
 ShapeMRT DeferredPS(ShapeOut i)
 {
     ShapeMRT o;
-    o.depth = float4(i.normalDepth.w,0,0,1);
+    o.depth = float4(i.normalDepth.w, 0.0, 0.0, 1.0);
     if (i.color.a > 2.5)
     {
-        // Opaque deferred material. Leave the sky and torch channels intact.
-        float id = floor(i.color.a-2.5);
-        float page = floor(id/256.0);
-        o.color = float4(i.color.rgb,(id-256*page)/255.0);
-        o.info = float4(1,i.surface.z,i.surface.w,(251.0+page)/255.0);
-        float ssr = floor(i.layer.w*31.0+.5)*8.0 + floor(i.surface.x*7.0+.5);
-        o.normal = float4(normalize(i.normalDepth.xyz)*.5+.5,1.0-ssr/255.0);
+        // Opaque deferred layered material resolved by composite.fx tiled point lights.
+        float id = floor(i.color.a - 2.5);
+        float page = floor(id / 256.0);
+        o.color = float4(i.color.rgb, (id - 256.0 * page) / 255.0);
+        o.info = float4(1.0, i.surface.z, i.surface.w, (251.0 + page) / 255.0);
+        float ssr = floor(i.layer.w * 31.0 + 0.5) * 8.0 + floor(i.surface.x * 7.0 + 0.5);
+        o.normal = float4(normalize(i.normalDepth.xyz) * 0.5 + 0.5, 1.0 - ssr / 255.0);
         return o;
     }
-    if (i.color.a < 1.5 && i.radiance.w > .5)
+
+    float2 uv = float2(i.worldU.w, i.radianceV.w);
+    float4 texC = shapesTexFlags.x > 0.5 ? tex2D(colorSampler, uv) : float4(1.0, 1.0, 1.0, 1.0);
+    float alpha = i.color.a * texC.a;
+    if (i.pbrA.y > 0.001)
+        clip(alpha - i.pbrA.y);
+
+    float3 srgbBase = i.color.rgb * texC.rgb;
+    float3 emissive = i.radianceV.xyz;
+    if (shapesTexFlags.w > 0.5)
+        emissive *= pow(saturate(tex2D(emissiveSampler, uv).rgb), 2.2);
+
+#ifdef PARA_FL_9_3
+    float mode = i.pbrA.w;
+    float normScale = 1.0;
+#else
+    float mode = i.pbrB.z;
+    float normScale = i.pbrB.y;
+#endif
+    float3 n = PerturbNormal(normalize(i.normalDepth.xyz), i.worldU.xyz, uv, normScale);
+    float2 rm = i.surface.xy;
+    float aoMap = 1.0;
+    if (shapesTexFlags.z > 0.5)
     {
-        float4 lighting = PhysicalRadiance(i);
-        // RGB stores square-root encoded linear radiance up to 8. The material
-        // byte is reserved only for Scene3D. Normal alpha carries five bits
-        // of reflection strength and three bits of reflection roughness.
-        o.color = float4(sqrt(saturate(lighting.rgb * .125)),1);
-        o.info = float4(1,i.surface.z,lighting.w,251.0/255.0);
-        float ssr = floor(i.layer.w*31.0+.5)*8.0 + floor(i.surface.x*7.0+.5);
-        o.normal = float4(normalize(i.normalDepth.xyz)*.5+.5,1.0-ssr/255.0);
+        float3 orm = tex2D(ormSampler, uv).rgb;
+        aoMap = orm.r;
+        rm.x = saturate(rm.x * orm.g);
+        rm.y = saturate(rm.y * orm.b);
+    }
+
+    if (i.color.a < 1.5 && mode > 1.5)
+    {
+        float3 unlitLin = pow(saturate(srgbBase), 2.2) + emissive;
+        o.color = float4(sqrt(saturate(unlitLin * 0.125)), 1.0);
+        o.info = float4(1.0, 1.0, 0.0, 251.0 / 255.0);
+        o.normal = float4(n * 0.5 + 0.5, 1.0);
         return o;
     }
-    float code = 128.0 + floor(i.surface.y*7.0+0.5)*15.0 + floor(i.surface.x*14.0+0.5);
-    o.color = float4(i.color.a > 1.5 ? i.color.rgb : i.color.rgb*(1.0+Lamp(i)),1);
-    o.info = float4(1,i.surface.z,i.surface.w,code/255.0);
-    o.normal = float4(normalize(i.normalDepth.xyz)*0.5+0.5,1);
+
+    if (i.color.a < 1.5 && mode > 0.5)
+    {
+        float3 baseLin = pow(saturate(srgbBase), 2.2);
+        float4 lighting = PhysicalRadiance(i, n, baseLin, rm, aoMap, emissive);
+        o.color = float4(sqrt(saturate(lighting.rgb * 0.125)), 1.0);
+        o.info = float4(1.0, i.surface.z, lighting.w, 251.0 / 255.0);
+        float ssr = floor(i.layer.w * 31.0 + 0.5) * 8.0 + floor(rm.x * 7.0 + 0.5);
+        o.normal = float4(n * 0.5 + 0.5, 1.0 - ssr / 255.0);
+        return o;
+    }
+
+    float code = 128.0 + floor(rm.y * 7.0 + 0.5) * 15.0 + floor(rm.x * 14.0 + 0.5);
+    o.color = float4(i.color.a > 1.5 ? srgbBase * aoMap : srgbBase * (1.0 + LampSimple(i.worldU.xyz, n)) * aoMap, 1.0);
+    o.info = float4(1.0, i.surface.z, i.surface.w, code / 255.0);
+    o.normal = float4(n * 0.5 + 0.5, 1.0);
     return o;
 }
-// The shadow pass only consumes position and three affine rows. Avoid
-// interpolating the lighting inputs or computing the normal matrix.
+
 struct ShadowOut {
     float4 pos : POSITION;
     float depth : TEXCOORD0;
 };
 float4 ShadowPS(ShadowOut i) : COLOR0
 {
-    return float4(i.depth,0,0,1);
+    return float4(i.depth, 0.0, 0.0, 1.0);
 }
 ShadowOut ShadowVS(float3 p : POSITION,
-    float4 x : TEXCOORD0, float4 y : TEXCOORD1, float4 z : TEXCOORD2)
+    float4 x : TEXCOORD1, float4 y : TEXCOORD2, float4 z : TEXCOORD3)
 {
     ShadowOut o;
-    float4 v = float4(p,1);
-    float4 wp = float4(dot(x,v),dot(y,v),dot(z,v),1);
-    o.pos = mul(wp,shapesVP);
+    float4 v = float4(p, 1.0);
+    float4 wp = float4(dot(x, v), dot(y, v), dot(z, v), 1.0);
+    o.pos = mul(wp, shapesVP);
     o.depth = o.pos.z;
     return o;
 }
+
+struct ShadowCutoutOut {
+    float4 pos : POSITION;
+    float4 depthUvAlpha : TEXCOORD0; // x = depth, yz = uv, w = alphaTest
+    float alphaMul : TEXCOORD1;
+};
+ShadowCutoutOut ShadowCutoutVS(float3 p : POSITION, float2 uv : TEXCOORD0,
+    float4 x : TEXCOORD1, float4 y : TEXCOORD2, float4 z : TEXCOORD3,
+    float4 tint : TEXCOORD4, float4 uvTransform : TEXCOORD5, float4 extra : TANGENT)
+{
+    ShadowCutoutOut o;
+    float4 v = float4(p, 1.0);
+    float4 wp = float4(dot(x, v), dot(y, v), dot(z, v), 1.0);
+    o.pos = mul(wp, shapesVP);
+    float2 tuv = uv * uvTransform.xy + uvTransform.zw;
+    o.depthUvAlpha = float4(o.pos.z, tuv.x, tuv.y, extra.y);
+    o.alphaMul = tint.a;
+    return o;
+}
+float4 ShadowCutoutPS(ShadowCutoutOut i) : COLOR0
+{
+    float alpha = i.alphaMul;
+    if (shapesTexFlags.x > 0.5)
+        alpha *= tex2D(colorSampler, i.depthUvAlpha.yz).a;
+    clip(alpha - i.depthUvAlpha.w);
+    return float4(i.depthUvAlpha.x, 0.0, 0.0, 1.0);
+}
+
+struct LineOut {
+    float4 pos : POSITION;
+    float4 color : TEXCOORD0;
+    float depth : TEXCOORD1;
+};
+LineOut LineVS(float3 p : POSITION,
+    float4 x : TEXCOORD1, float4 y : TEXCOORD2, float4 z : TEXCOORD3,
+    float4 tint : TEXCOORD4, float4 finish : BLENDINDICES)
+{
+    LineOut o;
+    float4 v = float4(p, 1.0);
+    float4 wp = float4(dot(x, v), dot(y, v), dot(z, v), 1.0);
+    o.pos = mul(wp, shapesVP);
+    float3 emissive = finish.w > 0.5 ? pow(max(finish.xyz, 0.0), 1.0 / 2.2) : float3(0.0, 0.0, 0.0);
+    o.color = float4(tint.rgb + emissive, tint.a);
+    o.depth = mul(wp, shapesView).z;
+    return o;
+}
+float4 LinePS(LineOut i) : COLOR0
+{
+    return float4(ApplyFog(i.color.rgb, i.depth), i.color.a);
+}
+
 technique Shapes
 {
     pass forward {
@@ -168,5 +593,13 @@ technique Shapes
     pass shadow {
         VertexShader = compile vs_3_0 ShadowVS();
         PixelShader = compile ps_3_0 ShadowPS();
+    }
+    pass shadow_cutout {
+        VertexShader = compile vs_3_0 ShadowCutoutVS();
+        PixelShader = compile ps_3_0 ShadowCutoutPS();
+    }
+    pass line_pass {
+        VertexShader = compile vs_3_0 LineVS();
+        PixelShader = compile ps_3_0 LinePS();
     }
 }

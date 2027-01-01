@@ -2484,7 +2484,9 @@ namespace ParaEngine
 
 		uint64_t key = decl->GetHash();
 		HashCombineU64(key, program->GetVSHash());
-		for (uint32_t s = 0; s < 4; ++s)
+		// Stream 0 is always per-vertex; its frequencyDivider carries the draw's
+		// instance count, which varies per draw and must not multiply InputLayouts.
+		for (uint32_t s = 1; s < 4; ++s)
 		{
 			HashCombineU32(key, m_streams[s].frequencyDivider);
 		}

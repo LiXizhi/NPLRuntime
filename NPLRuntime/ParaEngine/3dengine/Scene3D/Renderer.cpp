@@ -6,29 +6,35 @@
 #include "SunLight.h"
 #include "EffectManager.h"
 #include "ParaWorldAsset.h"
+#include "TextureEntity.h"
 #include "VertexDeclaration.h"
 #include "BlockEngine/BlockWorldClient.h"
 #include "BlockEngine/BlockCommon.h"
 #include <algorithm>
-#include <cstring>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 
 namespace ParaEngine
 {
 namespace Scene3D
 {
 static VertexDeclarationPtr declaration = nullptr;
-static VertexElement layout[] = {{0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0},
-                                 {0, 12, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_NORMAL, 0},
-                                 {1, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 0},
-                                 {1, 16, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 1},
-                                 {1, 32, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 2},
-                                 {1, 48, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 3},
-                                 // Keep raw float channels. The GL translator swizzles COLOR inputs from BGRA.
-                                 {1, 64, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_BLENDWEIGHT, 0},
-                                 {1, 80, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_BLENDINDICES, 0},
-                                 D3DDECL_END()};
-static_assert(sizeof(Instance) == 96, "Scene3D instance layout");
+static VertexElement layout[] = {
+    {0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0},
+    {0, 12, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_NORMAL, 0},
+    {0, 24, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0},
+    {1, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 1},
+    {1, 16, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 2},
+    {1, 32, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 3},
+    {1, 48, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 4},
+    // Keep raw float channels. The GL translator swizzles COLOR inputs from BGRA.
+    {1, 64, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_BLENDWEIGHT, 0},
+    {1, 80, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_BLENDINDICES, 0},
+    {1, 96, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 5},
+    {1, 112, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TANGENT, 0},
+    D3DDECL_END()};
+
 void Geometry::invalidate()
 {
     ReleaseRHIResource(vb);
@@ -58,10 +64,10 @@ void Invalidate()
         pair.second.invalidate();
     SAFE_RELEASE(declaration);
 }
-void Draw(bool shadow, bool transparent)
+void Draw(bool shadow, bool transparent, bool primaryViewport)
 {
     for (auto &pair : Scenes())
-        pair.second.draw(shadow, transparent);
+        pair.second.draw(shadow, transparent, primaryViewport);
 }
 
 struct SavedState
@@ -88,6 +94,18 @@ struct SavedState
         d->SetIndices(nullptr);
     }
 };
+
+static TextureEntity *resolveTexture(const std::string &path)
+{
+    if (path.empty())
+        return nullptr;
+    auto *assets = CGlobals::GetAssetManager();
+    if (!assets)
+        return nullptr;
+    if (TextureEntity *existing = assets->GetTexture(path))
+        return existing;
+    return assets->LoadTexture("", path, TextureEntity::StaticTexture);
+}
 
 static bool upload(IRenderDevice *d, Geometry &g, Scene::Batch &b, unsigned &bytes)
 {
@@ -147,35 +165,37 @@ static bool upload(IRenderDevice *d, Geometry &g, Scene::Batch &b, unsigned &byt
 }
 
 // Unit spheres use the same winding and analytic normals as Geometry.lua.
-// Collapse each pole to a single vertex. There is no UV seam to preserve.
+// Collapse each pole to a single vertex for untextured LOD sharing.
 static void buildSphere(Geometry &g, unsigned sides, unsigned rings)
 {
     const double pi = 3.14159265358979323846;
     const uint16_t north = uint16_t(1 + sides * (rings - 1));
     g.vertices.reserve(north + 1);
     g.indices.reserve(6 * sides * (rings - 1));
-    g.vertices.push_back({{0, -1, 0}, {0, -1, 0}});
+    g.vertices.push_back({{0, -1, 0}, {0, -1, 0}, {0.5f, 1.f}});
     for (unsigned j = 1; j < rings; ++j)
     {
+        const double v = 1.0 - double(j) / rings;
         const double angle = pi * (double(j) / rings - .5);
         const double radius = std::cos(angle), y = std::sin(angle);
         for (unsigned i = 0; i < sides; ++i)
         {
-            const double a = 2 * pi * i / sides;
+            const double u = double(i) / sides;
+            const double a = 2 * pi * u;
             const Vector3 p(float(radius * std::cos(a)), float(y), float(radius * std::sin(a)));
-            g.vertices.push_back({p, p});
+            g.vertices.push_back({p, p, {float(u), float(v)}});
             const uint16_t first = uint16_t(1 + (j - 1) * sides);
-            const uint16_t u = first + i, w = first + (i + 1) % sides;
+            const uint16_t idxU = first + i, idxW = first + (i + 1) % sides;
             if (j == 1)
-                g.indices.insert(g.indices.end(), {0, u, w});
+                g.indices.insert(g.indices.end(), {0, idxU, idxW});
             if (j + 1 == rings)
-                g.indices.insert(g.indices.end(), {u, north, w});
+                g.indices.insert(g.indices.end(), {idxU, north, idxW});
             else
-                g.indices.insert(g.indices.end(), {u, uint16_t(u + sides), uint16_t(w + sides),
-                                                  u, uint16_t(w + sides), w});
+                g.indices.insert(g.indices.end(), {idxU, uint16_t(idxU + sides), uint16_t(idxW + sides),
+                                                  idxU, uint16_t(idxW + sides), idxW});
         }
     }
-    g.vertices.push_back({{0, 1, 0}, {0, 1, 0}});
+    g.vertices.push_back({{0, 1, 0}, {0, 1, 0}, {0.5f, 0.f}});
     g.closed = true;
 }
 
@@ -184,9 +204,6 @@ struct SphereLevel
     unsigned sides, rings;
     float radius;
 };
-// Approximate screen-space chord error of 0.25 px at each switch.
-// Keep the current coarser mesh for another 12% on approach. A new
-// level must never exceed either dimension of the authored mesh.
 static constexpr SphereLevel levels[] = {
     {6, 4, 1.5f}, {8, 4, 3.2f}, {12, 6, 7.3f}, {16, 8, 13},
     {24, 12, 29}, {32, 16, 52}, {48, 24, 116}, {64, 32, 207}, {96, 48, 466}};
@@ -206,6 +223,18 @@ static unsigned chooseLevel(const Geometry &g, float pixels, unsigned previous)
     return 0;
 }
 
+static uint8_t makeBatchFlags(const Node &n, bool isLine)
+{
+    uint8_t f = 0;
+    if (n.depthWrite) f |= 1u;
+    if (n.depthTest) f |= 2u;
+    if (n.extra.y > 0.f) f |= 4u;
+    if (n.unlit) f |= 8u;
+    if (n.useFog) f |= 16u;
+    if (isLine) f |= 32u;
+    return f;
+}
+
 void Scene::prepareFinishes()
 {
     if (!finishesDirty)
@@ -216,7 +245,7 @@ void Scene::prepareFinishes()
     for (auto &n : nodes)
     {
         n.materialSlot = 0;
-        if (!n.geometry || n.parent == -2 || n.finish.w < .5f || n.color.w < 1.f)
+        if (!n.geometry || n.parent == -2 || n.finish.w < .5f || n.color.w < 1.f || n.usesExtendedPBR())
             continue;
         Finish f{n.surface.x, n.surface.y, n.finish.x, n.finish.y, n.finish.z, n.finish.w};
         auto added = slots.emplace(f, unsigned(finishes.size()) + 1);
@@ -226,7 +255,7 @@ void Scene::prepareFinishes()
     }
 }
 
-void Scene::draw(bool shadow, bool transparent)
+void Scene::draw(bool shadow, bool transparent, bool primary)
 {
     if (order.empty() || (transparent && !hasAlpha))
         return;
@@ -236,6 +265,7 @@ void Scene::draw(bool shadow, bool transparent)
     auto *blocks = BlockWorldClient::GetInstance();
     if (!d || !d->GetCaps().supportsInstancing || !scene->GetCurrentCamera())
         return;
+
     const Vector3 eye = scene->GetCurrentCamera()->GetEyePosition();
     const auto base = origin - scene->GetRenderOrigin();
     const auto view = effects->GetViewTransform(), proj = effects->GetProjTransform();
@@ -243,73 +273,106 @@ void Scene::draw(bool shadow, bool transparent)
     const float nearZ = proj._33 != 0 ? std::abs(proj._43 / proj._33) : 0.f;
     const bool deferred = !transparent && blocks && blocks->GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER;
     const bool sharedPoints = deferred && !shadow && blocks->UsesDeferredPoints();
-    const int pass = shadow ? 2 : (deferred ? 1 : 0);
-    struct Item
+    const int basePass = shadow ? 2 : (deferred ? 1 : 0);
+
+    struct AlphaItem
     {
-        Geometry *mesh;
+        BatchKey key;
         float depth;
         Instance row;
     };
-    std::vector<Item> alpha;
+    std::vector<AlphaItem> alpha;
     struct Range
     {
-        Geometry *mesh;
+        BatchKey key;
         Batch *batch;
         unsigned first, count;
     };
     std::vector<Range> ranges;
+
     for (auto &b : batches)
         b.second.rows.clear();
+
     const auto viewport = d->GetViewport();
     const bool perspective = proj._34 != 0;
     const float scale = .5f * (std::max)(std::abs(proj._11) * viewport.Width,
                                          std::abs(proj._22) * viewport.Height);
-    // Stay at full detail for unknown projections, such as warped shadow maps.
     const bool useLOD = geometryLOD && !transparent && viewport.Width && viewport.Height && scale > 0 &&
                         proj._14 == 0 && proj._24 == 0 &&
                         (perspective ? std::abs(proj._34) == 1 && proj._44 == 0 : proj._44 == 1);
     Batch *levelBatches[levelCount] = {};
     const bool forwardView = view.determinant() > 0 && proj._11 * proj._22 > 0;
+    auto defaultKey = [&](Geometry *mesh, int pass) {
+        BatchKey k;
+        k.mesh = mesh;
+        k.pass = pass;
+        k.flags = 1u | 2u | 16u; // depthWrite | depthTest | useFog
+        return k;
+    };
     auto sphereBatch = [&](unsigned sides, unsigned rings) {
         auto &mesh = sphereLevels[(sides << 16) | rings];
         if (mesh.vertices.empty())
             buildSphere(mesh, sides, rings);
-        return &batches[{&mesh, pass}];
+        return &batches[defaultKey(&mesh, basePass)];
     };
     if (!transparent && !shapes.empty())
     {
-        byGeometry.resize(shapes.rbegin()->first + 1);
+        byGeometry.resize(shapes.rbegin()->first + 1, nullptr);
         for (auto &shape : shapes)
         {
-            auto &batch = batches[{&shape.second, pass}];
+            if (shape.second.topology != TOPOLOGY_TRIANGLES)
+            {
+                byGeometry[shape.first] = nullptr;
+                continue;
+            }
+            auto &batch = batches[defaultKey(&shape.second, basePass)];
             batch.cullBack = shape.second.closed && forwardView;
+            batch.cullFront = false;
             byGeometry[shape.first] = &batch;
         }
     }
+
     const bool useCells = !shadow && blocks && blocks->IsInBlockWorld();
-    // Adjacent parts often alternate between the same few block cells.
-    // Cache within this pass only so world light edits take effect immediately.
     struct CellLight
     {
         uint64_t key = 0;
         float sky, torch;
         bool valid;
     };
-    CellLight lights[64];
+    CellLight lightsCache[64];
+
     for (unsigned id : order)
     {
         auto &n = nodes[id];
-        if (!n.visible || !n.geometry || n.color.w <= 0 || (n.color.w < 1) != transparent || (shadow && !n.casts))
+        if (!n.visible || !n.geometry || !n.source || n.color.w <= 0.f)
             continue;
+        const bool isLine = n.source->topology != TOPOLOGY_TRIANGLES;
+        if (shadow && (!n.casts || isLine || n.blending != BLEND_NORMAL))
+            continue;
+        const bool isTransmission = ((unsigned(n.extra.z + 0.5f) >> 10) & 31u) > 0u;
+        const bool isForwardTrans = (n.color.w < 1.f) || n.blending != BLEND_NORMAL || !n.depthWrite || isTransmission || isLine;
+        if (isForwardTrans != transparent)
+            continue;
+
+        if (n.texturesDirty)
+        {
+            n.colorTex = resolveTexture(n.colorMapPath);
+            n.normalTex = resolveTexture(n.normalMapPath);
+            n.ormTex = resolveTexture(n.ormMapPath);
+            n.emissiveTex = resolveTexture(n.emissiveMapPath);
+            n.texturesDirty = false;
+        }
+
         const auto &w = n.world;
         Vector3 p(w._41, w._42, w._43);
         const auto r = p * unit + base;
-        // Keep the whole batch two-sided if any instance reverses winding
-        // or crosses the near plane (including cameras inside a solid).
-        auto *solid = (!transparent && !n.skin) ? byGeometry[n.geometry] : nullptr;
-        const bool eligible = useLOD && solid && n.source->segments && n.positiveWinding;
+
+        const bool special = n.isSpecialState() || n.instanced != nullptr;
+        auto *solid = (!transparent && !n.skin && !special) ? byGeometry[n.geometry] : nullptr;
+        const bool eligible = useLOD && solid && n.source->segments && n.positiveWinding && !n.hasTextures();
+
         bool nearPlane = false;
-        float depth = 1;
+        float depth = 1.f;
         if (!shadow)
         {
             const Vector3 center = (n.bounds.hi + n.bounds.lo) * (.5f * unit) + base;
@@ -324,31 +387,31 @@ void Scene::draw(bool shadow, bool transparent)
         }
         if (solid && (!n.positiveWinding || nearPlane))
             solid->cullBack = false;
+
         const Vector3 *axes = nullptr;
         if (eligible && !nearPlane)
         {
-            // Use this pass's viewport and projection, including orthographic
-            // shadow maps. Parent bounds can include unrelated child geometry.
             const Vector3 size = n.localBounds.hi - n.localBounds.lo;
             const float radius = .5f * unit * (std::max)(size.x, (std::max)(size.y, size.z));
             if (shadow && perspective)
                 depth = (r * view).z;
             const float projected = perspective ? scale * radius / (std::max)(.0001f, depth - radius)
                                                 : scale * radius;
-            auto &last = n.detail[shadow ? 1 : 0];
-            last = static_cast<unsigned char>(chooseLevel(*n.source, projected, last));
-            if (last)
+            unsigned char prev = n.detail[shadow ? 1 : 0];
+            unsigned char chosen = static_cast<unsigned char>(chooseLevel(*n.source, projected, prev));
+            if (primary)
+                n.detail[shadow ? 1 : 0] = chosen;
+            if (chosen)
             {
-                const unsigned i = last - 1;
+                const unsigned i = chosen - 1;
                 if (!levelBatches[i])
                     levelBatches[i] = sphereBatch(levels[i].sides, levels[i].rings);
                 solid = levelBatches[i];
-                ++(shadow ? shadowReduced : reduced);
+                if (primary)
+                    ++(shadow ? shadowReduced : reduced);
             }
             else
             {
-                // At full detail keep the authored tessellation, but instance
-                // different radii and materials together at that resolution.
                 if (!solid->unitSphere)
                     solid->unitSphere = sphereBatch(n.source->segments, n.source->rings);
                 solid = solid->unitSphere;
@@ -356,14 +419,15 @@ void Scene::draw(bool shadow, bool transparent)
             solid->cullBack = forwardView;
             axes = &n.source->axes;
         }
-        auto finish = n.surface;
-        if (useCells)
+
+        auto finishSurface = n.surface;
+        if (useCells && n.useBlockLight)
         {
             const auto pos = p * unit + origin;
             Uint16x3 cell;
             BlockCommon::ConvertToBlockIndex(pos.x, pos.y, pos.z, cell.x, cell.y, cell.z);
             const uint64_t key = 1 + (uint64_t(cell.x) | (uint64_t(cell.y) << 16) | (uint64_t(cell.z) << 32));
-            auto &entry = lights[(cell.x + cell.y * 7u + cell.z * 19u) & 63u];
+            auto &entry = lightsCache[(cell.x + cell.y * 7u + cell.z * 19u) & 63u];
             if (entry.key != key)
             {
                 uint8_t light[2] = {};
@@ -374,49 +438,130 @@ void Scene::draw(bool shadow, bool transparent)
             }
             if (entry.valid)
             {
-                finish.z = entry.sky;
-                finish.w = (std::max)(n.emission, entry.torch);
+                finishSurface.z = entry.sky;
+                finishSurface.w = (std::max)(n.emission, entry.torch);
             }
         }
-        Instance row{{w._11 * unit, w._21 * unit, w._31 * unit, r.x},
-                     {w._12 * unit, w._22 * unit, w._32 * unit, r.y},
-                     {w._13 * unit, w._23 * unit, w._33 * unit, r.z},
-                     n.color,
-                     finish,
-                     n.finish};
-        // Alpha is otherwise unused for opaque draws. 1 is the legacy shader,
-        // 2 selects the common finish, 3..1026 select layered material entries.
-        if (sharedPoints)
-        {
-            unsigned slot = materialOffset + n.materialSlot;
-            row.tint.w = (n.materialSlot && slot <= MaxLayeredMaterials) ? float(2 + slot) : 2.f;
-        }
-        if (axes)
-        {
-            // The shader uses inverse-transpose normals, including parent shear.
-            for (Vector4 *axis : {&row.x, &row.y, &row.z})
+
+        auto buildRow = [&](const Matrix4 &mat, const Vector4 &tint, const Vector4 &surf,
+                            const Vector4 &fin, const Vector4 &uvt, const Vector4 &ext) -> Instance {
+            Vector3 rp = Vector3(mat._41, mat._42, mat._43) * unit + base;
+            Instance row{{mat._11 * unit, mat._21 * unit, mat._31 * unit, rp.x},
+                         {mat._12 * unit, mat._22 * unit, mat._32 * unit, rp.y},
+                         {mat._13 * unit, mat._23 * unit, mat._33 * unit, rp.z},
+                         tint,
+                         surf,
+                         fin,
+                         uvt,
+                         ext};
+            // Alpha is otherwise unused for opaque draws. 1 is the legacy/extended PBR path,
+            // 2 selects the common deferred finish, 3..1026 select shared layered finishes.
+            if (sharedPoints && !n.usesExtendedPBR() && tint.w >= 1.f)
             {
-                axis->x *= axes->x;
-                axis->y *= axes->y;
-                axis->z *= axes->z;
+                unsigned slot = materialOffset + n.materialSlot;
+                row.tint.w = (n.materialSlot && slot <= MaxLayeredMaterials) ? float(2 + slot) : 2.f;
             }
+            if (axes)
+            {
+                for (Vector4 *axis : {&row.x, &row.y, &row.z})
+                {
+                    axis->x *= axes->x;
+                    axis->y *= axes->y;
+                    axis->z *= axes->z;
+                }
+            }
+            return row;
+        };
+
+        auto nodeBatchKey = [&](Geometry *mesh, int pass) {
+            BatchKey k;
+            k.mesh = mesh;
+            k.pass = pass;
+            if (!shadow || n.extra.y > 0.f)
+                k.colorTex = n.colorTex;
+            if (!shadow)
+            {
+                k.normalTex = n.normalTex;
+                k.ormTex = n.ormTex;
+                k.emissiveTex = n.emissiveTex;
+            }
+            k.side = n.side;
+            k.blending = n.blending;
+            k.flags = makeBatchFlags(n, isLine);
+            k.renderOrder = n.renderOrder;
+            return k;
+        };
+
+        const int effectivePass = shadow ? ((n.extra.y > 0.f && n.colorTex) ? 3 : 2)
+                                         : (isLine ? 4 : (transparent ? 0 : basePass));
+
+        if (n.instanced)
+        {
+            Geometry *mesh = n.source;
+            BatchKey k = nodeBatchKey(mesh, effectivePass);
+            auto &b = batches[k];
+            bool closed = mesh->closed && !isLine;
+            b.cullBack = (n.side == SIDE_FRONT || (n.side == SIDE_AUTO && closed)) && forwardView && n.positiveWinding && !nearPlane;
+            b.cullFront = (n.side == SIDE_BACK) && forwardView && n.positiveWinding && !nearPlane;
+            for (const auto &inst : n.instanced->rows)
+            {
+                Matrix4 im = Matrix4::IDENTITY;
+                im._11 = inst.x.x; im._21 = inst.x.y; im._31 = inst.x.z; im._41 = inst.x.w;
+                im._12 = inst.y.x; im._22 = inst.y.y; im._32 = inst.y.z; im._42 = inst.y.w;
+                im._13 = inst.z.x; im._23 = inst.z.y; im._33 = inst.z.z; im._43 = inst.z.w;
+                Matrix4 combined = im.Multiply4x3(w);
+                Vector4 c = {inst.tint.x * n.color.x, inst.tint.y * n.color.y, inst.tint.z * n.color.z, inst.tint.w * n.color.w};
+                Instance row = buildRow(combined, c, finishSurface, n.finish, n.uvTransform, n.extra);
+                if (transparent)
+                {
+                    Vector3 wp(row.x.w, row.y.w, row.z.w);
+                    alpha.push_back({k, (wp * view).z, row});
+                }
+                else
+                    b.rows.push_back(row);
+            }
+            continue;
         }
+
+        Instance row = buildRow(w, n.color, finishSurface, n.finish, n.uvTransform, n.extra);
         if (transparent)
-            alpha.push_back({n.skin ? &n.skin->mesh : n.source, (r * view).z, row});
-        else if (n.skin)
-            batches[{&n.skin->mesh, pass}].rows.push_back(row);
+        {
+            Geometry *mesh = n.skin ? &n.skin->mesh : n.source;
+            BatchKey k = nodeBatchKey(mesh, effectivePass);
+            alpha.push_back({k, (r * view).z, row});
+        }
+        else if (n.skin || special)
+        {
+            Geometry *mesh = n.skin ? &n.skin->mesh : n.source;
+            BatchKey k = nodeBatchKey(mesh, effectivePass);
+            auto &b = batches[k];
+            bool closed = mesh->closed && !isLine;
+            b.cullBack = (n.side == SIDE_FRONT || (n.side == SIDE_AUTO && closed)) && forwardView && n.positiveWinding && !nearPlane;
+            b.cullFront = (n.side == SIDE_BACK) && forwardView && n.positiveWinding && !nearPlane;
+            b.rows.push_back(row);
+        }
         else
+        {
             solid->rows.push_back(row);
+        }
     }
+
     if (transparent)
     {
-        std::stable_sort(alpha.begin(), alpha.end(),
-                         [](const Item &a, const Item &b) { return a.depth > b.depth; });
+        std::stable_sort(alpha.begin(), alpha.end(), [](const AlphaItem &a, const AlphaItem &b) {
+            if (a.key.renderOrder != b.key.renderOrder)
+                return a.key.renderOrder < b.key.renderOrder;
+            return a.depth > b.depth;
+        });
         for (auto &item : alpha)
         {
-            auto &b = batches[{item.mesh, 3}];
+            BatchKey k = item.key;
+            k.pass = item.key.pass == 4 ? 4 : 0;
+            auto &b = batches[k];
+            b.cullBack = (k.side == SIDE_FRONT) && forwardView;
+            b.cullFront = (k.side == SIDE_BACK) && forwardView;
             if (ranges.empty() || ranges.back().batch != &b)
-                ranges.push_back({item.mesh, &b, unsigned(b.rows.size()), 0});
+                ranges.push_back({k, &b, unsigned(b.rows.size()), 0});
             ++ranges.back().count;
             b.rows.push_back(item.row);
         }
@@ -425,10 +570,11 @@ void Scene::draw(bool shadow, bool transparent)
     {
         for (auto &pair : batches)
             if (!pair.second.rows.empty())
-                ranges.push_back({pair.first.first, &pair.second, 0, unsigned(pair.second.rows.size())});
+                ranges.push_back({pair.first, &pair.second, 0, unsigned(pair.second.rows.size())});
     }
     if (ranges.empty())
         return;
+
     if (!declaration && !d->CreateVertexDeclaration(layout, &declaration))
         return;
     effects->EndEffect();
@@ -439,74 +585,250 @@ void Scene::draw(bool shadow, bool transparent)
     SavedState saved(d);
     if (!fx->IsValid() || !fx->begin(false, 0))
         return;
-    if (fx->BeginPass(pass))
-    {
-        d->SetVertexDeclaration(declaration);
-        d->SetRenderState(ERenderState::ZENABLE, TRUE);
-        d->SetRenderState(ERenderState::ZWRITEENABLE, !transparent);
-        d->SetRenderState(ERenderState::ZFUNC, RSV_CMP_LESSEQUAL);
-        d->SetRenderState(ERenderState::CULLMODE, RSV_CULL_NONE);
-        d->SetRenderState(ERenderState::ALPHABLENDENABLE, transparent);
-        if (transparent)
-        {
-            d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
-            d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_INVSRCALPHA);
-        }
-        auto sun = -scene->GetSunLight().GetSunDirection();
-        const auto e = eye - scene->GetRenderOrigin();
+
+    auto sun = -scene->GetSunLight().GetSunDirection();
+    const auto e = eye - scene->GetRenderOrigin();
+    const bool fogOn = scene->IsFogEnabled();
+    const LinearColor fogCol = scene->GetFogColor();
+    const float fogStart = scene->GetFogStart();
+    const float fogEnd = scene->GetFogEnd();
+    TextureEntity *whiteTex = CGlobals::GetAssetManager()->GetDefaultTexture(0);
+
+    auto setCommonUniforms = [&]() {
         fx->SetMatrix("shapesVP", vp);
         fx->SetMatrix("shapesView", view);
-        fx->SetVector4("shapesEye", {e.x, e.y, e.z, 1});
+        fx->SetVector4("shapesEye", {e.x, e.y, e.z, fogEnd});
         fx->SetVector4("shapesSun", {sun.x, sun.y, sun.z, blocks ? blocks->GetSunIntensity() : 1.f});
         if (!shadow)
         {
-            const char *positions[] = {"shapesLamp", "shapesLamp2", "shapesLamp3", "shapesLamp4"};
-            const char *colors[] = {"shapesLampColor", "shapesLampColor2", "shapesLampColor3", "shapesLampColor4"};
-            for (unsigned slot = 0; !sharedPoints && slot < 4; ++slot)
+            static const char *posNames[MAX_LIGHTS] = {
+                "shapesLightPos0", "shapesLightPos1", "shapesLightPos2", "shapesLightPos3",
+                "shapesLightPos4", "shapesLightPos5", "shapesLightPos6", "shapesLightPos7"};
+            static const char *colNames[MAX_LIGHTS] = {
+                "shapesLightColor0", "shapesLightColor1", "shapesLightColor2", "shapesLightColor3",
+                "shapesLightColor4", "shapesLightColor5", "shapesLightColor6", "shapesLightColor7"};
+            static const char *dirNames[MAX_LIGHTS] = {
+                "shapesLightDir0", "shapesLightDir1", "shapesLightDir2", "shapesLightDir3",
+                "shapesLightDir4", "shapesLightDir5", "shapesLightDir6", "shapesLightDir7"};
+            for (unsigned slot = 0; slot < MAX_LIGHTS; ++slot)
             {
-                const auto &lamp = lamps[slot];
-                const auto l = base + lamp.position * unit;
-                const auto &c = lamp.color;
-                fx->SetVector4(positions[slot], {l.x, l.y, l.z, 1.f / (lamp.radius * unit)});
-                fx->SetVector4(colors[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
+                const auto &lt = lights[slot];
+                bool enabled = lt.type != 0;
+                if (enabled && lt.nodeId > 0)
+                {
+                    if (lt.nodeId >= nodes.size() || nodes[lt.nodeId].parent < 0 || !nodes[lt.nodeId].visible)
+                        enabled = false;
+                }
+                if (!enabled)
+                {
+                    fx->SetVector4(posNames[slot], {0, 0, 0, 1});
+                    fx->SetVector4(colNames[slot], {0, 0, 0, 0});
+                    fx->SetVector4(dirNames[slot], {0, 0, 0, -2});
+                    continue;
+                }
+                const auto &c = lt.color;
+                if (lt.type == 3)
+                {
+                    // Directional light: position stores incoming direction toward light, w = -1
+                    Vector3 dvec = -lt.direction;
+                    if (dvec.normalise() < 1e-6f)
+                        dvec = Vector3(0, 1, 0);
+                    fx->SetVector4(posNames[slot], {dvec.x, dvec.y, dvec.z, -1.f});
+                    fx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
+                    fx->SetVector4(dirNames[slot], {0, 0, 0, -2.f});
+                }
+                else
+                {
+                    const auto l = base + lt.position * unit;
+                    fx->SetVector4(posNames[slot], {l.x, l.y, l.z, 1.f / (std::max)(.001f, lt.radius * unit)});
+                    fx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
+                    if (lt.type == 2)
+                    {
+                        Vector3 sd = lt.direction;
+                        if (sd.normalise() < 1e-6f)
+                            sd = Vector3(0, -1, 0);
+                        float outerCos = std::cos(lt.angle);
+                        float innerCos = std::cos(lt.angle * (1.f - lt.penumbra));
+                        float invDelta = 1.f / (std::max)(0.001f, innerCos - outerCos);
+                        fx->SetVector4(dirNames[slot], {sd.x * invDelta, sd.y * invDelta, sd.z * invDelta, outerCos});
+                    }
+                    else
+                    {
+                        fx->SetVector4(dirNames[slot], {0, 0, 0, -2.f});
+                    }
+                }
             }
-            fx->SetVector4("shapesSky", {skyColor.x, skyColor.y, skyColor.z, 1});
-            fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, 1});
+            fx->SetVector4("shapesSky", {skyColor.x, skyColor.y, skyColor.z, fogStart});
+            fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, fogOn ? 1.f : 0.f});
+            fx->SetVector4("shapesFogColor", {fogCol.r, fogCol.g, fogCol.b, 1.f});
+        }
+    };
+
+    int activePass = -1;
+    uint32_t currentCull = RSV_CULL_NONE;
+    bool currentZWrite = !transparent;
+    bool currentZTest = true;
+    uint8_t currentBlend = BLEND_NORMAL;
+    bool currentAlphaEnable = transparent;
+
+    auto ensurePass = [&](int wantPass) -> bool {
+        if (activePass == wantPass)
+            return true;
+        if (activePass >= 0)
+            fx->EndPass();
+        activePass = -1;
+        if (!fx->BeginPass(wantPass))
+            return false;
+        activePass = wantPass;
+        d->SetVertexDeclaration(declaration);
+        d->SetRenderState(ERenderState::ZENABLE, currentZTest ? TRUE : FALSE);
+        d->SetRenderState(ERenderState::ZWRITEENABLE, currentZWrite ? TRUE : FALSE);
+        d->SetRenderState(ERenderState::ZFUNC, RSV_CMP_LESSEQUAL);
+        d->SetRenderState(ERenderState::CULLMODE, currentCull);
+        d->SetRenderState(ERenderState::ALPHABLENDENABLE, currentAlphaEnable ? TRUE : FALSE);
+        if (currentAlphaEnable)
+        {
+            if (currentBlend == BLEND_ADDITIVE)
+            {
+                d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
+                d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
+            }
+            else if (currentBlend == BLEND_MULTIPLY)
+            {
+                d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_DESTCOLOR);
+                d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ZERO);
+            }
+            else
+            {
+                d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
+                d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_INVSRCALPHA);
+            }
+        }
+        setCommonUniforms();
+        return true;
+    };
+
+    for (auto &range : ranges)
+    {
+        auto &b = *range.batch;
+        auto &g = *range.key.mesh;
+        unsigned dummyUploads = 0;
+        if (range.first == 0 && !upload(d, g, b, primary ? uploads : dummyUploads))
+        {
+            b.reset();
+            continue;
+        }
+        if (!b.buffer)
+            continue;
+
+        const bool wantZWrite = shadow ? true : ((range.key.flags & 1u) != 0 && !transparent);
+        const bool wantZTest = shadow ? true : ((range.key.flags & 2u) != 0);
+        const uint32_t wantCull = b.cullFront ? RSV_CULL_CW : (b.cullBack ? RSV_CULL_CCW : RSV_CULL_NONE);
+        const uint8_t wantBlend = range.key.blending;
+        const bool wantAlpha = transparent;
+        const bool useFog = (range.key.flags & 16u) != 0;
+
+        if (!ensurePass(range.key.pass))
+            continue;
+
+        if (currentCull != wantCull)
+        {
+            currentCull = wantCull;
+            d->SetRenderState(ERenderState::CULLMODE, currentCull);
+        }
+        if (currentZWrite != wantZWrite)
+        {
+            currentZWrite = wantZWrite;
+            d->SetRenderState(ERenderState::ZWRITEENABLE, currentZWrite ? TRUE : FALSE);
+        }
+        if (currentZTest != wantZTest)
+        {
+            currentZTest = wantZTest;
+            d->SetRenderState(ERenderState::ZENABLE, currentZTest ? TRUE : FALSE);
+        }
+        if (currentAlphaEnable != wantAlpha || currentBlend != wantBlend)
+        {
+            currentAlphaEnable = wantAlpha;
+            currentBlend = wantBlend;
+            d->SetRenderState(ERenderState::ALPHABLENDENABLE, currentAlphaEnable ? TRUE : FALSE);
+            if (currentAlphaEnable)
+            {
+                if (currentBlend == BLEND_ADDITIVE)
+                {
+                    d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
+                    d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
+                }
+                else if (currentBlend == BLEND_MULTIPLY)
+                {
+                    d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_DESTCOLOR);
+                    d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ZERO);
+                }
+                else
+                {
+                    d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
+                    d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_INVSRCALPHA);
+                }
+            }
+        }
+
+        if (!shadow || range.key.pass == 3)
+        {
+            auto bindTex = [&](int slot, TextureEntity *t) -> float {
+                if (t)
+                {
+                    t->LoadAsset();
+                    if (t->GetTexture())
+                    {
+                        fx->setTexture(slot, t);
+                        return 1.f;
+                    }
+                }
+                if (whiteTex)
+                    fx->setTexture(slot, whiteTex);
+                return 0.f;
+            };
+            float hasC = bindTex(0, range.key.colorTex);
+            float hasN = shadow ? 0.f : bindTex(1, range.key.normalTex);
+            float hasO = shadow ? 0.f : bindTex(2, range.key.ormTex);
+            float hasE = shadow ? 0.f : bindTex(3, range.key.emissiveTex);
+            fx->SetVector4("shapesTexFlags", {hasC, hasN, hasO, hasE});
+            if (!shadow)
+                fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, (fogOn && useFog) ? 1.f : 0.f});
         }
         fx->CommitChanges();
-        bool culling = false;
-        for (auto &range : ranges)
+
+        d->SetStreamSource(0, g.vb, 0, sizeof(Vertex));
+        d->SetIndices(g.ib);
+        d->SetStreamSource(1, b.buffer, range.first * sizeof(Instance), sizeof(Instance));
+        d->SetStreamSourceFreq(1, 0x80000001u);
+        d->SetStreamSourceFreq(0, 0x40000000u | range.count);
+
+        EPrimitiveType primType = EPrimitiveType::TRIANGLELIST;
+        unsigned primCount = unsigned(g.indices.size() / 3);
+        if (g.topology == TOPOLOGY_LINES)
         {
-            auto &b = *range.batch;
-            auto &g = *range.mesh;
-            if (range.first == 0 && !upload(d, g, b, uploads))
-            {
-                b.reset();
-                continue;
-            }
-            if (!b.buffer)
-                continue;
-            if (culling != b.cullBack)
-            {
-                culling = b.cullBack;
-                d->SetRenderState(ERenderState::CULLMODE, culling ? RSV_CULL_CCW : RSV_CULL_NONE);
-            }
-            d->SetStreamSource(0, g.vb, 0, sizeof(Vertex));
-            d->SetIndices(g.ib);
-            d->SetStreamSource(1, b.buffer, range.first * sizeof(Instance), sizeof(Instance));
-            d->SetStreamSourceFreq(1, 0x80000001u);
-            d->SetStreamSourceFreq(0, 0x40000000u | range.count);
-            if (d->DrawIndexedInstanced(EPrimitiveType::TRIANGLELIST, 0, 0, unsigned(g.indices.size() / 3),
-                                        range.count))
+            primType = EPrimitiveType::LINELIST;
+            primCount = unsigned(g.indices.size() / 2);
+        }
+        else if (g.topology == TOPOLOGY_LINE_STRIP)
+        {
+            primType = EPrimitiveType::LINESTRIP;
+            primCount = g.indices.size() > 1 ? unsigned(g.indices.size() - 1) : 0;
+        }
+        if (primCount > 0 && d->DrawIndexedInstanced(primType, 0, 0, primCount, range.count))
+        {
+            if (primary)
             {
                 ++draws;
-                (shadow ? shadowTriangles : triangles) += uint64_t(g.indices.size() / 3) * range.count;
+                if (primType == EPrimitiveType::TRIANGLELIST)
+                    (shadow ? shadowTriangles : triangles) += uint64_t(primCount) * range.count;
                 if (!shadow)
                     instances += range.count;
             }
         }
-        fx->EndPass();
     }
+    if (activePass >= 0)
+        fx->EndPass();
     fx->end();
 }
 } // namespace Scene3D

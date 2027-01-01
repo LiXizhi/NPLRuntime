@@ -1,8 +1,9 @@
-// Compact table batches shared by the Code Block and Mod adapters.
+// Compact table batches shared by the Code Block, Mod, and ParacraftCLI adapters.
 #include "ParaEngine.h"
 #ifndef NPLRUNTIME_SERVER
 #include "NPLRuntime.h"
 #include "3dengine/Scene3D/Runtime.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 extern "C"
@@ -25,6 +26,23 @@ float number(lua_State *L, int i)
     if (!std::isfinite(v) || std::abs(v) > 1e8f)
         luaL_error(L, "Scene3D: invalid number");
     return v;
+}
+float optNumber(lua_State *L, int i, float def)
+{
+    return lua_isnoneornil(L, i) ? def : number(L, i);
+}
+uint32_t optMask(lua_State *L, int i, uint32_t def)
+{
+    if (lua_isnoneornil(L, i))
+        return def;
+    if (!lua_isnumber(L, i))
+        luaL_error(L, "Scene3D: bitmask number expected");
+    double d = lua_tonumber(L, i);
+    if (!std::isfinite(d) || d < 0.0)
+        luaL_error(L, "Scene3D: invalid layer mask");
+    if (d >= 4294967295.0)
+        return 0xffffffffu;
+    return uint32_t(d);
 }
 float field(lua_State *L, int i, int k)
 {
@@ -54,16 +72,41 @@ Vector3 vectorAt(lua_State *L, int i)
 {
     return Vector3(number(L, i), number(L, i + 1), number(L, i + 2));
 }
+
 int geometry(lua_State *L, Scene &s)
 {
     unsigned id = index(L, number(L, 3), 65536);
     unsigned nv = length(L, 4), ni = length(L, 5);
-    if (!nv || nv % 6 || nv / 6 > 65535 || !ni || ni % 3 || ni > 1000000 || s.shapes.count(id))
+    // Support both 6-float (p,n) and 8-float (p,n,u,v) vertex strides, OR optional uvs table in arg 12.
+    unsigned stride = 6;
+    if (lua_isnumber(L, 12))
+    {
+        unsigned sArg = index(L, number(L, 12), 8);
+        if (sArg != 6 && sArg != 8)
+            return luaL_error(L, "Scene3D: vertex stride must be 6 or 8");
+        stride = sArg;
+    }
+    uint8_t topology = TOPOLOGY_TRIANGLES;
+    if (!lua_isnoneornil(L, 13))
+    {
+        int tArg = int(number(L, 13));
+        if (tArg < 0 || tArg > 2)
+            return luaL_error(L, "Scene3D: invalid topology");
+        topology = uint8_t(tArg);
+    }
+    const unsigned minIdxDiv = topology == TOPOLOGY_TRIANGLES ? 3u : (topology == TOPOLOGY_LINES ? 2u : 1u);
+    if (!nv || nv % stride || nv / stride > 65535 || !ni || ni % minIdxDiv || ni > 1000000 || s.shapes.count(id))
         return luaL_error(L, "Scene3D: invalid mesh size or duplicate geometry");
+    const unsigned vCount = nv / stride;
     for (unsigned i = 1; i <= ni; ++i)
-        index(L, field(L, 5, i), nv / 6);
+        index(L, field(L, 5, i), vCount);
     for (unsigned i = 1; i <= nv; ++i)
         field(L, 4, i);
+
+    const bool hasUvTable = lua_istable(L, 12);
+    if (hasUvTable && length(L, 12) != vCount * 2)
+        return luaL_error(L, "Scene3D: uv table length must equal 2 * vertex count");
+
     unsigned segments = 0, rings = 0;
     Vector3 axes = Vector3::ZERO;
     if (!lua_isnoneornil(L, 7))
@@ -72,22 +115,33 @@ int geometry(lua_State *L, Scene &s)
         rings = index(L, number(L, 8), 128);
         axes = vectorAt(L, 9);
         if (!lua_toboolean(L, 6) || segments < 3 || rings < 2 || axes.x <= 0 || axes.y <= 0 || axes.z <= 0 ||
-            nv != 6 * segments * (rings + 1) || ni != 6 * segments * (rings - 1))
+            vCount != segments * (rings + 1) || ni != 6 * segments * (rings - 1))
             return luaL_error(L, "Scene3D: invalid ellipsoid detail");
     }
+
     Geometry &g = s.shapes[id];
     g.segments = segments;
     g.rings = rings;
     g.axes = axes;
     g.closed = lua_toboolean(L, 6) != 0;
+    g.topology = topology;
     g.bounds.reset();
-    for (unsigned i = 1; i <= nv; i += 6)
+    g.vertices.reserve(vCount);
+    for (unsigned vi = 0; vi < vCount; ++vi)
     {
-        Vertex v{{field(L, 4, i), field(L, 4, i + 1), field(L, 4, i + 2)},
-                 {field(L, 4, i + 3), field(L, 4, i + 4), field(L, 4, i + 5)}};
+        unsigned base = vi * stride + 1;
+        Vector2 uv(0.f, 0.f);
+        if (stride == 8)
+            uv = Vector2(field(L, 4, base + 6), field(L, 4, base + 7));
+        else if (hasUvTable)
+            uv = Vector2(field(L, 12, vi * 2 + 1), field(L, 12, vi * 2 + 2));
+        Vertex v{{field(L, 4, base), field(L, 4, base + 1), field(L, 4, base + 2)},
+                 {field(L, 4, base + 3), field(L, 4, base + 4), field(L, 4, base + 5)},
+                 uv};
         g.bounds.add(v.p);
         g.vertices.push_back(v);
     }
+    g.indices.reserve(ni);
     for (unsigned i = 1; i <= ni; ++i)
         g.indices.push_back(uint16_t(field(L, 5, i) - 1));
     return 0;
@@ -108,11 +162,9 @@ int sync(lua_State *L, Scene &s)
         Vector4 finish(0, 0, 0, 0);
         if (width == 34)
         {
-            // The three emissive channels stay linear and independent of paint.
             for (int k = 28; k <= 30; ++k)
                 if (v[k] < 0 || v[k] > 1000)
                     return luaL_error(L, "Scene3D: invalid emissive radiance");
-            // Four 5-bit controls fit losslessly in one float vertex attribute.
             unsigned packed = 0;
             for (int k = 31; k <= 34; ++k)
             {
@@ -130,30 +182,54 @@ int sync(lua_State *L, Scene &s)
         if (i >= s.nodes.size())
             s.nodes.resize(i + 1);
         auto &n = s.nodes[i];
+        if (parent == -2)
+        {
+            if (n.geometry)
+                s.finishesDirty = true;
+            if (n.skin)
+                s.batches.clear();
+            if (n.parent != -2)
+                s.reorder = true;
+            n.resetDisposed();
+            lua_pop(L, 1);
+            continue;
+        }
+        if (n.geometry != geo || (geo && (n.parent != parent || n.color.w != v[19] ||
+            n.finish != finish || n.surface.x != v[20] || n.surface.y != v[21])))
+            s.finishesDirty = true;
         if (n.parent != parent)
             s.reorder = true;
-        if (n.skin && (n.geometry != geo || parent == -2))
+        if (n.skin && n.geometry != geo)
         {
             s.batches.clear();
             n.skin.reset();
         }
-        if (parent == -2)
-            n.motion.reset();
-        if (n.geometry != geo || (geo && (n.parent != parent || n.color.w != v[19] ||
-            n.finish != finish || n.surface.x != v[20] || n.surface.y != v[21])))
-            s.finishesDirty = true;
         n.parent = parent;
         if (n.geometry != geo)
             n.detail[0] = n.detail[1] = 0;
         n.geometry = geo;
         n.source = geo ? &s.shapes.at(geo) : nullptr;
+        int poseFlags = int(v[27]);
         for (int k = 0; k < 9; ++k)
-            if (int(v[27]) & (1 << (k / 3)))
+            if (poseFlags & (1 << (k / 3)))
                 n.pose[k] = v[k + 4];
+        if (poseFlags & 2)
+            n.useQuaternion = false;
         n.pivot = Vector3(v[13], v[14], v[15]);
         n.color = {v[16], v[17], v[18], v[19]};
         n.surface = {v[20], v[21], 1, v[24]};
         n.finish = finish;
+        if (width == 34)
+        {
+            float maxE = (std::max)(v[28], (std::max)(v[29], v[30]));
+            n.emissiveIntensity = maxE > 0.f ? maxE : 1.f;
+            n.emissiveBase = maxE > 0.f ? Vector3(v[28] / maxE, v[29] / maxE, v[30] / maxE) : Vector3::ZERO;
+        }
+        else
+        {
+            n.emissiveBase = Vector3::ZERO;
+            n.emissiveIntensity = 1.f;
+        }
         n.enabled = v[22] != 0;
         n.casts = v[23] != 0;
         n.emission = v[24];
@@ -165,47 +241,265 @@ int sync(lua_State *L, Scene &s)
     return 0;
 }
 
+int nodeMeta(lua_State *L, Node &n)
+{
+    // nodeMeta(handle, nodeId, tbl)
+    luaL_checktype(L, 4, LUA_TTABLE);
+    auto getNum = [&](const char *k, float &dst) {
+        lua_getfield(L, 4, k);
+        if (lua_isnumber(L, -1))
+            dst = number(L, -1);
+        lua_pop(L, 1);
+    };
+    auto getBool = [&](const char *k, bool &dst) {
+        lua_getfield(L, 4, k);
+        if (!lua_isnil(L, -1))
+            dst = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    };
+    auto getStr = [&](const char *k, std::string &dst, bool &dirtyFlag) {
+        lua_getfield(L, 4, k);
+        if (lua_isstring(L, -1))
+        {
+            std::string val(lua_tostring(L, -1));
+            if (val != dst)
+            {
+                dst = std::move(val);
+                dirtyFlag = true;
+            }
+        }
+        else if (lua_isboolean(L, -1) && !lua_toboolean(L, -1))
+        {
+            if (!dst.empty())
+            {
+                dst.clear();
+                dirtyFlag = true;
+            }
+        }
+        lua_pop(L, 1);
+    };
+
+    lua_getfield(L, 4, "quat");
+    if (lua_istable(L, -1) && lua_objlen(L, -1) == 4)
+    {
+        n.quat = Quaternion(field(L, -1, 1), field(L, -1, 2), field(L, -1, 3), field(L, -1, 4));
+        n.quat.normalise();
+        n.useQuaternion = true;
+        n.dirty = true;
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, 4, "uvTransform");
+    if (lua_istable(L, -1) && lua_objlen(L, -1) == 4)
+    {
+        n.uvTransform = Vector4(field(L, -1, 1), field(L, -1, 2), field(L, -1, 3), field(L, -1, 4));
+    }
+    lua_pop(L, 1);
+
+    float ior = n.extra.x, alphaTest = n.extra.y;
+    getNum("ior", ior);
+    getNum("alphaTest", alphaTest);
+    n.extra.x = (std::max)(1.f, (std::min)(2.5f, ior));
+    n.extra.y = (std::max)(0.f, (std::min)(1.f, alphaTest));
+
+    unsigned packedExtra = unsigned((std::max)(0.f, n.extra.z) + 0.5f);
+    float iridescence = float(packedExtra & 31u) / 31.f;
+    float sheenRough = float((packedExtra >> 5) & 31u) / 31.f;
+    float transmission = float((packedExtra >> 10) & 31u) / 31.f;
+    float normalScale = float((packedExtra >> 15) & 31u) / 15.5f;
+    if (packedExtra == 0)
+    {
+        sheenRough = 0.5f;
+        normalScale = 1.f;
+    }
+    getNum("iridescence", iridescence);
+    getNum("sheenRoughness", sheenRough);
+    getNum("transmission", transmission);
+    getNum("normalScale", normalScale);
+    getBool("unlit", n.unlit);
+    getBool("depthWrite", n.depthWrite);
+    getBool("depthTest", n.depthTest);
+    getBool("fog", n.useFog);
+    getBool("useBlockLight", n.useBlockLight);
+
+    float fVal = float(n.billboard);
+    getNum("billboard", fVal);
+    n.billboard = uint8_t((std::max)(0.f, (std::min)(2.f, fVal)));
+
+    fVal = float(n.side);
+    getNum("side", fVal);
+    n.side = uint8_t((std::max)(0.f, (std::min)(3.f, fVal)));
+
+    fVal = float(n.blending);
+    getNum("blending", fVal);
+    n.blending = uint8_t((std::max)(0.f, (std::min)(2.f, fVal)));
+
+    fVal = float(n.renderOrder);
+    getNum("renderOrder", fVal);
+    n.renderOrder = int16_t((std::max)(-32000.f, (std::min)(32000.f, fVal)));
+
+    lua_getfield(L, 4, "layerMask");
+    if (lua_isnumber(L, -1))
+        n.layerMask = optMask(L, -1, n.layerMask);
+    lua_pop(L, 1);
+
+    unsigned pNew =
+        (unsigned((std::max)(0.f, (std::min)(1.f, iridescence)) * 31.f + 0.5f)) |
+        (unsigned((std::max)(0.f, (std::min)(1.f, sheenRough)) * 31.f + 0.5f) << 5) |
+        (unsigned((std::max)(0.f, (std::min)(1.f, transmission)) * 31.f + 0.5f) << 10) |
+        (unsigned((std::max)(0.f, (std::min)(2.f, normalScale)) * 15.5f + 0.5f) << 15) |
+        ((n.unlit ? 1u : 0u) << 20) |
+        ((unsigned(n.billboard) & 3u) << 21);
+    n.extra.z = float(pNew);
+
+    lua_getfield(L, 4, "sheenColor");
+    if (lua_istable(L, -1) && lua_objlen(L, -1) == 3)
+    {
+        unsigned sr = unsigned((std::max)(0.f, (std::min)(1.f, field(L, -1, 1))) * 31.f + 0.5f);
+        unsigned sg = unsigned((std::max)(0.f, (std::min)(1.f, field(L, -1, 2))) * 31.f + 0.5f);
+        unsigned sb = unsigned((std::max)(0.f, (std::min)(1.f, field(L, -1, 3))) * 31.f + 0.5f);
+        n.extra.w = float((sr | (sg << 5) | (sb << 10)) + 1u);
+    }
+    else if (lua_isboolean(L, -1) && !lua_toboolean(L, -1))
+    {
+        n.extra.w = 0.f;
+    }
+    lua_pop(L, 1);
+
+    getStr("colorMap", n.colorMapPath, n.texturesDirty);
+    getStr("normalMap", n.normalMapPath, n.texturesDirty);
+    getStr("ormMap", n.ormMapPath, n.texturesDirty);
+    getStr("emissiveMap", n.emissiveMapPath, n.texturesDirty);
+
+    n.dirty = true;
+    return 0;
+}
+
+int setInstances(lua_State *L, Node &n)
+{
+    // instances(handle, nodeId, count, flatData)
+    // flatData has count * 16 floats: 3x4 affine row-major (x4, y4, z4) + rgba (4)
+    unsigned count = unsigned((std::max)(0.f, number(L, 4)));
+    if (count == 0)
+    {
+        n.instanced.reset();
+        n.dirty = true;
+        return 0;
+    }
+    if (count > 65535)
+        return luaL_error(L, "Scene3D: instanced count limit 65535");
+    unsigned len = length(L, 5);
+    if (len != count * 16)
+        return luaL_error(L, "Scene3D: instances expects 16 floats per instance");
+    if (!n.instanced)
+        n.instanced.reset(new InstancedData);
+    auto &rows = n.instanced->rows;
+    rows.resize(count);
+    for (unsigned i = 0; i < count; ++i)
+    {
+        unsigned b = i * 16 + 1;
+        auto &r = rows[i];
+        r.x = {field(L, 5, b), field(L, 5, b + 1), field(L, 5, b + 2), field(L, 5, b + 3)};
+        r.y = {field(L, 5, b + 4), field(L, 5, b + 5), field(L, 5, b + 6), field(L, 5, b + 7)};
+        r.z = {field(L, 5, b + 8), field(L, 5, b + 9), field(L, 5, b + 10), field(L, 5, b + 11)};
+        r.tint = {field(L, 5, b + 12), field(L, 5, b + 13), field(L, 5, b + 14), field(L, 5, b + 15)};
+    }
+    n.instanced->boundsDirty = true;
+    n.dirty = true;
+    return 0;
+}
+
 int animate(lua_State *L, Node &n)
 {
     auto count = length(L, 4);
+    const int layer = int(optNumber(L, 10, 0.f));
+    const bool clearAll = lua_isnoneornil(L, 10);
     if (count == 0)
     {
-        n.motion.reset();
+        if (clearAll)
+            n.motions.clear();
+        else
+            n.motions.erase(std::remove_if(n.motions.begin(), n.motions.end(),
+                                           [layer](const Motion &m) { return m.layer == layer; }),
+                            n.motions.end());
         return 0;
     }
     const float duration = number(L, 5), speed = number(L, 6), phase = number(L, 7), fade = number(L, 8);
-    if (duration <= 0 || speed <= 0 || phase < 0 || phase > 1 || fade < 0 || count > 9)
+    if (duration <= 0 || speed <= 0 || phase < 0 || phase > 1 || fade < 0 || count > 24)
         return luaL_error(L, "Scene3D: invalid playback");
+
+    uint8_t loopMode = LOOP_ONCE;
+    if (lua_isboolean(L, 9))
+        loopMode = lua_toboolean(L, 9) ? LOOP_REPEAT : LOOP_ONCE;
+    else if (lua_isnumber(L, 9))
+        loopMode = uint8_t((std::max)(0, (std::min)(2, int(lua_tonumber(L, 9)))));
+
+    const bool additive = !lua_isnoneornil(L, 11) && lua_toboolean(L, 11) != 0;
+    const uint32_t token = uint32_t((std::max)(0.f, optNumber(L, 12, 0.f)));
+
+    Motion m;
+    m.layer = layer;
+    m.token = token;
+    m.duration = duration;
+    m.speed = speed;
+    m.time = phase * duration;
+    m.loopMode = loopMode;
+    m.fade = fade;
+    m.additive = additive;
+
     for (unsigned i = 1; i <= count; ++i)
     {
         lua_rawgeti(L, 4, i);
         unsigned size = length(L, -1);
         if (size < 3 || size > 65536)
             return luaL_error(L, "Scene3D: expected two or more keyframes");
-        index(L, field(L, -1, 1), 9);
-        for (unsigned k = 2; k <= size; ++k)
-            field(L, -1, k);
-        lua_pop(L, 1);
-    }
-    n.motion.reset(new Motion);
-    auto &m = *n.motion;
-    m.duration = duration;
-    m.speed = speed;
-    m.time = phase * duration;
-    m.loop = lua_toboolean(L, 9) != 0;
-    m.fade = fade;
-    for (unsigned i = 1; i <= count; ++i)
-    {
-        lua_rawgeti(L, 4, i);
-        int channel = int(field(L, -1, 1)) - 1;
+        int channel = int(index(L, field(L, -1, 1), 19)) - 1;
         Track track;
         track.channel = channel;
-        track.start = n.pose[channel];
-        unsigned size = length(L, -1);
+        if (channel >= 0 && channel < 9)
+            track.start = n.pose[channel];
+        else if (channel == 9)
+            track.startQuat = n.useQuaternion ? n.quat : Quaternion(n.local);
+        else if (channel >= 13 && channel <= 16)
+            track.start = n.color[channel - 13];
+        else if (channel == 17)
+            track.start = n.emissiveIntensity;
+        else if (channel == 18)
+            track.start = n.enabled ? 1.f : 0.f;
+
+        // Optional metadata on track table: track.interp, track.times
+        lua_getfield(L, -1, "interp");
+        if (lua_isnumber(L, -1))
+            track.interp = uint8_t((std::max)(0, (std::min)(3, int(lua_tonumber(L, -1)))));
+        lua_pop(L, 1);
+
+        lua_getfield(L, -1, "times");
+        if (lua_istable(L, -1))
+        {
+            unsigned tn = length(L, -1);
+            track.times.reserve(tn);
+            for (unsigned tk = 1; tk <= tn; ++tk)
+                track.times.push_back(field(L, -1, tk));
+        }
+        lua_pop(L, 1);
+
+        track.keys.reserve(size - 1);
         for (unsigned k = 2; k <= size; ++k)
             track.keys.push_back(field(L, -1, k));
         m.tracks.push_back(std::move(track));
         lua_pop(L, 1);
+    }
+
+    // Replace existing motion on same layer
+    auto it = std::find_if(n.motions.begin(), n.motions.end(),
+                           [layer](const Motion &existing) { return existing.layer == layer; });
+    if (it != n.motions.end())
+        *it = std::move(m);
+    else
+    {
+        n.motions.push_back(std::move(m));
+        std::stable_sort(n.motions.begin(), n.motions.end(),
+                         [](const Motion &a, const Motion &b) { return a.layer < b.layer; });
     }
     n.dirty = true;
     return 0;
@@ -226,7 +520,7 @@ int skin(lua_State *L, Scene &s, unsigned id)
         float sum = 0;
         for (unsigned k = 1; k < len; k += 2)
         {
-            auto joint = index(L, field(L, 5, k), s.nodes.size() - 1);
+            auto joint = index(L, field(L, 5, k), unsigned(s.nodes.size() - 1));
             float w = field(L, 5, k + 1);
             if (w < 0 || s.nodes[joint].parent < 0)
                 return luaL_error(L, "Scene3D: bad weight or joint");
@@ -236,7 +530,7 @@ int skin(lua_State *L, Scene &s, unsigned id)
             return luaL_error(L, "Scene3D: weights must sum to one");
         lua_pop(L, 1);
     }
-    s.update(0);
+    s.update(0, false);
     if (n.skin)
         s.batches.clear();
     n.skin.reset(new Skin);
@@ -291,8 +585,32 @@ int dispatch(lua_State *L)
     }
     if (!strcmp(op, "geometry"))
         return geometry(L, s);
+    if (!strcmp(op, "disposeGeometry"))
+    {
+        s.disposeGeometry(index(L, number(L, 3), 65536));
+        return 0;
+    }
     if (!strcmp(op, "sync"))
         return sync(L, s);
+    if (!strcmp(op, "setOrigin"))
+    {
+        s.origin = vectorAt(L, 3);
+        return 0;
+    }
+    if (!strcmp(op, "follow"))
+    {
+        if (lua_isnoneornil(L, 3) || (lua_isstring(L, 3) && !*lua_tostring(L, 3)))
+        {
+            s.followObject.clear();
+            s.followOffset = Vector3::ZERO;
+        }
+        else
+        {
+            s.followObject = luaL_checkstring(L, 3);
+            s.followOffset = Vector3(optNumber(L, 4, 0.f), optNumber(L, 5, 0.f), optNumber(L, 6, 0.f));
+        }
+        return 0;
+    }
     if (!strcmp(op, "pause"))
     {
         s.paused = lua_toboolean(L, 3) != 0;
@@ -302,7 +620,7 @@ int dispatch(lua_State *L)
     {
         float dt = number(L, 3);
         if (dt >= 0)
-            s.update(dt);
+            s.update(dt, true);
         return 0;
     }
     if (!strcmp(op, "lamp"))
@@ -316,6 +634,15 @@ int dispatch(lua_State *L)
         lamp.radius = radius;
         lamp.position = pos;
         lamp.color = color;
+        if (slot <= Scene::MAX_LIGHTS)
+        {
+            auto &lt = s.lights[slot - 1];
+            lt.radius = radius;
+            lt.position = pos;
+            lt.color = color;
+            lt.nodeId = 0;
+            lt.type = (color.x + color.y + color.z) > 0.f ? 1 : 0;
+        }
         return 0;
     }
     if (!strcmp(op, "lamps"))
@@ -324,7 +651,6 @@ int dispatch(lua_State *L)
         unsigned fields = length(L, 3);
         if (fields % 7 || fields > Scene::MaxPointLights * 7)
             return luaL_error(L, "Scene3D: invalid point light array");
-        // Reuse both vectors. A binding error leaves the active lights intact.
         s.pendingLamps.resize(fields / 7);
         for (unsigned i = 0; i < fields; i += 7)
         {
@@ -338,6 +664,63 @@ int dispatch(lua_State *L)
         if (s.pendingLamps.size() < 4)
             s.pendingLamps.resize(4);
         s.lamps.swap(s.pendingLamps);
+        for (unsigned slot = 0; slot < Scene::MAX_LIGHTS; ++slot)
+        {
+            auto &lt = s.lights[slot];
+            if (lt.type == 2 || lt.type == 3)
+                continue;
+            if (slot < s.lamps.size() && (s.lamps[slot].color.x + s.lamps[slot].color.y + s.lamps[slot].color.z) > 0.f)
+            {
+                lt.type = 1;
+                lt.nodeId = 0;
+                lt.position = s.lamps[slot].position;
+                lt.color = s.lamps[slot].color;
+                lt.radius = s.lamps[slot].radius;
+            }
+            else
+            {
+                lt.type = 0;
+                lt.nodeId = 0;
+                lt.color = Vector3::ZERO;
+            }
+        }
+        return 0;
+    }
+    if (!strcmp(op, "light"))
+    {
+        // light(handle, slot, type, nodeId, px, py, pz, dx, dy, dz, r, g, b, radius, angle, penumbra)
+        const unsigned slot = index(L, number(L, 3), Scene::MAX_LIGHTS);
+        const int ltype = int(number(L, 4));
+        if (ltype < 0 || ltype > 3)
+            return luaL_error(L, "Scene3D: invalid light type");
+        auto &lt = s.lights[slot - 1];
+        lt.type = uint8_t(ltype);
+        if (ltype == 0)
+        {
+            lt.color = Vector3::ZERO;
+            lt.nodeId = 0;
+            if (slot <= s.lamps.size())
+                s.lamps[slot - 1].color = Vector3::ZERO;
+            return 0;
+        }
+        const unsigned nodeId = unsigned((std::max)(0.f, optNumber(L, 5, 0.f)));
+        lt.nodeId = nodeId;
+        lt.position = Vector3(optNumber(L, 6, 0.f), optNumber(L, 7, 0.f), optNumber(L, 8, 0.f));
+        lt.direction = Vector3(optNumber(L, 9, 0.f), optNumber(L, 10, -1.f), optNumber(L, 11, 0.f));
+        lt.color = Vector3(optNumber(L, 12, 1.f), optNumber(L, 13, 1.f), optNumber(L, 14, 1.f));
+        lt.radius = (std::max)(.001f, optNumber(L, 15, 10.f));
+        lt.angle = (std::max)(.01f, (std::min)(1.56f, optNumber(L, 16, 0.785398f)));
+        lt.penumbra = (std::max)(0.f, (std::min)(1.f, optNumber(L, 17, 0.25f)));
+        if (ltype == 1)
+        {
+            if (slot > s.lamps.size())
+                s.lamps.resize(slot);
+            s.lamps[slot - 1] = {lt.position, lt.color, lt.radius};
+        }
+        else if (slot <= s.lamps.size())
+        {
+            s.lamps[slot - 1].color = Vector3::ZERO;
+        }
         return 0;
     }
     if (!strcmp(op, "environment"))
@@ -366,6 +749,24 @@ int dispatch(lua_State *L)
         }
         return 1;
     }
+    if (!strcmp(op, "events"))
+    {
+        lua_createtable(L, int(s.events.size()), 0);
+        int i = 0;
+        for (const auto &ev : s.events)
+        {
+            lua_createtable(L, 3, 0);
+            lua_pushinteger(L, ev.nodeId);
+            lua_rawseti(L, -2, 1);
+            lua_pushinteger(L, ev.token);
+            lua_rawseti(L, -2, 2);
+            lua_pushinteger(L, ev.kind);
+            lua_rawseti(L, -2, 3);
+            lua_rawseti(L, -2, ++i);
+        }
+        s.events.clear();
+        return 1;
+    }
     if (!strcmp(op, "geometryLOD"))
     {
         s.geometryLOD = lua_toboolean(L, 3) != 0;
@@ -390,11 +791,13 @@ int dispatch(lua_State *L)
     {
         auto p = vectorAt(L, 3), d = vectorAt(L, 6);
         float distance = number(L, 9);
+        uint32_t layerMask = optMask(L, 10, 0xffffffffu);
+        unsigned subtree = unsigned((std::max)(0.f, optNumber(L, 11, 0.f)));
         if (d.normalise() < 1e-8f)
             return 0;
-        s.update(0);
+        s.update(0, false);
         Vector3 normal;
-        int hit = s.ray(p, d, distance, normal);
+        int hit = s.ray(p, d, distance, normal, layerMask, subtree);
         if (!hit)
             return 0;
         lua_pushinteger(L, hit);
@@ -403,31 +806,117 @@ int dispatch(lua_State *L)
         result(L, normal);
         return 8;
     }
-    auto id = index(L, number(L, 3), s.nodes.size() - 1);
+    if (!strcmp(op, "rayAll"))
+    {
+        auto p = vectorAt(L, 3), d = vectorAt(L, 6);
+        float distance = number(L, 9);
+        uint32_t layerMask = optMask(L, 10, 0xffffffffu);
+        unsigned subtree = unsigned((std::max)(0.f, optNumber(L, 11, 0.f)));
+        lua_createtable(L, 0, 0);
+        if (d.normalise() < 1e-8f)
+            return 1;
+        s.update(0, false);
+        auto hits = s.rayAll(p, d, distance, layerMask, subtree);
+        int idx = 0;
+        for (const auto &h : hits)
+        {
+            lua_createtable(L, 8, 0);
+            lua_pushinteger(L, h.id); lua_rawseti(L, -2, 1);
+            lua_pushnumber(L, h.distance); lua_rawseti(L, -2, 2);
+            lua_pushnumber(L, h.point.x); lua_rawseti(L, -2, 3);
+            lua_pushnumber(L, h.point.y); lua_rawseti(L, -2, 4);
+            lua_pushnumber(L, h.point.z); lua_rawseti(L, -2, 5);
+            lua_pushnumber(L, h.normal.x); lua_rawseti(L, -2, 6);
+            lua_pushnumber(L, h.normal.y); lua_rawseti(L, -2, 7);
+            lua_pushnumber(L, h.normal.z); lua_rawseti(L, -2, 8);
+            lua_rawseti(L, -2, ++idx);
+        }
+        return 1;
+    }
+    auto id = index(L, number(L, 3), unsigned(s.nodes.size() - 1));
     if (s.nodes[id].parent == -2)
         return luaL_error(L, "Scene3D: disposed node");
     auto &n = s.nodes[id];
+    if (!strcmp(op, "meta"))
+    {
+        s.finishesDirty = true;
+        return nodeMeta(L, n);
+    }
+    if (!strcmp(op, "instances"))
+        return setInstances(L, n);
     if (!strcmp(op, "animate"))
         return animate(L, n);
+    if (!strcmp(op, "seek"))
+    {
+        float seconds = (std::max)(0.f, number(L, 4));
+        const bool allLayers = lua_isnoneornil(L, 5);
+        const int layer = int(optNumber(L, 5, 0.f));
+        for (auto &m : n.motions)
+            if (allLayers || m.layer == layer)
+                m.time = seconds;
+        n.dirty = true;
+        s.update(0, false);
+        return 0;
+    }
+    if (!strcmp(op, "playing"))
+    {
+        if (lua_isnoneornil(L, 4))
+            lua_pushboolean(L, !n.motions.empty());
+        else
+        {
+            int layer = int(number(L, 4));
+            bool found = false;
+            for (const auto &m : n.motions)
+                if (m.layer == layer)
+                    found = true;
+            lua_pushboolean(L, found);
+        }
+        return 1;
+    }
     if (!strcmp(op, "skin"))
         return skin(L, s, id);
     if (!strcmp(op, "pose"))
     {
         for (float v : n.pose)
             lua_pushnumber(L, v);
-        return 9;
+        if (n.useQuaternion)
+        {
+            lua_pushnumber(L, n.quat.x);
+            lua_pushnumber(L, n.quat.y);
+            lua_pushnumber(L, n.quat.z);
+            lua_pushnumber(L, n.quat.w);
+        }
+        else
+        {
+            Matrix4 rot;
+            ParaMatrixRotationRollPitchYaw(&rot, n.pose[5], n.pose[3], n.pose[4]);
+            Quaternion q(rot);
+            q.normalise();
+            lua_pushnumber(L, q.x);
+            lua_pushnumber(L, q.y);
+            lua_pushnumber(L, q.z);
+            lua_pushnumber(L, q.w);
+        }
+        return 13;
     }
     if (!strcmp(op, "bounds"))
     {
-        s.update(0);
+        s.update(0, false);
         result(L, n.bounds.lo);
         result(L, n.bounds.hi);
         return 6;
     }
     if (!strcmp(op, "world"))
     {
-        s.update(0);
+        s.update(0, false);
         result(L, vectorAt(L, 4) * n.world);
+        return 3;
+    }
+    if (!strcmp(op, "worldToLocal"))
+    {
+        s.update(0, false);
+        Matrix4 inv = n.world.inverse();
+        result(L, vectorAt(L, 4) * inv);
         return 3;
     }
     return luaL_error(L, "Scene3D: unknown operation");

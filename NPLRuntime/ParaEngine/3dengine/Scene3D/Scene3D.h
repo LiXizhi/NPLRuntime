@@ -15,18 +15,18 @@ inline void Clear()
 inline void Invalidate()
 {
 }
-inline void Advance(double)
+inline void Advance(double, bool = true)
 {
 }
-inline void Draw(bool, bool)
+inline void Draw(bool, bool, bool = true)
 {
 }
 #else
 void Register(lua_State *);
 void Clear();
 void Invalidate();
-void Advance(double seconds);
-void Draw(bool shadow, bool transparent);
+void Advance(double seconds, bool primaryViewport = true);
+void Draw(bool shadow, bool transparent, bool primaryViewport = true);
 #endif
 } // namespace Scene3D
 } // namespace ParaEngine

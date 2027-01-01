@@ -2462,7 +2462,9 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 
 	CAutoCamera* pCamera = (CAutoCamera*)GetCurrentCamera();
 	sceneState.dTimeDelta = dTimeDelta;
-	Scene3D::Advance(dTimeDelta);
+	auto* activeViewport = CGlobals::GetViewportManager() ? CGlobals::GetViewportManager()->GetActiveViewPort() : nullptr;
+	const bool primaryScene3DViewport = !activeViewport || activeViewport->GetRenderTarget() == nullptr;
+	Scene3D::Advance(dTimeDelta, primaryScene3DViewport);
 	auto* app = CGlobals::GetApp();
 	if (m_characterBudget.UsesHaqiPreset())
 	{
@@ -2673,7 +2675,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	- Biped list: sorted by primary asset. In mesh report, it will display "Biped:%d". Their bounding boxes will be rendered as green boxes.
 	*/
 	m_pBlockWorldClient->PrepareDeferredPoints();
-	Scene3D::Draw(false, false);
+	Scene3D::Draw(false, false, primaryScene3DViewport);
 	sceneState.collectBMaxGlass = true;
 	int nMeshRendered = 0;
 	{
@@ -2854,7 +2856,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	}
 
 	//////////////////////////////////////////////////////////////////////////
-	Scene3D::Draw(false, true);
+	Scene3D::Draw(false, true, primaryScene3DViewport);
 	// render translucent face groups.
 	if (!sceneState.GetFaceGroups()->IsEmpty())
 	{
@@ -4311,7 +4313,8 @@ void CSceneObject::RenderShadowMap()
 
 		// Drawing Render list with Instancing
 		RenderShadowList(sceneState.listShadowCasters, sceneState);
-		Scene3D::Draw(true, false);
+		auto* activeShadowVP = CGlobals::GetViewportManager() ? CGlobals::GetViewportManager()->GetActiveViewPort() : nullptr;
+		Scene3D::Draw(true, false, !activeShadowVP || activeShadowVP->GetRenderTarget() == nullptr);
 
 		sceneState.dTimeDelta = oldDelta;
 		sceneState.SetShadowPass(false);
