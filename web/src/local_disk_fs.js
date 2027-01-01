@@ -71,6 +71,9 @@
         patchedMemfs: false,
         fsOrigin: window.location.origin,
         resolvedRoot: "",
+        worldRoot: "",
+        worldMount: "",
+        resolvedWorldMount: "",
         searchpath: "",
         revisions: new Map(),
         deferredEntries: [],
@@ -93,6 +96,8 @@
             encodeURIComponent(state.resolvedRoot) +
             "&path=" +
             encodeURIComponent(relPath) +
+            (state.worldRoot ? "&worldroot=" + encodeURIComponent(state.worldRoot) : "") +
+            (state.worldMount ? "&worldmount=" + encodeURIComponent(state.worldMount) : "") +
             (state.revisions.has(relPath) ? "&rev=" + encodeURIComponent(state.revisions.get(relPath)) : "")
         );
     }
@@ -413,9 +418,12 @@
         await Promise.all(runners);
     }
 
-    function shouldBatchPrestageScript(relPath, size) {
+    function shouldBatchPrestageScript(relPath, size, worldPrefixLower) {
         if (size <= 0 || size > 128 * 1024) return false;
         const lower = relPath.toLowerCase();
+        if (worldPrefixLower && lower.startsWith(worldPrefixLower + "/")) {
+            return lower.endsWith(".lua") || lower.endsWith(".npl") || lower.endsWith(".xml") || lower.endsWith(".html") || lower.endsWith(".json") || lower.endsWith(".txt");
+        }
         if (!lower.startsWith("script/") && !lower.startsWith("mod/")) return false;
         return lower.endsWith(".lua") || lower.endsWith(".npl") || lower.endsWith(".xml");
     }
@@ -463,10 +471,13 @@
             // Storage can be disabled or evicted between launches.
         }
         if (!buf) {
+            const batchPayload = { root: state.resolvedRoot, paths: relPaths };
+            if (state.worldRoot) batchPayload.worldroot = state.worldRoot;
+            if (state.worldMount) batchPayload.worldmount = state.worldMount;
             const res = await fetch(state.fsOrigin + "/fs/batch", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ root: state.resolvedRoot, paths: relPaths }),
+                body: JSON.stringify(batchPayload),
                 cache: "no-store",
             });
             if (!res.ok) return false;
@@ -542,19 +553,25 @@
 
         const rawSearchRoot = getQueryParam("searchroot");
         const rawSearchPath = getQueryParam("searchpath");
-        const rawWorld = getQueryParam("world").replace(/\\/g, "/").replace(/^\/+/, "");
+        const rawWorldRoot = getQueryParam("worldroot");
+        const rawWorldMount = getQueryParam("worldmount").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+        const rawWorld = getQueryParam("world").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
         const effectiveSearchPath =
             rawSearchPath && rawWorld && !/^https?:/i.test(rawWorld)
                 ? rawSearchPath + "," + rawWorld
                 : rawSearchPath;
         state.searchpath = effectiveSearchPath;
+        state.worldRoot = rawWorldRoot;
+        state.worldMount = rawWorldMount;
 
         const manifestUrl =
             state.fsOrigin +
             "/fs/manifest?revisions=1&root=" +
             encodeURIComponent(rawSearchRoot) +
             "&searchpath=" +
-            encodeURIComponent(effectiveSearchPath);
+            encodeURIComponent(effectiveSearchPath) +
+            (rawWorldRoot ? "&worldroot=" + encodeURIComponent(rawWorldRoot) : "") +
+            (rawWorldMount ? "&worldmount=" + encodeURIComponent(rawWorldMount) : "");
 
         const t0 = performance.now();
         let manifest;
@@ -573,6 +590,12 @@
         }
 
         state.resolvedRoot = manifest.root || rawSearchRoot;
+        if (manifest.worldMount) {
+            state.resolvedWorldMount = String(manifest.worldMount).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+        } else if (rawWorldMount) {
+            state.resolvedWorldMount = rawWorldMount;
+        }
+        const rawWorldLower = rawWorld ? rawWorld.toLowerCase() : "";
         const entries = Array.isArray(manifest.entries) ? manifest.entries : [];
         state.stats.manifestEntries = entries.length;
 
@@ -598,7 +621,7 @@
             } else if (
                 scriptBatchCount < maxScriptBatchFiles &&
                 scriptBatchBytes + size <= maxScriptBatchBytes &&
-                shouldBatchPrestageScript(relPath, size)
+                shouldBatchPrestageScript(relPath, size, rawWorldLower)
             ) {
                 bootBatchEntries.push(entry);
                 scriptBatchBytes += size;
@@ -799,10 +822,13 @@
         if (!state.deferredEntries.length) return;
         const list = state.deferredEntries.splice(0, state.deferredEntries.length);
         let merged = 0;
+        const extMountPrefix = state.resolvedWorldMount ? (state.resolvedWorldMount.toLowerCase() + "/") : "";
         for (let i = 0; i < list.length; i++) {
             const [relPath, size, mtimeMs, preloadedBytes] = list[i];
-            // Do not overwrite valid user-saved files already restored from IDBFS
-            const node = registerEntryNode(relPath, size, mtimeMs, false, preloadedBytes);
+            // Always refresh externally mounted dev worlds from disk so live code edits appear on reload;
+            // keep IDBFS user-saved files intact for regular /worlds/DesignHouse and /Database paths.
+            const overwrite = extMountPrefix !== "" && relPath.toLowerCase().startsWith(extMountPrefix);
+            const node = registerEntryNode(relPath, size, mtimeMs, overwrite, preloadedBytes);
             if (node) merged += 1;
         }
         console.log(`[local_disk_fs] Merged ${merged} local disk entries into IDBFS (/worlds, /Database, /apps)`);

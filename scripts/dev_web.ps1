@@ -15,6 +15,9 @@ param(
     [string]$SearchPath = "script/",
     [string]$ProjectId = "530",
     [string]$World = "",
+    [string]$WorldRoot = "",
+    [string]$WorldMount = "worlds/DemoWorlds",
+    [string]$PortalDir = "",
     [string]$EntryPage = "keepwork/local.html",
     [int]$Port = 8088,
     [string]$BindHost = "127.0.0.1",
@@ -115,7 +118,13 @@ if ($Action -in @("serve", "run", "all")) {
     if (Test-LocalPortListening -TargetHost $BindHost -TargetPort $Port) {
         Write-Host "[dev_web.ps1] Server already running at http://${BindHost}:${Port} - reusing active instance."
         Write-Host "  Target URL: $launchUrl"
-        if ($shouldOpen) {
+        if ($WorldRoot) {
+        $pyArgs += @("--worldroot", $WorldRoot.TrimEnd('/'), "--worldmount", $WorldMount)
+    }
+    if ($PortalDir) {
+        $pyArgs += @("--portal-dir", $PortalDir.TrimEnd('/'))
+    }
+    if ($shouldOpen) {
             Write-Host "  Opening browser: $launchUrl"
             Start-Process $launchUrl | Out-Null
         }
@@ -130,6 +139,12 @@ if ($Action -in @("serve", "run", "all")) {
         "--host", $BindHost,
         "--searchroot", $effectiveRoot.TrimEnd('/')
     )
+    if ($WorldRoot) {
+        $pyArgs += @("--worldroot", $WorldRoot.TrimEnd('/'), "--worldmount", $WorldMount)
+    }
+    if ($PortalDir) {
+        $pyArgs += @("--portal-dir", $PortalDir.TrimEnd('/'))
+    }
     if ($shouldOpen) {
         $pyArgs += @("--open-url", $launchUrl)
     }

@@ -512,11 +512,12 @@ def detect_macos_assets_fallback(root_real: str) -> str:
     return ""
 
 
-def build_disk_manifest(root_real: str, prefixes, fallback_font_path: str, latin_fonts: dict = None, revisions=False):
+def build_disk_manifest(root_real: str, prefixes, fallback_font_path: str, latin_fonts: dict = None, revisions=False, world_root_real: str = "", world_mount: str = "worlds/DemoWorlds"):
     entries = []
     seen_lower = set()
+    world_mount_norm = normalize_rel_path(world_mount or "worlds/DemoWorlds").rstrip("/")
 
-    def walk_dir(abs_dir: str, rel_prefix: str, depth: int):
+    def walk_dir(abs_dir: str, rel_prefix: str, depth: int, allow_external_world: bool = False):
         try:
             scandir_it = os.scandir(abs_dir)
         except OSError:
@@ -539,12 +540,14 @@ def build_disk_manifest(root_real: str, prefixes, fallback_font_path: str, latin
                     script_build = name_lower == "build" and rel_posix.lower().startswith("script/")
                     if name.startswith(".") or (name_lower in EXCLUDED_DIR_NAMES and not script_build):
                         continue
-                    if depth == 0 and name_lower in EXCLUDED_TOP_LEVEL_DIRS:
+                    if not allow_external_world and depth == 0 and name_lower in EXCLUDED_TOP_LEVEL_DIRS:
                         continue
-                    if depth == 1 and rel_prefix.lower() == "database" and name_lower in EXCLUDED_DATABASE_SUBDIRS:
+                    if allow_external_world and name_lower in ("dist", "backups", "stats", "temp"):
+                        continue
+                    if not allow_external_world and depth == 1 and rel_prefix.lower() == "database" and name_lower in EXCLUDED_DATABASE_SUBDIRS:
                         continue
                     # Prune directory early if prefixes are active and neither inside nor ancestor of a prefix/core dir
-                    if prefixes is not None and not is_core_runtime_rel(rel_posix + "/x"):
+                    if prefixes is not None and not (not allow_external_world and is_core_runtime_rel(rel_posix + "/x")):
                         rel_lower = rel_posix.lower()
                         can_match = False
                         for p in prefixes:
@@ -552,9 +555,9 @@ def build_disk_manifest(root_real: str, prefixes, fallback_font_path: str, latin
                             if rel_lower == pl or rel_lower.startswith(pl + "/") or pl.startswith(rel_lower + "/"):
                                 can_match = True
                                 break
-                        if not can_match and not rel_lower.startswith("worlds"):
+                        if not can_match and (allow_external_world or not rel_lower.startswith("worlds")):
                             continue
-                    walk_dir(entry.path, rel_posix, depth + 1)
+                    walk_dir(entry.path, rel_posix, depth + 1, allow_external_world=allow_external_world)
                 else:
                     if name_lower in EXCLUDED_FILE_NAMES:
                         continue
@@ -576,6 +579,8 @@ def build_disk_manifest(root_real: str, prefixes, fallback_font_path: str, latin
                     seen_lower.add(rel_posix.lower())
                     entries.append(manifest_entry(rel_posix, st, revisions))
 
+    if world_root_real and world_mount_norm:
+        walk_dir(world_root_real, world_mount_norm, 0, allow_external_world=True)
     walk_dir(root_real, "", 0)
     entries.extend(cached_asset_entries(root_real, revisions))
     fallback_assets = detect_macos_assets_fallback(root_real)
@@ -603,10 +608,13 @@ def build_disk_manifest(root_real: str, prefixes, fallback_font_path: str, latin
 
 
 class ServerConfig:
-    def __init__(self, root: str, engine_dir: str, default_searchroot: str, font_file: str, allow_lan_fs: bool, enable_coep: bool = False, latin_fonts: dict = None):
+    def __init__(self, root: str, engine_dir: str, default_searchroot: str, font_file: str, allow_lan_fs: bool, enable_coep: bool = False, latin_fonts: dict = None, default_worldroot: str = "", world_mount: str = "worlds/DemoWorlds", portal_dir: str = ""):
         self.root = root
         self.engine_dir = engine_dir
         self.default_searchroot = default_searchroot
+        self.default_worldroot = default_worldroot
+        self.world_mount = normalize_rel_path(world_mount or "worlds/DemoWorlds").rstrip("/")
+        self.portal_dir = portal_dir
         self.font_file = font_file
         self.latin_fonts = {k.lower(): v for k, v in (latin_fonts or {}).items()}
         self.latin_fonts_display = dict(latin_fonts or {})
@@ -712,6 +720,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return ""
         return root_real
 
+    def _resolve_request_worldroot(self, query_params) -> tuple:
+        raw_wroot = (query_params.get("worldroot", [""])[0] or "").strip()
+        raw_mount = (query_params.get("worldmount", [""])[0] or "").strip()
+        mount_norm = normalize_rel_path(raw_mount or self.server_config.world_mount or "worlds/DemoWorlds").rstrip("/")
+        if raw_wroot:
+            translated = translate_cross_os_path(raw_wroot)
+            wroot_real = os.path.realpath(translated) if translated else ""
+        else:
+            wroot_real = self.server_config.default_worldroot
+        if wroot_real and not is_safe_searchroot(wroot_real):
+            return "", mount_norm
+        return wroot_real, mount_norm
+
     def _handle_fs_manifest(self, query_params):
         if not self._check_fs_access():
             return
@@ -722,6 +743,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 "error": "Valid searchroot directory not found. Pass ?searchroot=C:/Paracraft/ in the URL.",
             })
             return
+        world_root_real, world_mount = self._resolve_request_worldroot(query_params)
         raw_searchpath = (query_params.get("searchpath", [""])[0] or "").strip()
         prefixes = parse_searchpath_prefixes(raw_searchpath)
         entries = build_disk_manifest(
@@ -730,19 +752,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.server_config.font_file,
             self.server_config.latin_fonts_display,
             revisions=query_params.get("revisions") == ["1"],
+            world_root_real=world_root_real,
+            world_mount=world_mount,
         )
         display_root = root_real.replace("\\", "/")
         if not display_root.endswith("/"):
             display_root += "/"
-        self._send_json(200, {
+        payload = {
             "ok": True,
             "root": display_root,
             "searchpath": raw_searchpath,
             "count": len(entries),
             "entries": entries,
-        }, compress_gzip=True)
+        }
+        if world_root_real and world_mount:
+            display_wroot = world_root_real.replace("\\", "/")
+            if not display_wroot.endswith("/"):
+                display_wroot += "/"
+            payload["worldRoot"] = display_wroot
+            payload["worldMount"] = world_mount
+        self._send_json(200, payload, compress_gzip=True)
 
-    def _resolve_target_file(self, root_real: str, rel_norm: str) -> str:
+    def _resolve_target_file(self, root_real: str, rel_norm: str, world_root_real: str = "", world_mount: str = "") -> str:
+        if world_root_real and world_mount:
+            mount_lower = world_mount.lower().rstrip("/")
+            rel_lower = rel_norm.lower()
+            if rel_lower.startswith(mount_lower + "/"):
+                sub_rel = rel_norm[len(mount_lower) + 1:]
+                ext_hit = resolve_path_case_insensitive(world_root_real, sub_rel)
+                if ext_hit and os.path.isfile(ext_hit):
+                    return ext_hit
         target_file = resolve_path_case_insensitive(root_real, rel_norm)
         if not target_file:
             fallback_assets = detect_macos_assets_fallback(root_real)
@@ -785,10 +824,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         merged_query = dict(query_params)
         if payload.get("root") and not merged_query.get("root"):
             merged_query["root"] = [str(payload["root"])]
+        if payload.get("worldroot") and not merged_query.get("worldroot"):
+            merged_query["worldroot"] = [str(payload["worldroot"])]
+        if payload.get("worldmount") and not merged_query.get("worldmount"):
+            merged_query["worldmount"] = [str(payload["worldmount"])]
         root_real = self._resolve_request_root(merged_query)
         if not root_real:
             self._send_json(404, {"ok": False, "error": "Invalid or missing root parameter"})
             return
+        world_root_real, world_mount = self._resolve_request_worldroot(merged_query)
 
         req_paths = payload.get("paths")
         if not isinstance(req_paths, list) or len(req_paths) > 4096:
@@ -804,7 +848,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             rel_norm = normalize_rel_path(raw_rel)
             if not rel_norm:
                 continue
-            target_file = self._resolve_target_file(root_real, rel_norm)
+            target_file = self._resolve_target_file(root_real, rel_norm, world_root_real, world_mount)
             if not target_file:
                 continue
             try:
@@ -849,7 +893,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": "Invalid relative path"})
             return
 
-        target_file = self._resolve_target_file(root_real, rel_norm)
+        world_root_real, world_mount = self._resolve_request_worldroot(query_params)
+        target_file = self._resolve_target_file(root_real, rel_norm, world_root_real, world_mount)
 
         if not target_file:
             self._send_json(404, {"ok": False, "error": f"File not found: {rel_norm}"})
@@ -1019,6 +1064,52 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(body)
             return True
 
+        # Optional static demo showcase portal mounted at /demos/
+        if self.server_config and self.server_config.portal_dir and self.command in ("GET", "HEAD"):
+            if url_path == "/demos":
+                self.send_response(302)
+                self.send_header("Location", "/demos/")
+                self.end_headers()
+                return True
+            if url_path == "/demos/runtime-info.json":
+                sr = self.server_config.default_searchroot.replace("\\", "/")
+                if sr and not sr.endswith("/"):
+                    sr += "/"
+                wr = self.server_config.default_worldroot.replace("\\", "/")
+                if wr and not wr.endswith("/"):
+                    wr += "/"
+                self._send_json(200, {
+                    "ok": True,
+                    "localServer": True,
+                    "searchroot": sr,
+                    "worldRoot": wr,
+                    "worldMount": self.server_config.world_mount,
+                    "webParacraftEntry": f"{PREFIX}index.html",
+                })
+                return True
+            if url_path.startswith("/demos/"):
+                sub = urllib.parse.unquote(url_path[len("/demos/"):])
+                if not sub or sub.endswith("/"):
+                    sub = sub + "index.html"
+                rel_norm = normalize_rel_path(sub)
+                if not rel_norm:
+                    self._send_json(403, {"ok": False, "error": "Invalid portal path"})
+                    return True
+                portal_real = os.path.realpath(self.server_config.portal_dir)
+                cand = os.path.realpath(os.path.join(portal_real, *rel_norm.split("/")))
+                if os.path.commonpath([portal_real, cand]) != portal_real or not os.path.isfile(cand):
+                    self._send_json(404, {"ok": False, "error": f"Portal file not found: {rel_norm}"})
+                    return True
+                with open(cand, "rb") as fh:
+                    body = fh.read()
+                self.send_response(200)
+                self.send_header("Content-Type", self.guess_type(cand))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command == "GET":
+                    self.wfile.write(body)
+                return True
+
         # Support both /fs/* and /npl/webparacraft/fs/*
         stripped = url_path[len(PREFIX) - 1:] if url_path.startswith(PREFIX + "fs/") else url_path
         if stripped == "/fs/manifest" and self.command in ("GET", "HEAD"):
@@ -1107,6 +1198,9 @@ def main():
     parser.add_argument("--root", default=default_root, help="Web host root directory (default: <repo>/web)")
     parser.add_argument("--engine-dir", default="", help="Optional CMake bin/ dir containing ParaCraftSingleThread.{js,wasm}")
     parser.add_argument("--searchroot", default="", help="Default local Paracraft directory when ?searchroot= is omitted in URL")
+    parser.add_argument("--worldroot", default="", help="Optional external directory of Paracraft worlds mounted under --worldmount (e.g. C:/lxzsrc/ParacraftDemoWorlds/worlds)")
+    parser.add_argument("--worldmount", default="worlds/DemoWorlds", help="Virtual path prefix under MEMFS for --worldroot (default: worlds/DemoWorlds)")
+    parser.add_argument("--portal-dir", default="", help="Optional static showcase portal directory served at /demos/ (e.g. C:/lxzsrc/ParacraftDemoWorlds/docs)")
     parser.add_argument("--font-file", default="", help="Optional CJK .ttf/.ttc fallback when fonts/DroidSansFallback.ttf is absent")
     parser.add_argument("--allow-lan-fs", action="store_true", help="Allow LAN clients to read /fs/manifest and /fs/file")
     parser.add_argument("--coep", action="store_true", help="Send COOP/COEP headers unconditionally (auto-enabled when ?multithread=true)")
@@ -1127,6 +1221,20 @@ def main():
         if args.searchroot
         else detect_default_searchroot()
     )
+    default_worldroot = (
+        os.path.realpath(translate_cross_os_path(args.worldroot))
+        if args.worldroot
+        else ""
+    )
+    if default_worldroot and not is_safe_searchroot(default_worldroot):
+        raise SystemExit(f"Unsafe or missing --worldroot directory: {args.worldroot}")
+    portal_dir = (
+        os.path.realpath(translate_cross_os_path(args.portal_dir))
+        if args.portal_dir
+        else ""
+    )
+    if portal_dir and not os.path.isdir(portal_dir):
+        raise SystemExit(f"Missing --portal-dir directory: {args.portal_dir}")
     font_file = detect_host_cjk_font(args.font_file)
     latin_fonts = detect_host_latin_fonts(root)
 
@@ -1138,6 +1246,9 @@ def main():
         allow_lan_fs=args.allow_lan_fs,
         enable_coep=args.coep,
         latin_fonts=latin_fonts,
+        default_worldroot=default_worldroot,
+        world_mount=args.worldmount,
+        portal_dir=portal_dir,
     )
 
     class ConfiguredHandler(Handler):
@@ -1165,6 +1276,10 @@ def main():
             print(f"  Scene3D Studio URL:    {scheme}://127.0.0.1:{args.port}{PREFIX}scene3d_examples.html?searchroot={sr_url}&searchpath=script/", flush=True)
         else:
             print(f"  Local browser URL:     {scheme}://127.0.0.1:{args.port}{PREFIX}index.html?searchroot=C:/Paracraft/&pid=530", flush=True)
+        if default_worldroot:
+            print(f"  External worldroot:    {default_worldroot} -> /{cfg.world_mount}/", flush=True)
+        if portal_dir:
+            print(f"  Demo portal URL:       {scheme}://127.0.0.1:{args.port}/demos/", flush=True)
         if font_file:
             print(f"  CJK font fallback:     {font_file}", flush=True)
         if args.host != "127.0.0.1":

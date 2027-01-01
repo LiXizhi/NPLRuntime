@@ -45,6 +45,7 @@ function parseWebserverRoute(pathname) {
 const WEBPARACRAFT_ROOT_PREFIXES = [
     "/auto_generate_files/",
     "/camera/",
+    "/demos/",
     "/fs/",
     "/keepwork/",
     "/libs/",
@@ -68,7 +69,7 @@ const WEBPARACRAFT_ROOT_FILES = new Set([
 
 function isWebparacraftPath(pathname) {
     if (pathname === "/ServiceWorker.js" || pathname === "/ServiceWorker") return true;
-    if (pathname === "/fs" || pathname.startsWith("/fs/") || pathname.startsWith("/scene3d/")) return true;
+    if (pathname === "/fs" || pathname.startsWith("/fs/") || pathname.startsWith("/scene3d/") || pathname === "/demos" || pathname.startsWith("/demos/")) return true;
     if (isDevHost()) return pathname.startsWith("/npl/webparacraft/");
     if (pathname === "/" || /^\/pid\/\d+$/.test(pathname)) return true;
     if (WEBPARACRAFT_ROOT_FILES.has(pathname)) return true;

@@ -22,6 +22,10 @@ For pages opened by `System.Windows.Window` or CodeBlock `window()`, see [Writin
 
 See [`.agents/skills/paracraft-release-qa/SKILL.md`](.agents/skills/paracraft-release-qa/SKILL.md) and [`../ParaEngine/paraworld/docs/user-guide/README.md`](../ParaEngine/paraworld/docs/user-guide/README.md).
 
+## Creating Self-Contained Paracraft World Apps
+
+To build standalone Paracraft 3D games and interactive apps with AI, `Scene3D`, MCML2 UI, `paracraft-cli`, and local WebParacraft—packaged for both Keepwork Project ID (`pid`) and portable `.zip` distribution—load [`.agents/skills/paracraft-world-app/SKILL.md`](.agents/skills/paracraft-world-app/SKILL.md). External world repositories can be mounted directly into local WebParacraft via `scripts/serve_webparacraft.py --worldroot <dir> --portal-dir <dir>`.
+
 For release QA and user-guide updates, map every active source file in the workflow to at least one representative in-engine screenshot and the guide step that embeds it. Capture distinct visible states and record multi-step or animated interactions. Shared screenshots must demonstrate the named files’ contributions. Verify the images and videos in the delivered guide and report outstanding file/state coverage. See the release QA skill for the acceptance criteria.
 
 ## Haqi / 魔法哈奇
