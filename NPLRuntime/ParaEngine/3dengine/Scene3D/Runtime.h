@@ -170,7 +170,9 @@ enum ShaderMode : uint8_t
     SHADER_DEFAULT = 0,
     SHADER_UNLIT = 1,
     SHADER_NORMAL = 2,
-    SHADER_TOON = 3
+    SHADER_TOON = 3,
+    SHADER_MATCAP = 4,
+    SHADER_DEPTH = 5
 };
 
 struct BatchKey
@@ -336,21 +338,22 @@ struct Scene
     static constexpr unsigned MAX_LIGHTS = 8;
     struct Light
     {
-        uint8_t type = 0; // 0 = off, 1 = point, 2 = spot, 3 = directional
+        uint8_t type = 0; // 0 = off, 1 = point, 2 = spot, 3 = directional, 4 = rectArea (angle=width, penumbra=height)
         unsigned nodeId = 0; // > 0 attaches to node world transform
         Vector3 position = Vector3::ZERO;
         Vector3 direction{0, -1, 0};
         Vector3 localDirection{0, 0, -1};
         Vector3 color = Vector3::ZERO;
         float radius = 1.f;
-        float angle = 0.785398f; // radians half-cone
-        float penumbra = 0.25f;
+        float angle = 0.785398f; // radians half-cone (spot) or width (rectArea)
+        float penumbra = 0.25f;  // 0..1 (spot) or height (rectArea)
     };
     std::array<Light, MAX_LIGHTS> lights;
     static constexpr unsigned MAX_CLIP_PLANES = 4;
     std::array<Vector4, MAX_CLIP_PLANES> clipPlanes = {
         Vector4(0, 0, 0, 1), Vector4(0, 0, 0, 1), Vector4(0, 0, 0, 1), Vector4(0, 0, 0, 1)};
     uint8_t activeClipPlanes = 0;
+    bool clipIntersection = false;
     Vector3 origin = Vector3::ZERO;
     std::string followObject;
     Vector3 followOffset = Vector3::ZERO;

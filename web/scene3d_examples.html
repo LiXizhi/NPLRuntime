@@ -168,30 +168,31 @@ html, body {
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
-/* Right WebParacraft viewport */
+/* Center WebParacraft viewport */
 #viewerWrap {
-    flex: 1; position: relative; height: 100%; background: #0b0e14; overflow: hidden;
+    flex: 1; min-width: 320px; position: relative; height: 100%; background: #0b0e14; overflow: hidden;
 }
 #viewer {
     width: 100%; height: 100%; border: 0; display: block;
 }
 
-/* Floating translucent HUD over top-right of canvas */
+/* Floating translucent HUD over top of canvas */
 #hud {
     position: absolute; top: 10px; right: 12px; left: 12px;
     pointer-events: none; display: flex; justify-content: space-between; align-items: flex-start;
-    gap: 10px; z-index: 15;
+    gap: 8px; z-index: 15; flex-wrap: wrap;
 }
-.hud-left { display: flex; align-items: center; gap: 6px; pointer-events: auto; min-width: 0; flex: 1; }
-.hud-right { display: flex; align-items: center; gap: 6px; pointer-events: auto; flex-shrink: 0; }
+.hud-left { display: flex; align-items: center; gap: 6px; pointer-events: auto; min-width: 0; }
+.hud-right { display: flex; align-items: center; gap: 6px; pointer-events: auto; flex-shrink: 0; margin-left: auto; }
 .hud-card {
     background: rgba(15, 20, 30, 0.84); backdrop-filter: blur(8px);
     border: 1px solid rgba(56, 70, 99, 0.75); border-radius: 8px;
     padding: 5px 8px; display: flex; align-items: center; gap: 5px;
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
-    flex-wrap: nowrap; max-width: 100%; min-width: 0;
+    flex-wrap: wrap; max-width: 100%; min-width: 0;
 }
 #hud .btn { padding: 4px 7px; font-size: 11px; }
+#sourceBtn.active { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
 #hudTitle { font-weight: 700; color: var(--accent); font-family: var(--mono); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 #hudDesc { color: #cbd5e1; font-size: 11px; max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #hudStats {
@@ -215,25 +216,78 @@ html, body {
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* Slide-over NPL source drawer */
+/* Draggable splitter handle between 3D canvas and docked right code pane */
+#sourceResizer {
+    width: 5px; height: 100%; flex-shrink: 0;
+    background: var(--border); cursor: col-resize; display: none;
+    transition: background 0.12s ease; z-index: 25;
+}
+#sourceResizer:hover, #sourceResizer.dragging { background: var(--accent); }
+#app.code-open #sourceResizer { display: block; }
+
+/* Docked right NPL & C++/HLSL core source pane */
 #sourceDrawer {
-    position: absolute; top: 0; right: 0; bottom: 0; width: min(640px, 85%);
-    background: rgba(13, 17, 25, 0.96); border-left: 1px solid var(--border);
-    z-index: 30; display: flex; flex-direction: column;
-    transform: translateX(100%); transition: transform 0.2s ease;
-    box-shadow: -8px 0 32px rgba(0, 0, 0, 0.55);
+    width: 480px; min-width: 320px; max-width: 72vw; height: 100%; flex-shrink: 0;
+    background: #0d1119; border-left: 1px solid var(--border);
+    z-index: 20; display: none; flex-direction: column;
 }
-#sourceDrawer.open { transform: translateX(0); }
+#app.code-open #sourceDrawer { display: flex; }
+#sourceDrawer.wide { width: min(860px, 60vw); }
+#app.code-open #hudDesc { display: none; }
+#sourceTabs {
+    display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 12px 6px;
+    border-bottom: 1px solid var(--border); background: #101520;
+}
+.src-tab {
+    background: var(--panel-2); color: var(--muted);
+    border: 1px solid transparent; border-radius: 5px;
+    padding: 3px 7px; font-size: 11px; font-family: var(--mono); cursor: pointer;
+}
+.src-tab:hover { color: var(--text); border-color: var(--border); }
+.src-tab.active { background: var(--accent); color: #09111b; font-weight: 700; }
+.src-tab.cpp { border-color: rgba(168, 85, 247, 0.28); }
+.src-tab.cpp.active { background: #c084fc; color: #12091c; }
+.src-sep { width: 1px; background: var(--border); margin: 2px 3px; }
 #sourceHeader {
-    padding: 10px 14px; border-bottom: 1px solid var(--border);
-    display: flex; justify-content: space-between; align-items: center;
+    padding: 7px 12px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
 }
-#sourcePath { font-family: var(--mono); font-size: 12px; color: var(--accent); }
+#sourceMeta { display: flex; align-items: center; gap: 8px; min-width: 180px; flex: 1 1 220px; }
+#sourcePath {
+    font-family: var(--mono); font-size: 11.5px; color: var(--accent);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#sourceLines { font-family: var(--mono); font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+#sourceActions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+#sourceFind {
+    width: 145px; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 5px;
+    padding: 3px 7px; font-size: 11px; font-family: var(--mono); outline: none;
+}
+#sourceFind:focus { border-color: var(--accent); }
+#sourceFindCount { font-family: var(--mono); font-size: 10.5px; color: var(--muted); min-width: 34px; text-align: right; }
+#sourceCodeWrap {
+    flex: 1; overflow: auto; background: #0d1119;
+}
+#sourceCodeWrap::-webkit-scrollbar { width: 8px; height: 8px; }
+#sourceCodeWrap::-webkit-scrollbar-thumb { background: #2c364d; border-radius: 4px; }
 #sourceCode {
-    flex: 1; margin: 0; padding: 12px 14px; overflow: auto;
+    margin: 0; padding: 8px 0 18px;
     font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
-    color: #dbeafe; white-space: pre; tab-size: 4;
+    color: #dbeafe; tab-size: 4;
 }
+.code-line { display: flex; padding: 0 14px 0 0; }
+.code-line.hit { background: rgba(56, 189, 248, 0.14); }
+.code-ln {
+    width: 48px; min-width: 48px; padding-right: 10px; text-align: right;
+    color: #4b5c78; user-select: none; flex-shrink: 0;
+}
+.code-tx { white-space: pre; }
+.tok-com { color: #64748b; font-style: italic; }
+.tok-str { color: #86efac; }
+.tok-kw  { color: #7dd3fc; font-weight: 600; }
+.tok-num { color: #fda4af; }
+mark.src-hit { background: #facc15; color: #0f172a; border-radius: 2px; padding: 0 1px; }
 
 @media (max-width: 1560px) {
     #hudDesc { display: none; }
@@ -262,7 +316,7 @@ html, body {
 
         <div id="controls-row">
             <div class="search-wrap">
-                <input id="filterInput" type="text" placeholder="Filter 33 examples… (/)" autocomplete="off" spellcheck="false" />
+                <input id="filterInput" type="text" placeholder="Filter 80 examples… (/)" autocomplete="off" spellcheck="false" />
                 <button id="clearFilter" title="Clear filter">×</button>
             </div>
         </div>
@@ -272,8 +326,8 @@ html, body {
 
         <div id="footer">
             <div class="footer-btns">
-                <button id="verifyAllBtn" class="btn primary" style="flex:1;" disabled>Verify All (33)</button>
-                <button id="coreTestBtn" class="btn" disabled title="Run TestScene3D.run() 74 core assertions">Core (74)</button>
+                <button id="verifyAllBtn" class="btn primary" style="flex:1;" disabled>Verify All (80)</button>
+                <button id="coreTestBtn" class="btn" disabled title="Run TestScene3D.run() core engine & NPL assertions">Core Tests</button>
             </div>
             <div id="footerStatus">Waiting for world entry…</div>
         </div>
@@ -297,7 +351,7 @@ html, body {
                     <button id="stepBtn" class="btn" title="Step +0.2s" disabled>+0.2s</button>
                     <button id="qualityBtn" class="btn" title="Cycle shader quality (Preset 5 locked / Film 9 locked / Auto per-example)" disabled>Preset 5</button>
                     <button id="reloadBtn" class="btn" title="Hot-reload active NPL module from local disk" disabled>Reload</button>
-                    <button id="sourceBtn" class="btn" title="View NPL source">&lt;&gt;</button>
+                    <button id="sourceBtn" class="btn" title="View Example & Core Source Code (C)">&lt;&gt; Code</button>
                     <a id="threeLink" class="btn" href="https://threejs.org/examples/#webgl_geometries" target="_blank" rel="noopener" title="Open official Three.js example">three.js ↗</a>
                 </div>
             </div>
@@ -309,15 +363,28 @@ html, body {
             <span class="spinner"></span>
             <span id="bootText">Booting WebParacraft WASM once — after load, switching examples takes &lt;50 ms</span>
         </div>
-
-        <section id="sourceDrawer" aria-hidden="true">
-            <div id="sourceHeader">
-                <span id="sourcePath">script/test/Scene3D/</span>
-                <button id="closeSourceBtn" class="btn icon">✕</button>
-            </div>
-            <pre id="sourceCode"></pre>
-        </section>
     </main>
+
+    <div id="sourceResizer" title="Drag to resize code pane"></div>
+
+    <aside id="sourceDrawer" aria-hidden="true">
+        <div id="sourceTabs"></div>
+        <div id="sourceHeader">
+            <div id="sourceMeta">
+                <span id="sourcePath">script/test/Scene3D/</span>
+                <span id="sourceLines"></span>
+            </div>
+            <div id="sourceActions">
+                <input id="sourceFind" type="text" placeholder="Find in file…" autocomplete="off" spellcheck="false" />
+                <span id="sourceFindCount"></span>
+                <button id="sourceModeBtn" class="btn" title="Toggle between active example snippet and full module">Full File</button>
+                <button id="copySourceBtn" class="btn" title="Copy source to clipboard">Copy</button>
+                <button id="wideSourceBtn" class="btn icon" title="Toggle code pane width">⇔</button>
+                <button id="closeSourceBtn" class="btn icon" title="Hide docked code pane (Esc / C)">✕</button>
+            </div>
+        </div>
+        <div id="sourceCodeWrap"><div id="sourceCode"></div></div>
+    </aside>
 </div>
 
 <script>
@@ -327,57 +394,118 @@ html, body {
         { id: "geometries", title: "Geometries", file: "script/test/Scene3D/Examples_Geometries.lua" },
         { id: "materials", title: "Materials", file: "script/test/Scene3D/Examples_Materials.lua" },
         { id: "lights", title: "Lights & Shadows", file: "script/test/Scene3D/Examples_Lights.lua" },
-        { id: "instancing", title: "Instancing", file: "script/test/Scene3D/Examples_Instancing.lua" },
+        { id: "instancing", title: "Instancing & LOD", file: "script/test/Scene3D/Examples_Instancing.lua" },
         { id: "lines_points_sprites", title: "Lines, Points & Sprites", file: "script/test/Scene3D/Examples_LinesPointsSprites.lua" },
         { id: "animation", title: "Animation, IK & Morph", file: "script/test/Scene3D/Examples_Animation.lua" },
         { id: "interactive", title: "Interactive", file: "script/test/Scene3D/Examples_Interactive.lua" },
         { id: "misc", title: "Clipping & Helpers", file: "script/test/Scene3D/Examples_Misc.lua" },
+        { id: "effects", title: "Effects & Marching Cubes", file: "script/test/Scene3D/Examples_Effects.lua" },
+        { id: "physics_camera_post", title: "Physics, Camera & Post", file: "script/test/Scene3D/Examples_PhysicsCameraPost.lua" },
     ];
 
     const CAT_FILE = Object.fromEntries(CATEGORIES.filter(c => c.file).map(c => [c.id, c.file]));
 
-    // Initial catalog renders instantly at t=0ms while WASM boots; also synced live from Registry.
+    // Initial 80-example catalog renders instantly at t=0ms while WASM boots; also synced live from Registry.
     let EXAMPLES = [
-        { id: "webgl_geometry_cube", title: "geometry / cube", category: "geometries", quality: 5, desc: "Classic spinning crate-textured cube (DataTexture + BoxGeometry)." },
-        { id: "webgl_geometries", title: "geometries", category: "geometries", quality: 5, desc: "Full 15-primitive showcase with procedural UV calibration grid." },
-        { id: "webgl_geometry_shapes", title: "geometry / shapes", category: "geometries", quality: 5, desc: "2D Shape curves & holes (heart, star, rounded square, arch), flat & extruded." },
-        { id: "webgl_geometry_extrude_shapes", title: "geometry / extrude / shapes", category: "geometries", quality: 5, desc: "Beveled holed gear extrusion & closed 3D spline tube." },
-        { id: "webgl_geometry_dynamic", title: "geometry / dynamic", category: "geometries", quality: 5, desc: "Animated wave terrain updated in-place via dynamic vertex buffer." },
-        { id: "webgl_geometry_colors", title: "geometry / colors", category: "geometries", quality: 5, desc: "Per-vertex RGBA8 colors (BINORMAL UBYTE4N) + wireframe overlay." },
-        { id: "webgl_geometry_spline_editor", title: "geometry / spline / editor", category: "geometries", quality: 5, desc: "Interactive clickable control handles rebuilding a Catmull-Rom tube live." },
+        // Geometries (18)
+        { id: "webgl_geometry_cube", title: "geometry / cube", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries.lua", desc: "Classic spinning crate-textured cube (DataTexture + BoxGeometry)." },
+        { id: "webgl_geometries", title: "geometries", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries.lua", desc: "Full 15-primitive showcase with procedural UV calibration grid." },
+        { id: "webgl_geometry_shapes", title: "geometry / shapes", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries.lua", desc: "2D Shape curves & holes (heart, star, rounded square, arch), flat & extruded." },
+        { id: "webgl_geometry_extrude_shapes", title: "geometry / extrude / shapes", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries.lua", desc: "Beveled holed gear extrusion & closed 3D spline tube." },
+        { id: "webgl_geometry_dynamic", title: "geometry / dynamic", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries.lua", desc: "Animated wave terrain updated in-place via dynamic vertex buffer." },
+        { id: "webgl_geometry_colors", title: "geometry / colors", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries.lua", desc: "Per-vertex RGBA8 colors (BINORMAL UBYTE4N) + wireframe overlay." },
+        { id: "webgl_geometry_spline_editor", title: "geometry / spline / editor", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries.lua", desc: "Interactive clickable control handles rebuilding a Catmull-Rom tube live." },
+        { id: "webgl_geometries_parametric", title: "geometries / parametric", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "Klein bottle, Mobius strip, wave saddle & seashell built via parametricGeometry." },
+        { id: "webgl_geometry_convex", title: "geometry / convex", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "3D incremental QuickHull wrapping a 3D point cloud with wireframe & vertex orbs." },
+        { id: "webgl_geometry_terrain", title: "geometry / terrain", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "Procedural fBm Perlin terrain mesh with elevation-mapped vertex colors & fog." },
+        { id: "webgl_geometry_terrain_raycast", title: "geometry / terrain / raycast", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "Live terrain mesh raycasting aligning a normal-oriented beacon cone on hover." },
+        { id: "webgl_geometry_extrude_splines", title: "geometry / extrude / splines", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "Granny knot, Cinquefoil, helix & heart 3D Catmull-Rom spline tubes with Frenet markers." },
+        { id: "webgl_geometry_text", title: "geometry / text", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "Extruded 3D block typography with mirror reflection & orbiting spot/point lights." },
+        { id: "webgl_geometry_text_shapes", title: "geometry / text / shapes", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "Flat filled vector typography + wireframe outline overlay." },
+        { id: "webgl_geometry_teapot", title: "geometry / teapot", category: "geometries", quality: 9, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "Classic Utah Teapot showcase (porcelain, chrome, wireframe, toon & textured)." },
+        { id: "webgl_geometry_nurbs", title: "geometry / nurbs", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "Cubic B-spline / NURBS control-net patch & 3D rational spline curve." },
+        { id: "webgl_geometry_minecraft", title: "geometry / minecraft", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "Face-culled Minecraft-style voxel island merged into 1 draw call with AO shading." },
+        { id: "webgl_geometry_csg", title: "geometry / csg", category: "geometries", quality: 5, sourceFile: "script/test/Scene3D/Examples_Geometries2.lua", desc: "3D BSP Constructive Solid Geometry: subtract, intersect & union on primitives." },
 
-        { id: "webgl_materials_variations_standard", title: "materials / variations / standard", category: "materials", quality: 9, desc: "5x5 PBR roughness x metalness matrix sharing one sphere geometry." },
-        { id: "webgl_materials_variations_physical", title: "materials / variations / physical", category: "materials", quality: 9, desc: "Layered Physical PBR: clearcoat, sheen, iridescence, IOR, metal & emission." },
-        { id: "webgl_materials_physical_clearcoat", title: "materials / physical / clearcoat", category: "materials", quality: 9, desc: "4 clearcoat spheres: car flakes, carbon fiber, golf dimples & brick lacquer." },
-        { id: "webgl_materials_physical_transmission", title: "materials / physical / transmission", category: "materials", quality: 9, desc: "Transmissive glass shells over nested TorusKnot cores with varying IOR." },
-        { id: "webgl_materials_normalmap", title: "materials / normalmap", category: "materials", quality: 9, desc: "Cotangent-frame normal mapping with normalScale & orbiting point light." },
-        { id: "webgl_materials_blending", title: "materials / blending", category: "materials", quality: 5, desc: "Multiply, subtractive, additive & normal blend modes over checker backdrop." },
-        { id: "webgl_materials_wireframe", title: "materials / wireframe", category: "materials", quality: 5, desc: "Portable wireframe, wireframeGeometry & thresholded edgesGeometry." },
-        { id: "webgl_materials_toon", title: "materials / toon", category: "materials", quality: 5, desc: "Cel-shaded stepped toon lighting across spheres & torus knots." },
-        { id: "webgl_materials_normal", title: "materials / normal", category: "materials", quality: 5, desc: "World-space RGB normal shader comparing flat vs smooth shading." },
-        { id: "webgl_materials_alphahash", title: "materials / alphahash", category: "materials", quality: 5, desc: "Perforated alphaTest cutout rendering & cutout shadow map pass." },
+        // Materials (20)
+        { id: "webgl_materials_variations_standard", title: "materials / variations / standard", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Materials.lua", desc: "5x5 PBR roughness x metalness matrix sharing one sphere geometry." },
+        { id: "webgl_materials_variations_physical", title: "materials / variations / physical", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Materials.lua", desc: "Layered Physical PBR: clearcoat, sheen, iridescence, IOR, metal & emission." },
+        { id: "webgl_materials_physical_clearcoat", title: "materials / physical / clearcoat", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Materials.lua", desc: "4 clearcoat spheres: car flakes, carbon fiber, golf dimples & brick lacquer." },
+        { id: "webgl_materials_physical_transmission", title: "materials / physical / transmission", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Materials.lua", desc: "Transmissive glass shells over nested TorusKnot cores with varying IOR." },
+        { id: "webgl_materials_normalmap", title: "materials / normalmap", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Materials.lua", desc: "Cotangent-frame normal mapping with normalScale & orbiting point light." },
+        { id: "webgl_materials_blending", title: "materials / blending", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Materials.lua", desc: "Multiply, subtractive, additive & normal blend modes over checker backdrop." },
+        { id: "webgl_materials_wireframe", title: "materials / wireframe", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Materials.lua", desc: "Portable wireframe, wireframeGeometry & thresholded edgesGeometry." },
+        { id: "webgl_materials_toon", title: "materials / toon", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Materials.lua", desc: "Cel-shaded stepped toon lighting across spheres & torus knots." },
+        { id: "webgl_materials_normal", title: "materials / normal", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Materials.lua", desc: "World-space RGB normal shader comparing flat vs smooth shading." },
+        { id: "webgl_materials_alphahash", title: "materials / alphahash", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Materials.lua", desc: "Perforated alphaTest cutout rendering & cutout shadow map pass." },
+        { id: "webgl_materials_matcap", title: "materials / matcap", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Materials2.lua", desc: "Hardware MeshMatcapMaterial (ceramic, chrome, clay & pearl spherical lit captures)." },
+        { id: "webgl_materials_bumpmap", title: "materials / bumpmap", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Materials2.lua", desc: "Height-derived bump/normal relief spheres comparing normalScale 0.0 -> 1.8." },
+        { id: "webgl_materials_displacementmap", title: "materials / displacementmap", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Materials2.lua", desc: "Vertex-displaced sculptural sphere & wave relief animated via dynamic positions." },
+        { id: "webgl_materials_physical_sheen", title: "materials / physical / sheen", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Materials2.lua", desc: "Velvet & microfiber cloth cushions with grazing-angle sheen & sheenColor." },
+        { id: "webgl_materials_physical_iridescence", title: "materials / physical / iridescence", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Materials2.lua", desc: "Thin-film iridescent soap bubbles, beetles & anodized titanium spheres." },
+        { id: "webgl_materials_car", title: "materials / car", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Materials2.lua", desc: "Showroom sports car assembled from clearcoat paint, chrome rims, glass & LEDs." },
+        { id: "webgl_materials_texture_filters", title: "materials / texture / filters", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Materials2.lua", desc: "Side-by-side NearestFilter (pixel-crisp blocky) vs LinearFilter DataTextures." },
+        { id: "webgl_materials_texture_rotation", title: "materials / texture / rotation", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Materials2.lua", desc: "Animated UV repeat/offset scrolling & rotated UV matrix texture transforms." },
+        { id: "webgl_materials_channels", title: "materials / channels", category: "materials", quality: 5, sourceFile: "script/test/Scene3D/Examples_Materials2.lua", desc: "Split inspection: Standard PBR vs MeshNormalMaterial vs MeshDepthMaterial vs Toon." },
+        { id: "webgl_materials_envmaps", title: "materials / envmaps", category: "materials", quality: 9, sourceFile: "script/test/Scene3D/Examples_Materials2.lua", desc: "Mirror-chrome, brushed gold & glossy spheres reflecting studio environment & floor." },
 
-        { id: "webgl_lights_pointlights", title: "lights / pointlights", category: "lights", quality: 9, desc: "4 orbiting colored point lights illuminating a TorusKnot & marble pillars." },
-        { id: "webgl_lights_spotlight", title: "lights / spotlight", category: "lights", quality: 9, desc: "Dual sweeping spotlights (cone angle + penumbra) with cone helpers." },
-        { id: "webgl_lights_hemisphere", title: "lights / hemisphere", category: "lights", quality: 5, desc: "Sky/ground hemisphere environment fill + directional light & helper." },
-        { id: "webgl_shadowmap", title: "shadowmap", category: "lights", quality: 5, desc: "Sun shadow casting & receiving across static, animated & cutout meshes." },
+        // Lights & Shadows (8)
+        { id: "webgl_lights_pointlights", title: "lights / pointlights", category: "lights", quality: 9, sourceFile: "script/test/Scene3D/Examples_Lights.lua", desc: "4 orbiting colored point lights illuminating a TorusKnot & marble pillars." },
+        { id: "webgl_lights_spotlight", title: "lights / spotlight", category: "lights", quality: 9, sourceFile: "script/test/Scene3D/Examples_Lights.lua", desc: "Dual sweeping spotlights (cone angle + penumbra) with cone helpers." },
+        { id: "webgl_lights_hemisphere", title: "lights / hemisphere", category: "lights", quality: 5, sourceFile: "script/test/Scene3D/Examples_Lights.lua", desc: "Sky/ground hemisphere environment fill + directional light & helper." },
+        { id: "webgl_shadowmap", title: "shadowmap", category: "lights", quality: 5, sourceFile: "script/test/Scene3D/Examples_Lights.lua", desc: "Sun shadow casting & receiving across static, animated & cutout meshes." },
+        { id: "webgl_lights_rectarealight", title: "lights / rectarealight", category: "lights", quality: 9, sourceFile: "script/test/Scene3D/Examples_Lights2.lua", desc: "3 RGB luminous RectAreaLights (Karis representative-point specular) over glossy floor." },
+        { id: "webgl_lights_physical", title: "lights / physical", category: "lights", quality: 9, sourceFile: "script/test/Scene3D/Examples_Lights2.lua", desc: "Physically based tungsten bulb & cool skylight balance over matte & metallic spheres." },
+        { id: "webgl_shadowmap_pointlight", title: "shadowmap / pointlight", category: "lights", quality: 9, sourceFile: "script/test/Scene3D/Examples_Lights2.lua", desc: "Dual orbiting point lights inside a perforated enclosure illuminating walls & core." },
+        { id: "webgl_lightprobe", title: "lightprobe", category: "lights", quality: 9, sourceFile: "script/test/Scene3D/Examples_Lights2.lua", desc: "Hemisphere sky/ground ambient probe combined with key & rim physical lighting." },
 
-        { id: "webgl_instancing_dynamic", title: "instancing / dynamic", category: "instancing", quality: 5, desc: "10x10x10 (1,000) animated colored instanced cubes in one mesh batch." },
-        { id: "webgl_instancing_raycast", title: "instancing / raycast", category: "instancing", quality: 5, desc: "125 instanced spheres with native per-instance raycast (hit.instanceId)." },
+        // Instancing & LOD (6)
+        { id: "webgl_instancing_dynamic", title: "instancing / dynamic", category: "instancing", quality: 5, sourceFile: "script/test/Scene3D/Examples_Instancing.lua", desc: "10x10x10 (1,000) animated colored instanced cubes in one mesh batch." },
+        { id: "webgl_instancing_raycast", title: "instancing / raycast", category: "instancing", quality: 5, sourceFile: "script/test/Scene3D/Examples_Instancing.lua", desc: "125 instanced spheres with native per-instance raycast (hit.instanceId)." },
+        { id: "webgl_lod", title: "lod", category: "instancing", quality: 5, sourceFile: "script/test/Scene3D/Examples_InstancingLines2.lua", desc: "THREE.LOD distance-switched icosahedron levels (detail 3 -> 2 -> 1 -> 0)." },
+        { id: "webgl_instancing_performance", title: "instancing / performance", category: "instancing", quality: 5, sourceFile: "script/test/Scene3D/Examples_InstancingLines2.lua", desc: "10,000 colorful faceted octahedron gems rendered in a single GPU InstancedMesh draw." },
+        { id: "webgl_instancing_scatter", title: "instancing / scatter", category: "instancing", quality: 5, sourceFile: "script/test/Scene3D/Examples_InstancingLines2.lua", desc: "360 instanced normal-aligned swaying flowers scattered over a rolling hill." },
+        { id: "webgl_instancing_morph", title: "instancing / morph", category: "instancing", quality: 5, sourceFile: "script/test/Scene3D/Examples_InstancingLines2.lua", desc: "Wave-phased grid of 16 morph-target pods + synchronized 48-instance halo ring." },
 
-        { id: "webgl_lines_colors", title: "lines / colors", category: "lines_points_sprites", quality: 5, desc: "3D Hilbert space-filling curves with per-vertex rainbow colors." },
-        { id: "webgl_lines_dashed", title: "lines / dashed", category: "lines_points_sprites", quality: 5, desc: "3D arc-length dashed cube & Hilbert curve (dashSize / gapSize)." },
-        { id: "webgl_points_waves", title: "points / waves", category: "lines_points_sprites", quality: 5, desc: "30x30 (900) animated wave particles via GPU-instanced billboards." },
-        { id: "webgl_sprites", title: "sprites", category: "lines_points_sprites", quality: 5, desc: "28 spherical (full) & cylindrical (Y-axis) depth-sorted glow sprites." },
+        // Lines, Points & Sprites (8)
+        { id: "webgl_lines_colors", title: "lines / colors", category: "lines_points_sprites", quality: 5, sourceFile: "script/test/Scene3D/Examples_LinesPointsSprites.lua", desc: "3D Hilbert space-filling curves with per-vertex rainbow colors." },
+        { id: "webgl_lines_dashed", title: "lines / dashed", category: "lines_points_sprites", quality: 5, sourceFile: "script/test/Scene3D/Examples_LinesPointsSprites.lua", desc: "3D arc-length dashed cube & Hilbert curve (dashSize / gapSize)." },
+        { id: "webgl_points_waves", title: "points / waves", category: "lines_points_sprites", quality: 5, sourceFile: "script/test/Scene3D/Examples_LinesPointsSprites.lua", desc: "30x30 (900) animated wave particles via GPU-instanced billboards." },
+        { id: "webgl_sprites", title: "sprites", category: "lines_points_sprites", quality: 5, sourceFile: "script/test/Scene3D/Examples_LinesPointsSprites.lua", desc: "28 spherical (full) & cylindrical (Y-axis) depth-sorted glow sprites." },
+        { id: "webgl_lines_fat", title: "lines / fat", category: "lines_points_sprites", quality: 5, sourceFile: "script/test/Scene3D/Examples_InstancingLines2.lua", desc: "Volumetric 3D wide colored lines (fatLine) for Hilbert curve & trefoil knot." },
+        { id: "webgl_lines_fat_wireframe", title: "lines / fat / wireframe", category: "lines_points_sprites", quality: 5, sourceFile: "script/test/Scene3D/Examples_InstancingLines2.lua", desc: "Thick volumetric WireframeGeometry2 (fat edges) on icosahedron & dodecahedron." },
+        { id: "webgl_lines_sphere", title: "lines / sphere", category: "lines_points_sprites", quality: 5, sourceFile: "script/test/Scene3D/Examples_InstancingLines2.lua", desc: "5 concentric glowing starburst spheres formed from radial 3D line segments." },
+        { id: "webgl_points_sprites", title: "points / sprites", category: "lines_points_sprites", quality: 5, sourceFile: "script/test/Scene3D/Examples_InstancingLines2.lua", desc: "1,200 textured falling snowflakes across 3 additive sprite-point clouds." },
 
-        { id: "webgl_animation_keyframes", title: "animation / keyframes", category: "animation", quality: 5, desc: "Multi-track eased, material, layered & pingpong native keyframe clips." },
-        { id: "webgl_animation_skinning_ik", title: "animation / skinning / ik", category: "animation", quality: 5, desc: "4-joint FABRIK IK arm + weighted skinned ribbon + live skeletonHelper." },
-        { id: "webgl_morphtargets", title: "morphtargets", category: "animation", quality: 5, desc: "Subdivided cube morphing smoothly into sphere & twist targets." },
+        // Animation, IK & Morph (5)
+        { id: "webgl_animation_keyframes", title: "animation / keyframes", category: "animation", quality: 5, sourceFile: "script/test/Scene3D/Examples_Animation.lua", desc: "Multi-track eased, material, layered & pingpong native keyframe clips." },
+        { id: "webgl_animation_skinning_ik", title: "animation / skinning / ik", category: "animation", quality: 5, sourceFile: "script/test/Scene3D/Examples_Animation.lua", desc: "4-joint FABRIK IK arm + weighted skinned ribbon + live skeletonHelper." },
+        { id: "webgl_morphtargets", title: "morphtargets", category: "animation", quality: 5, sourceFile: "script/test/Scene3D/Examples_Animation.lua", desc: "Subdivided cube morphing smoothly into sphere & twist targets." },
+        { id: "webgl_animation_multiple", title: "animation / multiple", category: "animation", quality: 5, sourceFile: "script/test/Scene3D/Examples_InteractiveAnim2.lua", desc: "6 cloned articulated characters playing independent idle/walk/wave clips." },
+        { id: "webgl_animation_skinning_blending", title: "animation / skinning / blending", category: "animation", quality: 5, sourceFile: "script/test/Scene3D/Examples_InteractiveAnim2.lua", desc: "Skinned character cross-fading smoothly between idle, walk & wave + additive layer." },
 
-        { id: "webgl_interactive_cubes", title: "interactive / cubes", category: "interactive", quality: 5, desc: "64 cubes with hover highlight & click tween raycast picking." },
+        // Interactive (4)
+        { id: "webgl_interactive_cubes", title: "interactive / cubes", category: "interactive", quality: 5, sourceFile: "script/test/Scene3D/Examples_Interactive.lua", desc: "64 cubes with hover highlight & click tween raycast picking." },
+        { id: "webgl_interactive_voxelpainter", title: "interactive / voxelpainter", category: "interactive", quality: 5, sourceFile: "script/test/Scene3D/Examples_InteractiveAnim2.lua", desc: "Interactive grid voxel painter: hover ghost, left-click add & right-click remove." },
+        { id: "webgl_interactive_raycasting_points", title: "interactive / raycasting / points", category: "interactive", quality: 5, sourceFile: "script/test/Scene3D/Examples_InteractiveAnim2.lua", desc: "Raycasting 400-point 3D wave clouds with live highlight orb & click paint." },
+        { id: "webgl_interactive_lines", title: "interactive / lines", category: "interactive", quality: 5, sourceFile: "script/test/Scene3D/Examples_InteractiveAnim2.lua", desc: "20 intersecting 3D Lissajous ribbons with volumetric hover picking." },
 
-        { id: "webgl_clipping", title: "clipping", category: "misc", quality: 5, desc: "Animated hardware clipping plane slicing nested meshes & shadows." },
-        { id: "webgl_helpers", title: "helpers", category: "misc", quality: 5, desc: "Axes, Grid, Box, Point/Spot/DirectionalLight helpers & geometry LOD." },
+        // Clipping & Helpers (4)
+        { id: "webgl_clipping", title: "clipping", category: "misc", quality: 5, sourceFile: "script/test/Scene3D/Examples_Misc.lua", desc: "Animated hardware clipping plane slicing nested meshes & shadows." },
+        { id: "webgl_helpers", title: "helpers", category: "misc", quality: 5, sourceFile: "script/test/Scene3D/Examples_Misc.lua", desc: "Axes, Grid, Box, Point/Spot/DirectionalLight helpers & geometry LOD." },
+        { id: "webgl_clipping_advanced", title: "clipping / advanced", category: "misc", quality: 5, sourceFile: "script/test/Scene3D/Examples_InteractiveAnim2.lua", desc: "4 simultaneous animated hardware clipping planes forming a spinning tetrahedral clip cage." },
+        { id: "webgl_clipping_intersection", title: "clipping / intersection", category: "misc", quality: 5, sourceFile: "script/test/Scene3D/Examples_InteractiveAnim2.lua", desc: "Hardware clipIntersection=true carving a 1/8th octant into 10 concentric shells." },
+
+        // Effects & Marching Cubes (3)
+        { id: "webgl_marchingcubes", title: "marchingcubes", category: "effects", quality: 9, sourceFile: "script/test/Scene3D/Examples_Effects.lua", desc: "Real-time animated metaballs isosurface via Marching Tetrahedra (MT6)." },
+        { id: "webgl_decals", title: "decals", category: "effects", quality: 5, sourceFile: "script/test/Scene3D/Examples_Effects.lua", desc: "Interactive 3D DecalGeometry projection clipping splatters onto a sculpted mesh." },
+        { id: "webgl_mirror", title: "mirror", category: "effects", quality: 9, sourceFile: "script/test/Scene3D/Examples_Effects.lua", desc: "Planar mirror reflection stage with mirrored companion geometry & SSR floor." },
+
+        // Physics, Camera & Post (4)
+        { id: "physics_jolt_instancing", title: "physics / jolt / instancing", category: "physics_camera_post", quality: 5, sourceFile: "script/test/Scene3D/Examples_PhysicsCameraPost.lua", desc: "120 rigid-body bouncing boxes & spheres in 2 InstancedMesh draw calls." },
+        { id: "webgl_camera", title: "camera", category: "physics_camera_post", quality: 5, sourceFile: "script/test/Scene3D/Examples_PhysicsCameraPost.lua", desc: "Dual perspective & ortho CameraHelper frustums orbiting a wireframe planet & starfield." },
+        { id: "webgl_postprocessing_unreal_bloom", title: "postprocessing / unreal / bloom", category: "physics_camera_post", quality: 9, sourceFile: "script/test/Scene3D/Examples_PhysicsCameraPost.lua", desc: "HDR emissive neon sculpture (emissiveIntensity 2.5..5.0) + soft additive bloom halos." },
+        { id: "webgl_postprocessing_dof", title: "postprocessing / dof", category: "physics_camera_post", quality: 5, sourceFile: "script/test/Scene3D/Examples_PhysicsCameraPost.lua", desc: "Depth-of-Field colonnade with bokeh focus sweep, fog & live MeshDepthMaterial preview." },
     ];
 
     const query = new URLSearchParams(window.location.search || "");
@@ -401,7 +529,32 @@ html, body {
         results: {}, // id -> { ok, error }
         lastSwitchMs: null,
         statsTimer: null,
+        sourceTab: "example",
+        sourceFullFile: false,
+        sourceRawText: "",
+        sourceStartLine: 1,
+        sourceLang: "lua",
+        sourceHitIndex: -1,
+        sourceCache: {},
+        codeDockedOpen: false,
     };
+
+    const SOURCE_TABS = [
+        { id: "example", label: "Example", kind: "example", lang: "lua" },
+        { sep: true },
+        { id: "Scene3D.lua", label: "Scene3D.lua", kind: "npl", path: "script/ide/System/Scene/Scene3D/Scene3D.lua", lang: "lua" },
+        { id: "Geometry.lua", label: "Geometry.lua", kind: "npl", path: "script/ide/System/Scene/Scene3D/Geometry.lua", lang: "lua" },
+        { id: "ProceduralGeometry.lua", label: "ProcGeo.lua", kind: "npl", path: "script/ide/System/Scene/Scene3D/ProceduralGeometry.lua", lang: "lua" },
+        { id: "Animation.lua", label: "Animation.lua", kind: "npl", path: "script/ide/System/Scene/Scene3D/Animation.lua", lang: "lua" },
+        { id: "Textures.lua", label: "Textures.lua", kind: "npl", path: "script/test/Scene3D/ProceduralTextures.lua", lang: "lua" },
+        { id: "Registry.lua", label: "Registry.lua", kind: "npl", path: "script/test/Scene3D/ThreeExamplesRegistry.lua", lang: "lua" },
+        { sep: true },
+        { id: "Runtime.h", label: "Runtime.h", kind: "core", key: "Runtime.h", path: "NPLRuntime/ParaEngine/3dengine/Scene3D/Runtime.h", lang: "cpp" },
+        { id: "Runtime.cpp", label: "Runtime.cpp", kind: "core", key: "Runtime.cpp", path: "NPLRuntime/ParaEngine/3dengine/Scene3D/Runtime.cpp", lang: "cpp" },
+        { id: "Renderer.cpp", label: "Renderer.cpp", kind: "core", key: "Renderer.cpp", path: "NPLRuntime/ParaEngine/3dengine/Scene3D/Renderer.cpp", lang: "cpp" },
+        { id: "scene3d.fx", label: "scene3d.fx", kind: "core", key: "scene3d.fx", path: "NPLRuntime/ParaEngine/shaders/fx/scene3d.fx", lang: "hlsl" },
+        { id: "ParaScriptingScene3D.cpp", label: "Bindings.cpp", kind: "core", key: "ParaScriptingScene3D.cpp", path: "NPLRuntime/ParaEngine/ParaScriptBindings/ParaScriptingScene3D.cpp", lang: "cpp" },
+    ];
 
     const $ = id => document.getElementById(id);
     const appEl = $("app");
@@ -575,8 +728,10 @@ html, body {
         }
         updateHudInfo(ex);
         renderList();
-        if ($("sourceDrawer").classList.contains("open")) {
-            loadSourceFor(ex);
+        if (state.codeDockedOpen) {
+            // Always auto-switch the docked right code view to the newly selected sample's NPL source
+            state.sourceTab = "example";
+            loadActiveSourceTab();
         }
         if (!state.engineReady) {
             state.pendingId = id;
@@ -651,7 +806,7 @@ html, body {
     async function hotReloadActive() {
         const ex = EXAMPLES.find(e => e.id === state.activeId);
         if (!ex || !state.engineReady) return;
-        const relPath = CAT_FILE[ex.category];
+        const relPath = ex.sourceFile || CAT_FILE[ex.category];
         if (!relPath) return;
         footerStatus.textContent = `Hot-reloading ${relPath}…`;
         try {
@@ -659,6 +814,7 @@ html, body {
             const resp = await fetch(url, { cache: "no-store" });
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const buf = new Uint8Array(await resp.arrayBuffer());
+            delete state.sourceCache["npl:" + relPath];
             const win = viewer.contentWindow;
             if (win && win.FS) {
                 const absPath = "/" + relPath;
@@ -672,28 +828,157 @@ html, body {
         }
     }
 
-    async function loadSourceFor(ex) {
-        const relPath = CAT_FILE[ex.category];
-        $("sourcePath").textContent = `${relPath} · ${ex.id}`;
-        $("sourceCode").textContent = "Loading…";
-        try {
-            const url = `/fs/file?root=${encodeURIComponent(searchRoot)}&path=${encodeURIComponent(relPath)}&t=${Date.now()}`;
-            const resp = await fetch(url, { cache: "no-store" });
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            const fullText = await resp.text();
-            // Extract the block for this example ID (fallback to full module)
-            const marker = `id = "${ex.id}"`;
-            const idx = fullText.indexOf(marker);
-            if (idx >= 0) {
-                const start = Math.max(0, fullText.lastIndexOf("Registry.register(", idx));
-                const nextReg = fullText.indexOf("\n-- ", idx + marker.length);
-                const snippet = nextReg > start ? fullText.slice(start, nextReg) : fullText.slice(start);
-                $("sourceCode").textContent = snippet.trim();
-            } else {
-                $("sourceCode").textContent = fullText;
+    const LUA_KW = /\b(local|function|end|if|then|elseif|else|for|in|do|while|repeat|until|return|break|and|or|not|true|false|nil)\b/g;
+    const CPP_KW = /\b(struct|class|namespace|enum|const|constexpr|static|inline|void|bool|int|unsigned|float|double|uint8_t|uint16_t|uint32_t|uint64_t|int64_t|size_t|auto|if|else|for|while|switch|case|break|continue|return|true|false|nullptr|float2|float3|float4|float4x4|sampler|texture|technique|pass|clip|tex2D|normalize|dot|cross|lerp|saturate|max|min|pow|floor|sqrt|rsqrt)\b/g;
+
+    function escHtml(s) {
+        return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function highlightLine(line, lang, findLower) {
+        let commentIdx = -1;
+        if (lang === "lua") {
+            const m = line.match(/--(?!\[\[)/);
+            if (m) commentIdx = m.index;
+        } else {
+            const idx = line.indexOf("//");
+            if (idx >= 0) commentIdx = idx;
+        }
+        const codePart = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
+        const comPart = commentIdx >= 0 ? line.slice(commentIdx) : "";
+        let html = escHtml(codePart);
+        // Protect string literals first
+        const strings = [];
+        html = html.replace(/(&quot;|"|')((?:\\.|(?!\1).)*?)\1/g, (m) => {
+            strings.push(`<span class="tok-str">${m}</span>`);
+            return `\x01S${strings.length - 1}\x02`;
+        });
+        html = html.replace(/\b(\d+(?:\.\d+)?f?)\b/g, `<span class="tok-num">$1</span>`);
+        html = html.replace(lang === "lua" ? LUA_KW : CPP_KW, `<span class="tok-kw">$1</span>`);
+        html = html.replace(/\x01S(\d+)\x02/g, (_, i) => strings[Number(i)]);
+        if (comPart) html += `<span class="tok-com">${escHtml(comPart)}</span>`;
+        if (findLower) {
+            const safeQ = findLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            // Highlight text outside HTML tags
+            html = html.replace(new RegExp(`(>[^<]*?)(${safeQ})`, "gi"), (m, p1, p2) => `${p1}<mark class="src-hit">${p2}</mark>`);
+            html = html.replace(new RegExp(`^([^<]*?)(${safeQ})`, "i"), (m, p1, p2) => `${p1}<mark class="src-hit">${p2}</mark>`);
+        }
+        return html || " ";
+    }
+
+    function renderSourceTabs() {
+        const bar = $("sourceTabs");
+        bar.innerHTML = "";
+        for (const tab of SOURCE_TABS) {
+            if (tab.sep) {
+                const s = document.createElement("span");
+                s.className = "src-sep";
+                bar.appendChild(s);
+                continue;
             }
+            const b = document.createElement("button");
+            b.className = "src-tab" + (tab.kind === "core" ? " cpp" : "") + (state.sourceTab === tab.id ? " active" : "");
+            b.textContent = tab.label;
+            b.title = tab.path || "Active example NPL source";
+            b.onclick = () => {
+                state.sourceTab = tab.id;
+                renderSourceTabs();
+                loadActiveSourceTab();
+            };
+            bar.appendChild(b);
+        }
+        $("sourceModeBtn").style.display = state.sourceTab === "example" ? "inline-flex" : "none";
+        $("sourceModeBtn").textContent = state.sourceFullFile ? "Snippet" : "Full File";
+    }
+
+    function renderSourceCode() {
+        const container = $("sourceCode");
+        const findQ = ($("sourceFind").value || "").trim().toLowerCase();
+        const lines = (state.sourceRawText || "").replace(/\r\n/g, "\n").split("\n");
+        $("sourceLines").textContent = `${lines.length} lines`;
+        const frag = document.createDocumentFragment();
+        let hits = 0;
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const isHit = findQ.length > 0 && line.toLowerCase().includes(findQ);
+            if (isHit) hits++;
+            const row = document.createElement("div");
+            row.className = "code-line" + (isHit ? " hit" : "");
+            row.innerHTML = `<span class="code-ln">${state.sourceStartLine + i}</span><span class="code-tx">${highlightLine(line, state.sourceLang, isHit ? findQ : "")}</span>`;
+            frag.appendChild(row);
+        }
+        container.innerHTML = "";
+        container.appendChild(frag);
+        $("sourceFindCount").textContent = findQ ? `${hits} hit${hits === 1 ? "" : "s"}` : "";
+        state.sourceHitIndex = -1;
+        if (hits > 0) jumpToNextSourceHit();
+    }
+
+    function jumpToNextSourceHit() {
+        const hits = $("sourceCode").querySelectorAll(".code-line.hit");
+        if (!hits.length) return;
+        state.sourceHitIndex = (state.sourceHitIndex + 1) % hits.length;
+        hits[state.sourceHitIndex].scrollIntoView({ block: "center" });
+        $("sourceFindCount").textContent = `${state.sourceHitIndex + 1}/${hits.length}`;
+    }
+
+    async function loadActiveSourceTab(opts = {}) {
+        renderSourceTabs();
+        const tab = SOURCE_TABS.find(t => t.id === state.sourceTab) || SOURCE_TABS[0];
+        const ex = EXAMPLES.find(e => e.id === state.activeId) || EXAMPLES[0];
+        state.sourceLang = tab.lang || "lua";
+        try {
+            let url, displayPath, cacheKey;
+            if (tab.kind === "core") {
+                cacheKey = "core:" + tab.key;
+                url = `/npl/webparacraft/scene3d/core_src?file=${encodeURIComponent(tab.key)}&t=${Date.now()}`;
+                displayPath = tab.path;
+            } else if (tab.kind === "npl") {
+                cacheKey = "npl:" + tab.path;
+                url = `/fs/file?root=${encodeURIComponent(searchRoot)}&path=${encodeURIComponent(tab.path)}&t=${Date.now()}`;
+                displayPath = tab.path;
+            } else {
+                const relPath = ex.sourceFile || CAT_FILE[ex.category];
+                cacheKey = "npl:" + relPath;
+                url = `/fs/file?root=${encodeURIComponent(searchRoot)}&path=${encodeURIComponent(relPath)}&t=${Date.now()}`;
+                displayPath = `${relPath} · ${ex.id}`;
+            }
+            $("sourcePath").textContent = displayPath;
+            let fullText = !opts.forceFetch ? state.sourceCache[cacheKey] : null;
+            if (typeof fullText !== "string") {
+                $("sourceCode").innerHTML = `<div class="code-line"><span class="code-ln"></span><span class="code-tx" style="color:#8b9bb4;">Loading source…</span></div>`;
+                $("sourceLines").textContent = "";
+                const resp = await fetch(url, { cache: "no-store" });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                fullText = await resp.text();
+                state.sourceCache[cacheKey] = fullText;
+            }
+            if (tab.kind === "example" && !state.sourceFullFile) {
+                const marker = `id = "${ex.id}"`;
+                const idx = fullText.indexOf(marker);
+                if (idx >= 0) {
+                    let start = Math.max(0, fullText.lastIndexOf("Registry.register(", idx));
+                    const prevLineStart = fullText.lastIndexOf("\n", Math.max(0, start - 2)) + 1;
+                    if (fullText.slice(prevLineStart, start).trimStart().startsWith("--")) {
+                        start = prevLineStart;
+                    }
+                    const nextReg = fullText.indexOf("\n-- ", idx + marker.length);
+                    const snippet = nextReg > start ? fullText.slice(start, nextReg) : fullText.slice(start);
+                    state.sourceStartLine = fullText.slice(0, start).split("\n").length;
+                    state.sourceRawText = snippet.trimEnd();
+                } else {
+                    state.sourceStartLine = 1;
+                    state.sourceRawText = fullText;
+                }
+            } else {
+                state.sourceStartLine = 1;
+                state.sourceRawText = fullText;
+            }
+            renderSourceCode();
+            $("sourceCodeWrap").scrollTop = 0;
         } catch (err) {
-            $("sourceCode").textContent = `Could not load source: ${err.message}`;
+            state.sourceRawText = "";
+            $("sourceCode").innerHTML = `<div class="code-line"><span class="code-ln"></span><span class="code-tx" style="color:#f87171;">Could not load source: ${escHtml(err.message)}</span></div>`;
         }
     }
 
@@ -701,7 +986,7 @@ html, body {
         if (!state.engineReady || state.busy) return;
         state.busy = true;
         setControlsEnabled(false);
-        footerStatus.textContent = "Running all 33 Three.js self-checks in WASM…";
+        footerStatus.textContent = `Running all ${EXAMPLES.length} Three.js self-checks in WASM…`;
         try {
             const rep = await runNpl(`
                 local Runner = commonlib.gettable("TestScene3DThreeExamples")
@@ -711,7 +996,7 @@ html, body {
                     slim[#slim + 1] = {id = item.id, ok = item.ok, error = item.error}
                 end
                 return {ok = r.ok, passed = r.passed, total = r.total, failed = r.failed, leaked = r.leakedScenes, results = slim}
-            `, 90000);
+            `, 180000);
             for (const item of (rep.results || [])) {
                 state.results[item.id] = { ok: !!item.ok, error: item.error };
             }
@@ -730,17 +1015,23 @@ html, body {
         if (!state.engineReady || state.busy) return;
         state.busy = true;
         setControlsEnabled(false);
-        footerStatus.textContent = "Running TestScene3D.run() (74 assertions)…";
+        footerStatus.textContent = "Running TestScene3D.run() core assertions…";
         try {
             const res = await runNpl(`
                 NPL.load("(gl)script/test/TestScene3D.lua")
                 local ok, r = pcall(TestScene3D.run)
                 if not ok then return {ok = false, error = tostring(r)} end
-                return {ok = true, passed = r and r.passed or 0}
+                local passed = type(r) == "number" and r or (type(r) == "table" and r.passed or 0)
+                return {ok = true, passed = passed}
             `, 45000);
-            footerStatus.textContent = res.ok
+            const summary = res.ok
                 ? `TestScene3D.run(): ${res.passed} assertions PASS`
                 : `TestScene3D FAIL: ${res.error}`;
+            state.busy = false;
+            setControlsEnabled(true);
+            await selectExample(state.activeId, { force: true });
+            footerStatus.textContent = summary;
+            return;
         } catch (err) {
             footerStatus.textContent = `Core test error: ${err.message}`;
         } finally {
@@ -787,7 +1078,7 @@ html, body {
                     setTimeout(poll, 600);
                     return;
                 }
-                bootText.textContent = "Preloading 33 Three.js example modules into RAM…";
+                bootText.textContent = "Preloading 80 Three.js example modules into RAM…";
                 const list = await runNpl(`
                     NPL.load("(gl)script/test/Scene3D/TestScene3DThreeExamples.lua")
                     TestScene3DThreeExamples.origin = nil
@@ -795,6 +1086,8 @@ html, body {
                 `, 30000);
                 if (Array.isArray(list) && list.length > 0) {
                     EXAMPLES = list;
+                    $("verifyAllBtn").textContent = `Verify All (${EXAMPLES.length})`;
+                    filterInput.placeholder = `Filter ${EXAMPLES.length} examples… (/)`;
                     renderCategories();
                     renderList();
                 }
@@ -883,17 +1176,75 @@ html, body {
     $("reloadBtn").onclick = hotReloadActive;
     $("verifyAllBtn").onclick = runVerifyAll;
     $("coreTestBtn").onclick = runCoreTests;
-    $("sourceBtn").onclick = () => {
+    function setCodePaneOpen(open, opts = {}) {
+        state.codeDockedOpen = !!open;
+        appEl.classList.toggle("code-open", state.codeDockedOpen);
+        $("sourceDrawer").classList.toggle("open", state.codeDockedOpen);
+        $("sourceDrawer").setAttribute("aria-hidden", String(!state.codeDockedOpen));
+        $("sourceBtn").classList.toggle("active", state.codeDockedOpen);
+        try { localStorage.setItem("scene3d_code_docked", state.codeDockedOpen ? "1" : "0"); } catch (_) {}
+        if (state.codeDockedOpen && !opts.skipLoad) loadActiveSourceTab();
+    }
+
+    // Draggable vertical splitter between 3D canvas and docked right code pane
+    (function initCodeResizer() {
+        const resizer = $("sourceResizer");
         const drawer = $("sourceDrawer");
-        const opening = !drawer.classList.contains("open");
-        drawer.classList.toggle("open", opening);
-        drawer.setAttribute("aria-hidden", String(!opening));
-        if (opening) loadSourceFor(EXAMPLES.find(e => e.id === state.activeId));
+        try {
+            const savedW = parseInt(localStorage.getItem("scene3d_code_width") || "", 10);
+            if (savedW >= 320 && savedW <= 1200) drawer.style.width = savedW + "px";
+        } catch (_) {}
+        let dragging = false;
+        resizer.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            dragging = true;
+            resizer.classList.add("dragging");
+            drawer.classList.remove("wide");
+            viewer.style.pointerEvents = "none";
+            document.body.style.cursor = "col-resize";
+            document.body.style.userSelect = "none";
+        });
+        window.addEventListener("mousemove", (e) => {
+            if (!dragging) return;
+            const maxW = Math.floor(window.innerWidth * 0.72);
+            const w = Math.max(320, Math.min(maxW, window.innerWidth - e.clientX));
+            drawer.style.width = w + "px";
+        });
+        window.addEventListener("mouseup", () => {
+            if (!dragging) return;
+            dragging = false;
+            resizer.classList.remove("dragging");
+            viewer.style.pointerEvents = "";
+            document.body.style.cursor = "";
+            document.body.style.userSelect = "";
+            try { localStorage.setItem("scene3d_code_width", String(Math.round(drawer.getBoundingClientRect().width))); } catch (_) {}
+        });
+    })();
+
+    $("sourceBtn").onclick = () => setCodePaneOpen(!state.codeDockedOpen);
+    $("sourceModeBtn").onclick = () => {
+        state.sourceFullFile = !state.sourceFullFile;
+        loadActiveSourceTab();
     };
-    $("closeSourceBtn").onclick = () => {
-        $("sourceDrawer").classList.remove("open");
-        $("sourceDrawer").setAttribute("aria-hidden", "true");
+    $("copySourceBtn").onclick = async () => {
+        if (!state.sourceRawText) return;
+        try {
+            await navigator.clipboard.writeText(state.sourceRawText);
+            $("copySourceBtn").textContent = "Copied!";
+            setTimeout(() => { $("copySourceBtn").textContent = "Copy"; }, 1200);
+        } catch (_) {}
     };
+    $("wideSourceBtn").onclick = () => {
+        const d = $("sourceDrawer");
+        d.style.width = "";
+        d.classList.toggle("wide");
+    };
+    $("sourceFind").addEventListener("input", renderSourceCode);
+    $("sourceFind").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); jumpToNextSourceHit(); }
+        if (e.key === "Escape") { $("sourceFind").value = ""; renderSourceCode(); }
+    });
+    $("closeSourceBtn").onclick = () => setCodePaneOpen(false);
 
     window.addEventListener("hashchange", () => {
         const id = (window.location.hash || "").replace(/^#/, "").trim();
@@ -903,25 +1254,38 @@ html, body {
     });
 
     window.addEventListener("keydown", (e) => {
-        if (e.target === filterInput) {
-            if (e.key === "Escape") clearFilter.click();
-            if (e.key === "Enter") {
-                const list = getFilteredExamples();
-                if (list.length) selectExample(list[0].id);
+        if (e.target === filterInput || e.target === $("sourceFind")) {
+            if (e.target === filterInput) {
+                if (e.key === "Escape") clearFilter.click();
+                if (e.key === "Enter") {
+                    const list = getFilteredExamples();
+                    if (list.length) selectExample(list[0].id);
+                }
             }
             return;
         }
         if (e.key === "/") { e.preventDefault(); filterInput.focus(); }
+        else if (e.key === "c" || e.key === "C") { e.preventDefault(); $("sourceBtn").click(); }
         else if (e.key === "ArrowUp" || e.key === "[") { e.preventDefault(); stepOffset(-1); }
         else if (e.key === "ArrowDown" || e.key === "]") { e.preventDefault(); stepOffset(1); }
-        else if (e.key === "Escape" && $("sourceDrawer").classList.contains("open")) {
-            $("closeSourceBtn").click();
+        else if (e.key === "Escape" && state.codeDockedOpen) {
+            setCodePaneOpen(false);
         }
     });
 
     renderCategories();
     renderList();
     updateHudInfo(EXAMPLES.find(e => e.id === state.activeId));
+    // Default docked code pane open on desktop-wide screens (remembers user preference in localStorage)
+    let initOpen = window.innerWidth >= 1180;
+    try {
+        const saved = localStorage.getItem("scene3d_code_docked");
+        if (saved === "0") initOpen = false;
+        else if (saved === "1") initOpen = true;
+    } catch (_) {}
+    if (query.get("code") === "0") initOpen = false;
+    else if (query.get("code") === "1") initOpen = true;
+    setCodePaneOpen(initOpen);
     bootIframe();
 })();
 </script>

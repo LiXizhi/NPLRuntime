@@ -806,6 +806,14 @@ const TextureEntityOpenGL::TextureInfo* ParaEngine::TextureEntityOpenGL::GetText
 void ParaEngine::TextureEntityOpenGL::SetSamplerStateBlocky(bool bIsBlocky)
 {
 	m_nSamplerState = bIsBlocky ? 1 : 0;
+#ifdef PARA_ENABLE_OPENGL
+	if (m_texture)
+	{
+		const GLuint filt = bIsBlocky ? GL_NEAREST : GL_LINEAR;
+		const GLTexture2D::TexParams sampling = { filt, filt, GL_REPEAT, GL_REPEAT };
+		m_texture->setTexParameters(sampling);
+	}
+#endif
 }
 
 bool ParaEngine::TextureEntityOpenGL::IsSamplerStateBlocky()
@@ -993,7 +1001,8 @@ TextureEntity* TextureEntityOpenGL::LoadUint8Buffer(const uint8 * pTexels, int w
 	// disk-backed power-of-two texture when its pixels are edited in memory.
 	if (creatingTexture && m_texture && width == GLTexture2D::ccNextPOT(width) && height == GLTexture2D::ccNextPOT(height))
 	{
-		const GLTexture2D::TexParams sampling = { GL_LINEAR, GL_LINEAR, GL_REPEAT, GL_REPEAT };
+		const GLuint filt = IsSamplerStateBlocky() ? GL_NEAREST : GL_LINEAR;
+		const GLTexture2D::TexParams sampling = { filt, filt, GL_REPEAT, GL_REPEAT };
 		m_texture->setTexParameters(sampling);
 	}
 #endif

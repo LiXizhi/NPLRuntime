@@ -335,13 +335,14 @@ int setMorphWeights(lua_State *L, Node &n)
 
 int dataTexture(lua_State *L)
 {
-    // dataTexture(name, width, height, rawBytes [, channels=4])
+    // dataTexture(name, width, height, rawBytes [, channels=4, nearest=false])
     const char *name = luaL_checkstring(L, 2);
     int width = int(number(L, 3));
     int height = int(number(L, 4));
     size_t byteLen = 0;
     const char *bytes = luaL_checklstring(L, 5, &byteLen);
     int channels = int(optNumber(L, 6, 4.f));
+    const bool nearest = !lua_isnoneornil(L, 7) && lua_toboolean(L, 7) != 0;
     if (!name || !*name || width < 1 || height < 1 || width > 2048 || height > 2048 ||
         (channels != 3 && channels != 4) || byteLen != size_t(width) * size_t(height) * size_t(channels))
         return luaL_error(L, "Scene3D: invalid dataTexture dimensions or byte length");
@@ -353,7 +354,10 @@ int dataTexture(lua_State *L)
         tex = assets->LoadTexture(name, name, TextureEntity::DynamicTexture);
     if (!tex)
         return 0;
+    tex->SetSamplerStateBlocky(nearest);
     bool ok = tex->LoadUint8Buffer(reinterpret_cast<const uint8 *>(bytes), width, height, width * channels, channels) != nullptr;
+    if (ok)
+        tex->SetSamplerStateBlocky(nearest);
     lua_pushboolean(L, ok);
     return 1;
 }
@@ -539,7 +543,7 @@ int nodeMeta(lua_State *L, Node &n)
     if (lua_isnumber(L, -1))
     {
         fVal = number(L, -1);
-        n.shaderMode = uint8_t((std::max)(0.f, (std::min)(3.f, fVal)));
+        n.shaderMode = uint8_t((std::max)(0.f, (std::min)(5.f, fVal)));
     }
     else if (n.unlit && n.shaderMode == SHADER_DEFAULT)
     {
@@ -586,13 +590,16 @@ int nodeMeta(lua_State *L, Node &n)
     }
     else
     {
+        // Pack extended shader modes 4..5 via unused billboard code 3 (keeps exact 24-bit float precision).
+        unsigned packedMode = effectiveMode & 3u;
+        unsigned packedBill = effectiveMode >= 4u ? 3u : (unsigned(n.billboard) & 3u);
         unsigned pNew =
             (unsigned((std::max)(0.f, (std::min)(1.f, iridescence)) * 31.f + 0.5f)) |
             (unsigned((std::max)(0.f, (std::min)(1.f, sheenRough)) * 31.f + 0.5f) << 5) |
             (unsigned((std::max)(0.f, (std::min)(1.f, transmission)) * 31.f + 0.5f) << 10) |
             (unsigned((std::max)(0.f, (std::min)(2.f, normalScale)) * 15.5f + 0.5f) << 15) |
-            ((effectiveMode & 3u) << 20) |
-            ((unsigned(n.billboard) & 3u) << 22);
+            (packedMode << 20) |
+            (packedBill << 22);
         n.extra.z = float(pNew);
     }
 
@@ -846,6 +853,7 @@ int dispatch(lua_State *L)
         if (lua_isnoneornil(L, 3))
         {
             s.activeClipPlanes = 0;
+            s.clipIntersection = false;
             for (auto &pl : s.clipPlanes)
                 pl = Vector4(0, 0, 0, 1);
             return 0;
@@ -854,6 +862,7 @@ int dispatch(lua_State *L)
         if (count > Scene::MAX_CLIP_PLANES)
             return luaL_error(L, "Scene3D: up to 4 clip planes supported");
         s.activeClipPlanes = uint8_t(count);
+        s.clipIntersection = !lua_isnoneornil(L, 4) && lua_toboolean(L, 4) != 0;
         for (unsigned i = 0; i < Scene::MAX_CLIP_PLANES; ++i)
         {
             if (i < count)
@@ -977,7 +986,7 @@ int dispatch(lua_State *L)
         // light(handle, slot, type, nodeId, px, py, pz, dx, dy, dz, r, g, b, radius, angle, penumbra)
         const unsigned slot = index(L, number(L, 3), Scene::MAX_LIGHTS);
         const int ltype = int(number(L, 4));
-        if (ltype < 0 || ltype > 3)
+        if (ltype < 0 || ltype > 4)
             return luaL_error(L, "Scene3D: invalid light type");
         auto &lt = s.lights[slot - 1];
         lt.type = uint8_t(ltype);
@@ -998,8 +1007,16 @@ int dispatch(lua_State *L)
             lt.localDirection = Vector3(0, 0, -1);
         lt.color = Vector3(optNumber(L, 12, 1.f), optNumber(L, 13, 1.f), optNumber(L, 14, 1.f));
         lt.radius = (std::max)(.001f, optNumber(L, 15, 10.f));
-        lt.angle = (std::max)(.01f, (std::min)(1.56f, optNumber(L, 16, 0.785398f)));
-        lt.penumbra = (std::max)(0.f, (std::min)(1.f, optNumber(L, 17, 0.25f)));
+        if (ltype == 4)
+        {
+            lt.angle = (std::max)(0.05f, (std::min)(100.f, optNumber(L, 16, 2.f)));
+            lt.penumbra = (std::max)(0.05f, (std::min)(100.f, optNumber(L, 17, 2.f)));
+        }
+        else
+        {
+            lt.angle = (std::max)(.01f, (std::min)(1.56f, optNumber(L, 16, 0.785398f)));
+            lt.penumbra = (std::max)(0.f, (std::min)(1.f, optNumber(L, 17, 0.25f)));
+        }
         if (ltype == 1)
         {
             if (slot > s.lamps.size())

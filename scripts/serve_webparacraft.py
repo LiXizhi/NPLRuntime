@@ -36,6 +36,15 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 DEFAULT_WEB_ROOT = os.path.join(REPO_ROOT, "web")
 
+SCENE3D_CORE_SRC_FILES = {
+    "Runtime.h": "NPLRuntime/ParaEngine/3dengine/Scene3D/Runtime.h",
+    "Runtime.cpp": "NPLRuntime/ParaEngine/3dengine/Scene3D/Runtime.cpp",
+    "Renderer.cpp": "NPLRuntime/ParaEngine/3dengine/Scene3D/Renderer.cpp",
+    "scene3d.fx": "NPLRuntime/ParaEngine/shaders/fx/scene3d.fx",
+    "ParaScriptingScene3D.cpp": "NPLRuntime/ParaEngine/ParaScriptBindings/ParaScriptingScene3D.cpp",
+    "composite.fx": "NPLRuntime/ParaEngine/shaders/fx/composite.fx",
+}
+
 EXCLUDED_DIR_NAMES = {
     ".git",
     ".svn",
@@ -984,6 +993,30 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", f"{PREFIX}index.html{qs}")
             self.end_headers()
+            return True
+
+        # Allowlisted read-only Scene3D C++/HLSL core source endpoint for scene3d_examples.html
+        core_src_path = url_path[len(PREFIX) - 1:] if url_path.startswith(PREFIX + "scene3d/") else url_path
+        if core_src_path == "/scene3d/core_src" and self.command in ("GET", "HEAD"):
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            key = (qs.get("file") or [""])[0]
+            rel = SCENE3D_CORE_SRC_FILES.get(key)
+            if not rel:
+                self._send_json(404, {"ok": False, "error": "Unknown core source key", "available": sorted(SCENE3D_CORE_SRC_FILES.keys())})
+                return True
+            abs_path = os.path.join(REPO_ROOT, *rel.split("/"))
+            if not os.path.isfile(abs_path):
+                self._send_json(404, {"ok": False, "error": f"File not found: {rel}"})
+                return True
+            with open(abs_path, "rb") as fh:
+                body = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(body)
             return True
 
         # Support both /fs/* and /npl/webparacraft/fs/*

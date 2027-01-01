@@ -321,7 +321,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
     bool hasNonPointLight = false;
     for (unsigned slot = 0; slot < MAX_LIGHTS; ++slot)
     {
-        if (lights[slot].type == 2 || lights[slot].type == 3)
+        if (lights[slot].type == 2 || lights[slot].type == 3 || lights[slot].type == 4)
         {
             hasNonPointLight = true;
             break;
@@ -656,6 +656,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         fx->SetVector4("shapesSun", {sun.x, sun.y, sun.z, blocks ? blocks->GetSunIntensity() : 1.f});
         static const char *clipNames[MAX_CLIP_PLANES] = {
             "shapesClipPlane0", "shapesClipPlane1", "shapesClipPlane2", "shapesClipPlane3"};
+        const bool useIntersect = activeClipPlanes > 0 && clipIntersection;
         for (unsigned cp = 0; cp < MAX_CLIP_PLANES; ++cp)
         {
             if (cp < activeClipPlanes)
@@ -666,9 +667,10 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             }
             else
             {
-                fx->SetVector4(clipNames[cp], {0.f, 0.f, 0.f, 1.f});
+                fx->SetVector4(clipNames[cp], {0.f, 0.f, 0.f, useIntersect ? -1e6f : 1.f});
             }
         }
+        fx->SetVector4("shapesFogColor", {fogCol.r, fogCol.g, fogCol.b, useIntersect ? -1.f : 1.f});
         if (!shadow)
         {
             static const char *posNames[MAX_LIGHTS] = {
@@ -707,6 +709,19 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                     fx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
                     fx->SetVector4(dirNames[slot], {0, 0, 0, -2.f});
                 }
+                else if (lt.type == 4)
+                {
+                    // RectAreaLight: pos.w = -2 - halfW, dir.xyz = normal * halfH, dir.w = invRadius
+                    const auto l = base + lt.position * unit;
+                    const float halfW = (std::max)(0.05f, lt.angle * 0.5f * unit);
+                    const float halfH = (std::max)(0.05f, lt.penumbra * 0.5f * unit);
+                    Vector3 rn = lt.direction;
+                    if (rn.normalise() < 1e-6f)
+                        rn = Vector3(0, 0, 1);
+                    fx->SetVector4(posNames[slot], {l.x, l.y, l.z, -2.f - halfW});
+                    fx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
+                    fx->SetVector4(dirNames[slot], {rn.x * halfH, rn.y * halfH, rn.z * halfH, 1.f / (std::max)(.001f, lt.radius * unit)});
+                }
                 else
                 {
                     const auto l = base + lt.position * unit;
@@ -730,7 +745,6 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             }
             fx->SetVector4("shapesSky", {skyColor.x, skyColor.y, skyColor.z, fogStart});
             fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, fogOn ? 1.f : 0.f});
-            fx->SetVector4("shapesFogColor", {fogCol.r, fogCol.g, fogCol.b, 1.f});
         }
     };
 
@@ -740,6 +754,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
     bool currentZTest = true;
     uint8_t currentBlend = BLEND_NORMAL;
     bool currentAlphaEnable = transparent;
+    bool currentBlocky = false;
 
     auto ensurePass = [&](int wantPass) -> bool {
         if (activePass == wantPass)
@@ -885,6 +900,25 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                 fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, (fogOn && useFog) ? 1.f : 0.f});
         }
         fx->CommitChanges();
+        if (!shadow || range.key.pass == 3)
+        {
+            const bool wantBlocky = range.key.colorTex && range.key.colorTex->IsSamplerStateBlocky();
+            if (wantBlocky || currentBlocky)
+            {
+                const uint32_t filt = wantBlocky ? D3DTEXF_POINT : D3DTEXF_LINEAR;
+                if (auto *em = CGlobals::GetEffectManager())
+                {
+                    em->SetSamplerState(0, ESamplerStateType::MINFILTER, filt, true);
+                    em->SetSamplerState(0, ESamplerStateType::MAGFILTER, filt, true);
+                }
+                else
+                {
+                    d->SetSamplerState(0, ESamplerStateType::MINFILTER, filt);
+                    d->SetSamplerState(0, ESamplerStateType::MAGFILTER, filt);
+                }
+                currentBlocky = wantBlocky;
+            }
+        }
 
         d->SetStreamSource(0, g.vb, 0, sizeof(Vertex));
         d->SetIndices((wantWire && g.wireIb) ? g.wireIb : g.ib);
@@ -919,6 +953,19 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                 if (!shadow)
                     instances += range.count;
             }
+        }
+    }
+    if (currentBlocky)
+    {
+        if (auto *em = CGlobals::GetEffectManager())
+        {
+            em->SetSamplerState(0, ESamplerStateType::MINFILTER, D3DTEXF_LINEAR, true);
+            em->SetSamplerState(0, ESamplerStateType::MAGFILTER, D3DTEXF_LINEAR, true);
+        }
+        else
+        {
+            d->SetSamplerState(0, ESamplerStateType::MINFILTER, D3DTEXF_LINEAR);
+            d->SetSamplerState(0, ESamplerStateType::MAGFILTER, D3DTEXF_LINEAR);
         }
     }
     if (activePass >= 0)

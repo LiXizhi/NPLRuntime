@@ -110,9 +110,11 @@ ShapeOut ShapeVS(float3 p : POSITION, float3 n : NORMAL, float2 uv : TEXCOORD0, 
     float pe3 = floor(pe2 / 32.0);
     float bNormScale = (pe3 - 32.0 * floor(pe3 / 32.0)) / 15.5;
     float pe4 = floor(pe3 / 32.0);
-    float bShaderMode = pe4 - 4.0 * floor(pe4 / 4.0);
+    float rawMode = pe4 - 4.0 * floor(pe4 / 4.0);
     float pe5 = floor(pe4 / 4.0);
-    float bBillboard = pe5 - 4.0 * floor(pe5 / 4.0);
+    float rawBill = pe5 - 4.0 * floor(pe5 / 4.0);
+    float bBillboard = rawBill > 2.5 ? 0.0 : rawBill;
+    float bShaderMode = rawBill > 2.5 ? (4.0 + rawMode) : rawMode;
     if (pe < 0.5)
     {
         bSheenRough = 0.5;
@@ -161,7 +163,7 @@ ShapeOut ShapeVS(float3 p : POSITION, float3 n : NORMAL, float2 uv : TEXCOORD0, 
     float4 fields = floor(max(0.0, finish.w - 1.0) / float4(1.0, 32.0, 1024.0, 32768.0));
     o.layer = (fields - 32.0 * floor(fields / 32.0)) / 31.0;
 
-    float mode = bShaderMode > 2.5 ? 4.0 : (bShaderMode > 1.5 ? 3.0 : (bShaderMode > 0.5 ? 2.0 : (finish.w > 0.5 ? 1.0 : 0.0)));
+    float mode = bShaderMode > 0.5 ? (bShaderMode + 1.0) : (finish.w > 0.5 ? 1.0 : 0.0);
 #ifdef PARA_FL_9_3
     o.pbrA = float4(max(1.0, extra.x), extra.y, bTrans, mode);
 #else
@@ -173,11 +175,28 @@ ShapeOut ShapeVS(float3 p : POSITION, float3 n : NORMAL, float2 uv : TEXCOORD0, 
 
 void ApplyClipPlanes(float3 wp)
 {
-    clip(dot(wp, shapesClipPlane0.xyz) + shapesClipPlane0.w);
-    clip(dot(wp, shapesClipPlane1.xyz) + shapesClipPlane1.w);
-#ifndef PARA_FL_9_3
-    clip(dot(wp, shapesClipPlane2.xyz) + shapesClipPlane2.w);
-    clip(dot(wp, shapesClipPlane3.xyz) + shapesClipPlane3.w);
+    float d0 = dot(wp, shapesClipPlane0.xyz) + shapesClipPlane0.w;
+    float d1 = dot(wp, shapesClipPlane1.xyz) + shapesClipPlane1.w;
+#ifdef PARA_FL_9_3
+    if (shapesFogColor.w < 0.0)
+        clip(max(d0, d1));
+    else
+    {
+        clip(d0);
+        clip(d1);
+    }
+#else
+    float d2 = dot(wp, shapesClipPlane2.xyz) + shapesClipPlane2.w;
+    float d3 = dot(wp, shapesClipPlane3.xyz) + shapesClipPlane3.w;
+    if (shapesFogColor.w < 0.0)
+        clip(max(max(d0, d1), max(d2, d3)));
+    else
+    {
+        clip(d0);
+        clip(d1);
+        clip(d2);
+        clip(d3);
+    }
 #endif
 }
 
@@ -277,7 +296,53 @@ float3 EvalSceneLight(float3 worldPos, float3 n, float3 v, float3 base, float2 r
         return float3(0.0, 0.0, 0.0);
     float3 l;
     float atten = 1.0;
-    if (lightPos.w < 0.0)
+    if (lightPos.w < -1.5)
+    {
+#ifdef PARA_FL_9_3
+        float3 delta = lightPos.xyz - worldPos;
+        float dist = length(delta);
+        float fade = saturate(1.0 - dist * max(0.001, lightDir.w));
+        if (fade <= 0.0)
+            return float3(0.0, 0.0, 0.0);
+        l = delta / max(dist, 0.0001);
+        atten = fade * fade;
+#else
+        // RectAreaLight representative-point diffuse & reflection-ray specular approximation
+        float halfW = max(0.05, -lightPos.w - 2.0);
+        float halfH = max(0.05, length(lightDir.xyz));
+        float3 rectN = lightDir.xyz / halfH;
+        float3 toP = worldPos - lightPos.xyz;
+        float sideDot = dot(toP, rectN);
+        if (sideDot <= 0.001)
+            return float3(0.0, 0.0, 0.0);
+        float3 upRef = abs(rectN.y) < 0.98 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        float3 rectR = normalize(cross(upRef, rectN));
+        float3 rectU = cross(rectN, rectR);
+        // Closest point on rectangle to shading point (diffuse) blended with reflection-plane hit (specular)
+        float3 refl = reflect(-v, n);
+        float rDotN = dot(refl, rectN);
+        float3 target = toP;
+        if (rDotN < -0.001)
+        {
+            float tHit = -sideDot / rDotN;
+            if (tHit > 0.0)
+                target = lerp(toP, toP + refl * min(tHit, 40.0), saturate(1.0 - rm.x * 0.85));
+        }
+        float cu = clamp(dot(target, rectR), -halfW, halfW);
+        float cv = clamp(dot(target, rectU), -halfH, halfH);
+        float3 repPos = lightPos.xyz + rectR * cu + rectU * cv;
+        float3 delta = repPos - worldPos;
+        float dist = length(delta);
+        float fade = saturate(1.0 - dist * max(0.001, lightDir.w));
+        if (fade <= 0.0)
+            return float3(0.0, 0.0, 0.0);
+        l = delta / max(dist, 0.0001);
+        float facing = saturate(dot(-l, rectN));
+        float areaBoost = clamp((halfW * halfH) * 0.45, 0.35, 2.2);
+        atten = fade * fade * (0.25 + 0.75 * facing) * areaBoost;
+#endif
+    }
+    else if (lightPos.w < 0.0)
     {
         l = normalize(lightPos.xyz);
     }
@@ -402,6 +467,21 @@ float3 EvalToon(float3 worldPos, float3 n, float3 srgbBase, float sky, float3 em
 #endif
 }
 
+float3 EvalMatCap(float3 n, float3 worldPos, float3 tintRGB)
+{
+#ifdef PARA_FL_9_3
+    float3 v = normalize(shapesEye.xyz - worldPos);
+    float3 upRef = abs(v.y) < 0.98 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 right = normalize(cross(upRef, v));
+    float3 up = cross(v, right);
+    float2 muv = float2(dot(n, right) * 0.49 + 0.5, 0.5 - dot(n, up) * 0.49);
+#else
+    float3 vn = normalize(mul(float4(n, 0.0), shapesView).xyz);
+    float2 muv = float2(vn.x * 0.49 + 0.5, 0.5 - vn.y * 0.49);
+#endif
+    return (shapesTexFlags.x > 0.5 ? tex2D(colorSampler, muv).rgb : float3(muv.x, muv.y, 0.65)) * tintRGB;
+}
+
 float4 ForwardPS(ShapeOut i) : COLOR0
 {
     ApplyClipPlanes(i.worldU.xyz);
@@ -432,6 +512,16 @@ float4 ForwardPS(ShapeOut i) : COLOR0
     }
 
     float3 n = PerturbNormal(normalize(i.normalDepth.xyz), i.worldU.xyz, uv, normScale);
+    if (mode > 5.5)
+    {
+        float d = saturate(1.0 - i.normalDepth.w * 0.055);
+        return float4(ApplyFog(float3(d, d, d), i.normalDepth.w), alpha);
+    }
+    if (mode > 4.5)
+    {
+        float3 mc = EvalMatCap(n, i.worldU.xyz, i.color.rgb);
+        return float4(ApplyFog(mc, i.normalDepth.w), alpha);
+    }
     if (mode > 2.5 && mode < 3.5)
     {
         float3 nc = n * 0.5 + 0.5;
@@ -533,7 +623,14 @@ ShapeMRT DeferredPS(ShapeOut i)
     if (i.color.a < 1.5 && mode > 1.5)
     {
         float3 srgbOut;
-        if (mode > 3.5)
+        if (mode > 5.5)
+        {
+            float d = saturate(1.0 - i.normalDepth.w * 0.055);
+            srgbOut = float3(d, d, d);
+        }
+        else if (mode > 4.5)
+            srgbOut = EvalMatCap(n, i.worldU.xyz, i.color.rgb);
+        else if (mode > 3.5)
             srgbOut = EvalToon(i.worldU.xyz, n, srgbBase, i.surface.z, emissive);
         else if (mode > 2.5)
             srgbOut = n * 0.5 + 0.5;
