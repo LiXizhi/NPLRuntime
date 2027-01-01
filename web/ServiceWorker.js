@@ -60,6 +60,7 @@ const WEBPARACRAFT_ROOT_FILES = new Set([
     "/NPL.js",
     "/ParaCraftMutilThread.html",
     "/ParaCraftSingleThread.html",
+    "/scene3d_examples.html",
     "/ServiceWorker",
     "/ServiceWorker.js",
     "/version.txt",

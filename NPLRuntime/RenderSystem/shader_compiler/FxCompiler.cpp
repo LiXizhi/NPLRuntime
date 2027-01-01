@@ -278,6 +278,11 @@ namespace ParaEngine
 				linker->setUserAttribName(EAttrSemTex1, "a_texCoord1");
 				linker->setUserAttribName(EAttrSemTex2, "a_texCoord2");
 				linker->setUserAttribName(EAttrSemTex3, "a_texCoord3");
+				linker->setUserAttribName(EAttrSemTex4, "a_texCoord4");
+				linker->setUserAttribName(EAttrSemTex5, "a_texCoord5");
+				linker->setUserAttribName(EAttrSemTex6, "a_texCoord6");
+				linker->setUserAttribName(EAttrSemTangent, "a_tangent");
+				linker->setUserAttribName(EAttrSemBinormal, "a_binormal");
 				linker->setUserAttribName(EAttrSemBlendWeight, "a_blendWeight");
 				linker->setUserAttribName(EAttrSemBlendIndices, "a_blendIndex");
 			}

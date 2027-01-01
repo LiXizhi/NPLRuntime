@@ -249,6 +249,16 @@ void GLProgram::bindPredefinedVertexAttribs()
 		glBindAttribLocation(_program, VERTEX_ATTRIB_BLEND_WEIGHT, ATTRIBUTE_NAME_BLEND_WEIGHT);
 		glBindAttribLocation(_program, VERTEX_ATTRIB_BLEND_INDEX, ATTRIBUTE_NAME_BLEND_INDEX);
 	}
+	if (maxAttribs > 11)
+		glBindAttribLocation(_program, 11, "a_tangent");
+	if (maxAttribs > 12)
+		glBindAttribLocation(_program, 12, "a_binormal");
+	if (maxAttribs > 13)
+		glBindAttribLocation(_program, 13, "a_texCoord4");
+	if (maxAttribs > 14)
+		glBindAttribLocation(_program, 14, "a_texCoord5");
+	if (maxAttribs > 15)
+		glBindAttribLocation(_program, 15, "a_texCoord6");
 
 	const int size = sizeof(attribute_locations) / sizeof(attribute_locations[0]);
 

@@ -1,0 +1,929 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>ParaScene3D · three.js examples (WebParacraft)</title>
+<style>
+:root {
+    --bg: #11151d;
+    --panel: #161b26;
+    --panel-2: #1c2331;
+    --border: #273043;
+    --text: #e2e8f0;
+    --muted: #8b9bb4;
+    --accent: #38bdf8;
+    --accent-bg: rgba(56, 189, 248, 0.16);
+    --pass: #22c55e;
+    --fail: #ef4444;
+    --warn: #f59e0b;
+    --sidebar-w: 304px;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: var(--bg); color: var(--text);
+    font-family: var(--font); font-size: 13px;
+}
+#app {
+    display: flex; width: 100%; height: 100%; overflow: hidden;
+}
+/* Left Three.js-style sidebar */
+#panel {
+    width: var(--sidebar-w); min-width: var(--sidebar-w); height: 100%;
+    background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; z-index: 20;
+    transition: margin-left 0.18s ease;
+}
+#app.collapsed #panel {
+    margin-left: calc(-1 * var(--sidebar-w));
+}
+#header {
+    padding: 12px 14px 10px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+#header h1 {
+    margin: 0; font-size: 13.5px; font-weight: 700; letter-spacing: 0.1px;
+    display: flex; align-items: center; gap: 5px; white-space: nowrap;
+}
+#header h1 span.brand { color: var(--accent); }
+#header .sub {
+    font-size: 11px; color: var(--muted); margin-top: 2px;
+    display: flex; align-items: center; gap: 6px;
+}
+.status-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--warn);
+    display: inline-block; flex-shrink: 0;
+}
+.status-dot.ready { background: var(--pass); }
+.status-dot.error { background: var(--fail); }
+
+#controls-row {
+    padding: 8px 12px; border-bottom: 1px solid var(--border);
+    display: flex; gap: 6px; align-items: center;
+}
+#filterInput {
+    flex: 1; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 26px 6px 9px; font-size: 12px; outline: none;
+}
+#filterInput:focus { border-color: var(--accent); }
+.search-wrap { position: relative; flex: 1; display: flex; }
+#clearFilter {
+    position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+    background: none; border: none; color: var(--muted); cursor: pointer;
+    font-size: 14px; padding: 0 3px; display: none;
+}
+#clearFilter.show { display: block; }
+
+#worldSelect {
+    background: var(--bg); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 6px; font-size: 11px; outline: none; cursor: pointer;
+}
+#worldSelect:hover { color: var(--text); border-color: #3b4863; }
+
+#categories {
+    padding: 8px 12px 6px; border-bottom: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; gap: 5px;
+}
+.cat-chip {
+    background: var(--panel-2); color: var(--muted);
+    border: 1px solid transparent; border-radius: 5px;
+    padding: 3px 7px; font-size: 11px; cursor: pointer;
+    transition: all 0.12s ease;
+}
+.cat-chip:hover { color: var(--text); border-color: var(--border); }
+.cat-chip.active {
+    background: var(--accent); color: #09111b; font-weight: 600;
+}
+
+#content {
+    flex: 1; overflow-y: auto; padding: 6px 10px 14px;
+}
+#content::-webkit-scrollbar { width: 6px; }
+#content::-webkit-scrollbar-thumb { background: #2c364d; border-radius: 3px; }
+.group-title {
+    font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.7px; color: var(--accent);
+    margin: 12px 4px 5px; padding-bottom: 3px;
+    border-bottom: 1px solid rgba(56, 189, 248, 0.18);
+}
+.group-title:first-child { margin-top: 4px; }
+
+.ex-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 7px 9px; margin-bottom: 3px; border-radius: 6px;
+    cursor: pointer; border: 1px solid transparent;
+    transition: background 0.1s ease, border-color 0.1s ease;
+}
+.ex-item:hover { background: var(--panel-2); border-color: var(--border); }
+.ex-item.active {
+    background: var(--accent-bg); border-color: rgba(56, 189, 248, 0.55);
+}
+.ex-main { min-width: 0; flex: 1; }
+.ex-title {
+    font-size: 12.5px; color: var(--text); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+}
+.ex-item.active .ex-title { color: #ffffff; font-weight: 600; }
+.ex-id {
+    font-family: var(--mono); font-size: 10px; color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    margin-top: 1px;
+}
+.ex-meta { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.q-tag {
+    font-size: 9.5px; font-family: var(--mono); padding: 1px 4px;
+    border-radius: 3px; background: rgba(148, 163, 184, 0.14); color: var(--muted);
+}
+.q-tag.q9 { background: rgba(168, 85, 247, 0.22); color: #d8b4fe; }
+.res-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: transparent;
+}
+.res-dot.pass { background: var(--pass); }
+.res-dot.fail { background: var(--fail); }
+
+#footer {
+    padding: 9px 12px; border-top: 1px solid var(--border);
+    background: #121721; display: flex; flex-direction: column; gap: 6px;
+}
+.footer-btns { display: flex; gap: 6px; }
+.btn {
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 9px; font-size: 11.5px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    transition: background 0.12s ease, border-color 0.12s ease;
+    text-decoration: none; white-space: nowrap;
+}
+.btn:hover { background: #263147; border-color: #3c4d6e; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn.primary { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
+.btn.primary:hover { background: #0369a1; }
+.btn.icon { padding: 5px 8px; }
+#footerStatus {
+    font-size: 11px; color: var(--muted); font-family: var(--mono);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* Right WebParacraft viewport */
+#viewerWrap {
+    flex: 1; position: relative; height: 100%; background: #0b0e14; overflow: hidden;
+}
+#viewer {
+    width: 100%; height: 100%; border: 0; display: block;
+}
+
+/* Floating translucent HUD over top-right of canvas */
+#hud {
+    position: absolute; top: 10px; right: 12px; left: 12px;
+    pointer-events: none; display: flex; justify-content: space-between; align-items: flex-start;
+    gap: 10px; z-index: 15;
+}
+.hud-left { display: flex; align-items: center; gap: 6px; pointer-events: auto; min-width: 0; flex: 1; }
+.hud-right { display: flex; align-items: center; gap: 6px; pointer-events: auto; flex-shrink: 0; }
+.hud-card {
+    background: rgba(15, 20, 30, 0.84); backdrop-filter: blur(8px);
+    border: 1px solid rgba(56, 70, 99, 0.75); border-radius: 8px;
+    padding: 5px 8px; display: flex; align-items: center; gap: 5px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+    flex-wrap: nowrap; max-width: 100%; min-width: 0;
+}
+#hud .btn { padding: 4px 7px; font-size: 11px; }
+#hudTitle { font-weight: 700; color: var(--accent); font-family: var(--mono); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+#hudDesc { color: #cbd5e1; font-size: 11px; max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#hudStats {
+    font-family: var(--mono); font-size: 10.5px; color: #94a3b8;
+    padding: 2px 5px; border-radius: 4px; background: rgba(15, 23, 42, 0.7); white-space: nowrap;
+}
+
+/* Boot banner over iframe while waiting for world entry */
+#bootBanner {
+    position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(15, 20, 30, 0.92); border: 1px solid var(--accent);
+    border-radius: 999px; padding: 7px 16px; font-size: 12px; color: #e0f2fe;
+    z-index: 18; display: flex; align-items: center; gap: 8px;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+}
+#bootBanner.hidden { display: none; }
+.spinner {
+    width: 12px; height: 12px; border: 2px solid rgba(56, 189, 248, 0.3);
+    border-top-color: var(--accent); border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Slide-over NPL source drawer */
+#sourceDrawer {
+    position: absolute; top: 0; right: 0; bottom: 0; width: min(640px, 85%);
+    background: rgba(13, 17, 25, 0.96); border-left: 1px solid var(--border);
+    z-index: 30; display: flex; flex-direction: column;
+    transform: translateX(100%); transition: transform 0.2s ease;
+    box-shadow: -8px 0 32px rgba(0, 0, 0, 0.55);
+}
+#sourceDrawer.open { transform: translateX(0); }
+#sourceHeader {
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+}
+#sourcePath { font-family: var(--mono); font-size: 12px; color: var(--accent); }
+#sourceCode {
+    flex: 1; margin: 0; padding: 12px 14px; overflow: auto;
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+    color: #dbeafe; white-space: pre; tab-size: 4;
+}
+
+@media (max-width: 1560px) {
+    #hudDesc { display: none; }
+}
+@media (max-width: 860px) {
+    :root { --sidebar-w: 268px; }
+}
+</style>
+</head>
+<body>
+<div id="app">
+    <aside id="panel">
+        <div id="header">
+            <div>
+                <h1><span class="brand">ParaScene3D</span> · three.js</h1>
+                <div class="sub">
+                    <span id="statusDot" class="status-dot"></span>
+                    <span id="engineStatus">Booting WebParacraft…</span>
+                </div>
+            </div>
+            <select id="worldSelect" title="Switch local WebParacraft world (reloads WASM)">
+                <option value="_emptyworld">Empty World</option>
+                <option value="pid:530">Project 530</option>
+            </select>
+        </div>
+
+        <div id="controls-row">
+            <div class="search-wrap">
+                <input id="filterInput" type="text" placeholder="Filter 33 examples… (/)" autocomplete="off" spellcheck="false" />
+                <button id="clearFilter" title="Clear filter">×</button>
+            </div>
+        </div>
+
+        <div id="categories"></div>
+        <div id="content" tabindex="0"></div>
+
+        <div id="footer">
+            <div class="footer-btns">
+                <button id="verifyAllBtn" class="btn primary" style="flex:1;" disabled>Verify All (33)</button>
+                <button id="coreTestBtn" class="btn" disabled title="Run TestScene3D.run() 74 core assertions">Core (74)</button>
+            </div>
+            <div id="footerStatus">Waiting for world entry…</div>
+        </div>
+    </aside>
+
+    <main id="viewerWrap">
+        <div id="hud">
+            <div class="hud-left">
+                <button id="toggleSidebarBtn" class="btn icon" title="Toggle sidebar">☰</button>
+                <div class="hud-card">
+                    <span id="hudTitle">webgl_geometries</span>
+                    <span id="hudDesc">Loading…</span>
+                </div>
+            </div>
+            <div class="hud-right">
+                <div class="hud-card">
+                    <span id="hudStats">—</span>
+                    <button id="prevBtn" class="btn icon" title="Previous example (↑)" disabled>◀</button>
+                    <button id="nextBtn" class="btn icon" title="Next example (↓)" disabled>▶</button>
+                    <button id="pauseBtn" class="btn" title="Pause / Resume (Space)" disabled>Pause</button>
+                    <button id="stepBtn" class="btn" title="Step +0.2s" disabled>+0.2s</button>
+                    <button id="qualityBtn" class="btn" title="Cycle shader quality (Preset 5 locked / Film 9 locked / Auto per-example)" disabled>Preset 5</button>
+                    <button id="reloadBtn" class="btn" title="Hot-reload active NPL module from local disk" disabled>Reload</button>
+                    <button id="sourceBtn" class="btn" title="View NPL source">&lt;&gt;</button>
+                    <a id="threeLink" class="btn" href="https://threejs.org/examples/#webgl_geometries" target="_blank" rel="noopener" title="Open official Three.js example">three.js ↗</a>
+                </div>
+            </div>
+        </div>
+
+        <iframe id="viewer" allow="autoplay; fullscreen; clipboard-read; clipboard-write"></iframe>
+
+        <div id="bootBanner">
+            <span class="spinner"></span>
+            <span id="bootText">Booting WebParacraft WASM once — after load, switching examples takes &lt;50 ms</span>
+        </div>
+
+        <section id="sourceDrawer" aria-hidden="true">
+            <div id="sourceHeader">
+                <span id="sourcePath">script/test/Scene3D/</span>
+                <button id="closeSourceBtn" class="btn icon">✕</button>
+            </div>
+            <pre id="sourceCode"></pre>
+        </section>
+    </main>
+</div>
+
+<script>
+(function () {
+    const CATEGORIES = [
+        { id: "all", title: "All" },
+        { id: "geometries", title: "Geometries", file: "script/test/Scene3D/Examples_Geometries.lua" },
+        { id: "materials", title: "Materials", file: "script/test/Scene3D/Examples_Materials.lua" },
+        { id: "lights", title: "Lights & Shadows", file: "script/test/Scene3D/Examples_Lights.lua" },
+        { id: "instancing", title: "Instancing", file: "script/test/Scene3D/Examples_Instancing.lua" },
+        { id: "lines_points_sprites", title: "Lines, Points & Sprites", file: "script/test/Scene3D/Examples_LinesPointsSprites.lua" },
+        { id: "animation", title: "Animation, IK & Morph", file: "script/test/Scene3D/Examples_Animation.lua" },
+        { id: "interactive", title: "Interactive", file: "script/test/Scene3D/Examples_Interactive.lua" },
+        { id: "misc", title: "Clipping & Helpers", file: "script/test/Scene3D/Examples_Misc.lua" },
+    ];
+
+    const CAT_FILE = Object.fromEntries(CATEGORIES.filter(c => c.file).map(c => [c.id, c.file]));
+
+    // Initial catalog renders instantly at t=0ms while WASM boots; also synced live from Registry.
+    let EXAMPLES = [
+        { id: "webgl_geometry_cube", title: "geometry / cube", category: "geometries", quality: 5, desc: "Classic spinning crate-textured cube (DataTexture + BoxGeometry)." },
+        { id: "webgl_geometries", title: "geometries", category: "geometries", quality: 5, desc: "Full 15-primitive showcase with procedural UV calibration grid." },
+        { id: "webgl_geometry_shapes", title: "geometry / shapes", category: "geometries", quality: 5, desc: "2D Shape curves & holes (heart, star, rounded square, arch), flat & extruded." },
+        { id: "webgl_geometry_extrude_shapes", title: "geometry / extrude / shapes", category: "geometries", quality: 5, desc: "Beveled holed gear extrusion & closed 3D spline tube." },
+        { id: "webgl_geometry_dynamic", title: "geometry / dynamic", category: "geometries", quality: 5, desc: "Animated wave terrain updated in-place via dynamic vertex buffer." },
+        { id: "webgl_geometry_colors", title: "geometry / colors", category: "geometries", quality: 5, desc: "Per-vertex RGBA8 colors (BINORMAL UBYTE4N) + wireframe overlay." },
+        { id: "webgl_geometry_spline_editor", title: "geometry / spline / editor", category: "geometries", quality: 5, desc: "Interactive clickable control handles rebuilding a Catmull-Rom tube live." },
+
+        { id: "webgl_materials_variations_standard", title: "materials / variations / standard", category: "materials", quality: 9, desc: "5x5 PBR roughness x metalness matrix sharing one sphere geometry." },
+        { id: "webgl_materials_variations_physical", title: "materials / variations / physical", category: "materials", quality: 9, desc: "Layered Physical PBR: clearcoat, sheen, iridescence, IOR, metal & emission." },
+        { id: "webgl_materials_physical_clearcoat", title: "materials / physical / clearcoat", category: "materials", quality: 9, desc: "4 clearcoat spheres: car flakes, carbon fiber, golf dimples & brick lacquer." },
+        { id: "webgl_materials_physical_transmission", title: "materials / physical / transmission", category: "materials", quality: 9, desc: "Transmissive glass shells over nested TorusKnot cores with varying IOR." },
+        { id: "webgl_materials_normalmap", title: "materials / normalmap", category: "materials", quality: 9, desc: "Cotangent-frame normal mapping with normalScale & orbiting point light." },
+        { id: "webgl_materials_blending", title: "materials / blending", category: "materials", quality: 5, desc: "Multiply, subtractive, additive & normal blend modes over checker backdrop." },
+        { id: "webgl_materials_wireframe", title: "materials / wireframe", category: "materials", quality: 5, desc: "Portable wireframe, wireframeGeometry & thresholded edgesGeometry." },
+        { id: "webgl_materials_toon", title: "materials / toon", category: "materials", quality: 5, desc: "Cel-shaded stepped toon lighting across spheres & torus knots." },
+        { id: "webgl_materials_normal", title: "materials / normal", category: "materials", quality: 5, desc: "World-space RGB normal shader comparing flat vs smooth shading." },
+        { id: "webgl_materials_alphahash", title: "materials / alphahash", category: "materials", quality: 5, desc: "Perforated alphaTest cutout rendering & cutout shadow map pass." },
+
+        { id: "webgl_lights_pointlights", title: "lights / pointlights", category: "lights", quality: 9, desc: "4 orbiting colored point lights illuminating a TorusKnot & marble pillars." },
+        { id: "webgl_lights_spotlight", title: "lights / spotlight", category: "lights", quality: 9, desc: "Dual sweeping spotlights (cone angle + penumbra) with cone helpers." },
+        { id: "webgl_lights_hemisphere", title: "lights / hemisphere", category: "lights", quality: 5, desc: "Sky/ground hemisphere environment fill + directional light & helper." },
+        { id: "webgl_shadowmap", title: "shadowmap", category: "lights", quality: 5, desc: "Sun shadow casting & receiving across static, animated & cutout meshes." },
+
+        { id: "webgl_instancing_dynamic", title: "instancing / dynamic", category: "instancing", quality: 5, desc: "10x10x10 (1,000) animated colored instanced cubes in one mesh batch." },
+        { id: "webgl_instancing_raycast", title: "instancing / raycast", category: "instancing", quality: 5, desc: "125 instanced spheres with native per-instance raycast (hit.instanceId)." },
+
+        { id: "webgl_lines_colors", title: "lines / colors", category: "lines_points_sprites", quality: 5, desc: "3D Hilbert space-filling curves with per-vertex rainbow colors." },
+        { id: "webgl_lines_dashed", title: "lines / dashed", category: "lines_points_sprites", quality: 5, desc: "3D arc-length dashed cube & Hilbert curve (dashSize / gapSize)." },
+        { id: "webgl_points_waves", title: "points / waves", category: "lines_points_sprites", quality: 5, desc: "30x30 (900) animated wave particles via GPU-instanced billboards." },
+        { id: "webgl_sprites", title: "sprites", category: "lines_points_sprites", quality: 5, desc: "28 spherical (full) & cylindrical (Y-axis) depth-sorted glow sprites." },
+
+        { id: "webgl_animation_keyframes", title: "animation / keyframes", category: "animation", quality: 5, desc: "Multi-track eased, material, layered & pingpong native keyframe clips." },
+        { id: "webgl_animation_skinning_ik", title: "animation / skinning / ik", category: "animation", quality: 5, desc: "4-joint FABRIK IK arm + weighted skinned ribbon + live skeletonHelper." },
+        { id: "webgl_morphtargets", title: "morphtargets", category: "animation", quality: 5, desc: "Subdivided cube morphing smoothly into sphere & twist targets." },
+
+        { id: "webgl_interactive_cubes", title: "interactive / cubes", category: "interactive", quality: 5, desc: "64 cubes with hover highlight & click tween raycast picking." },
+
+        { id: "webgl_clipping", title: "clipping", category: "misc", quality: 5, desc: "Animated hardware clipping plane slicing nested meshes & shadows." },
+        { id: "webgl_helpers", title: "helpers", category: "misc", quality: 5, desc: "Axes, Grid, Box, Point/Spot/DirectionalLight helpers & geometry LOD." },
+    ];
+
+    const query = new URLSearchParams(window.location.search || "");
+    const searchRoot = query.get("searchroot") || "C:/lxzsrc/ParaEngine/ParaWorld/";
+    const searchPath = query.get("searchpath") || "script/";
+    const initialWorldMode = query.get("pid") ? ("pid:" + query.get("pid")) : (query.get("world") || "_emptyworld");
+    const hashId = (window.location.hash || "").replace(/^#/, "").trim();
+    const initialExample = EXAMPLES.some(e => e.id === hashId) ? hashId : (query.get("example") || "webgl_geometries");
+
+    const state = {
+        worldMode: initialWorldMode,
+        activeCategory: "all",
+        filterText: "",
+        activeId: initialExample,
+        engineReady: false,
+        registryBooted: false,
+        paused: false,
+        qualityOverride: 5, // 5 = Preset 5 (locked, zero shader reloads), 9 = Film 9 (locked), null = Auto per-example
+        busy: false,
+        pendingId: null,
+        results: {}, // id -> { ok, error }
+        lastSwitchMs: null,
+        statsTimer: null,
+    };
+
+    const $ = id => document.getElementById(id);
+    const appEl = $("app");
+    const viewer = $("viewer");
+    const statusDot = $("statusDot");
+    const engineStatus = $("engineStatus");
+    const worldSelect = $("worldSelect");
+    const filterInput = $("filterInput");
+    const clearFilter = $("clearFilter");
+    const categoriesEl = $("categories");
+    const contentEl = $("content");
+    const footerStatus = $("footerStatus");
+    const bootBanner = $("bootBanner");
+    const bootText = $("bootText");
+    const hudTitle = $("hudTitle");
+    const hudDesc = $("hudDesc");
+    const hudStats = $("hudStats");
+    const threeLink = $("threeLink");
+
+    worldSelect.value = state.worldMode === "pid:530" ? "pid:530" : "_emptyworld";
+
+    function buildIframeUrl(worldMode) {
+        const isLocal = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+        const base = isLocal ? "/npl/webparacraft/" : "./";
+        const params = new URLSearchParams();
+        if (searchRoot) params.set("searchroot", searchRoot);
+        if (searchPath) params.set("searchpath", searchPath);
+        for (const passKey of ["renderer", "maxDpr", "maxdpr", "lowLatency", "multithread", "language"]) {
+            if (query.get(passKey)) params.set(passKey, query.get(passKey));
+        }
+        if (worldMode.startsWith("pid:")) {
+            params.set("pid", worldMode.slice(4));
+            return base + "keepwork/local.html?" + params.toString();
+        }
+        params.set("world", worldMode);
+        return base + "index.html?" + params.toString();
+    }
+
+    function getEmscripten() {
+        try {
+            const win = viewer.contentWindow;
+            return win && (win.EmscriptenInstance || win.EmscriptenInstanceApi) || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function runNpl(code, timeoutMs = 20000) {
+        return new Promise((resolve, reject) => {
+            const em = getEmscripten();
+            if (!em || typeof em.ExecuteLuaCode !== "function") {
+                return reject(new Error("EmscriptenInstance not ready"));
+            }
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (!settled) {
+                    settled = true;
+                    reject(new Error("NPL execution timed out"));
+                }
+            }, timeoutMs);
+            em.ExecuteLuaCode(code, null, (reply) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (reply && reply.success) {
+                    resolve(reply.result);
+                } else {
+                    reject(new Error((reply && (reply.result || reply.output)) || "NPL error"));
+                }
+            });
+        });
+    }
+
+    function getFilteredExamples() {
+        const q = state.filterText.trim().toLowerCase();
+        return EXAMPLES.filter(e => {
+            if (state.activeCategory !== "all" && e.category !== state.activeCategory) return false;
+            if (!q) return true;
+            return (
+                e.id.toLowerCase().includes(q) ||
+                e.title.toLowerCase().includes(q) ||
+                e.category.toLowerCase().includes(q) ||
+                (e.desc || "").toLowerCase().includes(q)
+            );
+        });
+    }
+
+    function renderCategories() {
+        categoriesEl.innerHTML = "";
+        for (const cat of CATEGORIES) {
+            const count = cat.id === "all" ? EXAMPLES.length : EXAMPLES.filter(e => e.category === cat.id).length;
+            const btn = document.createElement("button");
+            btn.className = "cat-chip" + (state.activeCategory === cat.id ? " active" : "");
+            btn.textContent = `${cat.title} (${count})`;
+            btn.onclick = () => {
+                state.activeCategory = cat.id;
+                renderCategories();
+                renderList();
+            };
+            categoriesEl.appendChild(btn);
+        }
+    }
+
+    function renderList() {
+        const filtered = getFilteredExamples();
+        contentEl.innerHTML = "";
+        if (filtered.length === 0) {
+            const empty = document.createElement("div");
+            empty.style.cssText = "padding:18px 8px;color:#8b9bb4;text-align:center;";
+            empty.textContent = "No matching examples.";
+            contentEl.appendChild(empty);
+            return;
+        }
+        let lastCat = null;
+        for (const ex of filtered) {
+            if (ex.category !== lastCat) {
+                lastCat = ex.category;
+                const catObj = CATEGORIES.find(c => c.id === ex.category);
+                const h = document.createElement("div");
+                h.className = "group-title";
+                h.textContent = catObj ? catObj.title : ex.category;
+                contentEl.appendChild(h);
+            }
+            const row = document.createElement("div");
+            row.className = "ex-item" + (ex.id === state.activeId ? " active" : "");
+            row.dataset.id = ex.id;
+            const r = state.results[ex.id];
+            const dotCls = r ? (r.ok ? "res-dot pass" : "res-dot fail") : "res-dot";
+            const qCls = (ex.quality || 5) >= 9 ? "q-tag q9" : "q-tag";
+            row.innerHTML = `
+                <div class="ex-main">
+                    <div class="ex-title">${ex.title}</div>
+                    <div class="ex-id">${ex.id}</div>
+                </div>
+                <div class="ex-meta">
+                    <span class="${qCls}">Q${ex.quality || 5}</span>
+                    <span class="${dotCls}" title="${r ? (r.ok ? "PASS" : r.error || "FAIL") : ""}"></span>
+                </div>
+            `;
+            row.onclick = () => selectExample(ex.id);
+            contentEl.appendChild(row);
+        }
+        const activeRow = contentEl.querySelector(`.ex-item[data-id="${state.activeId}"]`);
+        if (activeRow) activeRow.scrollIntoView({ block: "nearest" });
+    }
+
+    function updateHudInfo(ex) {
+        if (!ex) return;
+        hudTitle.textContent = ex.id;
+        hudDesc.textContent = ex.desc || "";
+        threeLink.href = ex.threeUrl || ("https://threejs.org/examples/#" + ex.id);
+        $("pauseBtn").textContent = state.paused ? "Resume" : "Pause";
+        $("qualityBtn").textContent =
+            state.qualityOverride === 9 ? "Film 9" :
+            state.qualityOverride === 5 ? "Preset 5" : "Auto Q";
+    }
+
+    function setControlsEnabled(enabled) {
+        for (const id of ["verifyAllBtn", "coreTestBtn", "prevBtn", "nextBtn", "pauseBtn", "stepBtn", "qualityBtn", "reloadBtn"]) {
+            $(id).disabled = !enabled;
+        }
+    }
+
+    async function selectExample(id, opts = {}) {
+        const ex = EXAMPLES.find(e => e.id === id);
+        if (!ex) return;
+        state.activeId = id;
+        state.paused = false;
+        if (window.location.hash !== "#" + id) {
+            history.replaceState(null, "", "#" + id);
+        }
+        updateHudInfo(ex);
+        renderList();
+        if ($("sourceDrawer").classList.contains("open")) {
+            loadSourceFor(ex);
+        }
+        if (!state.engineReady) {
+            state.pendingId = id;
+            footerStatus.textContent = `Queued ${id} (booting WASM…)`;
+            return;
+        }
+        if (state.busy && !opts.force) {
+            state.pendingId = id;
+            return;
+        }
+        state.busy = true;
+        const t0 = performance.now();
+        try {
+            const qArg = state.qualityOverride ? `, quality = ${state.qualityOverride}` : "";
+            const res = await runNpl(`
+                local Runner = commonlib.gettable("TestScene3DThreeExamples")
+                return Runner.showForWeb(${JSON.stringify(id)}, {setupCamera = true, hideUI = true, pause = false${qArg}})
+            `, 15000);
+            const dt = Math.round(performance.now() - t0);
+            state.lastSwitchMs = dt;
+            if (res && res.ok) {
+                footerStatus.textContent = `${id} · switched in ${dt} ms`;
+                if (res.stats) updateStatsDisplay(res.stats);
+                setTimeout(refreshLiveStats, 220);
+            } else {
+                const errMsg = (res && res.error) || "failed";
+                footerStatus.textContent = `Error: ${errMsg}`;
+                state.results[id] = { ok: false, error: errMsg };
+                renderList();
+            }
+        } catch (err) {
+            footerStatus.textContent = `Error: ${err.message}`;
+        } finally {
+            state.busy = false;
+            if (state.pendingId && state.pendingId !== state.activeId) {
+                const next = state.pendingId;
+                state.pendingId = null;
+                selectExample(next);
+            } else {
+                state.pendingId = null;
+            }
+        }
+    }
+
+    function updateStatsDisplay(st) {
+        if (!st || !st.active) return;
+        const parts = [`D:${st.draws}`, `I:${st.instances}`, `T:${st.triangles}`];
+        if (st.fps) parts.push(`${st.fps}fps`);
+        if (state.lastSwitchMs != null) parts.push(`${state.lastSwitchMs}ms`);
+        hudStats.textContent = parts.join(" · ");
+    }
+
+    async function refreshLiveStats() {
+        if (!state.engineReady || state.busy) return;
+        try {
+            const st = await runNpl(`
+                local Runner = commonlib.gettable("TestScene3DThreeExamples")
+                return Runner and Runner.statsForWeb and Runner.statsForWeb() or {active = false}
+            `, 5000);
+            updateStatsDisplay(st);
+        } catch (_) {}
+    }
+
+    function stepOffset(delta) {
+        const list = getFilteredExamples();
+        if (!list.length) return;
+        const idx = Math.max(0, list.findIndex(e => e.id === state.activeId));
+        const next = list[(idx + delta + list.length) % list.length];
+        selectExample(next.id);
+    }
+
+    async function hotReloadActive() {
+        const ex = EXAMPLES.find(e => e.id === state.activeId);
+        if (!ex || !state.engineReady) return;
+        const relPath = CAT_FILE[ex.category];
+        if (!relPath) return;
+        footerStatus.textContent = `Hot-reloading ${relPath}…`;
+        try {
+            const url = `/fs/file?root=${encodeURIComponent(searchRoot)}&path=${encodeURIComponent(relPath)}&t=${Date.now()}`;
+            const resp = await fetch(url, { cache: "no-store" });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const buf = new Uint8Array(await resp.arrayBuffer());
+            const win = viewer.contentWindow;
+            if (win && win.FS) {
+                const absPath = "/" + relPath;
+                win.FS.writeFile(absPath, buf);
+            }
+            await runNpl(`NPL.load("(gl)${relPath}", true); return true`, 10000);
+            await selectExample(state.activeId, { force: true });
+            footerStatus.textContent = `Hot-reloaded ${ex.id}`;
+        } catch (err) {
+            footerStatus.textContent = `Reload error: ${err.message}`;
+        }
+    }
+
+    async function loadSourceFor(ex) {
+        const relPath = CAT_FILE[ex.category];
+        $("sourcePath").textContent = `${relPath} · ${ex.id}`;
+        $("sourceCode").textContent = "Loading…";
+        try {
+            const url = `/fs/file?root=${encodeURIComponent(searchRoot)}&path=${encodeURIComponent(relPath)}&t=${Date.now()}`;
+            const resp = await fetch(url, { cache: "no-store" });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const fullText = await resp.text();
+            // Extract the block for this example ID (fallback to full module)
+            const marker = `id = "${ex.id}"`;
+            const idx = fullText.indexOf(marker);
+            if (idx >= 0) {
+                const start = Math.max(0, fullText.lastIndexOf("Registry.register(", idx));
+                const nextReg = fullText.indexOf("\n-- ", idx + marker.length);
+                const snippet = nextReg > start ? fullText.slice(start, nextReg) : fullText.slice(start);
+                $("sourceCode").textContent = snippet.trim();
+            } else {
+                $("sourceCode").textContent = fullText;
+            }
+        } catch (err) {
+            $("sourceCode").textContent = `Could not load source: ${err.message}`;
+        }
+    }
+
+    async function runVerifyAll() {
+        if (!state.engineReady || state.busy) return;
+        state.busy = true;
+        setControlsEnabled(false);
+        footerStatus.textContent = "Running all 33 Three.js self-checks in WASM…";
+        try {
+            const rep = await runNpl(`
+                local Runner = commonlib.gettable("TestScene3DThreeExamples")
+                local r = Runner.runAll()
+                local slim = {}
+                for _, item in ipairs(r.results or {}) do
+                    slim[#slim + 1] = {id = item.id, ok = item.ok, error = item.error}
+                end
+                return {ok = r.ok, passed = r.passed, total = r.total, failed = r.failed, leaked = r.leakedScenes, results = slim}
+            `, 90000);
+            for (const item of (rep.results || [])) {
+                state.results[item.id] = { ok: !!item.ok, error: item.error };
+            }
+            renderList();
+            footerStatus.textContent = `Verify All: ${rep.passed}/${rep.total} PASS (leaks=${rep.leaked})`;
+        } catch (err) {
+            footerStatus.textContent = `Verify failed: ${err.message}`;
+        } finally {
+            state.busy = false;
+            setControlsEnabled(true);
+            selectExample(state.activeId, { force: true });
+        }
+    }
+
+    async function runCoreTests() {
+        if (!state.engineReady || state.busy) return;
+        state.busy = true;
+        setControlsEnabled(false);
+        footerStatus.textContent = "Running TestScene3D.run() (74 assertions)…";
+        try {
+            const res = await runNpl(`
+                NPL.load("(gl)script/test/TestScene3D.lua")
+                local ok, r = pcall(TestScene3D.run)
+                if not ok then return {ok = false, error = tostring(r)} end
+                return {ok = true, passed = r and r.passed or 0}
+            `, 45000);
+            footerStatus.textContent = res.ok
+                ? `TestScene3D.run(): ${res.passed} assertions PASS`
+                : `TestScene3D FAIL: ${res.error}`;
+        } catch (err) {
+            footerStatus.textContent = `Core test error: ${err.message}`;
+        } finally {
+            state.busy = false;
+            setControlsEnabled(true);
+        }
+    }
+
+    async function waitForWorldAndPreload() {
+        state.engineReady = false;
+        state.registryBooted = false;
+        setControlsEnabled(false);
+        statusDot.className = "status-dot";
+        engineStatus.textContent = "Booting WebParacraft…";
+        bootBanner.classList.remove("hidden");
+        bootText.textContent = "Booting WebParacraft WASM once — after load, switching examples takes <50 ms";
+
+        const poll = async () => {
+            const em = getEmscripten();
+            const loadingGone = (() => {
+                try {
+                    const doc = viewer.contentDocument;
+                    return !doc || !doc.getElementById("load-tiptext");
+                } catch (_) { return true; }
+            })();
+            if (!em || !em.IsLoaded || !em.IsLoaded() || !loadingGone) {
+                setTimeout(poll, 500);
+                return;
+            }
+            bootText.textContent = "WASM initialized — waiting for world entry…";
+            try {
+                const probe = await runNpl(`
+                    local GL = commonlib.gettable("MyCompany.Aries.Game.GameLogic")
+                    local ready = (GL ~= nil and GL.is_started == true and GL.GetPlayer ~= nil and GL.GetPlayer() ~= nil)
+                    if not ready then return {ready = false} end
+                    local renderer = "WebGL2"
+                    if ParaEngine and ParaEngine.GetAttributeObject then
+                        local ok, r = pcall(function() return ParaEngine.GetAttributeObject():GetField("RenderDevice", "") end)
+                        if ok and type(r) == "string" and r ~= "" then renderer = r end
+                    end
+                    return {ready = true, renderer = renderer}
+                `, 6000);
+                if (!probe || !probe.ready) {
+                    setTimeout(poll, 600);
+                    return;
+                }
+                bootText.textContent = "Preloading 33 Three.js example modules into RAM…";
+                const list = await runNpl(`
+                    NPL.load("(gl)script/test/Scene3D/TestScene3DThreeExamples.lua")
+                    TestScene3DThreeExamples.origin = nil
+                    return TestScene3DThreeExamples.list()
+                `, 30000);
+                if (Array.isArray(list) && list.length > 0) {
+                    EXAMPLES = list;
+                    renderCategories();
+                    renderList();
+                }
+                // Brief settle so world-entry camera init finishes before framing example 1
+                await new Promise(r => setTimeout(r, 450));
+                state.engineReady = true;
+                state.registryBooted = true;
+                statusDot.className = "status-dot ready";
+                engineStatus.textContent = `Ready · ${probe.renderer || "WebGL2"}`;
+                bootBanner.classList.add("hidden");
+                setControlsEnabled(true);
+                await selectExample(state.pendingId || state.activeId, { force: true });
+                // On first boot, _emptyworld may still finish applying its spawn camera; re-frame once if 0 instances were visible.
+                setTimeout(async () => {
+                    if (!state.engineReady || state.busy) return;
+                    try {
+                        const st = await runNpl(`local R=commonlib.gettable("TestScene3DThreeExamples"); return R and R.statsForWeb and R.statsForWeb() or {}`, 4000);
+                        if (st && st.active && (st.instances || 0) === 0) {
+                            await selectExample(state.activeId, { force: true });
+                        }
+                    } catch (_) {}
+                }, 900);
+                if (state.statsTimer) clearInterval(state.statsTimer);
+                state.statsTimer = setInterval(refreshLiveStats, 1500);
+            } catch (err) {
+                setTimeout(poll, 800);
+            }
+        };
+        setTimeout(poll, 1200);
+    }
+
+    function bootIframe() {
+        if (state.statsTimer) { clearInterval(state.statsTimer); state.statsTimer = null; }
+        viewer.src = buildIframeUrl(state.worldMode);
+        waitForWorldAndPreload();
+    }
+
+    // Wire up UI interactions
+    filterInput.addEventListener("input", () => {
+        state.filterText = filterInput.value;
+        clearFilter.classList.toggle("show", state.filterText.length > 0);
+        renderList();
+    });
+    clearFilter.onclick = () => {
+        filterInput.value = "";
+        state.filterText = "";
+        clearFilter.classList.remove("show");
+        renderList();
+        filterInput.focus();
+    };
+    worldSelect.onchange = () => {
+        state.worldMode = worldSelect.value;
+        bootIframe();
+    };
+    $("toggleSidebarBtn").onclick = () => appEl.classList.toggle("collapsed");
+    $("prevBtn").onclick = () => stepOffset(-1);
+    $("nextBtn").onclick = () => stepOffset(1);
+    $("pauseBtn").onclick = async () => {
+        if (!state.engineReady) return;
+        state.paused = !state.paused;
+        $("pauseBtn").textContent = state.paused ? "Resume" : "Pause";
+        await runNpl(`
+            local s = TestScene3DThreeExamples.activeScene
+            if s and not s.dead then s:pause(${state.paused ? "true" : "false"}) end
+            return true
+        `).catch(() => {});
+    };
+    $("stepBtn").onclick = async () => {
+        if (!state.engineReady) return;
+        state.paused = true;
+        $("pauseBtn").textContent = "Resume";
+        await runNpl(`
+            local s = TestScene3DThreeExamples.activeScene
+            if s and not s.dead then s:pause(true):step(0.2) end
+            return true
+        `).catch(() => {});
+        refreshLiveStats();
+    };
+    $("qualityBtn").onclick = () => {
+        if (state.qualityOverride === 5) state.qualityOverride = 9;
+        else if (state.qualityOverride === 9) state.qualityOverride = null;
+        else state.qualityOverride = 5;
+        updateHudInfo(EXAMPLES.find(e => e.id === state.activeId));
+        selectExample(state.activeId, { force: true });
+    };
+    $("reloadBtn").onclick = hotReloadActive;
+    $("verifyAllBtn").onclick = runVerifyAll;
+    $("coreTestBtn").onclick = runCoreTests;
+    $("sourceBtn").onclick = () => {
+        const drawer = $("sourceDrawer");
+        const opening = !drawer.classList.contains("open");
+        drawer.classList.toggle("open", opening);
+        drawer.setAttribute("aria-hidden", String(!opening));
+        if (opening) loadSourceFor(EXAMPLES.find(e => e.id === state.activeId));
+    };
+    $("closeSourceBtn").onclick = () => {
+        $("sourceDrawer").classList.remove("open");
+        $("sourceDrawer").setAttribute("aria-hidden", "true");
+    };
+
+    window.addEventListener("hashchange", () => {
+        const id = (window.location.hash || "").replace(/^#/, "").trim();
+        if (id && id !== state.activeId && EXAMPLES.some(e => e.id === id)) {
+            selectExample(id);
+        }
+    });
+
+    window.addEventListener("keydown", (e) => {
+        if (e.target === filterInput) {
+            if (e.key === "Escape") clearFilter.click();
+            if (e.key === "Enter") {
+                const list = getFilteredExamples();
+                if (list.length) selectExample(list[0].id);
+            }
+            return;
+        }
+        if (e.key === "/") { e.preventDefault(); filterInput.focus(); }
+        else if (e.key === "ArrowUp" || e.key === "[") { e.preventDefault(); stepOffset(-1); }
+        else if (e.key === "ArrowDown" || e.key === "]") { e.preventDefault(); stepOffset(1); }
+        else if (e.key === "Escape" && $("sourceDrawer").classList.contains("open")) {
+            $("closeSourceBtn").click();
+        }
+    });
+
+    renderCategories();
+    renderList();
+    updateHudInfo(EXAMPLES.find(e => e.id === state.activeId));
+    bootIframe();
+})();
+</script>
+</body>
+</html>

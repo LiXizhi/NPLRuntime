@@ -1766,10 +1766,13 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 		float2 rm = SurfaceFinish(code,surface.category_id,1-normalData.w);
 		float3 layers = float3(0,1,0);
 		float3 sun = 0;
-		[branch] if (physical)
+		float layeredId = (code - 251) * 256 + floor(rawColor.a * 255 + .5);
+		// Slot 1023 (code=254, color.a=1.0) marks pre-lit Scene3D surfaces already shaded in scene3d.fx.
+		bool sharedPhysical = physical && layeredId < 1022.5;
+		[branch] if (sharedPhysical)
 		{
 			float index = 1 + 3*DeferredPointGrid.z + DeferredPointGrid.x*DeferredPointGrid.y
-				+ 4*((code-251)*256+floor(rawColor.a*255+.5));
+				+ 4*layeredId;
 			float4 finish = PointData(index);
 			float4 emission = PointData(index+1);
 			rm = finish.xy;
@@ -1779,9 +1782,9 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 				PointData(index+3).rgb,PointData(index+2).rgb,PointData(0),sun);
 			lit += sun + emission.rgb;
 		}
-		if (DeferredPointGrid.z > 0)
+		if (DeferredPointGrid.z > 0 && !(physical && !sharedPhysical))
 			localLight = DeferredPoints(texCoord,world,n,v,base,rm,layers);
-		if (physical)
+		if (sharedPhysical)
 		{
 			lit += localLight;
 			float3 weights = float3(.2126,.7152,.0722);

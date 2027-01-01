@@ -253,6 +253,16 @@ static void applyChannelValue(Node &n, int channel, float value, float blend, fl
         float v = additive ? ((n.enabled ? 1.f : 0.f) + blend * value) : (start + blend * (value - start));
         n.enabled = v >= 0.5f;
     }
+    else if (channel >= 19 && channel <= 26 && n.morph)
+    {
+        size_t idx = size_t(channel - 19);
+        if (idx < n.morph->weights.size())
+        {
+            float w = additive ? (n.morph->weights[idx] + blend * value) : (start + blend * (value - start));
+            n.morph->weights[idx] = (std::max)(0.f, (std::min)(1.f, w));
+            n.morph->dirty = true;
+        }
+    }
 }
 
 static bool sampleMotions(Scene &scene, unsigned nodeId, Node &n, double clock, double dt)
@@ -379,6 +389,7 @@ void Scene::disposeGeometry(unsigned id)
             n.geometry = 0;
             n.source = nullptr;
             n.skin.reset();
+            n.morph.reset();
         }
     }
     shapes.erase(it);
@@ -432,6 +443,53 @@ static void deform(Scene &scene, Node &n)
         mesh.bounds.add(v.p);
     }
     mesh.changed = true;
+    n.moved = true;
+    ++scene.deformed;
+}
+
+static void deformMorph(Scene &scene, Node &n)
+{
+    auto &morph = *n.morph;
+    if (!morph.dirty && !morph.mesh.vertices.empty())
+        return;
+    const auto &base = scene.shapes[n.geometry];
+    auto &mesh = morph.mesh;
+    if (mesh.indices.empty())
+    {
+        mesh.indices = base.indices;
+        mesh.topology = base.topology;
+        mesh.closed = base.closed;
+        mesh.hasVertexColor = base.hasVertexColor;
+        mesh.dynamic = true;
+    }
+    const size_t vCount = base.vertices.size();
+    mesh.vertices.resize(vCount);
+    mesh.bounds.reset();
+    const size_t tCount = (std::min)(morph.targetsPos.size(), morph.weights.size());
+    for (size_t i = 0; i < vCount; ++i)
+    {
+        Vertex v = base.vertices[i];
+        bool hasNormDelta = false;
+        for (size_t t = 0; t < tCount; ++t)
+        {
+            float w = morph.weights[t];
+            if (std::abs(w) < 1e-6f)
+                continue;
+            if (i < morph.targetsPos[t].size())
+                v.p += morph.targetsPos[t][i] * w;
+            if (t < morph.targetsNorm.size() && i < morph.targetsNorm[t].size())
+            {
+                v.n += morph.targetsNorm[t][i] * w;
+                hasNormDelta = true;
+            }
+        }
+        if (hasNormDelta)
+            v.n.normalise();
+        mesh.vertices[i] = v;
+        mesh.bounds.add(v.p);
+    }
+    mesh.changed = true;
+    morph.dirty = false;
     n.moved = true;
     ++scene.deformed;
 }
@@ -547,8 +605,11 @@ void Scene::update(double dt, bool primary)
             continue;
         }
         light.position = Vector3(ln.world._41, ln.world._42, ln.world._43);
-        // Forward direction defaults to local -Z (Three.js convention), or local -Y if pointing down
-        Vector3 fwd(-ln.world._31, -ln.world._32, -ln.world._33);
+        const Vector3 &ld = light.localDirection;
+        Vector3 fwd(
+            ld.x * ln.world._11 + ld.y * ln.world._21 + ld.z * ln.world._31,
+            ld.x * ln.world._12 + ld.y * ln.world._22 + ld.z * ln.world._32,
+            ld.x * ln.world._13 + ld.y * ln.world._23 + ld.z * ln.world._33);
         if (fwd.normalise() > 1e-6f)
             light.direction = fwd;
         if (light.type == 1)
@@ -569,11 +630,13 @@ void Scene::update(double dt, bool primary)
             n.bounds.reset();
             continue;
         }
-        const bool isLine = n.source && n.source->topology != TOPOLOGY_TRIANGLES;
+        const bool isLine = (n.source && n.source->topology != TOPOLOGY_TRIANGLES) || n.wireframe;
         const bool isForwardAlpha =
             (n.color.w < 1.f && n.color.w > 0.f) || n.blending != BLEND_NORMAL || !n.depthWrite ||
             n.extra.z > 0.f && ((unsigned(n.extra.z + 0.5f) >> 10) & 31u) > 0u || isLine;
         hasAlpha |= isForwardAlpha;
+        if (n.morph)
+            deformMorph(*this, n);
         if (n.skin)
             deform(*this, n);
         if (n.instanced)
@@ -597,6 +660,7 @@ void Scene::update(double dt, bool primary)
                 }
                 n.localBounds = n.bounds;
                 n.instanced->boundsDirty = false;
+                n.instanced->pickDirty = true;
             }
             continue;
         }
@@ -605,7 +669,7 @@ void Scene::update(double dt, bool primary)
             n.bounds = n.localBounds;
             continue;
         }
-        const auto &b = n.skin ? n.skin->mesh.bounds : n.source->bounds;
+        const auto &b = n.skin ? n.skin->mesh.bounds : (n.morph ? n.morph->mesh.bounds : n.source->bounds);
         const auto center = ((b.hi + b.lo) * .5f) * n.world;
         const auto h = (b.hi - b.lo) * .5f;
         Vector3 extent;
@@ -638,10 +702,99 @@ static bool isDescendantOrSelf(const std::vector<Node> &nodes, unsigned id, unsi
     return false;
 }
 
+static void prepareInstancedPick(Node &n)
+{
+    auto &inst = *n.instanced;
+    if (!inst.pickDirty)
+        return;
+    const size_t count = inst.rows.size();
+    inst.localMatrices.resize(count);
+    inst.invMatrices.resize(count);
+    inst.worldCenters.resize(count);
+    inst.worldRadii.resize(count);
+    const auto &sb = n.source->bounds;
+    const Vector3 localCenter = (sb.hi + sb.lo) * 0.5f;
+    const float localRad = (sb.hi - sb.lo).length() * 0.5f;
+    for (size_t k = 0; k < count; ++k)
+    {
+        const auto &r = inst.rows[k];
+        Matrix4 im = Matrix4::IDENTITY;
+        im._11 = r.x.x; im._21 = r.x.y; im._31 = r.x.z; im._41 = r.x.w;
+        im._12 = r.y.x; im._22 = r.y.y; im._32 = r.y.z; im._42 = r.y.w;
+        im._13 = r.z.x; im._23 = r.z.y; im._33 = r.z.z; im._43 = r.z.w;
+        Matrix4 combined = im.Multiply4x3(n.world);
+        inst.localMatrices[k] = combined;
+        inst.invMatrices[k] = combined.inverse();
+        inst.worldCenters[k] = localCenter * combined;
+        float sx = Vector3(combined._11, combined._12, combined._13).length();
+        float sy = Vector3(combined._21, combined._22, combined._23).length();
+        float sz = Vector3(combined._31, combined._32, combined._33).length();
+        inst.worldRadii[k] = localRad * (std::max)(sx, (std::max)(sy, sz)) + 1e-4f;
+    }
+    inst.pickDirty = false;
+}
+
+static bool rayHitsSphere(const Vector3 &o, const Vector3 &d, const Vector3 &c, float r, float maxDist)
+{
+    Vector3 m = o - c;
+    float b = m.dotProduct(d);
+    float cVal = m.dotProduct(m) - r * r;
+    if (cVal > 0.f && b > 0.f)
+        return false;
+    float disc = b * b - cVal;
+    if (disc < 0.f)
+        return false;
+    float t = -b - std::sqrt(disc);
+    return t <= maxDist;
+}
+
+static bool intersectMeshInMatrix(const Geometry &g, const Matrix4 &world, const Matrix4 &invWorld,
+                                  const Vector3 &start, const Vector3 &dir, float &bestDist, Vector3 &bestNormal)
+{
+    Vector3 ls = start * invWorld;
+    Vector3 ld(
+        dir.x * invWorld._11 + dir.y * invWorld._21 + dir.z * invWorld._31,
+        dir.x * invWorld._12 + dir.y * invWorld._22 + dir.z * invWorld._32,
+        dir.x * invWorld._13 + dir.y * invWorld._23 + dir.z * invWorld._33);
+    bool hit = false;
+    for (size_t j = 0; j < g.indices.size(); j += 3)
+    {
+        const Vector3 &a = g.vertices[g.indices[j]].p;
+        Vector3 e = g.vertices[g.indices[j + 1]].p - a;
+        Vector3 f = g.vertices[g.indices[j + 2]].p - a;
+        Vector3 h = ld.crossProduct(f);
+        float det = e.dotProduct(h);
+        if (std::abs(det) < 1e-9f)
+            continue;
+        Vector3 s = ls - a;
+        float u = s.dotProduct(h) / det;
+        if (u < 0.f || u > 1.f)
+            continue;
+        Vector3 q = s.crossProduct(e);
+        float v = ld.dotProduct(q) / det;
+        if (v < 0.f || u + v > 1.f)
+            continue;
+        float t = f.dotProduct(q) / det;
+        if (t >= 0.f && t < bestDist)
+        {
+            bestDist = t;
+            Vector3 ln = e.crossProduct(f);
+            Vector3 wn = transformNormalCofactor(ln, world);
+            wn.normalise();
+            if (wn.dotProduct(dir) > 0.f)
+                wn = -wn;
+            bestNormal = wn;
+            hit = true;
+        }
+    }
+    return hit;
+}
+
 int Scene::ray(Vector3 start, Vector3 dir, float &distance, Vector3 &normal,
-               uint32_t layerMask, unsigned subtreeRoot)
+               uint32_t layerMask, unsigned subtreeRoot, int *outInstanceId)
 {
     int id = 0;
+    int instId = 0;
     for (unsigned i : order)
     {
         auto &n = nodes[i];
@@ -649,7 +802,25 @@ int Scene::ray(Vector3 start, Vector3 dir, float &distance, Vector3 &normal,
             !(n.layerMask & layerMask) || !n.source || n.source->topology != TOPOLOGY_TRIANGLES ||
             !isDescendantOrSelf(nodes, i, subtreeRoot) || !n.bounds.hit(start, dir, distance))
             continue;
-        auto &g = n.skin ? n.skin->mesh : shapes[n.geometry];
+        auto &g = n.skin ? n.skin->mesh : (n.morph ? n.morph->mesh : shapes[n.geometry]);
+        if (n.instanced)
+        {
+            prepareInstancedPick(n);
+            const auto &inst = *n.instanced;
+            for (size_t k = 0; k < inst.rows.size(); ++k)
+            {
+                if (inst.rows[k].tint.w <= 0.f)
+                    continue;
+                if (!rayHitsSphere(start, dir, inst.worldCenters[k], inst.worldRadii[k], distance))
+                    continue;
+                if (intersectMeshInMatrix(g, inst.localMatrices[k], inst.invMatrices[k], start, dir, distance, normal))
+                {
+                    id = int(i);
+                    instId = int(k) + 1;
+                }
+            }
+            continue;
+        }
         for (size_t j = 0; j < g.indices.size(); j += 3)
         {
             Vector3 a = g.vertices[g.indices[j]].p * n.world;
@@ -671,6 +842,7 @@ int Scene::ray(Vector3 start, Vector3 dir, float &distance, Vector3 &normal,
             if (t >= 0 && t < distance)
             {
                 id = int(i);
+                instId = 0;
                 distance = t;
                 normal = e.crossProduct(f);
                 normal.normalise();
@@ -679,6 +851,8 @@ int Scene::ray(Vector3 start, Vector3 dir, float &distance, Vector3 &normal,
             }
         }
     }
+    if (outInstanceId)
+        *outInstanceId = instId;
     return id;
 }
 
@@ -693,7 +867,24 @@ std::vector<RayHit> Scene::rayAll(Vector3 start, Vector3 dir, float maxDistance,
             !(n.layerMask & layerMask) || !n.source || n.source->topology != TOPOLOGY_TRIANGLES ||
             !isDescendantOrSelf(nodes, i, subtreeRoot) || !n.bounds.hit(start, dir, maxDistance))
             continue;
-        auto &g = n.skin ? n.skin->mesh : shapes[n.geometry];
+        auto &g = n.skin ? n.skin->mesh : (n.morph ? n.morph->mesh : shapes[n.geometry]);
+        if (n.instanced)
+        {
+            prepareInstancedPick(n);
+            const auto &inst = *n.instanced;
+            for (size_t k = 0; k < inst.rows.size(); ++k)
+            {
+                if (inst.rows[k].tint.w <= 0.f)
+                    continue;
+                if (!rayHitsSphere(start, dir, inst.worldCenters[k], inst.worldRadii[k], maxDistance))
+                    continue;
+                float best = maxDistance;
+                Vector3 bestN = Vector3::UNIT_Y;
+                if (intersectMeshInMatrix(g, inst.localMatrices[k], inst.invMatrices[k], start, dir, best, bestN))
+                    hits.push_back({int(i), best, start + dir * best, bestN, int(k) + 1});
+            }
+            continue;
+        }
         float best = maxDistance;
         Vector3 bestN = Vector3::UNIT_Y;
         bool found = false;
@@ -726,7 +917,7 @@ std::vector<RayHit> Scene::rayAll(Vector3 start, Vector3 dir, float maxDistance,
             }
         }
         if (found)
-            hits.push_back({int(i), best, start + dir * best, bestN});
+            hits.push_back({int(i), best, start + dir * best, bestN, 0});
     }
     std::sort(hits.begin(), hits.end(), [](const RayHit &a, const RayHit &b) { return a.distance < b.distance; });
     return hits;

@@ -14,16 +14,20 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <unordered_set>
 
 namespace ParaEngine
 {
 namespace Scene3D
 {
+static constexpr uint32_t kBlendOpAdd = 1u;
+static constexpr uint32_t kBlendOpRevSubtract = 3u;
 static VertexDeclarationPtr declaration = nullptr;
 static VertexElement layout[] = {
     {0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0},
     {0, 12, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_NORMAL, 0},
     {0, 24, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0},
+    {0, 32, D3DDECLTYPE_UBYTE4N, 0, D3DDECLUSAGE_BINORMAL, 0},
     {1, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 1},
     {1, 16, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 2},
     {1, 32, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 3},
@@ -39,6 +43,8 @@ void Geometry::invalidate()
 {
     ReleaseRHIResource(vb);
     ReleaseRHIResource(ib);
+    ReleaseRHIResource(wireIb);
+    wireIndexCount = 0;
     changed = true;
 }
 void Scene::Batch::reset()
@@ -55,8 +61,12 @@ void Scene::invalidate()
     for (auto &pair : sphereLevels)
         pair.second.invalidate();
     for (auto &n : nodes)
+    {
         if (n.skin)
             n.skin->mesh.invalidate();
+        if (n.morph)
+            n.morph->mesh.invalidate();
+    }
 }
 void Invalidate()
 {
@@ -73,18 +83,18 @@ void Draw(bool shadow, bool transparent, bool primaryViewport)
 struct SavedState
 {
     IRenderDevice *d;
-    ERenderState keys[7] = {
+    ERenderState keys[8] = {
         ERenderState::ZENABLE,  ERenderState::ZWRITEENABLE, ERenderState::CULLMODE, ERenderState::ALPHABLENDENABLE,
-        ERenderState::SRCBLEND, ERenderState::DESTBLEND,    ERenderState::ZFUNC};
-    uint32_t values[7];
+        ERenderState::SRCBLEND, ERenderState::DESTBLEND,    ERenderState::BLENDOP,  ERenderState::ZFUNC};
+    uint32_t values[8];
     explicit SavedState(IRenderDevice *d) : d(d)
     {
-        for (int i = 0; i < 7; i++)
+        for (int i = 0; i < 8; i++)
             values[i] = d->GetRenderState(keys[i]);
     }
     ~SavedState()
     {
-        for (int i = 0; i < 7; i++)
+        for (int i = 0; i < 8; i++)
             d->SetRenderState(keys[i], values[i]);
         for (int stream = 0; stream < 2; ++stream)
         {
@@ -107,12 +117,12 @@ static TextureEntity *resolveTexture(const std::string &path)
     return assets->LoadTexture("", path, TextureEntity::StaticTexture);
 }
 
-static bool upload(IRenderDevice *d, Geometry &g, Scene::Batch &b, unsigned &bytes)
+static bool upload(IRenderDevice *d, Geometry &g, Scene::Batch &b, unsigned &bytes, bool wantWire)
 {
     auto vs = unsigned(g.vertices.size() * sizeof(Vertex));
     if (!g.vb)
     {
-        g.vb = d->CreateBuffer(vs, false, ERHIBufferUsage::Static, g.vertices.data());
+        g.vb = d->CreateBuffer(vs, false, g.dynamic ? ERHIBufferUsage::Dynamic : ERHIBufferUsage::Static, g.vertices.data());
         if (!g.vb)
             return false;
         g.changed = false;
@@ -132,6 +142,41 @@ static bool upload(IRenderDevice *d, Geometry &g, Scene::Batch &b, unsigned &byt
         if (!g.ib)
             return false;
         bytes += size;
+    }
+    if (wantWire && !g.wireIb && g.topology == TOPOLOGY_TRIANGLES && g.indices.size() >= 3)
+    {
+        std::vector<uint16_t> edges;
+        edges.reserve(g.indices.size() * 2);
+        std::unordered_set<uint32_t> seen;
+        seen.reserve(g.indices.size());
+        auto addEdge = [&](uint16_t a, uint16_t b) {
+            if (a == b) return;
+            uint32_t lo = a < b ? a : b;
+            uint32_t hi = a < b ? b : a;
+            uint32_t key = (lo << 16) | hi;
+            if (seen.insert(key).second)
+            {
+                edges.push_back(a);
+                edges.push_back(b);
+            }
+        };
+        for (size_t i = 0; i + 2 < g.indices.size(); i += 3)
+        {
+            uint16_t a = g.indices[i], b = g.indices[i + 1], c = g.indices[i + 2];
+            addEdge(a, b);
+            addEdge(b, c);
+            addEdge(c, a);
+        }
+        if (!edges.empty())
+        {
+            auto size = unsigned(edges.size() * sizeof(uint16_t));
+            g.wireIb = d->CreateBuffer(size, true, ERHIBufferUsage::Static, edges.data());
+            if (g.wireIb)
+            {
+                g.wireIndexCount = unsigned(edges.size());
+                bytes += size;
+            }
+        }
     }
     const auto count = unsigned(b.rows.size());
     if (count > b.capacity)
@@ -172,7 +217,7 @@ static void buildSphere(Geometry &g, unsigned sides, unsigned rings)
     const uint16_t north = uint16_t(1 + sides * (rings - 1));
     g.vertices.reserve(north + 1);
     g.indices.reserve(6 * sides * (rings - 1));
-    g.vertices.push_back({{0, -1, 0}, {0, -1, 0}, {0.5f, 1.f}});
+    g.vertices.push_back({{0, -1, 0}, {0, -1, 0}, {0.5f, 1.f}, {255, 255, 255, 255}});
     for (unsigned j = 1; j < rings; ++j)
     {
         const double v = 1.0 - double(j) / rings;
@@ -183,7 +228,7 @@ static void buildSphere(Geometry &g, unsigned sides, unsigned rings)
             const double u = double(i) / sides;
             const double a = 2 * pi * u;
             const Vector3 p(float(radius * std::cos(a)), float(y), float(radius * std::sin(a)));
-            g.vertices.push_back({p, p, {float(u), float(v)}});
+            g.vertices.push_back({p, p, {float(u), float(v)}, {255, 255, 255, 255}});
             const uint16_t first = uint16_t(1 + (j - 1) * sides);
             const uint16_t idxU = first + i, idxW = first + (i + 1) % sides;
             if (j == 1)
@@ -195,7 +240,7 @@ static void buildSphere(Geometry &g, unsigned sides, unsigned rings)
                                                   idxU, uint16_t(idxW + sides), idxW});
         }
     }
-    g.vertices.push_back({{0, 1, 0}, {0, 1, 0}, {0.5f, 0.f}});
+    g.vertices.push_back({{0, 1, 0}, {0, 1, 0}, {0.5f, 0.f}, {255, 255, 255, 255}});
     g.closed = true;
 }
 
@@ -232,6 +277,7 @@ static uint8_t makeBatchFlags(const Node &n, bool isLine)
     if (n.unlit) f |= 8u;
     if (n.useFog) f |= 16u;
     if (isLine) f |= 32u;
+    if (n.wireframe) f |= 64u;
     return f;
 }
 
@@ -272,7 +318,17 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
     const auto vp = view * proj;
     const float nearZ = proj._33 != 0 ? std::abs(proj._43 / proj._33) : 0.f;
     const bool deferred = !transparent && blocks && blocks->GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER;
-    const bool sharedPoints = deferred && !shadow && blocks->UsesDeferredPoints();
+    bool hasNonPointLight = false;
+    for (unsigned slot = 0; slot < MAX_LIGHTS; ++slot)
+    {
+        if (lights[slot].type == 2 || lights[slot].type == 3)
+        {
+            hasNonPointLight = true;
+            break;
+        }
+    }
+    const bool hasClip = activeClipPlanes > 0;
+    const bool sharedPoints = deferred && !shadow && blocks->UsesDeferredPoints() && !hasNonPointLight && !hasClip;
     const int basePass = shadow ? 2 : (deferred ? 1 : 0);
 
     struct AlphaItem
@@ -346,7 +402,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         auto &n = nodes[id];
         if (!n.visible || !n.geometry || !n.source || n.color.w <= 0.f)
             continue;
-        const bool isLine = n.source->topology != TOPOLOGY_TRIANGLES;
+        const bool isLine = n.source->topology != TOPOLOGY_TRIANGLES || n.wireframe;
         if (shadow && (!n.casts || isLine || n.blending != BLEND_NORMAL))
             continue;
         const bool isTransmission = ((unsigned(n.extra.z + 0.5f) >> 10) & 31u) > 0u;
@@ -368,8 +424,8 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         const auto r = p * unit + base;
 
         const bool special = n.isSpecialState() || n.instanced != nullptr;
-        auto *solid = (!transparent && !n.skin && !special) ? byGeometry[n.geometry] : nullptr;
-        const bool eligible = useLOD && solid && n.source->segments && n.positiveWinding && !n.hasTextures();
+        auto *solid = (!transparent && !n.skin && !n.morph && !special) ? byGeometry[n.geometry] : nullptr;
+        const bool eligible = useLOD && solid && n.source->segments && n.positiveWinding && !n.hasTextures() && !n.source->hasVertexColor;
 
         bool nearPlane = false;
         float depth = 1.f;
@@ -456,7 +512,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                          ext};
             // Alpha is otherwise unused for opaque draws. 1 is the legacy/extended PBR path,
             // 2 selects the common deferred finish, 3..1026 select shared layered finishes.
-            if (sharedPoints && !n.usesExtendedPBR() && tint.w >= 1.f)
+            if (sharedPoints && !n.usesExtendedPBR() && !n.source->hasVertexColor && tint.w >= 1.f)
             {
                 unsigned slot = materialOffset + n.materialSlot;
                 row.tint.w = (n.materialSlot && slot <= MaxLayeredMaterials) ? float(2 + slot) : 2.f;
@@ -524,18 +580,17 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         }
 
         Instance row = buildRow(w, n.color, finishSurface, n.finish, n.uvTransform, n.extra);
+        Geometry *activeMesh = n.skin ? &n.skin->mesh : (n.morph ? &n.morph->mesh : n.source);
         if (transparent)
         {
-            Geometry *mesh = n.skin ? &n.skin->mesh : n.source;
-            BatchKey k = nodeBatchKey(mesh, effectivePass);
+            BatchKey k = nodeBatchKey(activeMesh, effectivePass);
             alpha.push_back({k, (r * view).z, row});
         }
-        else if (n.skin || special)
+        else if (n.skin || n.morph || special)
         {
-            Geometry *mesh = n.skin ? &n.skin->mesh : n.source;
-            BatchKey k = nodeBatchKey(mesh, effectivePass);
+            BatchKey k = nodeBatchKey(activeMesh, effectivePass);
             auto &b = batches[k];
-            bool closed = mesh->closed && !isLine;
+            bool closed = activeMesh->closed && !isLine;
             b.cullBack = (n.side == SIDE_FRONT || (n.side == SIDE_AUTO && closed)) && forwardView && n.positiveWinding && !nearPlane;
             b.cullFront = (n.side == SIDE_BACK) && forwardView && n.positiveWinding && !nearPlane;
             b.rows.push_back(row);
@@ -599,6 +654,21 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         fx->SetMatrix("shapesView", view);
         fx->SetVector4("shapesEye", {e.x, e.y, e.z, fogEnd});
         fx->SetVector4("shapesSun", {sun.x, sun.y, sun.z, blocks ? blocks->GetSunIntensity() : 1.f});
+        static const char *clipNames[MAX_CLIP_PLANES] = {
+            "shapesClipPlane0", "shapesClipPlane1", "shapesClipPlane2", "shapesClipPlane3"};
+        for (unsigned cp = 0; cp < MAX_CLIP_PLANES; ++cp)
+        {
+            if (cp < activeClipPlanes)
+            {
+                const auto &pl = clipPlanes[cp];
+                float dWorld = pl.w * unit - (pl.x * base.x + pl.y * base.y + pl.z * base.z);
+                fx->SetVector4(clipNames[cp], {pl.x, pl.y, pl.z, dWorld});
+            }
+            else
+            {
+                fx->SetVector4(clipNames[cp], {0.f, 0.f, 0.f, 1.f});
+            }
+        }
         if (!shadow)
         {
             static const char *posNames[MAX_LIGHTS] = {
@@ -690,16 +760,25 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         {
             if (currentBlend == BLEND_ADDITIVE)
             {
+                d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
                 d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
                 d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
             }
             else if (currentBlend == BLEND_MULTIPLY)
             {
+                d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
                 d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_DESTCOLOR);
                 d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ZERO);
             }
+            else if (currentBlend == BLEND_SUBTRACTIVE)
+            {
+                d->SetRenderState(ERenderState::BLENDOP, kBlendOpRevSubtract);
+                d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
+                d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
+            }
             else
             {
+                d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
                 d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
                 d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_INVSRCALPHA);
             }
@@ -712,8 +791,9 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
     {
         auto &b = *range.batch;
         auto &g = *range.key.mesh;
+        const bool wantWire = (range.key.flags & 64u) != 0;
         unsigned dummyUploads = 0;
-        if (range.first == 0 && !upload(d, g, b, primary ? uploads : dummyUploads))
+        if (range.first == 0 && !upload(d, g, b, primary ? uploads : dummyUploads, wantWire))
         {
             b.reset();
             continue;
@@ -755,16 +835,25 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             {
                 if (currentBlend == BLEND_ADDITIVE)
                 {
+                    d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
                     d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
                     d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
                 }
                 else if (currentBlend == BLEND_MULTIPLY)
                 {
+                    d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
                     d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_DESTCOLOR);
                     d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ZERO);
                 }
+                else if (currentBlend == BLEND_SUBTRACTIVE)
+                {
+                    d->SetRenderState(ERenderState::BLENDOP, kBlendOpRevSubtract);
+                    d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
+                    d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
+                }
                 else
                 {
+                    d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
                     d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
                     d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_INVSRCALPHA);
                 }
@@ -798,14 +887,19 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         fx->CommitChanges();
 
         d->SetStreamSource(0, g.vb, 0, sizeof(Vertex));
-        d->SetIndices(g.ib);
+        d->SetIndices((wantWire && g.wireIb) ? g.wireIb : g.ib);
         d->SetStreamSource(1, b.buffer, range.first * sizeof(Instance), sizeof(Instance));
         d->SetStreamSourceFreq(1, 0x80000001u);
         d->SetStreamSourceFreq(0, 0x40000000u | range.count);
 
         EPrimitiveType primType = EPrimitiveType::TRIANGLELIST;
         unsigned primCount = unsigned(g.indices.size() / 3);
-        if (g.topology == TOPOLOGY_LINES)
+        if (wantWire && g.wireIb)
+        {
+            primType = EPrimitiveType::LINELIST;
+            primCount = g.wireIndexCount / 2;
+        }
+        else if (g.topology == TOPOLOGY_LINES)
         {
             primType = EPrimitiveType::LINELIST;
             primCount = unsigned(g.indices.size() / 2);

@@ -19,12 +19,13 @@ struct Vertex
 {
     Vector3 p, n;
     Vector2 uv;
+    uint8_t color[4] = {255, 255, 255, 255};
 };
 struct Instance
 {
     Vector4 x, y, z, tint, surface, finish, uvTransform, extra;
 };
-static_assert(sizeof(Vertex) == 32, "Scene3D vertex layout");
+static_assert(sizeof(Vertex) == 36, "Scene3D vertex layout");
 static_assert(sizeof(Instance) == 128, "Scene3D instance layout");
 
 struct Bounds
@@ -52,8 +53,9 @@ struct Geometry
     std::vector<Vertex> vertices;
     std::vector<uint16_t> indices;
     Bounds bounds;
-    IRHIBuffer *vb = nullptr, *ib = nullptr;
-    bool changed = true, closed = false;
+    IRHIBuffer *vb = nullptr, *ib = nullptr, *wireIb = nullptr;
+    unsigned wireIndexCount = 0;
+    bool changed = true, closed = false, dynamic = false, hasVertexColor = false;
     uint8_t topology = TOPOLOGY_TRIANGLES;
     // Only the built-in smooth ellipsoid builder supplies these parameters.
     Vector3 axes = Vector3::ZERO;
@@ -63,6 +65,15 @@ struct Geometry
     {
         invalidate();
     }
+};
+
+struct Morph
+{
+    std::vector<std::vector<Vector3>> targetsPos;
+    std::vector<std::vector<Vector3>> targetsNorm;
+    std::vector<float> weights;
+    Geometry mesh;
+    bool dirty = true;
 };
 
 struct Weight
@@ -97,6 +108,7 @@ struct Track
     // 0..8: tx,ty,tz,rx,ry,rz,sx,sy,sz
     // 9..12: qx,qy,qz,qw (slerped as unit quaternion when channel == 9 and keys hold 4 floats/key)
     // 13..18: r,g,b,opacity,emissiveIntensity,visible
+    // 19..26: morph0..morph7 weights
     int channel = 0;
     uint8_t interp = INTERP_LINEAR;
     std::vector<float> times; // optional normalized [0..1] key times
@@ -130,6 +142,11 @@ struct InstancedData
     std::vector<Instance> rows;
     Bounds localBounds;
     bool boundsDirty = true;
+    std::vector<Matrix4> localMatrices;
+    std::vector<Matrix4> invMatrices;
+    std::vector<Vector3> worldCenters;
+    std::vector<float> worldRadii;
+    bool pickDirty = true;
 };
 
 enum SideMode : uint8_t
@@ -144,7 +161,16 @@ enum BlendMode : uint8_t
 {
     BLEND_NORMAL = 0,
     BLEND_ADDITIVE = 1,
-    BLEND_MULTIPLY = 2
+    BLEND_MULTIPLY = 2,
+    BLEND_SUBTRACTIVE = 3
+};
+
+enum ShaderMode : uint8_t
+{
+    SHADER_DEFAULT = 0,
+    SHADER_UNLIT = 1,
+    SHADER_NORMAL = 2,
+    SHADER_TOON = 3
 };
 
 struct BatchKey
@@ -157,7 +183,7 @@ struct BatchKey
     TextureEntity *emissiveTex = nullptr;
     uint8_t side = SIDE_AUTO;
     uint8_t blending = BLEND_NORMAL;
-    uint8_t flags = 0; // bit0: depthWrite, bit1: depthTest, bit2: alphaTest, bit3: unlit, bit4: fog, bit5: line
+    uint8_t flags = 0; // bit0: depthWrite, bit1: depthTest, bit2: alphaTest, bit3: unlit, bit4: fog, bit5: line, bit6: wireframe
     int16_t renderOrder = 0;
 
     bool operator<(const BatchKey &o) const
@@ -196,8 +222,8 @@ struct Node
     Bounds bounds, localBounds;
     bool dirty = true, moved = false, enabled = true, visible = true;
     bool casts = true, pickable = true, positiveWinding = true;
-    bool depthWrite = true, depthTest = true, unlit = false, useFog = true, useBlockLight = true;
-    uint8_t side = SIDE_AUTO, blending = BLEND_NORMAL, billboard = 0;
+    bool depthWrite = true, depthTest = true, unlit = false, useFog = true, useBlockLight = true, wireframe = false;
+    uint8_t side = SIDE_AUTO, blending = BLEND_NORMAL, billboard = 0, shaderMode = SHADER_DEFAULT;
     int16_t renderOrder = 0;
     uint32_t layerMask = 1u;
     float radius = 0, emission = 0, interval = 0;
@@ -207,6 +233,7 @@ struct Node
     bool texturesDirty = false;
     std::vector<Motion> motions;
     std::unique_ptr<Skin> skin;
+    std::unique_ptr<Morph> morph;
     std::unique_ptr<InstancedData> instanced;
 
     bool hasTextures() const
@@ -215,14 +242,16 @@ struct Node
     }
     bool usesExtendedPBR() const
     {
-        return hasTextures() || unlit || std::abs(extra.x - 1.5f) > 1e-4f || extra.y > 0.f ||
+        return hasTextures() || unlit || shaderMode != SHADER_DEFAULT || wireframe ||
+               std::abs(extra.x - 1.5f) > 1e-4f || extra.y > 0.f ||
                extra.z > 0.5f || extra.w > 0.5f;
     }
     bool isSpecialState() const
     {
         return hasTextures() || side != SIDE_AUTO || blending != BLEND_NORMAL || !depthWrite || !depthTest ||
-               unlit || !useFog || renderOrder != 0 || extra.y > 0.f || billboard != 0 ||
-               (source && source->topology != TOPOLOGY_TRIANGLES);
+               unlit || shaderMode != SHADER_DEFAULT || wireframe || !useFog || renderOrder != 0 ||
+               extra.y > 0.f || billboard != 0 || morph != nullptr ||
+               (source && (source->topology != TOPOLOGY_TRIANGLES || source->hasVertexColor));
     }
     void resetDisposed()
     {
@@ -253,9 +282,11 @@ struct Node
         unlit = false;
         useFog = true;
         useBlockLight = true;
+        wireframe = false;
         side = SIDE_AUTO;
         blending = BLEND_NORMAL;
         billboard = 0;
+        shaderMode = SHADER_DEFAULT;
         renderOrder = 0;
         layerMask = 1u;
         radius = 0;
@@ -270,6 +301,7 @@ struct Node
         texturesDirty = false;
         motions.clear();
         skin.reset();
+        morph.reset();
         instanced.reset();
     }
 };
@@ -280,6 +312,7 @@ struct RayHit
     float distance = 0;
     Vector3 point = Vector3::ZERO;
     Vector3 normal = Vector3::UNIT_Y;
+    int instanceId = 0;
 };
 
 struct Scene
@@ -291,8 +324,8 @@ struct Scene
         float radius = 1;
     };
     std::vector<PointLight> lamps{4}, pendingLamps;
-    // Four model finish codes times one 8-bit color alpha channel.
-    static constexpr unsigned MaxLayeredMaterials = 1024;
+    // Four model finish codes times one 8-bit color alpha channel (slot 1023 reserved for pre-lit DeferredPS).
+    static constexpr unsigned MaxLayeredMaterials = 1023;
     // Base color and scene lighting vary independently of a layered finish.
     using Finish = std::array<float, 6>;
     std::vector<Finish> finishes;
@@ -307,12 +340,17 @@ struct Scene
         unsigned nodeId = 0; // > 0 attaches to node world transform
         Vector3 position = Vector3::ZERO;
         Vector3 direction{0, -1, 0};
+        Vector3 localDirection{0, 0, -1};
         Vector3 color = Vector3::ZERO;
         float radius = 1.f;
         float angle = 0.785398f; // radians half-cone
         float penumbra = 0.25f;
     };
     std::array<Light, MAX_LIGHTS> lights;
+    static constexpr unsigned MAX_CLIP_PLANES = 4;
+    std::array<Vector4, MAX_CLIP_PLANES> clipPlanes = {
+        Vector4(0, 0, 0, 1), Vector4(0, 0, 0, 1), Vector4(0, 0, 0, 1), Vector4(0, 0, 0, 1)};
+    uint8_t activeClipPlanes = 0;
     Vector3 origin = Vector3::ZERO;
     std::string followObject;
     Vector3 followOffset = Vector3::ZERO;
@@ -338,7 +376,7 @@ struct Scene
     void bind(unsigned id);
     void disposeGeometry(unsigned id);
     int ray(Vector3 start, Vector3 dir, float &distance, Vector3 &normal,
-            uint32_t layerMask = 0xffffffffu, unsigned subtreeRoot = 0);
+            uint32_t layerMask = 0xffffffffu, unsigned subtreeRoot = 0, int *outInstanceId = nullptr);
     std::vector<RayHit> rayAll(Vector3 start, Vector3 dir, float maxDistance,
                                uint32_t layerMask = 0xffffffffu, unsigned subtreeRoot = 0);
     void invalidate();

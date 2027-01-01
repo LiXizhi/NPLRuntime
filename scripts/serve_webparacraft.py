@@ -1129,6 +1129,7 @@ def main():
             sr_url = urllib.parse.quote(default_searchroot.replace("\\", "/") + "/", safe=":/")
             print(f"  Default searchroot:    {default_searchroot}", flush=True)
             print(f"  Local browser URL:     {scheme}://127.0.0.1:{args.port}{PREFIX}index.html?searchroot={sr_url}&pid=530", flush=True)
+            print(f"  Scene3D Studio URL:    {scheme}://127.0.0.1:{args.port}{PREFIX}scene3d_examples.html?searchroot={sr_url}&searchpath=script/", flush=True)
         else:
             print(f"  Local browser URL:     {scheme}://127.0.0.1:{args.port}{PREFIX}index.html?searchroot=C:/Paracraft/&pid=530", flush=True)
         if font_file:

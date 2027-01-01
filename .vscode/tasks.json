@@ -49,6 +49,44 @@
             }
         },
         {
+            "label": "Web: Scene3D Three.js Examples Studio",
+            "type": "shell",
+            "isBackground": true,
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/scripts/dev_web.ps1",
+                "run",
+                "-SearchRoot",
+                "C:/lxzsrc/ParaEngine/ParaWorld/",
+                "-SearchPath",
+                "script/",
+                "-EntryPage",
+                "scene3d_examples.html",
+                "-World",
+                "_emptyworld"
+            ],
+            "problemMatcher": {
+                "pattern": {
+                    "regexp": "^(ERROR|Error):\\s+(.*)$",
+                    "severity": 1,
+                    "message": 2
+                },
+                "background": {
+                    "activeOnStart": true,
+                    "beginsPattern": "^\\[dev_web(\\.ps1)?\\]",
+                    "endsPattern": "^(Serving WebParacraft shell from:|\\[dev_web(\\.ps1)?\\] (Server already running|Opening ))"
+                }
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated"
+            }
+        },
+        {
             "label": "Web: Run Project 530 (Local Disk)",
             "type": "shell",
             "isBackground": true,

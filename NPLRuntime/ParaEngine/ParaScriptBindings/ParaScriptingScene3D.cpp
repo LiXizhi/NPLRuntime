@@ -2,6 +2,8 @@
 #include "ParaEngine.h"
 #ifndef NPLRUNTIME_SERVER
 #include "NPLRuntime.h"
+#include "ParaWorldAsset.h"
+#include "TextureEntity.h"
 #include "3dengine/Scene3D/Runtime.h"
 #include <algorithm>
 #include <cmath>
@@ -107,6 +109,20 @@ int geometry(lua_State *L, Scene &s)
     if (hasUvTable && length(L, 12) != vCount * 2)
         return luaL_error(L, "Scene3D: uv table length must equal 2 * vertex count");
 
+    const bool hasColorTable = lua_istable(L, 14);
+    unsigned colorStride = 0;
+    if (hasColorTable)
+    {
+        unsigned clen = length(L, 14);
+        if (clen == vCount * 3)
+            colorStride = 3;
+        else if (clen == vCount * 4)
+            colorStride = 4;
+        else
+            return luaL_error(L, "Scene3D: color table length must equal 3 or 4 * vertex count");
+    }
+    const bool isDynamic = !lua_isnoneornil(L, 15) && lua_toboolean(L, 15) != 0;
+
     unsigned segments = 0, rings = 0;
     Vector3 axes = Vector3::ZERO;
     if (!lua_isnoneornil(L, 7))
@@ -124,9 +140,15 @@ int geometry(lua_State *L, Scene &s)
     g.rings = rings;
     g.axes = axes;
     g.closed = lua_toboolean(L, 6) != 0;
+    g.dynamic = isDynamic;
+    g.hasVertexColor = hasColorTable;
     g.topology = topology;
     g.bounds.reset();
     g.vertices.reserve(vCount);
+    auto toByte = [](float c) -> uint8_t {
+        float clamped = (std::max)(0.f, (std::min)(1.f, c));
+        return uint8_t(clamped * 255.f + 0.5f);
+    };
     for (unsigned vi = 0; vi < vCount; ++vi)
     {
         unsigned base = vi * stride + 1;
@@ -135,9 +157,20 @@ int geometry(lua_State *L, Scene &s)
             uv = Vector2(field(L, 4, base + 6), field(L, 4, base + 7));
         else if (hasUvTable)
             uv = Vector2(field(L, 12, vi * 2 + 1), field(L, 12, vi * 2 + 2));
+        uint8_t cr = 255, cg = 255, cb = 255, ca = 255;
+        if (hasColorTable)
+        {
+            unsigned cBase = vi * colorStride + 1;
+            cr = toByte(field(L, 14, cBase));
+            cg = toByte(field(L, 14, cBase + 1));
+            cb = toByte(field(L, 14, cBase + 2));
+            if (colorStride == 4)
+                ca = toByte(field(L, 14, cBase + 3));
+        }
         Vertex v{{field(L, 4, base), field(L, 4, base + 1), field(L, 4, base + 2)},
                  {field(L, 4, base + 3), field(L, 4, base + 4), field(L, 4, base + 5)},
-                 uv};
+                 uv,
+                 {cr, cg, cb, ca}};
         g.bounds.add(v.p);
         g.vertices.push_back(v);
     }
@@ -145,6 +178,184 @@ int geometry(lua_State *L, Scene &s)
     for (unsigned i = 1; i <= ni; ++i)
         g.indices.push_back(uint16_t(field(L, 5, i) - 1));
     return 0;
+}
+
+int updateGeometry(lua_State *L, Scene &s)
+{
+    // updateGeometry(handle, geoId, positions [, normals, uvs, colors])
+    unsigned id = index(L, number(L, 3), 65536);
+    auto it = s.shapes.find(id);
+    if (it == s.shapes.end())
+        return luaL_error(L, "Scene3D: unknown geometry");
+    Geometry &g = it->second;
+    const size_t vCount = g.vertices.size();
+    auto toByte = [](float c) -> uint8_t {
+        float clamped = (std::max)(0.f, (std::min)(1.f, c));
+        return uint8_t(clamped * 255.f + 0.5f);
+    };
+    if (lua_istable(L, 4))
+    {
+        unsigned np = length(L, 4);
+        if (np != vCount * 3)
+            return luaL_error(L, "Scene3D: positions length must equal 3 * vertex count");
+        g.bounds.reset();
+        for (size_t i = 0; i < vCount; ++i)
+        {
+            unsigned b = unsigned(i * 3 + 1);
+            g.vertices[i].p = Vector3(field(L, 4, b), field(L, 4, b + 1), field(L, 4, b + 2));
+            g.bounds.add(g.vertices[i].p);
+        }
+    }
+    if (lua_istable(L, 5))
+    {
+        unsigned nn = length(L, 5);
+        if (nn != vCount * 3)
+            return luaL_error(L, "Scene3D: normals length must equal 3 * vertex count");
+        for (size_t i = 0; i < vCount; ++i)
+        {
+            unsigned b = unsigned(i * 3 + 1);
+            g.vertices[i].n = Vector3(field(L, 5, b), field(L, 5, b + 1), field(L, 5, b + 2));
+        }
+    }
+    if (lua_istable(L, 6))
+    {
+        unsigned nu = length(L, 6);
+        if (nu != vCount * 2)
+            return luaL_error(L, "Scene3D: uvs length must equal 2 * vertex count");
+        for (size_t i = 0; i < vCount; ++i)
+        {
+            unsigned b = unsigned(i * 2 + 1);
+            g.vertices[i].uv = Vector2(field(L, 6, b), field(L, 6, b + 1));
+        }
+    }
+    if (lua_istable(L, 7))
+    {
+        unsigned nc = length(L, 7);
+        unsigned stride = nc == vCount * 4 ? 4u : (nc == vCount * 3 ? 3u : 0u);
+        if (!stride)
+            return luaL_error(L, "Scene3D: colors length must equal 3 or 4 * vertex count");
+        for (size_t i = 0; i < vCount; ++i)
+        {
+            unsigned b = unsigned(i * stride + 1);
+            g.vertices[i].color[0] = toByte(field(L, 7, b));
+            g.vertices[i].color[1] = toByte(field(L, 7, b + 1));
+            g.vertices[i].color[2] = toByte(field(L, 7, b + 2));
+            if (stride == 4)
+                g.vertices[i].color[3] = toByte(field(L, 7, b + 3));
+        }
+        g.hasVertexColor = true;
+    }
+    g.dynamic = true;
+    g.changed = true;
+    for (auto &n : s.nodes)
+        if (n.geometry == id)
+            n.dirty = true;
+    return 0;
+}
+
+int setMorph(lua_State *L, Scene &s, Node &n)
+{
+    // morph(handle, nodeId, targetsTable)
+    // Each target is {positions = {...}, normals? = {...}} containing deltas (or absolute if absolute=true).
+    if (!n.geometry || !s.shapes.count(n.geometry))
+        return luaL_error(L, "Scene3D: morph requires a mesh geometry");
+    if (lua_isnoneornil(L, 4))
+    {
+        n.morph.reset();
+        n.dirty = true;
+        return 0;
+    }
+    const auto &base = s.shapes.at(n.geometry);
+    const size_t vCount = base.vertices.size();
+    unsigned tCount = length(L, 4);
+    if (tCount == 0 || tCount > 8)
+        return luaL_error(L, "Scene3D: morph supports 1..8 targets");
+    if (!n.morph)
+        n.morph.reset(new Morph);
+    auto &m = *n.morph;
+    m.targetsPos.assign(tCount, std::vector<Vector3>(vCount, Vector3::ZERO));
+    m.targetsNorm.assign(tCount, std::vector<Vector3>());
+    m.weights.assign(tCount, 0.f);
+    for (unsigned t = 0; t < tCount; ++t)
+    {
+        lua_rawgeti(L, 4, t + 1);
+        luaL_checktype(L, -1, LUA_TTABLE);
+        lua_getfield(L, -1, "absolute");
+        bool isAbs = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+
+        lua_getfield(L, -1, "positions");
+        if (lua_istable(L, -1))
+        {
+            unsigned np = length(L, -1);
+            if (np != vCount * 3)
+                return luaL_error(L, "Scene3D: morph positions length mismatch");
+            for (size_t i = 0; i < vCount; ++i)
+            {
+                unsigned b = unsigned(i * 3 + 1);
+                Vector3 p(field(L, -1, b), field(L, -1, b + 1), field(L, -1, b + 2));
+                m.targetsPos[t][i] = isAbs ? (p - base.vertices[i].p) : p;
+            }
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, -1, "normals");
+        if (lua_istable(L, -1))
+        {
+            unsigned nn = length(L, -1);
+            if (nn != vCount * 3)
+                return luaL_error(L, "Scene3D: morph normals length mismatch");
+            m.targetsNorm[t].resize(vCount);
+            for (size_t i = 0; i < vCount; ++i)
+            {
+                unsigned b = unsigned(i * 3 + 1);
+                Vector3 nv(field(L, -1, b), field(L, -1, b + 1), field(L, -1, b + 2));
+                m.targetsNorm[t][i] = isAbs ? (nv - base.vertices[i].n) : nv;
+            }
+        }
+        lua_pop(L, 1);
+        lua_pop(L, 1);
+    }
+    m.dirty = true;
+    n.dirty = true;
+    return 0;
+}
+
+int setMorphWeights(lua_State *L, Node &n)
+{
+    if (!n.morph)
+        return luaL_error(L, "Scene3D: node has no morph targets");
+    unsigned wCount = length(L, 4);
+    for (unsigned i = 0; i < wCount && i < n.morph->weights.size(); ++i)
+        n.morph->weights[i] = (std::max)(0.f, (std::min)(1.f, field(L, 4, i + 1)));
+    n.morph->dirty = true;
+    n.dirty = true;
+    return 0;
+}
+
+int dataTexture(lua_State *L)
+{
+    // dataTexture(name, width, height, rawBytes [, channels=4])
+    const char *name = luaL_checkstring(L, 2);
+    int width = int(number(L, 3));
+    int height = int(number(L, 4));
+    size_t byteLen = 0;
+    const char *bytes = luaL_checklstring(L, 5, &byteLen);
+    int channels = int(optNumber(L, 6, 4.f));
+    if (!name || !*name || width < 1 || height < 1 || width > 2048 || height > 2048 ||
+        (channels != 3 && channels != 4) || byteLen != size_t(width) * size_t(height) * size_t(channels))
+        return luaL_error(L, "Scene3D: invalid dataTexture dimensions or byte length");
+    auto *assets = CGlobals::GetAssetManager();
+    if (!assets)
+        return 0;
+    TextureEntity *tex = assets->GetTexture(name);
+    if (!tex)
+        tex = assets->LoadTexture(name, name, TextureEntity::DynamicTexture);
+    if (!tex)
+        return 0;
+    bool ok = tex->LoadUint8Buffer(reinterpret_cast<const uint8 *>(bytes), width, height, width * channels, channels) != nullptr;
+    lua_pushboolean(L, ok);
+    return 1;
 }
 
 int sync(lua_State *L, Scene &s)
@@ -321,8 +532,26 @@ int nodeMeta(lua_State *L, Node &n)
     getBool("depthTest", n.depthTest);
     getBool("fog", n.useFog);
     getBool("useBlockLight", n.useBlockLight);
+    getBool("wireframe", n.wireframe);
 
-    float fVal = float(n.billboard);
+    float fVal = float(n.shaderMode);
+    lua_getfield(L, 4, "shaderMode");
+    if (lua_isnumber(L, -1))
+    {
+        fVal = number(L, -1);
+        n.shaderMode = uint8_t((std::max)(0.f, (std::min)(3.f, fVal)));
+    }
+    else if (n.unlit && n.shaderMode == SHADER_DEFAULT)
+    {
+        n.shaderMode = SHADER_UNLIT;
+    }
+    else if (!n.unlit && n.shaderMode == SHADER_UNLIT)
+    {
+        n.shaderMode = SHADER_DEFAULT;
+    }
+    lua_pop(L, 1);
+
+    fVal = float(n.billboard);
     getNum("billboard", fVal);
     n.billboard = uint8_t((std::max)(0.f, (std::min)(2.f, fVal)));
 
@@ -332,7 +561,7 @@ int nodeMeta(lua_State *L, Node &n)
 
     fVal = float(n.blending);
     getNum("blending", fVal);
-    n.blending = uint8_t((std::max)(0.f, (std::min)(2.f, fVal)));
+    n.blending = uint8_t((std::max)(0.f, (std::min)(3.f, fVal)));
 
     fVal = float(n.renderOrder);
     getNum("renderOrder", fVal);
@@ -343,14 +572,29 @@ int nodeMeta(lua_State *L, Node &n)
         n.layerMask = optMask(L, -1, n.layerMask);
     lua_pop(L, 1);
 
-    unsigned pNew =
-        (unsigned((std::max)(0.f, (std::min)(1.f, iridescence)) * 31.f + 0.5f)) |
-        (unsigned((std::max)(0.f, (std::min)(1.f, sheenRough)) * 31.f + 0.5f) << 5) |
-        (unsigned((std::max)(0.f, (std::min)(1.f, transmission)) * 31.f + 0.5f) << 10) |
-        (unsigned((std::max)(0.f, (std::min)(2.f, normalScale)) * 15.5f + 0.5f) << 15) |
-        ((n.unlit ? 1u : 0u) << 20) |
-        ((unsigned(n.billboard) & 3u) << 21);
-    n.extra.z = float(pNew);
+    unsigned effectiveMode = n.shaderMode != SHADER_DEFAULT ? unsigned(n.shaderMode) : (n.unlit ? 1u : 0u);
+    const bool isDefaultExtra =
+        iridescence <= 1e-4f &&
+        std::abs(sheenRough - 0.5f) <= 1e-4f &&
+        transmission <= 1e-4f &&
+        std::abs(normalScale - 1.f) <= 1e-4f &&
+        effectiveMode == 0u &&
+        n.billboard == 0u;
+    if (isDefaultExtra)
+    {
+        n.extra.z = 0.f;
+    }
+    else
+    {
+        unsigned pNew =
+            (unsigned((std::max)(0.f, (std::min)(1.f, iridescence)) * 31.f + 0.5f)) |
+            (unsigned((std::max)(0.f, (std::min)(1.f, sheenRough)) * 31.f + 0.5f) << 5) |
+            (unsigned((std::max)(0.f, (std::min)(1.f, transmission)) * 31.f + 0.5f) << 10) |
+            (unsigned((std::max)(0.f, (std::min)(2.f, normalScale)) * 15.5f + 0.5f) << 15) |
+            ((effectiveMode & 3u) << 20) |
+            ((unsigned(n.billboard) & 3u) << 22);
+        n.extra.z = float(pNew);
+    }
 
     lua_getfield(L, 4, "sheenColor");
     if (lua_istable(L, -1) && lua_objlen(L, -1) == 3)
@@ -405,6 +649,7 @@ int setInstances(lua_State *L, Node &n)
         r.tint = {field(L, 5, b + 12), field(L, 5, b + 13), field(L, 5, b + 14), field(L, 5, b + 15)};
     }
     n.instanced->boundsDirty = true;
+    n.instanced->pickDirty = true;
     n.dirty = true;
     return 0;
 }
@@ -453,7 +698,7 @@ int animate(lua_State *L, Node &n)
         unsigned size = length(L, -1);
         if (size < 3 || size > 65536)
             return luaL_error(L, "Scene3D: expected two or more keyframes");
-        int channel = int(index(L, field(L, -1, 1), 19)) - 1;
+        int channel = int(index(L, field(L, -1, 1), 27)) - 1;
         Track track;
         track.channel = channel;
         if (channel >= 0 && channel < 9)
@@ -466,6 +711,8 @@ int animate(lua_State *L, Node &n)
             track.start = n.emissiveIntensity;
         else if (channel == 18)
             track.start = n.enabled ? 1.f : 0.f;
+        else if (channel >= 19 && channel <= 26 && n.morph && size_t(channel - 19) < n.morph->weights.size())
+            track.start = n.morph->weights[channel - 19];
 
         // Optional metadata on track table: track.interp, track.times
         lua_getfield(L, -1, "interp");
@@ -555,6 +802,8 @@ int dispatch(lua_State *L)
         return luaL_error(L, "Scene3D: main runtime required");
     const char *op = luaL_checkstring(L, 1);
     auto &all = Scenes();
+    if (!strcmp(op, "dataTexture"))
+        return dataTexture(L);
     if (!strcmp(op, "create"))
     {
         static unsigned sequence = 0;
@@ -585,9 +834,46 @@ int dispatch(lua_State *L)
     }
     if (!strcmp(op, "geometry"))
         return geometry(L, s);
+    if (!strcmp(op, "updateGeometry"))
+        return updateGeometry(L, s);
     if (!strcmp(op, "disposeGeometry"))
     {
         s.disposeGeometry(index(L, number(L, 3), 65536));
+        return 0;
+    }
+    if (!strcmp(op, "clipPlanes"))
+    {
+        if (lua_isnoneornil(L, 3))
+        {
+            s.activeClipPlanes = 0;
+            for (auto &pl : s.clipPlanes)
+                pl = Vector4(0, 0, 0, 1);
+            return 0;
+        }
+        unsigned count = length(L, 3);
+        if (count > Scene::MAX_CLIP_PLANES)
+            return luaL_error(L, "Scene3D: up to 4 clip planes supported");
+        s.activeClipPlanes = uint8_t(count);
+        for (unsigned i = 0; i < Scene::MAX_CLIP_PLANES; ++i)
+        {
+            if (i < count)
+            {
+                lua_rawgeti(L, 3, i + 1);
+                luaL_checktype(L, -1, LUA_TTABLE);
+                Vector3 pn(field(L, -1, 1), field(L, -1, 2), field(L, -1, 3));
+                float pd = field(L, -1, 4);
+                float len = pn.length();
+                if (len > 1e-6f)
+                    s.clipPlanes[i] = Vector4(pn.x / len, pn.y / len, pn.z / len, pd / len);
+                else
+                    s.clipPlanes[i] = Vector4(0, 0, 0, 1);
+                lua_pop(L, 1);
+            }
+            else
+            {
+                s.clipPlanes[i] = Vector4(0, 0, 0, 1);
+            }
+        }
         return 0;
     }
     if (!strcmp(op, "sync"))
@@ -707,6 +993,9 @@ int dispatch(lua_State *L)
         lt.nodeId = nodeId;
         lt.position = Vector3(optNumber(L, 6, 0.f), optNumber(L, 7, 0.f), optNumber(L, 8, 0.f));
         lt.direction = Vector3(optNumber(L, 9, 0.f), optNumber(L, 10, -1.f), optNumber(L, 11, 0.f));
+        lt.localDirection = lt.direction;
+        if (lt.localDirection.normalise() < 1e-6f)
+            lt.localDirection = Vector3(0, 0, -1);
         lt.color = Vector3(optNumber(L, 12, 1.f), optNumber(L, 13, 1.f), optNumber(L, 14, 1.f));
         lt.radius = (std::max)(.001f, optNumber(L, 15, 10.f));
         lt.angle = (std::max)(.01f, (std::min)(1.56f, optNumber(L, 16, 0.785398f)));
@@ -797,13 +1086,19 @@ int dispatch(lua_State *L)
             return 0;
         s.update(0, false);
         Vector3 normal;
-        int hit = s.ray(p, d, distance, normal, layerMask, subtree);
+        int instId = 0;
+        int hit = s.ray(p, d, distance, normal, layerMask, subtree, &instId);
         if (!hit)
             return 0;
         lua_pushinteger(L, hit);
         lua_pushnumber(L, distance);
         result(L, p + d * distance);
         result(L, normal);
+        if (instId > 0)
+        {
+            lua_pushinteger(L, instId);
+            return 9;
+        }
         return 8;
     }
     if (!strcmp(op, "rayAll"))
@@ -820,7 +1115,7 @@ int dispatch(lua_State *L)
         int idx = 0;
         for (const auto &h : hits)
         {
-            lua_createtable(L, 8, 0);
+            lua_createtable(L, h.instanceId > 0 ? 9 : 8, 0);
             lua_pushinteger(L, h.id); lua_rawseti(L, -2, 1);
             lua_pushnumber(L, h.distance); lua_rawseti(L, -2, 2);
             lua_pushnumber(L, h.point.x); lua_rawseti(L, -2, 3);
@@ -829,6 +1124,10 @@ int dispatch(lua_State *L)
             lua_pushnumber(L, h.normal.x); lua_rawseti(L, -2, 6);
             lua_pushnumber(L, h.normal.y); lua_rawseti(L, -2, 7);
             lua_pushnumber(L, h.normal.z); lua_rawseti(L, -2, 8);
+            if (h.instanceId > 0)
+            {
+                lua_pushinteger(L, h.instanceId); lua_rawseti(L, -2, 9);
+            }
             lua_rawseti(L, -2, ++idx);
         }
         return 1;
@@ -844,6 +1143,10 @@ int dispatch(lua_State *L)
     }
     if (!strcmp(op, "instances"))
         return setInstances(L, n);
+    if (!strcmp(op, "morph"))
+        return setMorph(L, s, n);
+    if (!strcmp(op, "morphWeights"))
+        return setMorphWeights(L, n);
     if (!strcmp(op, "animate"))
         return animate(L, n);
     if (!strcmp(op, "seek"))
