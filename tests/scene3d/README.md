@@ -2,7 +2,7 @@
 
 The game runs inside the active Paracraft block world. The companion checkout contains [the NPL reference](../../../ParaEngine/paraworld/docs/scene3d.md), [the courtyard](../../../ParaEngine/paraworld/script/test/Scene3DCourtyard.lua), [a weighted character](../../../ParaEngine/paraworld/script/test/Scene3DRig.lua) and [the in-world checks](../../../ParaEngine/paraworld/script/test/TestScene3D.lua). Use matching versions of both repositories. The application has no Three.js dependency.
 
-See [the material build results](materials.md) for visual checks and timing gaps. The [earlier matched-resolution analysis](optimization.md) used the original instance layout before physical materials.
+See [shared deferred lighting and moving point light tests](points.md) for the current HDR path. See [the material build results](materials.md) for visual checks and timing gaps. The [earlier matched-resolution analysis](optimization.md) used the original instance layout before physical materials.
 
 ## Film materials
 

@@ -144,7 +144,13 @@ namespace ParaEngine
 		void RenderDeferredLightsMesh();
 
 		/** do deferred lighting */
+		void PrepareDeferredPoints();
 		void RenderDeferredLighting();
+		bool UsesDeferredPoints() const { return m_pointGrid.w > 0; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, SetUseDeferredPoints_s, bool) { cls->m_useDeferredPoints = p1; return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetUseDeferredPoints_s, bool*) { *p1 = cls->m_useDeferredPoints; return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetDeferredPointGrid_s, Vector4*) { *p1 = cls->m_pointGrid; return S_OK; }
+		ATTRIBUTE_METHOD1(BlockWorldClient, GetDeferredPointStats_s, Vector4*) { *p1 = cls->m_pointStats; return S_OK; }
 
 		std::vector<BlockRenderTask*>* GetRenderQueueByPass(BlockRenderPass nRenderPass);
 
@@ -535,6 +541,8 @@ namespace ParaEngine
 		/** deferred light geometry for {D3DLIGHT_POINT, D3DLIGHT_SPOT, D3DLIGHT_DIRECTIONAL} */
 		asset_ptr<CEffectFile> m_lightgeometry_effects[3];
 		std::unique_ptr<DeferredLightPlan> m_deferredLights;
+		bool m_useDeferredPoints = false;
+		Vector4 m_pointGrid{0,0,0,0}, m_pointStats{0,0,0,0};
 		ParaVertexBuffer m_lightSphereVB;
 		ParaIndexBuffer m_lightSphereIB;
 		uint32_t m_lightSphereVertCount = 0;

@@ -206,6 +206,26 @@ static unsigned chooseLevel(const Geometry &g, float pixels, unsigned previous)
     return 0;
 }
 
+void Scene::prepareFinishes()
+{
+    if (!finishesDirty)
+        return;
+    finishesDirty = false;
+    finishes.clear();
+    std::map<Finish, unsigned> slots;
+    for (auto &n : nodes)
+    {
+        n.materialSlot = 0;
+        if (!n.geometry || n.parent == -2 || n.finish.w < .5f || n.color.w < 1.f)
+            continue;
+        Finish f{n.surface.x, n.surface.y, n.finish.x, n.finish.y, n.finish.z, n.finish.w};
+        auto added = slots.emplace(f, unsigned(finishes.size()) + 1);
+        if (added.second)
+            finishes.push_back(f);
+        n.materialSlot = added.first->second;
+    }
+}
+
 void Scene::draw(bool shadow, bool transparent)
 {
     if (order.empty() || (transparent && !hasAlpha))
@@ -222,6 +242,7 @@ void Scene::draw(bool shadow, bool transparent)
     const auto vp = view * proj;
     const float nearZ = proj._33 != 0 ? std::abs(proj._43 / proj._33) : 0.f;
     const bool deferred = !transparent && blocks && blocks->GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER;
+    const bool sharedPoints = deferred && !shadow && blocks->UsesDeferredPoints();
     const int pass = shadow ? 2 : (deferred ? 1 : 0);
     struct Item
     {
@@ -363,6 +384,13 @@ void Scene::draw(bool shadow, bool transparent)
                      n.color,
                      finish,
                      n.finish};
+        // Alpha is otherwise unused for opaque draws. 1 is the legacy shader,
+        // 2 selects the common finish, 3..1026 select layered material entries.
+        if (sharedPoints)
+        {
+            unsigned slot = materialOffset + n.materialSlot;
+            row.tint.w = (n.materialSlot && slot <= MaxLayeredMaterials) ? float(2 + slot) : 2.f;
+        }
         if (axes)
         {
             // The shader uses inverse-transpose normals, including parent shear.
@@ -434,7 +462,7 @@ void Scene::draw(bool shadow, bool transparent)
         {
             const char *positions[] = {"shapesLamp", "shapesLamp2", "shapesLamp3", "shapesLamp4"};
             const char *colors[] = {"shapesLampColor", "shapesLampColor2", "shapesLampColor3", "shapesLampColor4"};
-            for (unsigned slot = 0; slot < lamps.size(); ++slot)
+            for (unsigned slot = 0; !sharedPoints && slot < 4; ++slot)
             {
                 const auto &lamp = lamps[slot];
                 const auto l = base + lamp.position * unit;

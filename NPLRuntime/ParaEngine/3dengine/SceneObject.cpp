@@ -2672,6 +2672,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		Their bounding boxes will be rendered as blue boxes.
 	- Biped list: sorted by primary asset. In mesh report, it will display "Biped:%d". Their bounding boxes will be rendered as green boxes.
 	*/
+	m_pBlockWorldClient->PrepareDeferredPoints();
 	Scene3D::Draw(false, false);
 	sceneState.collectBMaxGlass = true;
 	int nMeshRendered = 0;

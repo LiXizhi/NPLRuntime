@@ -304,6 +304,11 @@ VSOutput CompositeQuadVS(float3 iPosition:POSITION,
 
 // Decode a point-sampled MRT byte. Terrain codes are below 128, 255
 // is also used by legacy surfaces. Never infer a finish from lit RGB.
+bool LayeredFinish(float code)
+{
+	return code >= 251 && code < 255;
+}
+
 float2 SurfaceFinish(float code, int category, float specular)
 {
 	if (category == 8 || category == 9) return float2(0.14,0);
@@ -1617,6 +1622,72 @@ float3 OpeningLight(float3 pos, float3 normal, float3 viewDir,
 
 #include "composite_fl93.h"
 
+#ifndef PARA_FL_9_3
+#include "surface_lighting.h"
+// See DeferredPointGrid. w is zero when the legacy stencil path owns points.
+float4 DeferredPointGrid;
+sampler pointDataSampler:register(s12) = sampler_state
+{
+	MinFilter = Point;
+	MagFilter = Point;
+	MipFilter = None;
+	AddressU = clamp;
+	AddressV = clamp;
+};
+float4 PointData(float index)
+{
+	float row = floor(index*(1.0/256.0));
+	float2 uv = (float2(index-row*256.0,row)+.5)*float2(1.0/256.0,DeferredPointGrid.w);
+	return tex2Dlod(pointDataSampler,float4(uv,0,0));
+}
+
+float3 DeferredPoints(float2 uv, float3 world, float3 n, float3 v, float3 base, float2 rm, float3 layers)
+{
+	float first = 0;
+	int count = int(DeferredPointGrid.z);
+	[branch] if (DeferredPointGrid.x > 0)
+	{
+		float2 coord = (uv-viewportOffset)/viewportScale;
+		// OpenGL samples the render target bottom-up.
+		if (matProjection._22 < 0) coord.y = 1-coord.y;
+		float2 tile = min(floor(saturate(coord)*DeferredPointGrid.xy),DeferredPointGrid.xy-1);
+		float4 header = PointData(1+3*DeferredPointGrid.z+tile.y*DeferredPointGrid.x+tile.x);
+		first = header.x;
+		count = int(header.y);
+	}
+	float3 total = 0;
+	[loop] for (int i=0; i<count; ++i)
+	{
+		float id = float(i);
+		if (first > 0)
+		{
+			float address = first + id;
+			float texel = floor(address*.25);
+			id = PointData(texel)[int(address-texel*4)];
+		}
+		float offset = 1+3*id;
+		float4 sphere = PointData(offset);
+		float3 delta = sphere.xyz-world;
+		float d2 = dot(delta,delta);
+		[branch] if (d2 < sphere.w*sphere.w)
+		{
+			float d = sqrt(d2);
+			float4 energy = PointData(offset+1);
+			float fade = 1-d/sphere.w;
+			float a = fade*fade;
+			if (energy.w > .5)
+			{
+				// Original CLightObject coefficients and soft range cutoff.
+				float3 coeff = PointData(offset+2).xyz;
+				a = saturate((sphere.w-d)/min(1.0,.2*sphere.w))/max(.0001,dot(coeff,float3(1,d,d2)));
+			}
+			total += ShapeLight(n,v,delta/max(.0001,d),base,rm,layers)*energy.rgb*a;
+		}
+	}
+	return total;
+}
+#endif
+
 PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 {
 #ifdef PARA_FL_9_3
@@ -1636,7 +1707,8 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	SurfaceStruct surface = (SurfaceStruct)0;
 	float2 texCoord = input.texCoord;
 	surface.texCoord = texCoord;
-	float3 rawColorSRGB = tex2D(colorSampler, texCoord).rgb;
+	float4 rawColor = tex2D(colorSampler, texCoord);
+	float3 rawColorSRGB = rawColor.rgb;
 	surface.depth = GetDepth(texCoord);
 	if (farAt(texCoord,surface.depth)) {
 		PSOut farResult;
@@ -1670,7 +1742,8 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	surface.albedo = pow(max(rawColorSRGB, 0.0f), 2.2f);
 	surface.sky.albedo = surface.albedo;
 	surface.albedo = DecodeSurfaceAlbedo(surface.albedo);
-	surface.normal = GetNormal(texCoord).xyz;
+	float4 normalData = GetNormal(texCoord);
+	surface.normal = normalData.xyz;
 	surface.CameraEye = input.CameraEye;
 	surface.cameraSpacePos = input.CameraEye * surface.depth;
 	// r:category id,  g: sun light value, b: torch light value, a: terrain blend or finish code
@@ -1679,20 +1752,55 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	float sun_light_strength = block_info.g;
 	float torch_light_strength = block_info.b;
 	CalculateMasks(surface);
-	// Scene3D physical materials have already integrated their local lights,
-	// colored emission and layered BRDF, before losing the per-instance data.
-	// Keep full-resolution world shadows, contact shading and HDR processing.
-	[branch] if (surface.category_id == 255 && floor(block_info.a * 255.0 + 0.5) == 251)
+	float code = floor(block_info.a * 255.0 + 0.5);
+	bool physical = surface.category_id == 255 && LayeredFinish(code);
+	float3 localLight = 0;
+	float3 lit = rawColorSRGB * rawColorSRGB * 8.0;
+	float sunShare = block_info.b;
+	[branch] if (DeferredPointGrid.w > 0)
+	{
+		float3 world = mul(float4(ViewPosition(texCoord,surface.depth),1),matViewInverse).xyz;
+		float3 v = normalize(matViewInverse[3].xyz-world);
+		float3 n = normalize(surface.normal);
+		float3 base = surface.albedo;
+		float2 rm = SurfaceFinish(code,surface.category_id,1-normalData.w);
+		float3 layers = float3(0,1,0);
+		float3 sun = 0;
+		[branch] if (physical)
+		{
+			float index = 1 + 3*DeferredPointGrid.z + DeferredPointGrid.x*DeferredPointGrid.y
+				+ 4*((code-251)*256+floor(rawColor.a*255+.5));
+			float4 finish = PointData(index);
+			float4 emission = PointData(index+1);
+			rm = finish.xy;
+			layers = float3(finish.zw,emission.w);
+			base = surface.sky.albedo;
+			lit = LayeredSurface(n,v,base,float4(rm,block_info.gb),layers,
+				PointData(index+3).rgb,PointData(index+2).rgb,PointData(0),sun);
+			lit += sun + emission.rgb;
+		}
+		if (DeferredPointGrid.z > 0)
+			localLight = DeferredPoints(texCoord,world,n,v,base,rm,layers);
+		if (physical)
+		{
+			lit += localLight;
+			float3 weights = float3(.2126,.7152,.0722);
+			sunShare = dot(weights,sun)/max(.0001,dot(weights,lit));
+			lit = min(lit,8.0);
+		}
+	}
+	// Only the direct solar fraction is shadowed. Emission and local lights
+	// keep their intensity behind occluders in the world shadow map.
+	[branch] if (physical)
 	{
 		CalculateNdotL(surface);
 		ShadingStruct directLight = (ShadingStruct)0;
-		directLight.direct = block_info.b;
+		directLight.direct = sunShare;
 		float visibility = CalculateSunlightVisibility(surface,directLight);
 		float ao = 1.0;
 		if (QualityLevel >= 5 && LightingStrength.x > 0) ao = AmbientVisibility(surface);
-		float3 lit = rawColorSRGB * rawColorSRGB * 8.0;
 		float sun = visibility * (1.0-rainStrength) * (1.0-CloudThickness);
-		lit *= lerp(1.0,sun,block_info.b) * ao;
+		lit *= lerp(1.0,sun,sunShare) * ao;
 		PSOut result;
 		result.Color = float4(pow(max(lit,0.0),1.0/2.2),1.0);
 		result.Color2 = float4(0,visibility,block_info.g,0);
@@ -1880,7 +1988,7 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
             OpeningLight(pos,n,v,WindowOrigin2,WindowRise2,WindowLight2.rgb,surface.albedo));
     }
 	float3 indirect = gi.rgb * diffuse * lerp(1.0,0.52,saturate(CloudThickness + rainStrength));
-	finalComposite += indirect;
+	finalComposite += indirect + localLight;
 	if (Cinema.w == 1 || (Cinema.w == 2 && Cinema.x > 0))
 	{
 		PSOut debugOut;
@@ -2404,7 +2512,7 @@ float4 IndirectPS(VSOutput input) : COLOR
 	float2 finish = ShapeReflection(1.0-normal.w);
 	// Negative depth distinguishes the combined broad reflection and diffuse
 	// contribution from plain irradiance. Glossy surfaces always trace per pixel.
-	if (category == 255 && floor(info.a*255.0+0.5)==251 && BroadReflection(finish))
+	if (category == 255 && LayeredFinish(floor(info.a*255.0+0.5)) && BroadReflection(finish))
 	{
 		float3 color = GetAlbedoLinear(uv);
 		float3 lit = color + indirect * sqrt(saturate(color+0.045));
@@ -2726,7 +2834,7 @@ float4 CompositePS1(VSOutput input) :COLOR
 	// Unmatched samples, sharp reflections and debug views use the full path.
 	[branch] if (IndirectSize.x > 0 && Cinema.x == 0 && Cinema.y > 0.5 && Cinema.w == 0 &&
 		WaterView.x <= 0 && BounceEnabled >= 0.5 && surface.depth >= 0.01 &&
-		surface.category_id == 255 && floor(block_info.a * 255.0 + 0.5) == 251)
+		surface.category_id == 255 && LayeredFinish(floor(block_info.a * 255.0 + 0.5)))
 	{
 		float2 layer = ShapeReflection(surface.specularity);
 		bool broad = BroadReflection(layer);
@@ -2827,7 +2935,7 @@ float4 CompositePS1(VSOutput input) :COLOR
 	ApplyRainSurface(surface);
 	// Near-field probes replace the screen gather in the interior of the volume.
 	float residual = Cinema.x > 0.5 ? 1 - tex2D(ShadowMapSampler,texCoord).a : 1.0;
-	bool physical = surface.category_id == 255 && floor(block_info.a * 255.0 + 0.5) == 251;
+	bool physical = surface.category_id == 255 && LayeredFinish(floor(block_info.a * 255.0 + 0.5));
 	float2 finish = ShapeReflection(surface.specularity);
 	bool combined = false;
 	float3 bounce = 0;

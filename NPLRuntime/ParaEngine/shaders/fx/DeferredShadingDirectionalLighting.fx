@@ -163,8 +163,8 @@ PSOut MainPS(VSOut input)
     float4 position = float4(input.cameraEye * depth, 1);
 
 	float lightValue = lighting(normal.xyz, position.xyz);
-	// only add to block light value
-	output.color = float4(light_diffuse.rgb*lightValue, 1.0);
+	// Add RGB without overwriting the opaque material index in alpha.
+	output.color = float4(light_diffuse.rgb*lightValue, 0.0);
 	output.BlockInfo = float4(0, 0, lightValue, 0.0);
     return output;
 }

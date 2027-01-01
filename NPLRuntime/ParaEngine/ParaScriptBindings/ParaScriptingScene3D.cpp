@@ -139,6 +139,9 @@ int sync(lua_State *L, Scene &s)
         }
         if (parent == -2)
             n.motion.reset();
+        if (n.geometry != geo || (geo && (n.parent != parent || n.color.w != v[19] ||
+            n.finish != finish || n.surface.x != v[20] || n.surface.y != v[21])))
+            s.finishesDirty = true;
         n.parent = parent;
         if (n.geometry != geo)
             n.detail[0] = n.detail[1] = 0;
@@ -304,12 +307,37 @@ int dispatch(lua_State *L)
     }
     if (!strcmp(op, "lamp"))
     {
-        const unsigned slot = lua_gettop(L) >= 10 ? index(L, number(L, 10), unsigned(s.lamps.size())) : 1;
+        const unsigned slot = lua_gettop(L) >= 10 ? index(L, number(L, 10), Scene::MaxPointLights) : 1;
         const auto pos = vectorAt(L, 3), color = vectorAt(L, 6);
+        const float radius = (std::max)(.001f, number(L, 9));
+        if (slot > s.lamps.size())
+            s.lamps.resize(slot);
         auto &lamp = s.lamps[slot - 1];
-        lamp.radius = (std::max)(.001f, number(L, 9));
+        lamp.radius = radius;
         lamp.position = pos;
         lamp.color = color;
+        return 0;
+    }
+    if (!strcmp(op, "lamps"))
+    {
+        // Flat [x,y,z,r,g,b,radius] tuples. Validate before replacing the live lights.
+        unsigned fields = length(L, 3);
+        if (fields % 7 || fields > Scene::MaxPointLights * 7)
+            return luaL_error(L, "Scene3D: invalid point light array");
+        // Reuse both vectors. A binding error leaves the active lights intact.
+        s.pendingLamps.resize(fields / 7);
+        for (unsigned i = 0; i < fields; i += 7)
+        {
+            auto &lamp = s.pendingLamps[i / 7];
+            lamp.position = Vector3(field(L, 3, i + 1), field(L, 3, i + 2), field(L, 3, i + 3));
+            lamp.color = Vector3(field(L, 3, i + 4), field(L, 3, i + 5), field(L, 3, i + 6));
+            lamp.radius = field(L, 3, i + 7);
+            if (lamp.radius <= 0 || lamp.color.x < 0 || lamp.color.y < 0 || lamp.color.z < 0)
+                return luaL_error(L, "Scene3D: invalid point light");
+        }
+        if (s.pendingLamps.size() < 4)
+            s.pendingLamps.resize(4);
+        s.lamps.swap(s.pendingLamps);
         return 0;
     }
     if (!strcmp(op, "environment"))

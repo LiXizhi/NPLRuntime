@@ -55,6 +55,8 @@ end
 local m=GameLogic.GetShaderManager()
 local f=m:GetFancyShader()
 return {backend=ParaEngine.GetStats(0), preset=m:GetQualityPreset(),
+    pointGrid=ParaTerrain.GetBlockAttributeObject():GetField("DeferredPointGrid",{0,0,0,0}),
+    pointStats=ParaTerrain.GetBlockAttributeObject():GetField("DeferredPointStats",{0,0,0,0}),
     indirect=f.IndirectActive or false, compactBloom=f.CompactBloom or false,
     film=f.FilmEnabled or false, temporal=f.TemporalActive or false, volume=f.VolumeActive or false,
     bounce=f.BounceEnabled or false,

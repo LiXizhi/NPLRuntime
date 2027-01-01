@@ -5,6 +5,7 @@
 #include "LightObject.h"
 #include "LightParam.h"
 #include "VertexDeclaration.h"
+#include "DeferredPointGrid.h"
 
 namespace ParaEngine
 {
@@ -28,6 +29,7 @@ namespace ParaEngine
 		enum : unsigned { VolumeLimit = 32, RoadLimit = 64, SourceLimit = 512 };
 		List volumes, roads, streaks, beams, shafts;
 		List points, spots, directional;
+		DeferredPointGrid grid;
 		VertexDeclarationPtr beamLayout = nullptr;
 
 		DeferredLightPlan() = default;
@@ -163,7 +165,7 @@ namespace ParaEngine
 			lamps.resize(SourceLimit);
 		}
 
-		void Build(const std::vector<CLightObject*>& lights, float night, const Matrix4& view, const Matrix4& proj)
+		void Build(const std::vector<CLightObject*>& lights, float night, const Matrix4& view, const Matrix4& proj, bool tiledPoints = false)
 		{
 			for (auto* object : lights)
 			{
@@ -226,7 +228,7 @@ namespace ParaEngine
 				}
 				else points.push_back(s);
 			}
-			Reduce<VolumeLimit>(points);
+			if (!tiledPoints) Reduce<VolumeLimit>(points);
 			Reduce<VolumeLimit>(spots);
 			Reduce<VolumeLimit>(beams);
 			Reduce<RoadLimit>(roads);
@@ -236,7 +238,7 @@ namespace ParaEngine
 				std::sort(shafts.begin(), shafts.end(), [](const Sample& a, const Sample& b) {
 					return a.importance > b.importance;
 				});
-			volumes.insert(volumes.end(), points.begin(), points.end());
+			if (!tiledPoints) volumes.insert(volumes.end(), points.begin(), points.end());
 			volumes.insert(volumes.end(), spots.begin(), spots.end());
 			volumes.insert(volumes.end(), directional.begin(), directional.end());
 			volumes.insert(volumes.end(), beams.begin(), beams.end());

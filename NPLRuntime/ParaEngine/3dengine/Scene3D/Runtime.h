@@ -81,6 +81,7 @@ struct Node
     std::array<float, 9> pose = {0, 0, 0, 0, 0, 0, 1, 1, 1};
     Vector3 pivot = Vector3::ZERO;
     Vector4 color, surface, finish{0, 0, 0, 0};
+    unsigned materialSlot = 0;
     Matrix4 local = Matrix4::IDENTITY, world = Matrix4::IDENTITY;
     Bounds bounds, localBounds;
     bool dirty = true, moved = false, enabled = true, visible = true;
@@ -97,7 +98,16 @@ struct Scene
         Vector3 position = Vector3::ZERO, color = Vector3::ZERO;
         float radius = 1;
     };
-    std::array<PointLight, 4> lamps;
+    static constexpr unsigned MaxPointLights = 4096;
+    std::vector<PointLight> lamps{4}, pendingLamps;
+    // Four model finish codes times one 8-bit color alpha channel.
+    static constexpr unsigned MaxLayeredMaterials = 1024;
+    // Base color and scene lighting vary independently of a layered finish.
+    using Finish = std::array<float, 6>;
+    std::vector<Finish> finishes;
+    bool finishesDirty = true;
+    unsigned materialOffset = 0;
+    void prepareFinishes();
     Vector3 origin;
     Vector3 skyColor{.57f, .64f, .82f}, groundColor{.33f, .23f, .22f};
     float unit = 1;

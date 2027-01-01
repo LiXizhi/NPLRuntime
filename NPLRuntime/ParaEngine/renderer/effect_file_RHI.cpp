@@ -234,6 +234,9 @@ namespace ParaEngine
 				if (incLower == "water_transmission.h" && TryReadParaFile(":IDR_SHADER_INC_WATER_TRANSMISSION", outContent))
 					return true;
 
+				if (incLower == "surface_lighting.h" && TryReadParaFile(":IDR_SHADER_INC_SURFACE_LIGHTING", outContent))
+					return true;
+
 				if (incLower == "screen_space_reflection.h" && TryReadParaFile(":IDR_SHADER_INC_SCREEN_SPACE_REFLECTION", outContent))
 					return true;
 

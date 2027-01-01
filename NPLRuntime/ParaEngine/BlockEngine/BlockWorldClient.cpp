@@ -52,6 +52,9 @@
 
 #include "ParaScriptingMisc.h"
 #include "DeferredLightPlan.h"
+#ifndef NPLRUNTIME_SERVER
+#include "3dengine/Scene3D/Runtime.h"
+#endif
 
 /** default block light color. due to shader optimization, there can only be one color for all emissive blocks.
 * ARBG: it is usually white or yellow(red) color. */
@@ -5026,9 +5029,75 @@ namespace ParaEngine
 		// Obsolete legacy debug stub; deferred local lights are rendered in RenderDeferredLighting().
 	}
 
+	// Prepare the shared plan before writing material indices. On unsupported
+	// paths or allocation failure the entire frame keeps its old MRT contract.
+	void BlockWorldClient::PrepareDeferredPoints()
+	{
+		m_pointGrid = m_pointStats = Vector4(0,0,0,0);
+		if (m_deferredLights) m_deferredLights->Clear();
+#ifndef NPLRUNTIME_SERVER
+		auto* state = CGlobals::GetSceneState();
+		if (!m_useDeferredPoints || !state || !state->IsDeferredShading() ||
+			(state->listDeferredLightObjects.empty() && Scene3D::Scenes().empty())) return;
+		auto* device = state->GetRenderDevice();
+		if (!device || (device->GetBackendType() != ERHIBackend::Metal &&
+			device->GetBackendType() != ERHIBackend::OpenGL)) return;
+
+		const auto& view = CGlobals::GetViewMatrixStack().SafeGetTop();
+		const auto& proj = CGlobals::GetProjectionMatrixStack().SafeGetTop();
+		if (!m_deferredLights) m_deferredLights.reset(new DeferredLightPlan());
+		auto& plan = *m_deferredLights;
+		plan.Build(state->listDeferredLightObjects, StreetLightNightFactor(), view, proj, true);
+		auto* scene = CGlobals::GetScene();
+		const auto origin = scene->GetRenderOrigin();
+		unsigned finishes = 0;
+		for (auto& pair : Scene3D::Scenes())
+		{
+			auto& s = pair.second;
+			s.prepareFinishes();
+			s.materialOffset = finishes;
+			finishes += unsigned(s.finishes.size());
+			for (const auto& lamp : s.lamps)
+			{
+				if (lamp.color.squaredLength() <= 0) continue;
+				DeferredLightSample sample{};
+				sample.position = s.origin - origin + lamp.position * s.unit;
+				sample.color = lamp.color;
+				sample.range = lamp.radius * s.unit;
+				plan.points.push_back(sample);
+			}
+		}
+		if (plan.points.empty() && !finishes) return;
+		const unsigned capacity = Scene3D::Scene::MaxLayeredMaterials;
+		const auto vp = device->GetViewport();
+		auto& grid = plan.grid;
+		if (!grid.Build(plan.points, view, proj, vp.Width, vp.Height, (std::min)(finishes, capacity))) return;
+		grid.data[0] = Vector4(-scene->GetSunLight().GetSunDirection(),GetSunIntensity());
+		unsigned slot = 0;
+		size_t cursor = 1 + 3 * grid.bounds.size() + grid.columns * grid.rows;
+		for (const auto& pair : Scene3D::Scenes())
+		{
+			const auto& s = pair.second;
+			for (const auto& f : s.finishes)
+			{
+				if (slot == capacity) break;
+				++slot;
+				const unsigned layers = unsigned(f[5])-1;
+				grid.data[cursor++] = Vector4(f[0],f[1],float(layers&31)/31.f,float((layers>>5)&31)/31.f);
+				grid.data[cursor++] = Vector4(f[2],f[3],f[4],float((layers>>10)&31)/31.f);
+				grid.data[cursor++] = Vector4(s.skyColor,0);
+				grid.data[cursor++] = Vector4(s.groundColor,0);
+			}
+		}
+		if (grid.Upload(device,m_pointGrid))
+			m_pointStats = Vector4(float(plan.points.size()),float(grid.references),float(grid.peak),float(finishes-slot));
+#endif
+	}
+
 	void BlockWorldClient::RenderDeferredLighting()
 	{
-		if (m_deferredLights) m_deferredLights->Clear();
+		// PrepareDeferredPoints may have attempted an upload and fallen back.
+		if (!UsesDeferredPoints() && m_deferredLights) m_deferredLights->Clear();
 		SceneState* sceneState = CGlobals::GetSceneState();
 		if (!sceneState || !sceneState->IsDeferredShading() || sceneState->listDeferredLightObjects.empty())
 			return;
@@ -5045,8 +5114,9 @@ namespace ParaEngine
 
 		if (!m_deferredLights) m_deferredLights.reset(new DeferredLightPlan());
 		auto& plan = *m_deferredLights;
-		plan.Build(sceneState->listDeferredLightObjects, StreetLightNightFactor(),
-			CGlobals::GetViewMatrixStack().SafeGetTop(), CGlobals::GetProjectionMatrixStack().SafeGetTop());
+		if (!UsesDeferredPoints())
+			plan.Build(sceneState->listDeferredLightObjects, StreetLightNightFactor(),
+				CGlobals::GetViewMatrixStack().SafeGetTop(), CGlobals::GetProjectionMatrixStack().SafeGetTop());
 		const bool streetsOnly = plan.volumes.empty();
 		if (streetsOnly && plan.roads.empty()) return;
 		CGlobals::GetEffectManager()->EndEffect();
@@ -5521,6 +5591,9 @@ namespace ParaEngine
 		pClass->AddField("CanTraceBlockSky", FieldType_Bool, NULL, (void*)CanTraceBlockSky_s, NULL, NULL, bOverride);
 		pClass->AddField("UpdateRayTracedReflections", FieldType_Bool, NULL, (void*)UpdateRayTracedReflections_s, NULL, NULL, bOverride);
 		pClass->AddField("WaterDepthEnabled", FieldType_Bool, (void*)SetWaterDepthEnabled_s, NULL, NULL, NULL, bOverride);
+		pClass->AddField("UseDeferredPoints", FieldType_Bool, (void*)SetUseDeferredPoints_s, (void*)GetUseDeferredPoints_s, NULL, NULL, bOverride);
+		pClass->AddField("DeferredPointGrid", FieldType_Vector4, NULL, (void*)GetDeferredPointGrid_s, NULL, NULL, bOverride);
+		pClass->AddField("DeferredPointStats", FieldType_Vector4, NULL, (void*)GetDeferredPointStats_s, NULL, NULL, bOverride);
 		pClass->AddField("DeferredSceneColorBound", FieldType_Bool, NULL, (void*)DeferredSceneColorBound_s, NULL, NULL, bOverride);
 		pClass->AddField("HasWaterSceneDepth", FieldType_Bool, NULL, (void*)HasWaterSceneDepth_s, NULL, NULL, bOverride);
 		pClass->AddField("WaterRipplesEnabled", FieldType_Bool, (void*)SetWaterRipplesEnabled_s, (void*)GetWaterRipplesEnabled_s, NULL, NULL, bOverride);

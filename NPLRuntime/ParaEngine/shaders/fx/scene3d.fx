@@ -52,35 +52,7 @@ float3 Lamp(ShapeOut i)
     float a = saturate(1.0-length(delta)*shapesLamp.w);
     return shapesLampColor.xyz*a*a*saturate(dot(normalize(delta),i.normalDepth.xyz));
 }
-// Linear-light GGX highlight with a finite source width for small shapes.
-// A second dielectric lobe represents the clear top layer. The broad
-// grazing response remains independently adjustable for fabric/feathers.
-float ShapeLobe(float nh, float roughness)
-{
-    float a = max(0.035, roughness * roughness);
-    float a2 = a * a;
-    float d = nh * nh * (a2 - 1.0) + 1.0;
-    return a2 / max(0.00001, 3.141593 * d * d);
-}
-float3 ShapeLight(float3 n, float3 v, float3 l, float3 base, float2 rm, float3 coat)
-{
-    float3 h = (l + v) * rsqrt(max(1e-6,dot(l + v,l + v)));
-    float nl = dot(n,l);
-    float nv = max(0.06,saturate(dot(n,v)));
-    float nh = saturate(dot(n,h));
-    float vh = saturate(dot(v,h));
-    float k = (rm.x+1.0)*(rm.x+1.0)*0.125;
-    float visibility = 0.25*saturate(nl)/(lerp(saturate(nl),1.0,k)*lerp(nv,1.0,k));
-    float3 f0 = lerp(float3(0.04,0.04,0.04),base,rm.y);
-    float grazing = 1.0-vh;
-    float g2 = grazing*grazing;
-    float f = g2*g2*grazing;
-    float3 spec = lerp(f0,float3(1,1,1),f)*ShapeLobe(nh,rm.x);
-    spec += coat.x * (0.04+0.96*f) * ShapeLobe(nh,coat.y);
-    float wrap = 0.05 + coat.z*0.48;
-    float diffuse = saturate((nl+wrap)/(1.0+wrap));
-    return base * (1.0-rm.y) * diffuse + min(5.0,spec*visibility);
-}
+#include "surface_lighting.h"
 float3 LocalRadiance(ShapeOut i, float3 n, float3 v, float3 base, float4 lightPos, float4 lightColor)
 {
     float3 delta = lightPos.xyz-i.world;
@@ -97,22 +69,8 @@ float4 PhysicalRadiance(ShapeOut i)
     float3 n = normalize(i.normalDepth.xyz);
     float3 v = normalize(shapesEye.xyz-i.world);
     float3 base = pow(saturate(i.color.rgb),2.2);
-    float nv = saturate(dot(n,v));
-    float3 reflection = reflect(-v,n);
-    float rough = i.surface.x;
-    float metal = i.surface.y;
-    float sky = i.surface.z;
-    float3 fill = lerp(shapesGround.rgb,shapesSky.rgb,n.y*.5+.5);
-    float3 ambient = base * (1.0-metal) * (fill * sky + i.surface.w * float3(1,.65,.36));
-    float3 env = lerp(shapesGround.rgb,shapesSky.rgb,smoothstep(-.28,.26,reflection.y));
-    float3 f0 = lerp(float3(.04,.04,.04),base,metal);
-    float edge = (1.0-nv)*(1.0-nv);
-    float rim = edge*edge;
-    float3 fresnel = f0 + (1.0-f0) * rim;
-    ambient += env * (fresnel*(1.0-.85*rough)+i.layer.x*(.04+.48*rim)*(1.0-i.layer.y)) * sky;
-    ambient += sqrt(base) * (i.layer.z * edge) * fill * sky;
-    float3 sun = ShapeLight(n,v,shapesSun.xyz,base,i.surface.xy,i.layer.xyz);
-    sun *= float3(1.12,1.01,.92) * (shapesSun.w*sky);
+    float3 sun;
+    float3 ambient = LayeredSurface(n,v,base,i.surface,i.layer.xyz,shapesGround.rgb,shapesSky.rgb,shapesSun,sun);
     float3 light = 0;
     if (shapesLampColor.w>0) light += LocalRadiance(i,n,v,base,shapesLamp,shapesLampColor);
     if (shapesLampColor2.w>0) light += LocalRadiance(i,n,v,base,shapesLamp2,shapesLampColor2);
@@ -147,22 +105,32 @@ struct ShapeMRT {
 ShapeMRT DeferredPS(ShapeOut i)
 {
     ShapeMRT o;
-    if (i.radiance.w > .5)
+    o.depth = float4(i.normalDepth.w,0,0,1);
+    if (i.color.a > 2.5)
+    {
+        // Opaque deferred material. Leave the sky and torch channels intact.
+        float id = floor(i.color.a-2.5);
+        float page = floor(id/256.0);
+        o.color = float4(i.color.rgb,(id-256*page)/255.0);
+        o.info = float4(1,i.surface.z,i.surface.w,(251.0+page)/255.0);
+        float ssr = floor(i.layer.w*31.0+.5)*8.0 + floor(i.surface.x*7.0+.5);
+        o.normal = float4(normalize(i.normalDepth.xyz)*.5+.5,1.0-ssr/255.0);
+        return o;
+    }
+    if (i.color.a < 1.5 && i.radiance.w > .5)
     {
         float4 lighting = PhysicalRadiance(i);
         // RGB stores square-root encoded linear radiance up to 8. The material
         // byte is reserved only for Scene3D. Normal alpha carries five bits
         // of reflection strength and three bits of reflection roughness.
         o.color = float4(sqrt(saturate(lighting.rgb * .125)),1);
-        o.depth = float4(i.normalDepth.w,0,0,1);
         o.info = float4(1,i.surface.z,lighting.w,251.0/255.0);
         float ssr = floor(i.layer.w*31.0+.5)*8.0 + floor(i.surface.x*7.0+.5);
         o.normal = float4(normalize(i.normalDepth.xyz)*.5+.5,1.0-ssr/255.0);
         return o;
     }
     float code = 128.0 + floor(i.surface.y*7.0+0.5)*15.0 + floor(i.surface.x*14.0+0.5);
-    o.color = float4(i.color.rgb*(1.0+Lamp(i)),1);
-    o.depth = float4(i.normalDepth.w,0,0,1);
+    o.color = float4(i.color.a > 1.5 ? i.color.rgb : i.color.rgb*(1.0+Lamp(i)),1);
     o.info = float4(1,i.surface.z,i.surface.w,code/255.0);
     o.normal = float4(normalize(i.normalDepth.xyz)*0.5+0.5,1);
     return o;
