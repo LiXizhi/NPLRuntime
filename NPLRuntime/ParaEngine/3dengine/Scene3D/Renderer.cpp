@@ -14,12 +14,128 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ParaEngine
 {
 namespace Scene3D
 {
+namespace
+{
+struct CustomShaderEntry
+{
+    std::string source;
+    std::unique_ptr<CEffectFile> effect;
+    bool compiled = false;
+    bool failed = false;
+    std::string error;
+};
+
+std::unordered_map<std::string, CustomShaderEntry> &CustomShaders()
+{
+    static std::unordered_map<std::string, CustomShaderEntry> s_shaders;
+    return s_shaders;
+}
+} // namespace
+
+std::string GetBaseShaderSource()
+{
+    CParaFile file(":IDR_FX_SCENE3D");
+    if (!file.isEof() && file.getBuffer() && file.getSize() > 0)
+        return std::string(file.getBuffer(), static_cast<size_t>(file.getSize()));
+    CParaFile disk("shaders/fx/scene3d.fx");
+    if (!disk.isEof() && disk.getBuffer() && disk.getSize() > 0)
+        return std::string(disk.getBuffer(), static_cast<size_t>(disk.getSize()));
+    return std::string();
+}
+
+bool CompileCustomShader(const std::string &key, const std::string &source, std::string &outError)
+{
+    outError.clear();
+    if (key.empty() || source.empty())
+    {
+        outError = "Scene3D: custom shader key and source required";
+        return false;
+    }
+    auto &table = CustomShaders();
+    auto it = table.find(key);
+    if (it != table.end() && it->second.source == source)
+    {
+        auto &entry = it->second;
+        if (entry.compiled && entry.effect && entry.effect->IsValid())
+            return true;
+        if (entry.failed)
+        {
+            outError = entry.error;
+            return false;
+        }
+        if (CGlobals::GetRenderDevice() && entry.effect)
+        {
+            HRESULT hr = entry.effect->InitDeviceObjects();
+            entry.compiled = SUCCEEDED(hr) && entry.effect->IsValid();
+            entry.failed = !entry.compiled;
+            entry.error = entry.failed ? entry.effect->GetLastCompileError() : std::string();
+            outError = entry.error;
+            return entry.compiled;
+        }
+        return true;
+    }
+
+    CustomShaderEntry entry;
+    entry.source = source;
+    std::string effectName = "scene3d_custom_" + key;
+    entry.effect = std::unique_ptr<CEffectFile>(new CEffectFile(effectName.c_str()));
+    entry.effect->SetSourceCode(source);
+    if (CGlobals::GetRenderDevice())
+    {
+        HRESULT hr = entry.effect->InitDeviceObjects();
+        entry.compiled = SUCCEEDED(hr) && entry.effect->IsValid();
+        entry.failed = !entry.compiled;
+        if (entry.failed)
+        {
+            entry.error = entry.effect->GetLastCompileError();
+            if (entry.error.empty())
+                entry.error = "Scene3D: custom shader compilation failed";
+            outError = entry.error;
+        }
+    }
+    const bool ok = !entry.failed;
+    table[key] = std::move(entry);
+    return ok;
+}
+
+CEffectFile *GetCustomShader(const std::string &key)
+{
+    if (key.empty())
+        return nullptr;
+    auto &table = CustomShaders();
+    auto it = table.find(key);
+    if (it == table.end())
+        return nullptr;
+    auto &entry = it->second;
+    if (entry.failed)
+        return nullptr;
+    if (!entry.compiled && entry.effect && CGlobals::GetRenderDevice())
+    {
+        HRESULT hr = entry.effect->InitDeviceObjects();
+        entry.compiled = SUCCEEDED(hr) && entry.effect->IsValid();
+        entry.failed = !entry.compiled;
+        if (entry.failed)
+            entry.error = entry.effect->GetLastCompileError();
+    }
+    return (entry.compiled && entry.effect && entry.effect->IsValid()) ? entry.effect.get() : nullptr;
+}
+
+void InvalidateCustomShaders()
+{
+    for (auto &pair : CustomShaders())
+    {
+        if (pair.second.effect)
+            pair.second.effect->DeleteDeviceObjects();
+        pair.second.compiled = false;
+    }
+}
 static constexpr uint32_t kBlendOpAdd = 1u;
 static constexpr uint32_t kBlendOpRevSubtract = 3u;
 static VertexDeclarationPtr declaration = nullptr;
@@ -66,12 +182,16 @@ void Scene::invalidate()
             n.skin->mesh.invalidate();
         if (n.morph)
             n.morph->mesh.invalidate();
+        n.customEffect = nullptr;
+        if (!n.customShaderKey.empty())
+            n.customShaderDirty = true;
     }
 }
 void Invalidate()
 {
     for (auto &pair : Scenes())
         pair.second.invalidate();
+    InvalidateCustomShaders();
     SAFE_RELEASE(declaration);
 }
 void Draw(bool shadow, bool transparent, bool primaryViewport)
@@ -419,6 +539,11 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             n.emissiveTex = resolveTexture(n.emissiveMapPath);
             n.texturesDirty = false;
         }
+        if (n.customShaderDirty || (!n.customShaderKey.empty() && !n.customEffect))
+        {
+            n.customEffect = n.customShaderKey.empty() ? nullptr : GetCustomShader(n.customShaderKey);
+            n.customShaderDirty = false;
+        }
 
         const auto &w = n.world;
         Vector3 p(w._41, w._42, w._43);
@@ -546,6 +671,10 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             k.blending = n.blending;
             k.flags = makeBatchFlags(n, isLine);
             k.renderOrder = n.renderOrder;
+            k.customEffect = (n.customEffect && n.customEffect->IsValid() && n.customEffect->totalPasses() > pass)
+                ? n.customEffect
+                : nullptr;
+            k.customUniformBlock = k.customEffect ? n.customUniformBlock : 0u;
             return k;
         };
 
@@ -634,12 +763,12 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
     if (!declaration && !d->CreateVertexDeclaration(layout, &declaration))
         return;
     effects->EndEffect();
-    auto *fx = CGlobals::GetAssetManager()->LoadEffectFile("scene3d", ":IDR_FX_SCENE3D");
-    if (!fx)
+    auto *defaultFx = CGlobals::GetAssetManager()->LoadEffectFile("scene3d", ":IDR_FX_SCENE3D");
+    if (!defaultFx)
         return;
-    fx->LoadAsset();
+    defaultFx->LoadAsset();
     SavedState saved(d);
-    if (!fx->IsValid() || !fx->begin(false, 0))
+    if (!defaultFx->IsValid())
         return;
 
     auto sun = -scene->GetSunLight().GetSunDirection();
@@ -654,7 +783,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
     TextureEntity *whiteTex = CGlobals::GetAssetManager()->GetDefaultTexture(0);
 
     bool currentClipEnabled = true;
-    auto setClipUniforms = [&](bool enableClip) {
+    auto setClipUniforms = [&](CEffectFile *targetFx, bool enableClip) {
         static const char *clipNames[MAX_CLIP_PLANES] = {
             "shapesClipPlane0", "shapesClipPlane1", "shapesClipPlane2", "shapesClipPlane3"};
         const bool useIntersect = enableClip && activeClipPlanes > 0 && clipIntersection;
@@ -664,23 +793,25 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             {
                 const auto &pl = clipPlanes[cp];
                 float dWorld = pl.w * unit - (pl.x * base.x + pl.y * base.y + pl.z * base.z);
-                fx->SetVector4(clipNames[cp], {pl.x, pl.y, pl.z, dWorld});
+                targetFx->SetVector4(clipNames[cp], {pl.x, pl.y, pl.z, dWorld});
             }
             else
             {
-                fx->SetVector4(clipNames[cp], {0.f, 0.f, 0.f, useIntersect ? -1e6f : 1.f});
+                targetFx->SetVector4(clipNames[cp], {0.f, 0.f, 0.f, useIntersect ? -1e6f : 1.f});
             }
         }
-        fx->SetVector4("shapesFogColor", {fogCol.r, fogCol.g, fogCol.b, useIntersect ? -1.f : 1.f});
+        targetFx->SetVector4("shapesFogColor", {fogCol.r, fogCol.g, fogCol.b, useIntersect ? -1.f : 1.f});
         currentClipEnabled = enableClip;
     };
 
-    auto setCommonUniforms = [&]() {
-        fx->SetMatrix("shapesVP", vp);
-        fx->SetMatrix("shapesView", view);
-        fx->SetVector4("shapesEye", {e.x, e.y, e.z, fogEnd});
-        fx->SetVector4("shapesSun", {sun.x, sun.y, sun.z, blocks ? blocks->GetSunIntensity() : 1.f});
-        setClipUniforms(true);
+    auto setCommonUniforms = [&](CEffectFile *targetFx) {
+        targetFx->SetMatrix("shapesVP", vp);
+        targetFx->SetMatrix("shapesView", view);
+        targetFx->SetVector4("shapesEye", {e.x, e.y, e.z, fogEnd});
+        targetFx->SetVector4("shapesSun", {sun.x, sun.y, sun.z, blocks ? blocks->GetSunIntensity() : 1.f});
+        const float tSec = float(clock);
+        targetFx->SetVector4("shapesTime", {tSec, std::sin(tSec), std::cos(tSec), unit});
+        setClipUniforms(targetFx, true);
         if (!shadow)
         {
             static const char *posNames[MAX_LIGHTS] = {
@@ -703,9 +834,9 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                 }
                 if (!enabled)
                 {
-                    fx->SetVector4(posNames[slot], {0, 0, 0, 1});
-                    fx->SetVector4(colNames[slot], {0, 0, 0, 0});
-                    fx->SetVector4(dirNames[slot], {0, 0, 0, -2});
+                    targetFx->SetVector4(posNames[slot], {0, 0, 0, 1});
+                    targetFx->SetVector4(colNames[slot], {0, 0, 0, 0});
+                    targetFx->SetVector4(dirNames[slot], {0, 0, 0, -2});
                     continue;
                 }
                 const auto &c = lt.color;
@@ -715,9 +846,9 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                     Vector3 dvec = -lt.direction;
                     if (dvec.normalise() < 1e-6f)
                         dvec = Vector3(0, 1, 0);
-                    fx->SetVector4(posNames[slot], {dvec.x, dvec.y, dvec.z, -1.f});
-                    fx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
-                    fx->SetVector4(dirNames[slot], {0, 0, 0, -2.f});
+                    targetFx->SetVector4(posNames[slot], {dvec.x, dvec.y, dvec.z, -1.f});
+                    targetFx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
+                    targetFx->SetVector4(dirNames[slot], {0, 0, 0, -2.f});
                 }
                 else if (lt.type == 4)
                 {
@@ -728,15 +859,15 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                     Vector3 rn = lt.direction;
                     if (rn.normalise() < 1e-6f)
                         rn = Vector3(0, 0, 1);
-                    fx->SetVector4(posNames[slot], {l.x, l.y, l.z, -2.f - halfW});
-                    fx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
-                    fx->SetVector4(dirNames[slot], {rn.x * halfH, rn.y * halfH, rn.z * halfH, 1.f / (std::max)(.001f, lt.radius * unit)});
+                    targetFx->SetVector4(posNames[slot], {l.x, l.y, l.z, -2.f - halfW});
+                    targetFx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
+                    targetFx->SetVector4(dirNames[slot], {rn.x * halfH, rn.y * halfH, rn.z * halfH, 1.f / (std::max)(.001f, lt.radius * unit)});
                 }
                 else
                 {
                     const auto l = base + lt.position * unit;
-                    fx->SetVector4(posNames[slot], {l.x, l.y, l.z, 1.f / (std::max)(.001f, lt.radius * unit)});
-                    fx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
+                    targetFx->SetVector4(posNames[slot], {l.x, l.y, l.z, 1.f / (std::max)(.001f, lt.radius * unit)});
+                    targetFx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
                     if (lt.type == 2)
                     {
                         Vector3 sd = lt.direction;
@@ -745,19 +876,76 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                         float outerCos = std::cos(lt.angle);
                         float innerCos = std::cos(lt.angle * (1.f - lt.penumbra));
                         float invDelta = 1.f / (std::max)(0.001f, innerCos - outerCos);
-                        fx->SetVector4(dirNames[slot], {sd.x * invDelta, sd.y * invDelta, sd.z * invDelta, outerCos});
+                        targetFx->SetVector4(dirNames[slot], {sd.x * invDelta, sd.y * invDelta, sd.z * invDelta, outerCos});
                     }
                     else
                     {
-                        fx->SetVector4(dirNames[slot], {0, 0, 0, -2.f});
+                        targetFx->SetVector4(dirNames[slot], {0, 0, 0, -2.f});
                     }
                 }
             }
-            fx->SetVector4("shapesSky", {skyColor.x, skyColor.y, skyColor.z, fogStart});
-            fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, fogModeFlag});
+            targetFx->SetVector4("shapesSky", {skyColor.x, skyColor.y, skyColor.z, fogStart});
+            targetFx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, fogModeFlag});
         }
     };
 
+    auto applyCustomUniforms = [&](CEffectFile *targetFx, uint32_t blockId) {
+        if (blockId == 0)
+            return;
+        auto it = uniformBlocks.find(blockId);
+        if (it == uniformBlocks.end())
+            return;
+        for (auto &kv : it->second.values)
+        {
+            const char *uname = kv.first.c_str();
+            auto &u = kv.second;
+            switch (u.kind)
+            {
+            case CustomUniform::Float:
+                targetFx->SetFloat(uname, u.data[0]);
+                break;
+            case CustomUniform::Int:
+                targetFx->SetInt(uname, u.intVal);
+                break;
+            case CustomUniform::Vec2:
+                targetFx->SetVector2(uname, Vector2(u.data[0], u.data[1]));
+                break;
+            case CustomUniform::Vec3:
+                targetFx->SetVector3(uname, Vector3(u.data[0], u.data[1], u.data[2]));
+                break;
+            case CustomUniform::Vec4:
+                targetFx->SetVector4(uname, Vector4(u.data[0], u.data[1], u.data[2], u.data[3]));
+                break;
+            case CustomUniform::Mat4:
+            {
+                Matrix4 m;
+                std::memcpy(&m, u.data, sizeof(Matrix4));
+                targetFx->SetMatrix(uname, m);
+                break;
+            }
+            case CustomUniform::Texture:
+            {
+                if (u.texDirty)
+                {
+                    u.tex = resolveTexture(u.texPath);
+                    u.texDirty = false;
+                }
+                if (u.tex)
+                {
+                    u.tex->LoadAsset();
+                    targetFx->SetTextureByName(uname, u.tex->GetTexture() ? u.tex : whiteTex);
+                }
+                else if (whiteTex)
+                {
+                    targetFx->SetTextureByName(uname, whiteTex);
+                }
+                break;
+            }
+            }
+        }
+    };
+
+    CEffectFile *activeFx = nullptr;
     int activePass = -1;
     uint32_t currentCull = RSV_CULL_NONE;
     bool currentZWrite = !transparent;
@@ -766,13 +954,28 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
     bool currentAlphaEnable = transparent;
     bool currentBlocky = false;
 
-    auto ensurePass = [&](int wantPass) -> bool {
-        if (activePass == wantPass)
+    auto ensureEffectAndPass = [&](CEffectFile *wantFx, int wantPass) -> bool {
+        if (!wantFx || !wantFx->IsValid())
+            wantFx = defaultFx;
+        if (activeFx == wantFx && activePass == wantPass)
             return true;
-        if (activePass >= 0)
-            fx->EndPass();
-        activePass = -1;
-        if (!fx->BeginPass(wantPass))
+        if (activePass >= 0 && activeFx)
+        {
+            activeFx->EndPass();
+            activePass = -1;
+        }
+        if (activeFx != wantFx)
+        {
+            if (activeFx)
+            {
+                activeFx->end();
+                activeFx = nullptr;
+            }
+            if (!wantFx->begin(false, 0))
+                return false;
+            activeFx = wantFx;
+        }
+        if (!activeFx->BeginPass(wantPass))
             return false;
         activePass = wantPass;
         d->SetVertexDeclaration(declaration);
@@ -808,7 +1011,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                 d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_INVSRCALPHA);
             }
         }
-        setCommonUniforms();
+        setCommonUniforms(activeFx);
         return true;
     };
 
@@ -833,7 +1036,8 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         const bool wantAlpha = transparent;
         const bool useFog = (range.key.flags & 16u) != 0;
 
-        if (!ensurePass(range.key.pass))
+        CEffectFile *wantFx = range.key.customEffect ? range.key.customEffect : defaultFx;
+        if (!ensureEffectAndPass(wantFx, range.key.pass))
             continue;
 
         if (currentCull != wantCull)
@@ -893,29 +1097,31 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                     t->LoadAsset();
                     if (t->GetTexture())
                     {
-                        fx->setTexture(slot, t);
+                        activeFx->setTexture(slot, t);
                         return 1.f;
                     }
                 }
                 if (whiteTex)
-                    fx->setTexture(slot, whiteTex);
+                    activeFx->setTexture(slot, whiteTex);
                 return 0.f;
             };
             float hasC = bindTex(0, range.key.colorTex);
             float hasN = shadow ? 0.f : bindTex(1, range.key.normalTex);
             float hasO = shadow ? 0.f : bindTex(2, range.key.ormTex);
             float hasE = shadow ? 0.f : bindTex(3, range.key.emissiveTex);
-            fx->SetVector4("shapesTexFlags", {hasC, hasN, hasO, hasE});
+            activeFx->SetVector4("shapesTexFlags", {hasC, hasN, hasO, hasE});
             if (!shadow)
-                fx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, useFog ? fogModeFlag : 0.f});
+                activeFx->SetVector4("shapesGround", {groundColor.x, groundColor.y, groundColor.z, useFog ? fogModeFlag : 0.f});
         }
+        if (range.key.customUniformBlock != 0)
+            applyCustomUniforms(activeFx, range.key.customUniformBlock);
         if (activeClipPlanes > 0)
         {
             const bool wantClip = (range.key.flags & 128u) != 0;
             if (currentClipEnabled != wantClip)
-                setClipUniforms(wantClip);
+                setClipUniforms(activeFx, wantClip);
         }
-        fx->CommitChanges();
+        activeFx->CommitChanges();
         if (!shadow || range.key.pass == 3)
         {
             const bool wantBlocky = range.key.colorTex && range.key.colorTex->IsSamplerStateBlocky();
@@ -984,9 +1190,10 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             d->SetSamplerState(0, ESamplerStateType::MAGFILTER, D3DTEXF_LINEAR);
         }
     }
-    if (activePass >= 0)
-        fx->EndPass();
-    fx->end();
+    if (activePass >= 0 && activeFx)
+        activeFx->EndPass();
+    if (activeFx)
+        activeFx->end();
 }
 } // namespace Scene3D
 } // namespace ParaEngine

@@ -45,6 +45,9 @@ namespace ParaEngine
 
 		void SetFileName(const std::string& filename);
 		const std::string& GetFileName() const;
+		void SetSourceCode(const std::string& sourceCode);
+		const std::string& GetSourceCode() const { return m_sourceOverride; }
+		const std::string& GetLastCompileError() const { return m_lastCompileError; }
 
 		static void EnableTextures(bool bEnable);
 		static bool AreTextureEnabled();
@@ -231,6 +234,8 @@ namespace ParaEngine
 
 	private:
 		std::string m_filename;
+		std::string m_sourceOverride;
+		std::string m_lastCompileError;
 		std::vector<TechniqueRuntime> m_techniques;
 		std::vector<ParamSlot> m_paramSlots;
 		uint64_t m_paramRevision = 0;

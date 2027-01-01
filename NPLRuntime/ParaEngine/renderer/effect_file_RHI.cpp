@@ -468,6 +468,11 @@ namespace ParaEngine
 		return m_filename;
 	}
 
+	void CEffectFileRHI::SetSourceCode(const std::string& sourceCode)
+	{
+		m_sourceOverride = sourceCode;
+	}
+
 	void CEffectFileRHI::EnableTextures(bool bEnable)
 	{
 		g_bTextureEnabled = bEnable;
@@ -534,6 +539,7 @@ namespace ParaEngine
 	{
 		m_bIsInitialized = true;
 		m_bIsValid = false;
+		m_lastCompileError.clear();
 		releaseEffect();
 
 		IRenderDevice* pDevice = CGlobals::GetRenderDevice();
@@ -542,6 +548,12 @@ namespace ParaEngine
 
 		std::string fileBytes;
 		std::string resolvedName = m_filename;
+		if (!m_sourceOverride.empty())
+		{
+			fileBytes = m_sourceOverride;
+		}
+		else
+		{
 		std::string lowerFile = ToLowerStr(m_filename);
 		std::replace(lowerFile.begin(), lowerFile.end(), '\\', '/');
 		const bool endsWithFxo = lowerFile.size() > 4 && lowerFile.substr(lowerFile.size() - 4) == ".fxo";
@@ -602,9 +614,11 @@ namespace ParaEngine
 				}
 			}
 		}
+		}
 
 		if (fileBytes.empty())
 		{
+			m_lastCompileError = "shader file not found: " + m_filename;
 			OUTPUT_LOG("ERROR: CEffectFileRHI shader file %s not found\n", m_filename.c_str());
 			return E_FAIL;
 		}
@@ -686,6 +700,7 @@ namespace ParaEngine
 			std::string compileErr;
 			if (!CFxCompiler::Compile(fileBytes, resolvedName, target, compiledEffect, compileErr, MakeParaIncludeResolver(resolvedName)))
 			{
+				m_lastCompileError = compileErr;
 				OUTPUT_LOG("ERROR: CEffectFileRHI compile failed for %s: %s\n", m_filename.c_str(), compileErr.c_str());
 				return E_FAIL;
 			}
@@ -1010,6 +1025,8 @@ namespace ParaEngine
 
 		if (m_techniques.empty())
 		{
+			if (m_lastCompileError.empty())
+				m_lastCompileError = "no valid techniques compiled for current GPU backend";
 			OUTPUT_LOG("ERROR: CEffectFileRHI no valid techniques compiled for %s\n", m_filename.c_str());
 			releaseEffect();
 			return E_FAIL;
@@ -1784,9 +1801,9 @@ namespace ParaEngine
 			m_NamedStageTextures.resize(stage + 1, nullptr);
 		m_NamedStageTextures[stage] = data;
 
-		if (m_bIsBeginPass && data && data->GetTexture() && CGlobals::GetRenderDevice())
+		if (m_bIsBeginPass)
 		{
-			CGlobals::GetRenderDevice()->SetTexture(static_cast<uint32_t>(stage), data->GetTexture());
+			setTexture(stage, data);
 		}
 		return true;
 	}

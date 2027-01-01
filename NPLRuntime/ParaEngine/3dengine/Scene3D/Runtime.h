@@ -8,13 +8,44 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ParaEngine
 {
 class TextureEntity;
+class CEffectFile;
 namespace Scene3D
 {
+struct CustomUniform
+{
+    enum Kind : uint8_t
+    {
+        Float = 0,
+        Vec2 = 1,
+        Vec3 = 2,
+        Vec4 = 3,
+        Mat4 = 4,
+        Int = 5,
+        Texture = 6
+    };
+    Kind kind = Float;
+    float data[16] = {};
+    int intVal = 0;
+    std::string texPath;
+    TextureEntity *tex = nullptr;
+    bool texDirty = false;
+};
+
+struct CustomUniformBlock
+{
+    std::unordered_map<std::string, CustomUniform> values;
+};
+
+bool CompileCustomShader(const std::string &key, const std::string &source, std::string &outError);
+CEffectFile *GetCustomShader(const std::string &key);
+void InvalidateCustomShaders();
+std::string GetBaseShaderSource();
 struct Vertex
 {
     Vector3 p, n;
@@ -189,12 +220,16 @@ struct BatchKey
     uint8_t blending = BLEND_NORMAL;
     uint8_t flags = 0; // bit0: depthWrite, bit1: depthTest, bit2: alphaTest, bit3: unlit, bit4: fog, bit5: line, bit6: wireframe, bit7: clipping
     int16_t renderOrder = 0;
+    CEffectFile *customEffect = nullptr;
+    uint32_t customUniformBlock = 0;
 
     bool operator<(const BatchKey &o) const
     {
-        if (mesh != o.mesh) return mesh < o.mesh;
-        if (pass != o.pass) return pass < o.pass;
         if (renderOrder != o.renderOrder) return renderOrder < o.renderOrder;
+        if (customEffect != o.customEffect) return customEffect < o.customEffect;
+        if (pass != o.pass) return pass < o.pass;
+        if (mesh != o.mesh) return mesh < o.mesh;
+        if (customUniformBlock != o.customUniformBlock) return customUniformBlock < o.customUniformBlock;
         if (blending != o.blending) return blending < o.blending;
         if (side != o.side) return side < o.side;
         if (flags != o.flags) return flags < o.flags;
@@ -235,6 +270,10 @@ struct Node
     std::string colorMapPath, normalMapPath, ormMapPath, emissiveMapPath;
     TextureEntity *colorTex = nullptr, *normalTex = nullptr, *ormTex = nullptr, *emissiveTex = nullptr;
     bool texturesDirty = false;
+    std::string customShaderKey;
+    CEffectFile *customEffect = nullptr;
+    bool customShaderDirty = false;
+    uint32_t customUniformBlock = 0;
     std::vector<Motion> motions;
     std::unique_ptr<Skin> skin;
     std::unique_ptr<Morph> morph;
@@ -247,6 +286,7 @@ struct Node
     bool usesExtendedPBR() const
     {
         return hasTextures() || unlit || shaderMode != SHADER_DEFAULT || wireframe ||
+               !customShaderKey.empty() || customUniformBlock != 0 ||
                std::abs(extra.x - 1.5f) > 1e-4f || extra.y > 0.f ||
                extra.z > 0.5f || extra.w > 0.5f;
     }
@@ -254,6 +294,7 @@ struct Node
     {
         return hasTextures() || side != SIDE_AUTO || blending != BLEND_NORMAL || !depthWrite || !depthTest ||
                unlit || shaderMode != SHADER_DEFAULT || wireframe || !useFog || !clipping || renderOrder != 0 ||
+               !customShaderKey.empty() || customUniformBlock != 0 ||
                extra.y > 0.f || billboard != 0 || morph != nullptr ||
                (source && (source->topology != TOPOLOGY_TRIANGLES || source->hasVertexColor));
     }
@@ -304,6 +345,10 @@ struct Node
         emissiveMapPath.clear();
         colorTex = normalTex = ormTex = emissiveTex = nullptr;
         texturesDirty = false;
+        customShaderKey.clear();
+        customEffect = nullptr;
+        customShaderDirty = false;
+        customUniformBlock = 0;
         motions.clear();
         skin.reset();
         morph.reset();
@@ -318,6 +363,8 @@ struct RayHit
     Vector3 point = Vector3::ZERO;
     Vector3 normal = Vector3::UNIT_Y;
     int instanceId = 0;
+    Vector2 uv = Vector2::ZERO;
+    int faceIndex = 0;
 };
 
 struct Scene
@@ -385,7 +432,8 @@ struct Scene
     void bind(unsigned id);
     void disposeGeometry(unsigned id);
     int ray(Vector3 start, Vector3 dir, float &distance, Vector3 &normal,
-            uint32_t layerMask = 0xffffffffu, unsigned subtreeRoot = 0, int *outInstanceId = nullptr);
+            uint32_t layerMask = 0xffffffffu, unsigned subtreeRoot = 0, int *outInstanceId = nullptr,
+            Vector2 *outUV = nullptr, int *outFaceIndex = nullptr);
     std::vector<RayHit> rayAll(Vector3 start, Vector3 dir, float maxDistance,
                                uint32_t layerMask = 0xffffffffu, unsigned subtreeRoot = 0);
     void invalidate();
@@ -408,6 +456,7 @@ struct Scene
     };
     std::map<BatchKey, Batch> batches;
     std::vector<Batch *> byGeometry;
+    std::unordered_map<uint32_t, CustomUniformBlock> uniformBlocks;
 };
 
 using Registry = std::map<unsigned, Scene>;

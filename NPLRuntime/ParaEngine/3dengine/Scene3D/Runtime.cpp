@@ -749,7 +749,8 @@ static bool rayHitsSphere(const Vector3 &o, const Vector3 &d, const Vector3 &c, 
 }
 
 static bool intersectMeshInMatrix(const Geometry &g, const Matrix4 &world, const Matrix4 &invWorld,
-                                  const Vector3 &start, const Vector3 &dir, float &bestDist, Vector3 &bestNormal)
+                                  const Vector3 &start, const Vector3 &dir, float &bestDist, Vector3 &bestNormal,
+                                  Vector2 *bestUV = nullptr, int *bestFace = nullptr)
 {
     Vector3 ls = start * invWorld;
     Vector3 ld(
@@ -759,9 +760,12 @@ static bool intersectMeshInMatrix(const Geometry &g, const Matrix4 &world, const
     bool hit = false;
     for (size_t j = 0; j < g.indices.size(); j += 3)
     {
-        const Vector3 &a = g.vertices[g.indices[j]].p;
-        Vector3 e = g.vertices[g.indices[j + 1]].p - a;
-        Vector3 f = g.vertices[g.indices[j + 2]].p - a;
+        const auto &v0 = g.vertices[g.indices[j]];
+        const auto &v1 = g.vertices[g.indices[j + 1]];
+        const auto &v2 = g.vertices[g.indices[j + 2]];
+        const Vector3 &a = v0.p;
+        Vector3 e = v1.p - a;
+        Vector3 f = v2.p - a;
         Vector3 h = ld.crossProduct(f);
         float det = e.dotProduct(h);
         if (std::abs(det) < 1e-9f)
@@ -784,6 +788,13 @@ static bool intersectMeshInMatrix(const Geometry &g, const Matrix4 &world, const
             if (wn.dotProduct(dir) > 0.f)
                 wn = -wn;
             bestNormal = wn;
+            if (bestUV)
+            {
+                const float w = 1.f - u - v;
+                *bestUV = v0.uv * w + v1.uv * u + v2.uv * v;
+            }
+            if (bestFace)
+                *bestFace = int(j / 3) + 1;
             hit = true;
         }
     }
@@ -791,10 +802,13 @@ static bool intersectMeshInMatrix(const Geometry &g, const Matrix4 &world, const
 }
 
 int Scene::ray(Vector3 start, Vector3 dir, float &distance, Vector3 &normal,
-               uint32_t layerMask, unsigned subtreeRoot, int *outInstanceId)
+               uint32_t layerMask, unsigned subtreeRoot, int *outInstanceId,
+               Vector2 *outUV, int *outFaceIndex)
 {
     int id = 0;
     int instId = 0;
+    Vector2 hitUV = Vector2::ZERO;
+    int faceIdx = 0;
     for (unsigned i : order)
     {
         auto &n = nodes[i];
@@ -813,7 +827,7 @@ int Scene::ray(Vector3 start, Vector3 dir, float &distance, Vector3 &normal,
                     continue;
                 if (!rayHitsSphere(start, dir, inst.worldCenters[k], inst.worldRadii[k], distance))
                     continue;
-                if (intersectMeshInMatrix(g, inst.localMatrices[k], inst.invMatrices[k], start, dir, distance, normal))
+                if (intersectMeshInMatrix(g, inst.localMatrices[k], inst.invMatrices[k], start, dir, distance, normal, &hitUV, &faceIdx))
                 {
                     id = int(i);
                     instId = int(k) + 1;
@@ -823,9 +837,12 @@ int Scene::ray(Vector3 start, Vector3 dir, float &distance, Vector3 &normal,
         }
         for (size_t j = 0; j < g.indices.size(); j += 3)
         {
-            Vector3 a = g.vertices[g.indices[j]].p * n.world;
-            Vector3 e = g.vertices[g.indices[j + 1]].p * n.world - a;
-            Vector3 f = g.vertices[g.indices[j + 2]].p * n.world - a;
+            const auto &v0 = g.vertices[g.indices[j]];
+            const auto &v1 = g.vertices[g.indices[j + 1]];
+            const auto &v2 = g.vertices[g.indices[j + 2]];
+            Vector3 a = v0.p * n.world;
+            Vector3 e = v1.p * n.world - a;
+            Vector3 f = v2.p * n.world - a;
             Vector3 h = dir.crossProduct(f);
             float det = e.dotProduct(h);
             if (std::abs(det) < 1e-9f)
@@ -848,11 +865,18 @@ int Scene::ray(Vector3 start, Vector3 dir, float &distance, Vector3 &normal,
                 normal.normalise();
                 if (normal.dotProduct(dir) > 0)
                     normal = -normal;
+                const float w = 1.f - u - v;
+                hitUV = v0.uv * w + v1.uv * u + v2.uv * v;
+                faceIdx = int(j / 3) + 1;
             }
         }
     }
     if (outInstanceId)
         *outInstanceId = instId;
+    if (outUV)
+        *outUV = hitUV;
+    if (outFaceIndex)
+        *outFaceIndex = faceIdx;
     return id;
 }
 
@@ -880,19 +904,26 @@ std::vector<RayHit> Scene::rayAll(Vector3 start, Vector3 dir, float maxDistance,
                     continue;
                 float best = maxDistance;
                 Vector3 bestN = Vector3::UNIT_Y;
-                if (intersectMeshInMatrix(g, inst.localMatrices[k], inst.invMatrices[k], start, dir, best, bestN))
-                    hits.push_back({int(i), best, start + dir * best, bestN, int(k) + 1});
+                Vector2 bestUV = Vector2::ZERO;
+                int bestFace = 0;
+                if (intersectMeshInMatrix(g, inst.localMatrices[k], inst.invMatrices[k], start, dir, best, bestN, &bestUV, &bestFace))
+                    hits.push_back({int(i), best, start + dir * best, bestN, int(k) + 1, bestUV, bestFace});
             }
             continue;
         }
         float best = maxDistance;
         Vector3 bestN = Vector3::UNIT_Y;
+        Vector2 bestUV = Vector2::ZERO;
+        int bestFace = 0;
         bool found = false;
         for (size_t j = 0; j < g.indices.size(); j += 3)
         {
-            Vector3 a = g.vertices[g.indices[j]].p * n.world;
-            Vector3 e = g.vertices[g.indices[j + 1]].p * n.world - a;
-            Vector3 f = g.vertices[g.indices[j + 2]].p * n.world - a;
+            const auto &v0 = g.vertices[g.indices[j]];
+            const auto &v1 = g.vertices[g.indices[j + 1]];
+            const auto &v2 = g.vertices[g.indices[j + 2]];
+            Vector3 a = v0.p * n.world;
+            Vector3 e = v1.p * n.world - a;
+            Vector3 f = v2.p * n.world - a;
             Vector3 h = dir.crossProduct(f);
             float det = e.dotProduct(h);
             if (std::abs(det) < 1e-9f)
@@ -913,11 +944,14 @@ std::vector<RayHit> Scene::rayAll(Vector3 start, Vector3 dir, float maxDistance,
                 bestN.normalise();
                 if (bestN.dotProduct(dir) > 0)
                     bestN = -bestN;
+                const float w = 1.f - u - v;
+                bestUV = v0.uv * w + v1.uv * u + v2.uv * v;
+                bestFace = int(j / 3) + 1;
                 found = true;
             }
         }
         if (found)
-            hits.push_back({int(i), best, start + dir * best, bestN, 0});
+            hits.push_back({int(i), best, start + dir * best, bestN, 0, bestUV, bestFace});
     }
     std::sort(hits.begin(), hits.end(), [](const RayHit &a, const RayHit &b) { return a.distance < b.distance; });
     return hits;

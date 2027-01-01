@@ -635,8 +635,171 @@ int nodeMeta(lua_State *L, Node &n)
     getStr("normalMap", n.normalMapPath, n.texturesDirty);
     getStr("ormMap", n.ormMapPath, n.texturesDirty);
     getStr("emissiveMap", n.emissiveMapPath, n.texturesDirty);
+    getStr("customShader", n.customShaderKey, n.customShaderDirty);
+
+    lua_getfield(L, 4, "uniformBlock");
+    if (lua_isnumber(L, -1))
+    {
+        double ub = lua_tonumber(L, -1);
+        n.customUniformBlock = (std::isfinite(ub) && ub >= 0.0) ? uint32_t(ub) : 0u;
+    }
+    else if (lua_isboolean(L, -1) && !lua_toboolean(L, -1))
+    {
+        n.customUniformBlock = 0u;
+    }
+    lua_pop(L, 1);
 
     n.dirty = true;
+    return 0;
+}
+
+static bool parseLuaUniform(lua_State *L, int idx, CustomUniform &out)
+{
+    if (idx < 0)
+        idx = lua_gettop(L) + idx + 1;
+    int t = lua_type(L, idx);
+    if (t == LUA_TNUMBER)
+    {
+        out.kind = CustomUniform::Float;
+        out.data[0] = number(L, idx);
+        return true;
+    }
+    if (t == LUA_TBOOLEAN)
+    {
+        out.kind = CustomUniform::Int;
+        out.intVal = lua_toboolean(L, idx) ? 1 : 0;
+        return true;
+    }
+    if (t == LUA_TSTRING)
+    {
+        out.kind = CustomUniform::Texture;
+        std::string p(lua_tostring(L, idx));
+        if (p != out.texPath || !out.tex)
+        {
+            out.texPath = std::move(p);
+            out.tex = nullptr;
+            out.texDirty = true;
+        }
+        return true;
+    }
+    if (t == LUA_TTABLE)
+    {
+        // Support Three.js `{ value = ..., type? = ... }` wrapper as well as flat numeric arrays.
+        lua_getfield(L, idx, "value");
+        const bool hasValue = !lua_isnil(L, -1);
+        if (hasValue)
+        {
+            lua_getfield(L, idx, "type");
+            const char *explicitType = lua_isstring(L, -1) ? lua_tostring(L, -1) : nullptr;
+            bool ok = false;
+            if (explicitType && !strcmp(explicitType, "int") && lua_isnumber(L, -2))
+            {
+                out.kind = CustomUniform::Int;
+                out.intVal = int(number(L, -2));
+                ok = true;
+            }
+            else if (explicitType && !strcmp(explicitType, "texture") && lua_isstring(L, -2))
+            {
+                out.kind = CustomUniform::Texture;
+                std::string p(lua_tostring(L, -2));
+                if (p != out.texPath || !out.tex)
+                {
+                    out.texPath = std::move(p);
+                    out.tex = nullptr;
+                    out.texDirty = true;
+                }
+                ok = true;
+            }
+            else
+            {
+                ok = parseLuaUniform(L, -2, out);
+            }
+            lua_pop(L, 2);
+            return ok;
+        }
+        lua_pop(L, 1);
+
+        unsigned len = unsigned(lua_objlen(L, idx));
+        if (len == 1)
+        {
+            out.kind = CustomUniform::Float;
+            out.data[0] = field(L, idx, 1);
+            return true;
+        }
+        if (len == 2)
+        {
+            out.kind = CustomUniform::Vec2;
+            out.data[0] = field(L, idx, 1);
+            out.data[1] = field(L, idx, 2);
+            return true;
+        }
+        if (len == 3)
+        {
+            out.kind = CustomUniform::Vec3;
+            out.data[0] = field(L, idx, 1);
+            out.data[1] = field(L, idx, 2);
+            out.data[2] = field(L, idx, 3);
+            return true;
+        }
+        if (len == 4)
+        {
+            out.kind = CustomUniform::Vec4;
+            for (unsigned k = 0; k < 4; ++k)
+                out.data[k] = field(L, idx, k + 1);
+            return true;
+        }
+        if (len == 16)
+        {
+            out.kind = CustomUniform::Mat4;
+            for (unsigned k = 0; k < 16; ++k)
+                out.data[k] = field(L, idx, k + 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+int setUniformsOp(lua_State *L, Scene &s)
+{
+    // setUniforms(handle, blockId, tblOrNil)
+    uint32_t blockId = uint32_t(index(L, number(L, 3), 10000000));
+    if (lua_isnoneornil(L, 4))
+    {
+        s.uniformBlocks.erase(blockId);
+        return 0;
+    }
+    luaL_checktype(L, 4, LUA_TTABLE);
+    auto &block = s.uniformBlocks[blockId];
+    block.values.clear();
+    lua_pushnil(L);
+    while (lua_next(L, 4) != 0)
+    {
+        if (lua_isstring(L, -2))
+        {
+            const char *name = lua_tostring(L, -2);
+            CustomUniform u;
+            if (parseLuaUniform(L, -1, u))
+                block.values[name] = std::move(u);
+        }
+        lua_pop(L, 1);
+    }
+    return 0;
+}
+
+int setUniformOp(lua_State *L, Scene &s)
+{
+    // setUniform(handle, blockId, name, valueOrNil)
+    uint32_t blockId = uint32_t(index(L, number(L, 3), 10000000));
+    const char *name = luaL_checkstring(L, 4);
+    auto &block = s.uniformBlocks[blockId];
+    if (lua_isnoneornil(L, 5))
+    {
+        block.values.erase(name);
+        return 0;
+    }
+    CustomUniform &u = block.values[name];
+    if (!parseLuaUniform(L, 5, u))
+        return luaL_error(L, "Scene3D: invalid uniform value for '%s'", name);
     return 0;
 }
 
@@ -825,6 +988,27 @@ int dispatch(lua_State *L)
     auto &all = Scenes();
     if (!strcmp(op, "dataTexture"))
         return dataTexture(L);
+    if (!strcmp(op, "getShaderSource"))
+    {
+        std::string src = GetBaseShaderSource();
+        lua_pushlstring(L, src.data(), src.size());
+        return 1;
+    }
+    if (!strcmp(op, "compileShader"))
+    {
+        const char *key = luaL_checkstring(L, 2);
+        size_t srcLen = 0;
+        const char *src = luaL_checklstring(L, 3, &srcLen);
+        std::string err;
+        bool ok = CompileCustomShader(key, std::string(src, srcLen), err);
+        lua_pushboolean(L, ok);
+        if (!ok)
+        {
+            lua_pushstring(L, err.c_str());
+            return 2;
+        }
+        return 1;
+    }
     if (!strcmp(op, "create"))
     {
         static unsigned sequence = 0;
@@ -862,6 +1046,10 @@ int dispatch(lua_State *L)
         s.disposeGeometry(index(L, number(L, 3), 65536));
         return 0;
     }
+    if (!strcmp(op, "setUniforms"))
+        return setUniformsOp(L, s);
+    if (!strcmp(op, "setUniform"))
+        return setUniformOp(L, s);
     if (!strcmp(op, "clipPlanes"))
     {
         if (lua_isnoneornil(L, 3))
@@ -1742,7 +1930,9 @@ int dispatch(lua_State *L)
         s.update(0, false);
         Vector3 normal;
         int instId = 0;
-        int hit = s.ray(p, d, distance, normal, layerMask, subtree, &instId);
+        Vector2 uv = Vector2::ZERO;
+        int faceIdx = 0;
+        int hit = s.ray(p, d, distance, normal, layerMask, subtree, &instId, &uv, &faceIdx);
         if (!hit)
             return 0;
         lua_pushinteger(L, hit);
@@ -1750,11 +1940,13 @@ int dispatch(lua_State *L)
         result(L, p + d * distance);
         result(L, normal);
         if (instId > 0)
-        {
             lua_pushinteger(L, instId);
-            return 9;
-        }
-        return 8;
+        else
+            lua_pushnil(L);
+        lua_pushnumber(L, uv.x);
+        lua_pushnumber(L, uv.y);
+        lua_pushinteger(L, faceIdx);
+        return 12;
     }
     if (!strcmp(op, "rayAll"))
     {
@@ -1770,7 +1962,7 @@ int dispatch(lua_State *L)
         int idx = 0;
         for (const auto &h : hits)
         {
-            lua_createtable(L, h.instanceId > 0 ? 9 : 8, 0);
+            lua_createtable(L, 12, 0);
             lua_pushinteger(L, h.id); lua_rawseti(L, -2, 1);
             lua_pushnumber(L, h.distance); lua_rawseti(L, -2, 2);
             lua_pushnumber(L, h.point.x); lua_rawseti(L, -2, 3);
@@ -1783,6 +1975,9 @@ int dispatch(lua_State *L)
             {
                 lua_pushinteger(L, h.instanceId); lua_rawseti(L, -2, 9);
             }
+            lua_pushnumber(L, h.uv.x); lua_rawseti(L, -2, 10);
+            lua_pushnumber(L, h.uv.y); lua_rawseti(L, -2, 11);
+            lua_pushinteger(L, h.faceIndex); lua_rawseti(L, -2, 12);
             lua_rawseti(L, -2, ++idx);
         }
         return 1;
