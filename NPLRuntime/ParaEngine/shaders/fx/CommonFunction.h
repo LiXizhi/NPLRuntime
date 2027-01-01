@@ -133,13 +133,17 @@ float calculatePCSSShadowFactor(
 		float fCount = (float)pcfCount;
 		float2 axis = float2(cosA, sinA) * (filterRadius * rsqrt(fCount));
 		float visibility = 0.0f;
-		[loop] for (int k = 0; k < pcfCount; ++k)
+		// Literal radii avoid dynamic sqrt and loop bookkeeping in GLSL and
+		// Metal. Keep the rotation recurrence, depth test and tap order.
+#define PCSS_TAP(k) visibility += (tex2Dlod(s, float4(uv + axis * sqrt((k) + 0.5f), 0.0f, 0.0f)).r >= shadowTestDepth) ? 1.0f : 0.0f; axis = axis * -0.73736888f + float2(-axis.y, axis.x) * 0.67549029f
+		PCSS_TAP(0); PCSS_TAP(1); PCSS_TAP(2); PCSS_TAP(3);
+		PCSS_TAP(4); PCSS_TAP(5); PCSS_TAP(6); PCSS_TAP(7);
+		PCSS_TAP(8); PCSS_TAP(9); PCSS_TAP(10); PCSS_TAP(11);
+		if (pcfCount == 16)
 		{
-			float2 offset = axis * sqrt((float)k + 0.5f);
-			axis = axis * -0.73736888f + float2(-axis.y, axis.x) * 0.67549029f;
-			float d = tex2Dlod(s, float4(uv + offset, 0.0f, 0.0f)).r;
-			visibility += (d >= shadowTestDepth) ? 1.0f : 0.0f;
+			PCSS_TAP(12); PCSS_TAP(13); PCSS_TAP(14); PCSS_TAP(15);
 		}
+#undef PCSS_TAP
 		visibility /= fCount;
 
 		visibility = lerp(visibility, 1.0f, calculatefadeShadowFactor(viewDepth, shadowRadius));

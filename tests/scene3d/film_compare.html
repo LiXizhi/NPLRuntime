@@ -1,0 +1,82 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lanterns at dusk • Film 9</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1170px;padding:28px;background:#15171c;color:#faf4e9;font:16px/1.5 system-ui}
+h1{font-size:clamp(27px,4vw,44px);letter-spacing:-1.3px;line-height:1.1;margin:9px 0}h2{margin-bottom:5px;font-size:22px}
+p{color:#c5c6ce;margin:6px 0 15px;max-width:960px}a{color:#ffbb87}header,nav,.labels{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+nav{margin:30px 0 12px}select,.play{background:#303139;border:1px solid #555760;color:#fff5ea;font:inherit;border-radius:8px;padding:7px 13px}
+.play{background:#ffd09f;color:#2d160b;border:0;font-weight:650;text-decoration:none;padding:12px 17px}
+.labels{font-size:14px;color:#fee0c0;margin:8px 0}#view{position:relative;border-radius:11px;overflow:hidden;background:#07080a;--split:50%}
+img{width:100%;display:block}#top{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#view:after{content:"";position:absolute;left:var(--split);top:0;bottom:0;width:1px;background:white;pointer-events:none}
+input{width:100%;margin:10px 0;accent-color:#ffd09f;cursor:ew-resize}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{padding:10px 13px;border-bottom:1px solid #363740;text-align:right}
+th:first-child,td:first-child{text-align:left}th{color:#cccbd1;font-size:13px}tr.picked{background:#29272b}td.faster{color:#8be2c1}td.slower{color:#ffb0a3}
+small{color:#bbbcc5}.files{margin:24px 0;display:flex;gap:16px;flex-wrap:wrap}.table{overflow:auto;margin-bottom:12px}label{font-size:14px}select{margin-left:6px}
+</style>
+<header><div><small>PARACRAFT &nbsp; / &nbsp; FILM 9</small><h1>Lanterns at dusk</h1></div>
+<a class="play" data-optional href="../camera/Lanterns-Film-9.mp4">▶ &nbsp; Play 17 s camera tour</a></header>
+<p>Compare frozen frames at 1786 × 782. Drag the divider to inspect feathers, shadows and reflected light.</p>
+<nav>
+<label>Birds<select id="n"><option>12</option><option>100</option><option value="1000">1,000</option></select></label>
+<label>Paracraft<select id="b"><option value="metal-sync">Metal offscreen</option><option value="web">WebAssembly</option><option value="opengl">Mac OpenGL</option><option value="metal">Metal window</option></select></label>
+<label>Reference<select id="ref"><option value="three">Three.js</option></select></label>
+<label>View<select id="scene"><option value="birds">With birds</option><option value="empty">Empty courtyard</option></select></label>
+</nav>
+<div class="labels"><a id="left"></a><a id="right"></a></div>
+<div id="view" style="touch-action:pan-y"><img id="bottom" alt="Paracraft"><img id="top" alt="Reference"></div>
+<input type="range" min="0" max="100" value="50" aria-label="Frame comparison divider" id="slider">
+<h2>Frame time in milliseconds</h2>
+<p>Lower is faster. Green marks a displayed median at or below Three.js and coral marks a higher one. Each value is the median of __ROUNDS__ rounds of __FRAMES__ frames. Added time subtracts the empty courtyard from the populated view in each round. A negative difference can come from occlusion or timing variation.</p>
+<div class="table"><table><thead><tr><th>Renderer</th><th>Empty p50</th><th>Total p50</th><th>Added p50</th><th>Empty p95</th><th>Total p95</th><th>Added p95</th><th id="saved">Base saved p50</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p id="control">Base saved compares the two empty-courtyard lighting paths on this build. Positive numbers favor reduced lighting. Metal also crops the unused bloom region. Both OpenGL paths keep the full bloom texture.</p>
+<section id="repeat" hidden>
+<h2>Browser repeat</h2>
+<p>These __BROWSER_ROUNDS__ rounds keep automatic detail active throughout. Each group of runs alternates which browser renderer runs first. Compare WebAssembly with the Three.js measurements in this table.</p>
+<div class="table"><table><thead><tr><th>Renderer</th><th>Empty p50</th><th>Total p50</th><th>Added p50</th><th>Empty p95</th><th>Total p95</th><th>Added p95</th></tr></thead><tbody id="again"></tbody></table></div>
+</section>
+<p>Both browser renderers use Chrome with a synchronous pixel readback. Metal offscreen waits for GPU completion. Windowed Metal and native OpenGL include display behavior. The Three.js reference uses the same exported meshes and animation tracks with custom shaders. Shadow projection and light transport differ slightly. Visual comparisons and timing ranges matter alongside the medians.</p>
+<div class="files"><a href="report.md">Run ranges and pass counts</a><a href="quality.md">Quality checks</a><a href="frames.jsonl">Raw frames</a><a data-optional href="full-detail.jsonl">Geometry control</a><a data-optional href="full-indirect.jsonl">Lighting control</a><a data-optional href="../baseline-web/report.md">Earlier Web build</a><a data-optional href="../repeat/report.md">Six-round browser repeat</a><a data-optional href="../world/report.md">Web block world</a><a data-optional href="../mobile/report.md">Other scenes</a><a href="metadata.json">Build and settings</a></div>
+<script>
+const measurements=__MEASUREMENTS__;
+const browserData=__BROWSER_DATA__;
+const $=id=>document.getElementById(id);
+const names={'metal-sync':'Metal offscreen',web:'WebAssembly',three:'Three.js',metal:'Metal window',opengl:'Mac OpenGL'};
+if (__HAS_DETAIL__) {
+ $('ref').add(new Option('Full geometry','detail'));
+ $('saved').textContent='LOD saved p50';
+ $('control').textContent='LOD saved compares total frame time with and without automatic geometry detail on the same build. A positive number means the automatic setting was faster. The Three.js reference uses the full authored meshes.';
+}
+if (__HAS_LIGHTING__) $('ref').add(new Option('Full-resolution indirect','full'));
+function update(){
+ const n=$('n').value,b=$('b').value,ref=$('ref').value;
+ const key=$('scene').value==='empty'?'empty-'+n:n;
+ $('left').textContent=$('ref').selectedOptions[0].textContent;
+ $('right').textContent=names[b];
+ $('left').href=$('top').src=(ref==='three'?'three':ref+'-'+b)+'-'+key+'.png';
+ $('right').href=$('bottom').src=b+'-'+key+'.png';
+ renderRows($('rows'),measurements[n],b,true);
+ if(browserData){
+  $('repeat').hidden=false;
+  renderRows($('again'),browserData[n],'web',false);
+ }
+}
+function renderRows(body,data,b,showSaved){
+ body.innerHTML='';
+ for(const [name,v] of Object.entries(data)){
+  const tr=document.createElement('tr');if(name===b)tr.className='picked';
+  tr.insertCell().textContent=names[name];
+  v.forEach((x,i)=>{const td=tr.insertCell();td.textContent=x;
+   if(name!=='three'&&[1,2,4,5].includes(i))td.className=Number(x)<=Number(data.three[i])?'faster':'slower';});
+  if(showSaved&&v.length===6)tr.insertCell().textContent='—';
+  body.append(tr);
+ }
+}
+document.querySelectorAll('select').forEach(el=>el.onchange=update);
+const split=x=>{const r=$('view').getBoundingClientRect();$('slider').value=100*(x-r.left)/r.width;$('slider').oninput()};
+$('slider').oninput=()=>$('view').style.setProperty('--split',$('slider').value+'%');
+$('view').onpointerdown=e=>{e.preventDefault();$('view').setPointerCapture(e.pointerId);split(e.clientX)};
+$('view').onpointermove=e=>{if($('view').hasPointerCapture(e.pointerId))split(e.clientX)};
+update();
+</script>

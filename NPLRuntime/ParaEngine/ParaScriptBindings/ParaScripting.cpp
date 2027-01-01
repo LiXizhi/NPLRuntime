@@ -9,6 +9,7 @@
 // Desc: partially cross platformed
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include "3dengine/Scene3D/Scene3D.h"
 #include "NPLRuntime.h"
 
 #include "ParaScriptingScene.h"
@@ -78,6 +79,7 @@ void CNPLScriptingState::LoadParaScene()
 	lua_State* L = GetLuaState();
 
 	lua_register(L, "dummy", NPL_dummy);
+	Scene3D::Register(L);
 
 	module(L)
 	[

@@ -113,6 +113,7 @@ namespace ParaEngine
 				{ "water_wake", ":IDR_FX_WATER_WAKE" },
 				{ "water_ar_overlay", ":IDR_FX_WATER_OVERLAY" },
 				{ "ocean_water_high", ":IDR_FX_OCEANWATER_HIGH" },
+				{ "scene3d", ":IDR_FX_SCENE3D" },
 				{ "simple_mesh_normal_instanced", ":IDR_FX_SIMPLE_MESH_NORMAL_INSTANCED" },
 				{ "simple_mesh_normal_unlit", ":IDR_FX_SIMPLE_MESH_NORMAL_UNLIT" },
 				{ "simple_particle", ":IDR_FX_SIMPLE_PARTICLE" },

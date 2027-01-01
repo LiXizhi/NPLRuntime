@@ -248,6 +248,8 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(BlockWorldClient, UpdateRainHeightMap_s, Vector4*) { *p1 = cls->UpdateRainHeightMap(); return S_OK; }
 		bool HasDeferredUnderwaterFog() const { return m_deferredUnderwaterFog && m_dwBlockRenderMethod == BLOCK_RENDER_FANCY_SHADER; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, SetWaterDepthEnabled_s, bool) { cls->m_waterDepthEnabled = p1; return S_OK; }
+		bool DeferredSceneColorBound() const;
+		ATTRIBUTE_METHOD1(BlockWorldClient, DeferredSceneColorBound_s, bool*) { *p1 = cls->DeferredSceneColorBound(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, HasWaterSceneDepth_s, bool*) { *p1 = cls->m_hasWaterSceneDepth; return S_OK; }
 		ATTRIBUTE_METHOD1(BlockWorldClient, UpdateWaterView_s, Vector4*) { *p1 = cls->UpdateWaterView(); return S_OK; }
 		void SetRealWorldMode(int mode);

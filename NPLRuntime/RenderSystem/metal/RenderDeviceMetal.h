@@ -45,9 +45,11 @@ namespace ParaEngine
 		bool Initialize(uint32_t width, uint32_t height, bool vsync);
 		bool ResizeSwapChain(uint32_t width, uint32_t height);
 		void UpdateLayerContentsScale(float scale);
+		void SetProfilingPresentation(bool enabled) override;
 
 		void DeferRelease(void* retainedObjcPtr);
 		void NotifyBufferDestroyed(MetalBuffer* buffer);
+		void NotifyTextureDestroyed(MetalTexture* texture);
 		void ExecuteAndSyncGPU();
 		bool AllocateUpload(uint32_t byteSize, uint32_t alignment, void*& outCpuPtr, void*& outMtlBuffer, uint32_t& outOffset);
 
@@ -173,6 +175,7 @@ namespace ParaEngine
 		void* m_defaultDepthTex = nullptr;   // id<MTLTexture>
 		void* m_fallbackVertexBuf = nullptr; // id<MTLBuffer> [0,0,0,1]
 		void* m_occlusionBuf = nullptr;      // id<MTLBuffer>
+		void* m_profileSurface = nullptr; // owned offscreen profiling surface
 		void* m_importedColorTex = nullptr;  // external id<MTLTexture>
 
 		MetalTexture* m_defaultWhiteTex = nullptr;

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 
 namespace ParaEngine
 {
@@ -395,6 +396,7 @@ namespace ParaEngine
 		{
 			if (m_owner)
 			{
+				m_owner->NotifyTextureDestroyed(this);
 				if (m_texture) m_owner->DeferRelease(reinterpret_cast<void*>(m_texture));
 				if (m_msaaTexture) m_owner->DeferRelease(reinterpret_cast<void*>(m_msaaTexture));
 			}
@@ -846,6 +848,7 @@ namespace ParaEngine
 	{
 		ExecuteAndSyncGPU();
 		ReleaseCurrentDrawable();
+		SetProfilingPresentation(false);
 
 		delete m_defaultWhiteTex;
 		m_defaultWhiteTex = nullptr;
@@ -1023,6 +1026,36 @@ namespace ParaEngine
 		return m_defaultDepthTex != nullptr && m_fallbackVertexBuf != nullptr && m_defaultWhiteTex != nullptr;
 	}
 
+	// Opt-in headless measurement. Even with display sync disabled, a
+	// CAMetalLayer can block nextDrawable at the display refresh rate. Use
+	// the same BGRA surface dimensions and depth buffer, then wait for the
+	// complete frame and read a pixel as in the browser comparison.
+	void RenderDeviceMetal::SetProfilingPresentation(bool enabled)
+	{
+#if !TARGET_OS_IPHONE
+		if (m_profileSurface)
+		{
+			m_importedColorTex = nullptr;
+			[reinterpret_cast<id<MTLTexture>>(m_profileSurface) release];
+			m_profileSurface = nullptr;
+		}
+		if (!enabled || m_importedColorTex)
+			return;
+		const char* mode = std::getenv("PE_METAL_OFFSCREEN_SYNC");
+		if (!mode || std::strcmp(mode, "1") != 0)
+			return;
+		id<MTLDevice> device = reinterpret_cast<id<MTLDevice>>(m_device);
+		MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+			width:m_backBufferWidth height:m_backBufferHeight mipmapped:NO];
+		desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		desc.storageMode = MTLStorageModePrivate;
+		m_profileSurface = reinterpret_cast<void*>([device newTextureWithDescriptor:desc]);
+		m_importedColorTex = m_profileSurface;
+		if (m_profileSurface)
+			OUTPUT_LOG("Metal offscreen sync %ux%u\n", m_backBufferWidth, m_backBufferHeight);
+#endif
+	}
+
 	void RenderDeviceMetal::UpdateLayerContentsScale(float scale)
 	{
 		if (scale <= 0.0f)
@@ -1056,6 +1089,8 @@ namespace ParaEngine
 		if (layer)
 			layer.drawableSize = CGSizeMake(width, height);
 
+		if (m_profileSurface)
+			SetProfilingPresentation(true);
 		return CreateDefaultResources(width, height);
 	}
 
@@ -1068,6 +1103,25 @@ namespace ParaEngine
 		}
 		if (m_currentIndexBuffer == buffer)
 			m_currentIndexBuffer = nullptr;
+	}
+
+	void RenderDeviceMetal::NotifyTextureDestroyed(MetalTexture* texture)
+	{
+		// Changing the graphics preset can recreate a post-process target
+		// while its texture is still in a sampler slot. GPU release is
+		// deferred, but the C++ wrapper must be forgotten immediately.
+		for (uint32_t slot = 0; slot < 16; ++slot)
+		{
+			if (m_boundTextures[slot] == texture)
+				SetTexture(slot, nullptr);
+		}
+		for (auto& color : m_activeColorTargets)
+		{
+			if (color == texture)
+				color = nullptr;
+		}
+		if (m_activeDepthTarget == texture)
+			m_activeDepthTarget = nullptr;
 	}
 
 	void RenderDeviceMetal::DeferRelease(void* retainedObjcPtr)
@@ -2010,6 +2064,8 @@ namespace ParaEngine
 	bool RenderDeviceMetal::ImportExternalFramebuffer(uintptr_t nativeFboOrTexHandle, uint32_t width, uint32_t height)
 	{
 		EndActiveRenderPass();
+		if (m_profileSurface)
+			SetProfilingPresentation(false);
 		m_importedColorTex = reinterpret_cast<void*>(nativeFboOrTexHandle);
 		if (width > 0 && height > 0)
 		{
@@ -3231,6 +3287,16 @@ namespace ParaEngine
 	{
 		m_sceneDepth = 0;
 		EndActiveRenderPass();
+
+		if (m_profileSurface)
+		{
+			uint32_t pixel;
+			// ReadPixels submits, waits for completion and releases the slot.
+			if (!m_usingBackBufferRT || !ReadPixels(0, 0, 1, 1, &pixel, 0, 0))
+				return false;
+			m_frameIndex = (m_frameIndex + 1u) % FRAME_COUNT;
+			return true;
+		}
 
 		if (!m_importedColorTex && m_pendingSurfaceClearColor && !m_surfaceClearedThisFrame)
 		{

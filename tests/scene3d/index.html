@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Lantern courtyard • Three.js reference</title>
+<style>body{margin:0;background:#23141d}canvas{display:block}</style>
+<script type="importmap">
+{"imports":{"three":"/build/scene3d/node_modules/three/build/three.module.js","three/addons/":"/build/scene3d/node_modules/three/examples/jsm/"}}
+</script>
+<script type="module">
+import {batch} from './instancing.js';
+const params=new URLSearchParams(location.search);
+const count=Number(params.get('birds')??12);
+const film=params.has("film");
+const {createGame}=await import(film?"./film.js":"./courtyard.js");
+const game=await createGame(count,Number(params.get("layout")??count));
+const submit=film||params.has('plain')?null:batch(game);
+const gl=game.renderer.getContext();
+const debug=gl.getExtension('WEBGL_debug_renderer_info');
+window.backend=debug?gl.getParameter(debug.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER);
+window.samples=[];
+game.renderer.info.autoReset=false;
+let previous,first;
+function render() {
+    const timestamp=performance.now();
+    first ??=timestamp;
+    if(previous!==undefined && window.samples.length<60000) window.samples.push(timestamp-previous);
+    game.renderer.info.reset();
+    game.frame((timestamp-first)/1000,(timestamp-(previous??timestamp))/1000,submit);
+    window.calls=game.renderer.info.render.calls;
+    previous=timestamp;
+    requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+</script>

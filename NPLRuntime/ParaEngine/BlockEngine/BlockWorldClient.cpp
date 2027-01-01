@@ -2737,6 +2737,13 @@ namespace ParaEngine
 		m_render_target_normal.reset();
 	}
 
+	bool BlockWorldClient::DeferredSceneColorBound() const
+	{
+		auto* device = CGlobals::GetRenderDevice();
+		return m_bAutoBoundColorRT0 && device && m_render_target_scene_color &&
+			device->GetCurrentRenderTargetBinding().targets[0] == m_render_target_scene_color->GetRHIRenderTarget();
+	}
+
 	void BlockWorldClient::FinishAutoBoundSceneColorRT()
 	{
 		if (!m_bAutoBoundColorRT0)
@@ -2744,9 +2751,9 @@ namespace ParaEngine
 		auto* pDevice = CGlobals::GetRenderDevice();
 		if (pDevice)
 		{
-			pDevice->SetRenderTarget(3, nullptr);
-			pDevice->SetRenderTarget(2, nullptr);
-			pDevice->SetRenderTarget(1, nullptr);
+			const auto binding = pDevice->GetCurrentRenderTargetBinding();
+			if (binding.count > 1)
+				pDevice->SetRenderTargets(1, binding.targets, binding.depthStencilOverride);
 			IRHIRenderTarget* sceneColorRT = m_render_target_scene_color ? m_render_target_scene_color->GetRHIRenderTarget() : nullptr;
 			if (sceneColorRT && pDevice->GetCurrentRenderTargetBinding().targets[0] == sceneColorRT)
 			{
@@ -3080,12 +3087,13 @@ namespace ParaEngine
 		{
 			if (nRenderPass == BlockRenderPass_Opaque)
 			{
-				// Unbind G-buffer MRT slots 3..1 BEFORE running the composite Lua script, which samples them as SRVs.
+				// The NPL composite samples all three G-buffer attachments. Detach
+				// them together, preserving the primary target and its depth buffer.
 				if (auto* pDevice = CGlobals::GetRenderDevice())
 				{
-					pDevice->SetRenderTarget(3, nullptr);
-					pDevice->SetRenderTarget(2, nullptr);
-					pDevice->SetRenderTarget(1, nullptr);
+					const auto binding = pDevice->GetCurrentRenderTargetBinding();
+					if (binding.count > 1)
+						pDevice->SetRenderTargets(1, binding.targets, binding.depthStencilOverride);
 				}
 
 				if (!m_sPostProcessorCallbackScript.empty())
@@ -3278,12 +3286,25 @@ namespace ParaEngine
 				{
 					nLastFrameCount = curFrameCount;
 					IRHIRenderTarget* gbufferRTs[3] = { depthRT, blockInfoRT, normalRT };
-					for (IRHIRenderTarget* gbRT : gbufferRTs)
+					// These targets have the same dimensions and clear value. Leave
+					// scene color alone: it may already contain distant terrain.
+					pDevice->SetClearColor(Color4f(0.f, 0.f, 0.f, 0.f));
+					const auto api = pDevice->GetBackendType();
+					bool cleared = false;
+					if (api == ERHIBackend::OpenGL || api == ERHIBackend::Metal)
 					{
-						pDevice->PushRenderTarget(gbRT);
-						pDevice->SetClearColor(Color4f(0.f, 0.f, 0.f, 0.f));
-						pDevice->Clear(true, false, false);
+						const bool bound = pDevice->PushRenderTargets(3, gbufferRTs);
+						cleared = bound && pDevice->Clear(true, false, false);
 						pDevice->PopRenderTarget();
+					}
+					if (!cleared)
+					{
+						for (IRHIRenderTarget* gbRT : gbufferRTs)
+						{
+							pDevice->PushRenderTarget(gbRT);
+							pDevice->Clear(true, false, false);
+							pDevice->PopRenderTarget();
+						}
 					}
 				}
 
@@ -5500,6 +5521,7 @@ namespace ParaEngine
 		pClass->AddField("CanTraceBlockSky", FieldType_Bool, NULL, (void*)CanTraceBlockSky_s, NULL, NULL, bOverride);
 		pClass->AddField("UpdateRayTracedReflections", FieldType_Bool, NULL, (void*)UpdateRayTracedReflections_s, NULL, NULL, bOverride);
 		pClass->AddField("WaterDepthEnabled", FieldType_Bool, (void*)SetWaterDepthEnabled_s, NULL, NULL, NULL, bOverride);
+		pClass->AddField("DeferredSceneColorBound", FieldType_Bool, NULL, (void*)DeferredSceneColorBound_s, NULL, NULL, bOverride);
 		pClass->AddField("HasWaterSceneDepth", FieldType_Bool, NULL, (void*)HasWaterSceneDepth_s, NULL, NULL, bOverride);
 		pClass->AddField("WaterRipplesEnabled", FieldType_Bool, (void*)SetWaterRipplesEnabled_s, (void*)GetWaterRipplesEnabled_s, NULL, NULL, bOverride);
 		pClass->AddField("UpdateWaterRipples", FieldType_Vector4, NULL, (void*)UpdateWaterRipples_s, NULL, NULL, bOverride);

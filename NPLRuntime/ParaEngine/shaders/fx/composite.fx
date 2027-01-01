@@ -339,7 +339,7 @@ void DoNightEye(inout float3 color, float amount)
 
 #include "screen_space_reflection.h"
 
-float4 ComputeRayTraceReflection(float3 viewPos, float3 normalVS, bool fromWater)
+float4 ComputeRayTraceReflection(float3 viewPos, float3 normalVS, bool fromWater, float roughness)
 {
 	int steps = QualityLevel >= 9 ? 64 : (QualityLevel >= 6 ? 48 : (QualityLevel >= 5 ? 32 : 24));
 	float2 uv;
@@ -350,7 +350,21 @@ float4 ComputeRayTraceReflection(float3 viewPos, float3 normalVS, bool fromWater
 		return 0;
 	float2 edge = abs((uv - viewportOffset) / viewportScale - 0.5f);
 	float confidence = 1.0 - smoothstep(0.36,0.50,max(edge.x,edge.y));
-	return float4(GetAlbedoLinear(uv), confidence);
+	float3 color = GetAlbedoLinear(uv);
+	// Broaden the footprint at the hit, without marching another ray.
+	// Other world materials pass zero and compile out these samples.
+	if (roughness > 0.0 && QualityLevel >= 5)
+	{
+		float2 span = roughness * roughness * (viewportScale.y * screenParam.y * 0.018) / screenParam;
+		float2 lo = viewportOffset + 0.5 / screenParam;
+		float2 hi = viewportOffset + viewportScale - 0.5 / screenParam;
+		float2 a = float2(0.92,0.38) * span;
+		float2 b = float2(-0.38,0.92) * span;
+		color += GetAlbedoLinear(clamp(uv+a,lo,hi)) + GetAlbedoLinear(clamp(uv-a,lo,hi));
+		color += GetAlbedoLinear(clamp(uv+b,lo,hi)) + GetAlbedoLinear(clamp(uv-b,lo,hi));
+		color *= 0.2;
+	}
+	return float4(color, confidence);
 }
 
 float CalculateSkylight(in SurfaceStruct surface)
@@ -1438,6 +1452,15 @@ static const float2 Disk32[32] = {
 };
 #undef DISK_TAP
 
+float AmbientOcclusionTap(float2 coord, float3 origin, float3 normal, float bias)
+{
+	float depth = tex2Dlod(depthSampler, float4(coord, 0, 0)).r;
+	float3 delta = ViewPosition(coord, depth) - origin;
+	float d2 = dot(delta,delta);
+	float weight = saturate(dot(normal,delta) * rsqrt(max(d2,0.0001)) - 0.10) * saturate(1.0 - d2 / 1.44);
+	return all(coord == ClampViewUV(coord)) && depth > 0.01 && d2 > bias*bias ? weight : 0.0;
+}
+
 float AmbientVisibility(SurfaceStruct surface)
 {
 	if (surface.mask_sky || surface.mask_water) return 1.0;
@@ -1450,16 +1473,16 @@ float AmbientVisibility(SurfaceStruct surface)
 	int count = QualityLevel >= 6 ? 12 : 8;
 	radius *= sqrt(32.0f / count);
 	float bias = max(0.012, surface.depth * 0.0015);
-	[loop] for (int sampleIndex = 0; sampleIndex < count; sampleIndex++)
+	// Constant disk indices let the GPU overlap the independent depth
+	// fetches. Keep taps outside this viewport at zero in split views.
+#define AO_TAP(i) total += AmbientOcclusionTap(surface.texCoord + Disk32[i] * radius, surface.cameraSpacePos, normal, bias)
+	AO_TAP(0); AO_TAP(1); AO_TAP(2); AO_TAP(3);
+	AO_TAP(4); AO_TAP(5); AO_TAP(6); AO_TAP(7);
+	if (count == 12)
 	{
-		float2 coord = surface.texCoord + Disk32[sampleIndex] * radius;
-		if (any(coord != ClampViewUV(coord))) continue;
-		float depth = tex2Dlod(depthSampler, float4(coord, 0, 0)).r;
-		float3 delta = ViewPosition(coord, depth) - surface.cameraSpacePos;
-		float d2 = dot(delta,delta);
-		if (depth > 0.01 && d2 > bias*bias)
-			total += saturate(dot(normal,delta) * rsqrt(max(d2,0.0001)) - 0.10) * saturate(1.0 - d2 / 1.44);
+		AO_TAP(8); AO_TAP(9); AO_TAP(10); AO_TAP(11);
 	}
+#undef AO_TAP
 	return saturate(1.0 - total * 1.92 * LightingStrength.x / count);
 }
 
@@ -1656,6 +1679,26 @@ PSOut ShadeOpaque(VSOutput input, bool windowLighting)
 	float sun_light_strength = block_info.g;
 	float torch_light_strength = block_info.b;
 	CalculateMasks(surface);
+	// Scene3D physical materials have already integrated their local lights,
+	// colored emission and layered BRDF, before losing the per-instance data.
+	// Keep full-resolution world shadows, contact shading and HDR processing.
+	[branch] if (surface.category_id == 255 && floor(block_info.a * 255.0 + 0.5) == 251)
+	{
+		CalculateNdotL(surface);
+		ShadingStruct directLight = (ShadingStruct)0;
+		directLight.direct = block_info.b;
+		float visibility = CalculateSunlightVisibility(surface,directLight);
+		float ao = 1.0;
+		if (QualityLevel >= 5 && LightingStrength.x > 0) ao = AmbientVisibility(surface);
+		float3 lit = rawColorSRGB * rawColorSRGB * 8.0;
+		float sun = visibility * (1.0-rainStrength) * (1.0-CloudThickness);
+		lit *= lerp(1.0,sun,block_info.b) * ao;
+		PSOut result;
+		result.Color = float4(pow(max(lit,0.0),1.0/2.2),1.0);
+		result.Color2 = float4(0,visibility,block_info.g,0);
+		if (Cinema.w == 1) result.Color = float4(ao.xxx,1);
+		return result;
+	}
 #ifdef BLOCK_SURFACE_EFFECTS
 	float selfBlendCode = floor(block_info.a * 255.0 + 0.5);
 	float2 pixelPhase = frac(texCoord * screenParam);
@@ -1910,7 +1953,7 @@ void ApplyRainSurface(inout SurfaceStruct2 surface)
 	float3 reflected = sky * min(1.0f, (3.2f * luminance + 0.002f) / skyLuminance);
 	if (RenderOptions.y > 0.5f)
 	{
-		float4 hit = ComputeRayTraceReflection(viewPos, normalVS, false);
+		float4 hit = ComputeRayTraceReflection(viewPos, normalVS, false, 0.0);
 		reflected = lerp(reflected, hit.rgb, hit.a);
 	}
 	// Ripples modulate the glint while the reflected silhouette stays anchored.
@@ -2077,7 +2120,7 @@ void CalculateSpecularReflections(inout SurfaceStruct2 surface)
 				}
 			}
 		}
-		float4 reflection = ComputeRayTraceReflection(surface.cameraSpacePos, cameraSpaceNormal, surface.category_id == 8);
+		float4 reflection = ComputeRayTraceReflection(surface.cameraSpacePos, cameraSpaceNormal, surface.category_id == 8, 0.0);
 		surface.reflectionConfidence = max(surface.reflectionConfidence, reflection.a);
 		float4 fakeSkyReflection = ComputeFakeSkyReflection(surface);
 		if (QualityLevel >= 5 && surface.mask_water && !globalOcean)
@@ -2271,6 +2314,26 @@ void CalculateCrepuscularLightShafts(inout SurfaceStruct2 surface)
 	surface.color.xyz += shaftFactor * LightingStrength.z * (dayShaftColor + nightShaftColor);
 }
 
+// Project each disk position once. Reject out-of-range or back-facing
+// samples before fetching either of the two more expensive color targets.
+float3 BounceTap(float2 uv, float3 origin, float3 normal)
+{
+	float depth = tex2Dlod(depthSampler, float4(uv,0,0)).r;
+	float3 delta = ViewPosition(uv,depth) - origin;
+	float d2 = dot(delta,delta);
+	float cosine = dot(normal,delta);
+	if (depth <= 0.01 || d2 < 0.0004 || d2 > 4.0 || cosine <= 0.0 || any(uv != ClampViewUV(uv))) return 0;
+	float3 dir = delta * rsqrt(d2);
+	float receiver = saturate(dot(normal,dir));
+	float3 emitter = tex2Dlod(normalSampler, float4(uv,0,0)).rgb * 2.0 - 1.0;
+	float weight = receiver * saturate(dot(mul(emitter,(float3x3)matView),-dir));
+	if (receiver <= 0.001 || weight <= 0.001) return 0;
+	float3 radiance = pow(max(tex2Dlod(colorSampler,float4(uv,0,0)).rgb,0),2.2);
+	float2 edge = abs((uv - viewportOffset) / viewportScale - 0.5);
+	float confidence = 1 - smoothstep(0.41,0.5,max(edge.x,edge.y));
+	return min(radiance,3.0) * weight * confidence * (1.0-d2*0.25)/(1+d2*0.35);
+}
+
 // Gather outgoing radiance from nearby, mutually facing surfaces in the lit opaque buffer.
 float3 DiffuseBounce(SurfaceStruct2 surface)
 {
@@ -2280,27 +2343,97 @@ float3 DiffuseBounce(SurfaceStruct2 surface)
 	int count = QualityLevel >= 9 ? 16 : 8;
 	float3 irradiance = 0;
 	radius *= sqrt(32.0f / count);
-	[loop] for (int i = 0; i < count; ++i)
+	// Literal offsets avoid dynamic indexing on Metal and WebGL and let
+	// the compiler schedule the independent depth reads together.
+#define BOUNCE_TAP(i) irradiance += BounceTap(surface.texCoord + radius*Disk32[i],surface.cameraSpacePos,normal)
+	BOUNCE_TAP(0); BOUNCE_TAP(1); BOUNCE_TAP(2); BOUNCE_TAP(3);
+	BOUNCE_TAP(4); BOUNCE_TAP(5); BOUNCE_TAP(6); BOUNCE_TAP(7);
+	if (count == 16)
 	{
-		float2 uv = surface.texCoord + radius * Disk32[i];
-		if (any(uv != ClampViewUV(uv))) continue;
-		float depth = tex2Dlod(depthSampler, float4(uv, 0, 0)).r;
-		float3 delta = ViewPosition(uv, depth) - surface.cameraSpacePos;
-		float distSq = dot(delta, delta);
-		if (depth <= 0.01 || distSq < 0.0004 || distSq > 4.0) continue;
-		float3 dir = delta * rsqrt(distSq);
-		float receiver = saturate(dot(normal, dir));
-		if (receiver <= 0.001) continue;
-		float3 emitter = tex2Dlod(normalSampler, float4(uv, 0, 0)).rgb * 2.0 - 1.0;
-		float weight = receiver * saturate(dot(mul(emitter, (float3x3)matView), -dir));
-		if (weight <= 0.001) continue;
-		float3 radiance = pow(max(tex2Dlod(colorSampler, float4(uv, 0, 0)).rgb, 0), 2.2);
-		float2 edge = abs((uv - viewportOffset) / viewportScale - 0.5);
-		float confidence = 1 - smoothstep(0.41,0.5,max(edge.x,edge.y));
-		irradiance += min(radiance, 3.0) * weight * confidence * (1.0 - distSq * 0.25) / (1 + distSq*0.35);
+		BOUNCE_TAP(8); BOUNCE_TAP(9); BOUNCE_TAP(10); BOUNCE_TAP(11);
+		BOUNCE_TAP(12); BOUNCE_TAP(13); BOUNCE_TAP(14); BOUNCE_TAP(15);
 	}
+#undef BOUNCE_TAP
 	return irradiance * (3.2 / count) * (1.0 - smoothstep(24.0, 35.0, surface.depth));
 }
+
+// Normal alpha stores five bits of reflection strength and three of roughness.
+float2 ShapeReflection(float specularity)
+{
+	float ssr = floor(specularity * 255.0 + 0.5);
+	float amount = floor(ssr / 8.0);
+	return float2(amount / 31.0, (ssr - 8.0 * amount) / 7.0);
+}
+
+float3 ReflectShape(SurfaceStruct2 surface, float2 finish, float3 color)
+{
+	float3 normalVS = normalize(mul(surface.normal,(float3x3)matView));
+	float4 reflected = ComputeRayTraceReflection(surface.cameraSpacePos,normalVS,false,finish.y);
+	float facing = saturate(dot(-normalize(surface.cameraSpacePos),normalVS));
+	float strength = finish.x * (1.0-finish.y*finish.y) * lerp(0.38,1.0,pow(1.0-facing,3.0));
+	return lerp(color,reflected.rgb,reflected.a*strength);
+}
+
+#ifdef FILM_EFFECTS
+// Film 9 uses slot 7 while the block reflection cache (preset 10) is inactive.
+// Keep fine detail and the primary light at the original resolution.
+float4 IndirectSize = float4(0,0,0,0);
+bool BroadReflection(float2 finish)
+{
+	return RenderOptions.y > 0.5 && finish.x > 0 && finish.x < 0.25 && finish.y >= 0.4;
+}
+
+float4 IndirectPS(VSOutput input) : COLOR
+{
+#ifdef PARA_FL_9_3
+	return 0;
+#else
+	// Select a real full-resolution sample, never an interpolated silhouette.
+	float2 uv = (floor(input.texCoord * screenParam) + 0.5) / screenParam;
+	SurfaceStruct2 surface = (SurfaceStruct2)0;
+	surface.texCoord = uv;
+	surface.depth = GetDepth(uv);
+	if (surface.depth <= 0.01 || farAt(uv,surface.depth)) return 0;
+	float4 info = tex2D(matInfoSampler,uv);
+	int category = (int)(info.r * 255.0 + 0.4);
+	if (category == 8 || category == 9) return 0;
+	float4 normal = GetNormal(uv);
+	surface.normal = normal.xyz;
+	surface.cameraSpacePos = ViewPosition(uv,surface.depth);
+	float3 indirect = DiffuseBounce(surface);
+	float2 finish = ShapeReflection(1.0-normal.w);
+	// Negative depth distinguishes the combined broad reflection and diffuse
+	// contribution from plain irradiance. Glossy surfaces always trace per pixel.
+	if (category == 255 && floor(info.a*255.0+0.5)==251 && BroadReflection(finish))
+	{
+		float3 color = GetAlbedoLinear(uv);
+		float3 lit = color + indirect * sqrt(saturate(color+0.045));
+		return float4(ReflectShape(surface,finish,lit)-color,-surface.depth);
+	}
+	return float4(indirect,min(surface.depth,60000.0));
+#endif
+}
+
+float4 ReconstructIndirect(float2 uv,float depth)
+{
+	float2 p = uv * IndirectSize.xy - 0.5;
+	float2 base = floor(p);
+	float2 f = frac(p);
+	float4 sum = 0;
+	[unroll] for (int i=0; i<4; ++i)
+	{
+		float2 side = float2(i%2,i/2);
+		float2 coord = (base+side+0.5)*IndirectSize.zw;
+		float4 tap = tex2Dlod(blockReflectionSampler,float4(ClampViewUV(coord),0,0));
+		float2 w = lerp(1-f,f,side);
+		// Opposite signs, empty sky and depth discontinuities get zero weight.
+		float tolerance = max(0.045,abs(depth)*0.009);
+		float weight = w.x*w.y*saturate(1.0-abs(tap.a-depth)/tolerance);
+		sum += float4(tap.rgb,1)*weight;
+	}
+	return sum;
+}
+#endif
 
 #include "water_transmission.h"
 
@@ -2458,11 +2591,12 @@ float4 ScatterPS(VSOutput input) : COLOR
 	float phase = 0.08 + 0.92 * pow(saturate(dot(normalize(dir),sunDirection)),6);
 	float lit = 0;
 	int count = QualityLevel >= 9 ? 16 : 8;
+	float4 start = mul(float4(eye,1),mShadowMapTex);
+	float4 span = mul(float4(dir*endZ,0),mShadowMapTex);
 	[loop] for (int i=0; i<count; ++i)
 	{
 		float t = (i+0.5)/count;
-		float3 pos = eye + dir * (t*endZ);
-		float4 sc = mul(float4(pos,1),mShadowMapTex);
+		float4 sc = start + span*t;
 		float2 coord = sc.xy / max(sc.w,0.0001);
 		if (any(coord <= 0) || any(coord >= 1) || sc.z <= 0 || sc.z >= 1) continue;
 		float shadowZ = tex2Dlod(ShadowMapSampler,float4(coord,0,0)).r;
@@ -2586,7 +2720,28 @@ float4 CompositePS1(VSOutput input) :COLOR
 	// r:category id,  g: sun light value, b: torch light value
 	float4 block_info = tex2D(matInfoSampler, texCoord);
 	surface.category_id = (int)(block_info.r * 255.0 + 0.4);
-	// float sun_light_strength = block_info.g;
+#ifdef FILM_EFFECTS
+	// Resolve the common physical-material case before the water, terrain
+	// and weather work. Only return when the same bilateral gather succeeds.
+	// Unmatched samples, sharp reflections and debug views use the full path.
+	[branch] if (IndirectSize.x > 0 && Cinema.x == 0 && Cinema.y > 0.5 && Cinema.w == 0 &&
+		WaterView.x <= 0 && BounceEnabled >= 0.5 && surface.depth >= 0.01 &&
+		surface.category_id == 255 && floor(block_info.a * 255.0 + 0.5) == 251)
+	{
+		float2 layer = ShapeReflection(surface.specularity);
+		bool broad = BroadReflection(layer);
+		[branch] if (broad || layer.x <= 0 || RenderOptions.y <= 0.5)
+		{
+			float4 light = ReconstructIndirect(texCoord, broad ? -surface.depth : surface.depth);
+			[branch] if (light.a > 0.01)
+			{
+				float3 delta = light.rgb / light.a;
+				if (!broad) delta *= sqrt(saturate(surface.color + 0.045));
+				return float4(surface.color + delta + SampleScattering(texCoord,surface.depth),1);
+			}
+		}
+	}
+#endif
 	surface.torch_light_strength = block_info.b;
 	surface.finish = SurfaceFinish(floor(block_info.a * 255.0 + 0.5),surface.category_id,surface.specularity);
 
@@ -2672,16 +2827,39 @@ float4 CompositePS1(VSOutput input) :COLOR
 	ApplyRainSurface(surface);
 	// Near-field probes replace the screen gather in the interior of the volume.
 	float residual = Cinema.x > 0.5 ? 1 - tex2D(ShadowMapSampler,texCoord).a : 1.0;
+	bool physical = surface.category_id == 255 && floor(block_info.a * 255.0 + 0.5) == 251;
+	float2 finish = ShapeReflection(surface.specularity);
+	bool combined = false;
 	float3 bounce = 0;
 	[branch] if (BounceEnabled >= 0.5 && residual > 0.0)
-		// The receiver is already lit. A small reflectance floor lets
-		// screened light reach otherwise unlit areas in an interior.
-		bounce = DiffuseBounce(surface) * (sqrt(saturate(surface.color + 0.045)) * residual);
+	{
+		float4 gathered = 0;
+#ifdef FILM_EFFECTS
+		if (IndirectSize.x > 0 && !surface.mask_water && !surface.mask_sky)
+		{
+			bool broad = physical && BroadReflection(finish);
+			gathered = ReconstructIndirect(texCoord, broad ? -surface.depth : surface.depth);
+			combined = broad && gathered.a > 0.01;
+		}
+#endif
+		// Thin objects can have no matching low-resolution samples. Retain
+		// the full gather for those pixels and for the other quality levels.
+		float3 indirect;
+		[branch] if (gathered.a > 0.01) indirect = gathered.rgb / gathered.a;
+		else indirect = DiffuseBounce(surface);
+		bounce = combined ? indirect : indirect * (sqrt(saturate(surface.color + 0.045)) * residual);
+	}
 	if (Cinema.w == 2) return float4(sqrt(saturate(bounce*6)),1);
 	if (Cinema.w == 3) return float4(surface.finish.x.xxx,1);
 	if (Cinema.w == 4) return float4(surface.reflectionConfidence.xxx,1);
 	surface.color += bounce;
-	CalculateSpecularHighlight(surface);
+	// Only explicitly reflective physical finishes trace the scene.
+	if (physical)
+	{
+		if (!combined && RenderOptions.y > 0.5 && finish.x > 0)
+			surface.color = ReflectShape(surface,finish,surface.color);
+	}
+	else CalculateSpecularHighlight(surface);
 	surface.color = lerp(transmittedColor, surface.color, surfaceCoverage);
 	if (shoreFoam > 0.001f)
 	{
@@ -2699,6 +2877,14 @@ float4 CompositePS1(VSOutput input) :COLOR
 	return float4(surface.color.rgb, 1.0);
 #endif
 }
+
+// Crop only the unused border of the atlas. The tile pitch, filter radius
+// and gutter widths remain in original screen pixels, including odd sizes.
+#ifdef FILM_EFFECTS
+float4 BloomScale = float4(1,1,1,1);
+#else
+static const float4 BloomScale = float4(1,1,1,1);
+#endif
 
 // Five disjoint tiles in the existing HDR scratch target, with a gutter for
 // bilinear reconstruction. Resolve the scale once per pixel, before filtering.
@@ -2728,7 +2914,7 @@ float4 CompositePS2(VSOutput input) : COLOR
 	float weight = max(peak - 1, 0.5 * knee * knee) / max(peak, 0.0001);
 	return float4(color * weight * step(max(uv.x, uv.y), 1), 1);
 #else
-	float2 uv = input.texCoord;
+	float2 uv = input.texCoord * BloomScale.xy;
 	[branch] if (uv.x > 0.4 || uv.y > 0.5) return 0;
 	float3 tile = uv.y > 0.28125 ? (uv.x < 0.15625 ? BloomEighth : Bloom16)
 		: (uv.x < 0.28125 ? BloomQuarter : (uv.y < 0.0625 ? Bloom32 : Bloom64));
@@ -2827,11 +3013,11 @@ float3 DepthOfField(float2 pos)
 float3 GetBloom(float2 uv)
 {
 	// Favor nearby diffusion. Very broad halos wash out the center of the image.
-	return tex2D(colorSampler, uv / BloomQuarter.z + BloomQuarter.xy).rgb * 2.8
-		+ tex2D(colorSampler, uv / BloomEighth.z + BloomEighth.xy).rgb * 2.2
-		+ tex2D(colorSampler, uv / Bloom16.z + Bloom16.xy).rgb * 1.6
-		+ tex2D(colorSampler, uv / Bloom32.z + Bloom32.xy).rgb * 1.1
-		+ tex2D(colorSampler, uv / Bloom64.z + Bloom64.xy).rgb * 0.7;
+	return tex2D(colorSampler, (uv / BloomQuarter.z + BloomQuarter.xy) * BloomScale.zw).rgb * 2.8
+		+ tex2D(colorSampler, (uv / BloomEighth.z + BloomEighth.xy) * BloomScale.zw).rgb * 2.2
+		+ tex2D(colorSampler, (uv / Bloom16.z + Bloom16.xy) * BloomScale.zw).rgb * 1.6
+		+ tex2D(colorSampler, (uv / Bloom32.z + Bloom32.xy) * BloomScale.zw).rgb * 1.1
+		+ tex2D(colorSampler, (uv / Bloom64.z + Bloom64.xy) * BloomScale.zw).rgb * 0.7;
 }
 
 float3 TonemapReinhard_Good(float3 color)
@@ -3278,4 +3464,16 @@ technique Default_Normal
 		VertexShader = compile vs_3_0 CompositeQuadVS();
 		PixelShader = compile ps_3_0 MeterPS();
 	}
+#ifdef FILM_EFFECTS
+	pass P11
+	{
+		cullmode = none;
+		ZEnable = false;
+		ZWriteEnable = false;
+		FogEnable = False;
+		AlphaBlendEnable = false;
+		VertexShader = compile vs_3_0 CompositeQuadVS();
+		PixelShader = compile ps_3_0 IndirectPS();
+	}
+#endif
 }

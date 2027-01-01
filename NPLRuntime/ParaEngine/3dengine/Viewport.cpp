@@ -560,8 +560,30 @@ bool ParaEngine::CViewport::DrawQuad()
 	float fWidth = (float)m_pViewportManager->GetWidth();
 	float fHeight = (float)m_pViewportManager->GetHeight();
 
-	ApplyViewport();
+	// Post effects can render the same view to a smaller target (e.g.
+	// indirect light or volumetric scattering). GL clips an oversized
+	// viewport instead of scaling it to fit. Scale the destination edges
+	// together so adjacent split views still meet at the same pixel.
+	const auto &binding = pDev->GetCurrentRenderTargetBinding();
+	auto *target = binding.count ? binding.targets[0] : nullptr;
+	if (target && fWidth > 0 && fHeight > 0 && target->GetWidth() && target->GetHeight() &&
+		target->GetWidth() <= fWidth && target->GetHeight() <= fHeight &&
+		(target->GetWidth() < fWidth || target->GetHeight() < fHeight) && !CGlobals::GetApp()->IsRotateScreen())
+	{
+		UpdateRect();
+		const float sx = target->GetWidth() / fWidth;
+		const float sy = target->GetHeight() / fHeight;
+		const int left = int(m_rect.left * sx + 0.5f), top = int(m_rect.top * sy + 0.5f);
+		const int right = int(m_rect.right * sx + 0.5f), bottom = int(m_rect.bottom * sy + 0.5f);
+		if (right <= left || bottom <= top)
+			return false;
+		SetViewport(left, top, right - left, bottom - top);
+	}
+	else
+		ApplyViewport();
 
+	// UVs and the half-texel correction refer to the source, not the
+	// downsampled destination.
 	float fX = m_rect.left / fWidth;
 	float fY = m_rect.top / fHeight;
 	float fRight = m_rect.right / fWidth;

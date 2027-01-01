@@ -7,6 +7,7 @@
 // Revised: 2006.7.22
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
+#include "3dengine/Scene3D/Scene3D.h"
 #include "BMaxModel/RealWorldModels.h"
 #include "Core/FrameStageTrace.h"
 #include "ParaEngineSettings.h"
@@ -1130,6 +1131,7 @@ bool CSceneObject::DrawSelectionMask(CBaseObject* object, CEffectFile* border, c
 
 HRESULT CSceneObject::InvalidateDeviceObjects()
 {
+	Scene3D::Invalidate();
 	CBaseObject::InvalidateDeviceObjects();
 	ReleaseRHIResource(m_selectionMask);
 	HRESULT hr = S_OK;
@@ -1175,6 +1177,7 @@ HRESULT CSceneObject::RendererRecreated()
 
 HRESULT CSceneObject::DeleteDeviceObjects()
 {
+	Scene3D::Invalidate();
 	CBaseObject::DeleteDeviceObjects();
 	ReleaseRHIResource(m_selectionMask);
 	HRESULT hr = S_OK;
@@ -1302,6 +1305,7 @@ void CSceneObject::SetAndRestoreFog(bool bEnableFog, DWORD dwFogColor, FLOAT fFo
 //-----------------------------------------------------------------------------
 void CSceneObject::Cleanup()
 {
+	Scene3D::Clear();
 	if (m_pBatchedElementDraw)
 		m_pBatchedElementDraw->ClearAll();
 	if (m_pBlockWorldClient)
@@ -2458,6 +2462,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 
 	CAutoCamera* pCamera = (CAutoCamera*)GetCurrentCamera();
 	sceneState.dTimeDelta = dTimeDelta;
+	Scene3D::Advance(dTimeDelta);
 	auto* app = CGlobals::GetApp();
 	if (m_characterBudget.UsesHaqiPreset())
 	{
@@ -2667,6 +2672,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		Their bounding boxes will be rendered as blue boxes.
 	- Biped list: sorted by primary asset. In mesh report, it will display "Biped:%d". Their bounding boxes will be rendered as green boxes.
 	*/
+	Scene3D::Draw(false, false);
 	sceneState.collectBMaxGlass = true;
 	int nMeshRendered = 0;
 	{
@@ -2847,6 +2853,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	}
 
 	//////////////////////////////////////////////////////////////////////////
+	Scene3D::Draw(false, true);
 	// render translucent face groups.
 	if (!sceneState.GetFaceGroups()->IsEmpty())
 	{
@@ -4303,6 +4310,7 @@ void CSceneObject::RenderShadowMap()
 
 		// Drawing Render list with Instancing
 		RenderShadowList(sceneState.listShadowCasters, sceneState);
+		Scene3D::Draw(true, false);
 
 		sceneState.dTimeDelta = oldDelta;
 		sceneState.SetShadowPass(false);

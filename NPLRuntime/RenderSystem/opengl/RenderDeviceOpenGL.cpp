@@ -83,6 +83,11 @@ namespace ParaEngine
 #ifdef PE_CACHE_GL_VERTEX_ATTRIBS
 		WebGLVertexAttribCache attribPointers;
 		bool sceneActive = false;
+#ifdef __EMSCRIPTEN__
+		// WebGL has no base-vertex draw. Collapse intermediate stream offsets
+		// into the final declaration, restoring it for ordinary draws.
+		bool pendingLayout = false;
+#endif
 #endif
 
 		void Forget(const IRHIBuffer* buffer)
@@ -821,6 +826,15 @@ namespace ParaEngine
 				m_attachedDepthOwnerId = effective->m_selfId;
 			}
 
+#ifdef __EMSCRIPTEN__
+			// WebGL retains the color attachments and draw buffers on the FBO.
+			// Rebinding a single target only needs to detach a previous MRT.
+			bool hadMultipleTargets = false;
+			// Each direction has independent default framebuffer restrictions.
+			// Only cache successful full-surface, nearest blits for this FBO.
+			bool readFromCanvas = false;
+			bool writeToCanvas = false;
+#endif
 			bool IsValid() const { return m_valid; }
 			GLuint GetFBO() const { return m_fbo; }
 			uint32_t GetColorCount() const { return static_cast<uint32_t>(m_colorTextures.size()); }
@@ -1543,8 +1557,16 @@ namespace ParaEngine
 		m_AppliedDrawBufferMask = 0x1u;
 		const uint32_t fl = GetCaps().featureLevel;
 		primaryRT->ApplyDepthStencilAttachment(static_cast<const GLRenderTarget*>(depthStencilOverride), fl);
+#ifdef __EMSCRIPTEN__
+		const bool restoreSingle = primaryRT->hadMultipleTargets;
+#else
+		const bool restoreSingle = true;
+#endif
 		if (count > 1 && HasGLDrawBuffers(fl))
 		{
+#ifdef __EMSCRIPTEN__
+			primaryRT->hadMultipleTargets = true;
+#endif
 			uint32_t rtCount = count > 4u ? 4u : count;
 			GLenum drawBufs[4] = { GL_NONE, GL_NONE, GL_NONE, GL_NONE };
 			uint8_t validMask = 0;
@@ -1569,8 +1591,11 @@ namespace ParaEngine
 			m_ValidMrtMask = validMask;
 			m_AppliedDrawBufferMask = validMask;
 		}
-		else if (count == 1 && primaryRT->GetColorCount() == 1 && HasGLDrawBuffers(fl))
+		else if (restoreSingle && count == 1 && primaryRT->GetColorCount() == 1 && HasGLDrawBuffers(fl))
 		{
+#ifdef __EMSCRIPTEN__
+			primaryRT->hadMultipleTargets = false;
+#endif
 			IRHITexture* colorTex0 = primaryRT->GetColorTexture(0);
 			GLuint texId0 = colorTex0 ? static_cast<GLuint>(reinterpret_cast<uintptr_t>(colorTex0->GetNativeHandle())) : 0;
 			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texId0, 0);
@@ -1619,7 +1644,6 @@ namespace ParaEngine
 	{
 		GLint prevFbo = 0;
 		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
-		if (!GL::clearErrors()) return false;
 
 		GLuint srcFbo = src ? static_cast<GLRenderTarget*>(src)->GetFBO() : m_DefaultFBO;
 		GLuint dstFbo = dst ? static_cast<GLRenderTarget*>(dst)->GetFBO() : m_DefaultFBO;
@@ -1643,6 +1667,28 @@ namespace ParaEngine
 		GLint dx1 = dstRect ? dstRect->right : static_cast<GLint>(dstW);
 		GLint dy1 = dstRect ? (dstRect->top == dstRect->bottom ? 0 : (static_cast<GLint>(dstH) - dstRect->top)) : static_cast<GLint>(dstH);
 
+#ifdef __EMSCRIPTEN__
+		// getError is a synchronous trip to the GPU process on WebGL. Probe
+		// once per immutable render target, then reuse the validated route.
+		// Resizing replaces the target. Subrects, filtering, external FBOs
+		// and unsupported copies still go through the checked fallback.
+		bool* verified = nullptr;
+		if (m_DefaultFBO == 0 && !srcRect && !dstRect && !linearFilter &&
+			srcW == dstW && srcH == dstH && (!!src != !!dst) && HasGLBlitFramebuffer(GetCaps().featureLevel))
+		{
+			auto* rt = static_cast<GLRenderTarget*>(src ? src : dst);
+			verified = src ? &rt->writeToCanvas : &rt->readFromCanvas;
+			if (*verified)
+			{
+				glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFbo);
+				glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dstFbo);
+				glBlitFramebuffer(0, 0, sx1, sy1, 0, 0, dx1, dy1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+				glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+				return true;
+			}
+		}
+#endif
+		if (!GL::clearErrors()) return false;
 		if (HasGLBlitFramebuffer(GetCaps().featureLevel))
 		{
 			bool canHardwareBlit = true;
@@ -1673,6 +1719,9 @@ namespace ParaEngine
 #endif
 				if (blitErr == GL_NO_ERROR)
 				{
+#ifdef __EMSCRIPTEN__
+					if (verified) *verified = true;
+#endif
 					glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
 					return true;
 				}
@@ -2246,6 +2295,9 @@ namespace ParaEngine
 		if (!pDecl)
 			return;
 
+#ifdef __EMSCRIPTEN__
+		m_BufferBindings->pendingLayout = false;
+#endif
 		GL::enableVertexAttribs(pDecl->GetAttributeMask());
 
 		int nTextureIndex = 0;
@@ -2373,6 +2425,10 @@ namespace ParaEngine
 		ApplyBlendingModeChange();
 		ApplyStencilStateChange();
 		ApplyDrawBuffersForCurrentProgram();
+#ifdef __EMSCRIPTEN__
+		if (m_BufferBindings->pendingLayout)
+			ApplyGLVertexDeclaration(m_CurrentVertexDeclaration, nullptr);
+#endif
 		glDrawArrays(mode, static_cast<GLint>(StartVertex), vertCount);
 		RenderDevice::RecordDraw(PrimitiveType, PrimitiveCount);
 		PE_CHECK_GL_ERROR_DEBUG();
@@ -2466,6 +2522,13 @@ namespace ParaEngine
 
 		if (changed)
 		{
+#ifdef __EMSCRIPTEN__
+			if (m_BufferBindings->sceneActive && m_CurrentVertexDeclaration && pStreamData)
+			{
+				m_BufferBindings->pendingLayout = true;
+				return true;
+			}
+#endif
 			GLuint vbo = pStreamData ? static_cast<GLuint>(reinterpret_cast<uintptr_t>(pStreamData->GetNativeHandle())) : 0u;
 #ifdef USE_USER_POINTER_VBO
 			if (vbo == 0 && StreamNumber == 0)
@@ -2541,6 +2604,10 @@ namespace ParaEngine
 	bool RenderDeviceOpenGL::EndScene()
 	{
 #ifdef PE_CACHE_GL_VERTEX_ATTRIBS
+#ifdef __EMSCRIPTEN__
+		if (m_BufferBindings->pendingLayout)
+			ApplyGLVertexDeclaration(m_CurrentVertexDeclaration, nullptr);
+#endif
 		m_BufferBindings->sceneActive = false;
 #endif
 		return true;
@@ -2617,10 +2684,19 @@ namespace ParaEngine
 			ApplyGLVertexDeclaration(m_CurrentVertexDeclaration, nullptr);
 			glDrawElements(mode, indexCount, GL_UNSIGNED_SHORT, indexOffset);
 			stream.offsetInBytes = origOffset;
-			ApplyGLVertexDeclaration(m_CurrentVertexDeclaration, nullptr);
+#ifdef __EMSCRIPTEN__
+			if (m_BufferBindings->sceneActive)
+				m_BufferBindings->pendingLayout = true;
+			else
+#endif
+				ApplyGLVertexDeclaration(m_CurrentVertexDeclaration, nullptr);
 		}
 		else
 		{
+#ifdef __EMSCRIPTEN__
+			if (m_BufferBindings->pendingLayout)
+				ApplyGLVertexDeclaration(m_CurrentVertexDeclaration, nullptr);
+#endif
 			glDrawElements(mode, indexCount, GL_UNSIGNED_SHORT, indexOffset);
 		}
 		RenderDevice::RecordDraw(Type, PrimitiveCount);
