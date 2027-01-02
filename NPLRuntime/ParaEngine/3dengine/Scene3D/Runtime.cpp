@@ -540,6 +540,7 @@ void Scene::update(double dt, bool primary)
     auto &root = nodes[0];
     root.bounds.reset();
     hasAlpha = false;
+    hasBackground = false;
     for (unsigned i : order)
     {
         auto &n = nodes[i];
@@ -631,10 +632,11 @@ void Scene::update(double dt, bool primary)
             continue;
         }
         const bool isLine = (n.source && n.source->topology != TOPOLOGY_TRIANGLES) || n.wireframe;
-        const bool isForwardAlpha =
-            (n.color.w < 1.f && n.color.w > 0.f) || n.blending != BLEND_NORMAL || !n.depthWrite ||
-            n.extra.z > 0.f && ((unsigned(n.extra.z + 0.5f) >> 10) & 31u) > 0u || isLine;
-        hasAlpha |= isForwardAlpha;
+        if (n.color.w > 0.f)
+        {
+            hasBackground |= n.isOpaqueBackground(isLine);
+            hasAlpha |= n.isForwardTransparent(isLine);
+        }
         if (n.morph)
             deformMorph(*this, n);
         if (n.skin)

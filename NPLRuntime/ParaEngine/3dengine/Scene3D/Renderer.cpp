@@ -197,7 +197,12 @@ void Invalidate()
 void Draw(bool shadow, bool transparent, bool primaryViewport)
 {
     for (auto &pair : Scenes())
-        pair.second.draw(shadow, transparent, primaryViewport);
+        pair.second.draw(shadow, transparent, primaryViewport, false);
+}
+void DrawBackground(bool primaryViewport)
+{
+    for (auto &pair : Scenes())
+        pair.second.draw(false, false, primaryViewport, true);
 }
 
 struct SavedState
@@ -422,9 +427,9 @@ void Scene::prepareFinishes()
     }
 }
 
-void Scene::draw(bool shadow, bool transparent, bool primary)
+void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
 {
-    if (order.empty() || (transparent && !hasAlpha))
+    if (order.empty() || (transparent && !hasAlpha) || (background && !hasBackground))
         return;
     auto *d = CGlobals::GetRenderDevice();
     auto *scene = CGlobals::GetScene();
@@ -492,7 +497,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             buildSphere(mesh, sides, rings);
         return &batches[defaultKey(&mesh, basePass)];
     };
-    if (!transparent && !shapes.empty())
+    if (!transparent && !background && !shapes.empty())
     {
         byGeometry.resize(shapes.rbegin()->first + 1, nullptr);
         for (auto &shape : shapes)
@@ -524,12 +529,24 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         if (!n.visible || !n.geometry || !n.source || n.color.w <= 0.f)
             continue;
         const bool isLine = n.source->topology != TOPOLOGY_TRIANGLES || n.wireframe;
-        if (shadow && (!n.casts || isLine || n.blending != BLEND_NORMAL))
+        const bool isBg = n.isOpaqueBackground(isLine);
+        if (shadow && (!n.casts || isLine || n.blending != BLEND_NORMAL || isBg))
             continue;
-        const bool isTransmission = ((unsigned(n.extra.z + 0.5f) >> 10) & 31u) > 0u;
-        const bool isForwardTrans = (n.color.w < 1.f) || n.blending != BLEND_NORMAL || !n.depthWrite || isTransmission || isLine;
-        if (isForwardTrans != transparent)
+        const bool isForwardTrans = n.isForwardTransparent(isLine);
+        if (background)
+        {
+            if (!isBg)
+                continue;
+        }
+        else if (transparent)
+        {
+            if (!isForwardTrans)
+                continue;
+        }
+        else if (isForwardTrans || isBg)
+        {
             continue;
+        }
 
         if (n.texturesDirty)
         {
@@ -550,7 +567,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
         const auto r = p * unit + base;
 
         const bool special = n.isSpecialState() || n.instanced != nullptr;
-        auto *solid = (!transparent && !n.skin && !n.morph && !special) ? byGeometry[n.geometry] : nullptr;
+        auto *solid = (!transparent && !background && !n.skin && !n.morph && !special) ? byGeometry[n.geometry] : nullptr;
         const bool eligible = useLOD && solid && n.source->segments && n.positiveWinding && !n.hasTextures() && !n.source->hasVertexColor;
 
         bool nearPlane = false;
@@ -687,8 +704,8 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             BatchKey k = nodeBatchKey(mesh, effectivePass);
             auto &b = batches[k];
             bool closed = mesh->closed && !isLine;
-            b.cullBack = (n.side == SIDE_FRONT || (n.side == SIDE_AUTO && closed)) && forwardView && n.positiveWinding && !nearPlane;
-            b.cullFront = (n.side == SIDE_BACK) && forwardView && n.positiveWinding && !nearPlane;
+            b.cullBack = ((n.side == SIDE_FRONT && (!nearPlane || background)) || (n.side == SIDE_AUTO && closed && !nearPlane)) && forwardView && n.positiveWinding;
+            b.cullFront = (n.side == SIDE_BACK) && forwardView && n.positiveWinding && (!nearPlane || background);
             for (const auto &inst : n.instanced->rows)
             {
                 Matrix4 im = Matrix4::IDENTITY;
@@ -721,8 +738,8 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
             BatchKey k = nodeBatchKey(activeMesh, effectivePass);
             auto &b = batches[k];
             bool closed = activeMesh->closed && !isLine;
-            b.cullBack = (n.side == SIDE_FRONT || (n.side == SIDE_AUTO && closed)) && forwardView && n.positiveWinding && !nearPlane;
-            b.cullFront = (n.side == SIDE_BACK) && forwardView && n.positiveWinding && !nearPlane;
+            b.cullBack = ((n.side == SIDE_FRONT && (!nearPlane || background)) || (n.side == SIDE_AUTO && closed && !nearPlane)) && forwardView && n.positiveWinding;
+            b.cullFront = (n.side == SIDE_BACK) && forwardView && n.positiveWinding && (!nearPlane || background);
             b.rows.push_back(row);
         }
         else

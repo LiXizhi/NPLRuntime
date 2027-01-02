@@ -2778,6 +2778,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 		BlockWorldClient::GetInstance()->DrawMultiFrameBlockWorldOnSky();
 		skyTrace.Lap("skyDistant");
 	}
+	Scene3D::DrawBackground(primaryScene3DViewport);
 
 	// The outline writes color at silhouette pixels with no scene depth. Draw
 	// it after the sky so the sky cannot cover the exterior edge.

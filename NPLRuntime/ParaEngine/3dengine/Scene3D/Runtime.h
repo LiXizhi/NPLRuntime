@@ -290,6 +290,23 @@ struct Node
                std::abs(extra.x - 1.5f) > 1e-4f || extra.y > 0.f ||
                extra.z > 0.5f || extra.w > 0.5f;
     }
+    bool isTransmission() const
+    {
+        return extra.z > 0.f && ((unsigned(extra.z + 0.5f) >> 10) & 31u) > 0u;
+    }
+    bool isOpaqueBackground(bool isLine) const
+    {
+        if (color.w < 1.f || blending != BLEND_NORMAL || isTransmission() || isLine)
+            return false;
+        if (depthWrite || !depthTest || billboard != 0)
+            return false;
+        return shaderMode == SHADER_SKY || side == SIDE_BACK || renderOrder < 0;
+    }
+    bool isForwardTransparent(bool isLine) const
+    {
+        return (color.w < 1.f) || blending != BLEND_NORMAL || isTransmission() || isLine ||
+               (!depthWrite && !isOpaqueBackground(isLine));
+    }
     bool isSpecialState() const
     {
         return hasTextures() || side != SIDE_AUTO || blending != BLEND_NORMAL || !depthWrite || !depthTest ||
@@ -420,7 +437,7 @@ struct Scene
     unsigned reduced = 0, shadowReduced = 0;
     uint64_t triangles = 0, shadowTriangles = 0;
     std::vector<unsigned> order;
-    bool reorder = true, paused = false, hasAlpha = false;
+    bool reorder = true, paused = false, hasAlpha = false, hasBackground = false;
     double clock = 0;
     std::vector<double> frameTimes;
     std::chrono::steady_clock::time_point previousFrame;
@@ -437,7 +454,7 @@ struct Scene
     std::vector<RayHit> rayAll(Vector3 start, Vector3 dir, float maxDistance,
                                uint32_t layerMask = 0xffffffffu, unsigned subtreeRoot = 0);
     void invalidate();
-    void draw(bool shadow, bool transparent, bool primary = true);
+    void draw(bool shadow, bool transparent, bool primary = true, bool background = false);
 
     struct Batch
     {
