@@ -399,6 +399,15 @@ namespace WorldSavePreview
 	static thread_local std::future<bool> pending;
 
 #ifdef USE_FREEIMAGE
+	struct PreviewReadback
+	{
+		std::unique_ptr<IRHIPixelReadback> request;
+		std::wstring target;
+		int w, h, width, height;
+		bool topLeft;
+	};
+	static thread_local PreviewReadback capture;
+
 	static bool PublishPreview(const std::wstring& target, BYTE* bytes, DWORD size)
 	{
 		const auto scratch = target + L"." + std::to_wstring(GetCurrentProcessId()) +
@@ -460,7 +469,7 @@ namespace WorldSavePreview
 #ifdef USE_FREEIMAGE
 		try
 		{
-			if (pending.valid() || width <= 0 || height <= 0 || width > 65535 || height > 65535 ||
+			if (pending.valid() || capture.request || width <= 0 || height <= 0 || width > 65535 || height > 65535 ||
 				width > INT_MAX / 4 / height || filename != CGlobals::GetWorldInfo()->GetWorldDirectory() + "preview.jpg")
 				return false;
 			const auto path = CFileUtils::GetWritableFullPathForFilename(filename);
@@ -471,6 +480,13 @@ namespace WorldSavePreview
 			const int w = static_cast<int>(device->GetBackBufferWidth());
 			const int h = static_cast<int>(device->GetBackBufferHeight());
 			if (w <= 0 || h <= 0 || w > INT_MAX / 4 / h) return false;
+			// Queue the exact frame while the UI is hidden. Never render again
+			// from Poll: the camera, viewport and even the world may have changed.
+			if (auto request = device->BeginReadPixels(w, h))
+			{
+				capture = { std::move(request), target, w, h, width, height, device->GetCaps().topLeftScreenOrigin };
+				return true;
+			}
 			std::unique_ptr<uint32_t[]> pixels(new uint32_t[static_cast<size_t>(w) * h]);
 			if (!device->ReadPixels(0, 0, w, h, pixels.get())) return false;
 			EnsureFreeImageInitialized();
@@ -485,13 +501,32 @@ namespace WorldSavePreview
 
 	int Poll(bool wait)
 	{
-		if (!pending.valid()) return -1;
 		try
 		{
+#ifdef USE_FREEIMAGE
+			if (capture.request)
+			{
+				std::unique_ptr<uint32_t[]> pixels;
+				const auto result = capture.request->Poll(wait, pixels);
+				if (result == IRHIPixelReadback::Result::Pending) return 0;
+				capture.request.reset();
+				if (result != IRHIPixelReadback::Result::Ready || !pixels) return -1;
+				EnsureFreeImageInitialized();
+				pending = std::async(std::launch::async, EncodePreview, std::move(capture.target),
+					std::move(pixels), capture.w, capture.h, capture.width, capture.height, capture.topLeft);
+			}
+#endif
+			if (!pending.valid()) return -1;
 			if (!wait && pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 0;
 			return pending.get() ? 1 : -1;
 		}
-		catch (...) { return -1; }
+		catch (...)
+		{
+#ifdef USE_FREEIMAGE
+			capture.request.reset();
+#endif
+			return -1;
+		}
 	}
 }
 }

@@ -96,6 +96,7 @@ namespace ParaEngine
 		virtual bool SetRenderState(const ERenderState State, const uint32_t Value) override;
 		virtual bool SetClipPlane(uint32_t Index, const float* pPlane) override;
 		virtual bool ReadPixels(int nLeft, int nTop, int nWidth, int nHeight, void* pDataOut, uint32_t nDataFormat = 0, uint32_t nDataType = 0) override;
+		std::unique_ptr<IRHIPixelReadback> BeginReadPixels(int width, int height) override;
 		virtual int GetMaxSimultaneousTextures() override;
 		virtual bool SetTexture(uint32_t stage, DeviceTexturePtr_type texture) override;
 		virtual bool DrawPrimitive(EPrimitiveType PrimitiveType, uint32_t StartVertex, uint32_t PrimitiveCount) override;

@@ -251,6 +251,7 @@ namespace
 	std::mutex reservationMutex;
 	std::map<Path, bool, NameLess> reservations; // true until PollBegin
 	std::atomic<unsigned> openingCount{0};
+	std::atomic<unsigned> reservationCount{0};
 
 	struct Reservation
 	{
@@ -260,10 +261,13 @@ namespace
 		bool Take(const Path& root, bool opening = false)
 		{
 			std::lock_guard<std::mutex> guard(reservationMutex);
+			for (const auto& other : reservations)
+				if (ContainsPath(other.first, root) || ContainsPath(root, other.first)) return false;
 			const auto result = reservations.emplace(root, opening);
 			if (!result.second) return false;
 			entry = result.first;
 			held = true;
+			++reservationCount;
 			if (opening) ++openingCount;
 			return true;
 		}
@@ -281,14 +285,18 @@ namespace
 			std::lock_guard<std::mutex> guard(reservationMutex);
 			if (entry->second) --openingCount;
 			reservations.erase(entry);
+			--reservationCount;
 		}
 	};
 
-	bool OpeningContains(const Path& path)
+	bool Conflicts(const Path& path, const Path* allowed)
 	{
 		std::lock_guard<std::mutex> guard(reservationMutex);
 		for (const auto& entry : reservations)
-			if (entry.second && ContainsPath(entry.first, path)) return true;
+		{
+			if (allowed && Same(*allowed, entry.first)) continue;
+			if (ContainsPath(entry.first, path) || ContainsPath(path, entry.first)) return true;
+		}
 		return false;
 	}
 
@@ -296,6 +304,7 @@ namespace
 	{
 		Reservation reservation;
 		Path root, folder, pending, done;
+		std::string openedRevision;
 		IndexHead head;
 		std::set<Path, NameLess> captured;
 		bool failed = false;
@@ -382,6 +391,25 @@ namespace
 			return Acquire() && Restore() && Start();
 		}
 
+		void PrefetchRevision()
+		{
+			// Only fast-path the short decimal text written by WorldRevision.
+			// The NPL reader handles missing files, legacy encodings and errors.
+			try
+			{
+				const auto path = root / "revision.xml";
+				if (!Plain(path) || !disk::is_regular_file(path)) return;
+				std::ifstream file(path, std::ios::binary);
+				char bytes[64];
+				file.read(bytes, sizeof(bytes));
+				if (file.bad() || !file.eof() || file.gcount() <= 0) return;
+				std::string text(bytes, static_cast<size_t>(file.gcount()));
+				if (text.find_first_not_of("0123456789 \t\r\n") == std::string::npos)
+					openedRevision.swap(text);
+			}
+			catch (...) {} // Optional read. Never change the result of Open().
+		}
+
 		bool Append(const Path& relative, IndexRow& row)
 		{
 			// Physical names round-trip as UTF-16 on Windows or native bytes on
@@ -407,7 +435,8 @@ namespace
 		{
 			const auto path = PhysicalPath(name);
 			Path rel;
-			if (!ContainsPath(root, path, &rel)) return true; // outside this world
+			// Removing or moving an ancestor would bypass every file record.
+			if (!ContainsPath(root, path, &rel)) return !ContainsPath(path, root);
 			if (!SafeChild(root, rel) || disk::is_directory(path)) return false;
 			const auto old = pending / "old" / rel;
 			const auto added = pending / "added" / rel;
@@ -730,6 +759,7 @@ namespace
 	};
 	thread_local Session session;
 	thread_local Journal* borrowed = nullptr;
+	thread_local const Path* cacheRoot = nullptr;
 
 	Journal* Writer()
 	{
@@ -738,9 +768,21 @@ namespace
 	}
 }
 
-// FileUtils checks Active before calling Protect. Include foreign openings
-// until the initiating thread accepts the journal or releases it on error.
+// Keep unrelated local save sessions independent. FileUtils must check
+// reservations even on a thread which has never owned a journal.
 bool WorldSaveTransaction::Active() { return borrowed || session.active != nullptr || openingCount.load() != 0; }
+
+bool WorldSaveTransaction::HasReservations() { return reservationCount.load() != 0; }
+
+bool WorldSaveTransaction::IsReserved(const std::string& worldDir)
+{
+	try
+	{
+		const auto root = PhysicalPath(worldDir);
+		return root.empty() || Conflicts(root, nullptr);
+	}
+	catch (...) { return true; }
+}
 
 bool WorldSaveTransaction::Owns(const std::string& worldDir)
 {
@@ -782,14 +824,19 @@ bool WorldSaveTransaction::Begin(const std::string& worldDir)
 bool WorldSaveTransaction::Protect(const std::string& filename)
 {
 	auto* journal = Writer();
-	if (!journal || openingCount.load())
+	if (!journal || reservationCount.load() > 1)
 	{
 		// A denied write while paused must not invalidate the save.
 		try
 		{
 			const auto path = PhysicalPath(filename);
-			if (openingCount.load() && OpeningContains(path)) return false;
-			if (!journal) return !session.active || !ContainsPath(session.active->root, path);
+			if (cacheRoot && path.extension() == ".imp" && path.stem().extension() == ".region")
+			{
+				Path relative;
+				if (ContainsPath(*cacheRoot, path, &relative)) return SafeChild(*cacheRoot, relative);
+			}
+			if (Conflicts(path, journal ? &journal->root : nullptr)) return false;
+			if (!journal) return true;
 		}
 		catch (...) { return false; }
 	}
@@ -822,7 +869,7 @@ bool WorldSaveTransaction::Pause(bool paused)
 	return true;
 }
 
-static bool DispatchJournalWork(std::function<bool()> action, Work::Kind kind)
+static bool DispatchJournalWork(std::function<bool()> action, Work::Kind kind, std::function<void(bool)> afterSeal = {})
 {
 #ifdef EMSCRIPTEN_SINGLE_THREAD
 	return false;
@@ -832,14 +879,18 @@ static bool DispatchJournalWork(std::function<bool()> action, Work::Kind kind)
 	try
 	{
 		auto work = std::make_shared<Work>(kind);
-		work->writer = std::thread([job = work, journal = session.active, action = std::move(action)]() mutable
+		work->writer = std::thread([job = work, journal = session.active, action = std::move(action),
+			afterSeal = std::move(afterSeal)]() mutable
 		{
 			borrowed = journal.get();
 			bool ok = false;
 			try
 			{
 				if (job->kind == Work::Kind::Begin)
+				{
 					ok = journal->Open();
+					if (ok) journal->PrefetchRevision();
+				}
 				else if (job->kind == Work::Kind::Rollback)
 					ok = disk::exists(journal->pending) && journal->Restore();
 				else
@@ -854,6 +905,18 @@ static bool DispatchJournalWork(std::function<bool()> action, Work::Kind kind)
 				(ok && job->kind == Work::Kind::Seal))
 				journal->captured.clear();
 			borrowed = nullptr;
+			// Derived files are not part of the undo journal. Never reopen a
+			// sealed journal, or turn an optional cache failure into a rollback.
+			if (job->kind == Work::Kind::Seal && afterSeal)
+			{
+				// Only the seal worker may install derived display caches
+				// while the world remains reserved for the final owner poll.
+				if (ok) cacheRoot = &journal->root;
+				try { afterSeal(ok); }
+				catch (...) { OUTPUT_LOG("world save post-seal action failed\n"); }
+				cacheRoot = nullptr;
+				afterSeal = {};
+			}
 			// Release potentially large snapshots before signalling completion.
 			action = {};
 			job->result.store(ok ? 1 : -1);
@@ -884,10 +947,10 @@ bool WorldSaveTransaction::StartBegin(const std::string& worldDir)
 #endif
 }
 
-bool WorldSaveTransaction::StartWork(std::function<bool()> action, bool seal)
+bool WorldSaveTransaction::StartWork(std::function<bool()> action, bool seal, std::function<void(bool)> afterSeal)
 {
-	if (!action && !seal) return false;
-	return DispatchJournalWork(std::move(action), seal ? Work::Kind::Seal : Work::Kind::Write);
+	if (!seal && (!action || afterSeal)) return false;
+	return DispatchJournalWork(std::move(action), seal ? Work::Kind::Seal : Work::Kind::Write, std::move(afterSeal));
 }
 
 bool WorldSaveTransaction::StartRollback()
@@ -905,7 +968,17 @@ static int CollectJournalWork(bool wait, bool beginning)
 	if (!wait && work.result.load() == 0) return 0;
 #ifndef EMSCRIPTEN_SINGLE_THREAD
 	// Later polls may still be draining callbacks from the same worker.
-	if (work.writer.joinable()) work.writer.join();
+	if (work.writer.joinable())
+	{
+#if defined(_WIN32) && defined(_MSC_VER)
+		// The result is visible before thread-local and DLL teardown. Keep
+		// ownership suspended until even that work has finished. A blocking
+		// drain (exit/cancel) still joins unconditionally.
+		if (!wait && WaitForSingleObject(work.writer.native_handle(), 0) == WAIT_TIMEOUT)
+			return 0;
+#endif
+		work.writer.join();
+	}
 #endif
 	const int result = work.result.load();
 	if (beginning && result == 1) session.active->reservation.Accept();
@@ -942,6 +1015,13 @@ static int CollectJournalWork(bool wait, bool beginning)
 }
 
 int WorldSaveTransaction::PollBegin(bool wait) { return CollectJournalWork(wait, true); }
+
+std::string WorldSaveTransaction::TakeOpenedRevision(const std::string& worldDir)
+{
+	std::string text;
+	if (!borrowed && Owns(worldDir)) text.swap(session.active->openedRevision);
+	return text;
+}
 int WorldSaveTransaction::PollWork(bool wait) { return CollectJournalWork(wait, false); }
 }
 #endif

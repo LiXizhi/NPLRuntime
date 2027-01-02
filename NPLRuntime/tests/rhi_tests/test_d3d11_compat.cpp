@@ -247,6 +247,48 @@ namespace
 		return true;
 	}
 
+	bool CheckPixelReadback(IRenderDevice& device)
+	{
+		using Result = IRHIPixelReadback::Result;
+		// Exercise padded rows and more than one CPU copy slice.
+		constexpr int w = 1023, h = 513;
+		std::unique_ptr<IRHIRenderTarget> rt(device.CreateRenderTarget(w, h, PixelFormat::A8R8G8B8, PixelFormat::Unknown));
+		if (!rt || !device.SetRenderTarget(0, rt.get())) return false;
+		std::unique_ptr<uint32_t[]> pixels;
+		auto matches = [&](uint32_t rgba) {
+			return pixels && std::all_of(pixels.get(), pixels.get() + w * h, [rgba](uint32_t p) { return p == rgba; });
+		};
+
+		// Poll without presenting. The request must retain the original red frame.
+		device.SetClearColor(Color4f(1, 0, 0, 1));
+		if (!device.Clear(true, false, false)) return false;
+		auto request = device.BeginReadPixels(w, h);
+		device.SetClearColor(Color4f(0, 0, 1, 1));
+		if (!request || !device.Clear(true, false, false)) return false;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		for (;;)
+		{
+			const auto result = request->Poll(false, pixels);
+			if (result == Result::Ready) break;
+			if (result != Result::Pending || pixels || std::chrono::steady_clock::now() >= deadline) return false;
+			::SwitchToThread();
+		}
+		if (!matches(0xff0000ffu)) return false;
+		pixels.reset();
+
+		// A synchronous read of the new frame also drains the preceding GPU copy.
+		// Drop the partially copied request, then drain a fresh one on exit.
+		request = device.BeginReadPixels(w, h);
+		uint32_t blue = 0;
+		if (!request || !device.ReadPixels(w - 1, h - 1, 1, 1, &blue) || blue != 0xffff0000u ||
+			request->Poll(false, pixels) != Result::Pending || pixels) return false;
+		request.reset();
+		request = device.BeginReadPixels(w, h);
+		if (!request || !device.SetRenderTarget(0, nullptr)) return false;
+		rt.reset();
+		return request->Poll(true, pixels) == Result::Ready && matches(blue);
+	}
+
 	bool CheckDraws(RenderDeviceD3D11& device, bool dedup)
 	{
 		const char shader[] =
@@ -445,7 +487,7 @@ namespace
 			return 1;
 		}
 		std::printf("D3D11 swap effect=DISCARD\n");
-		if (!CheckSelfPaint(d3d)) return 1;
+		if (!CheckSelfPaint(d3d) || !CheckPixelReadback(d3d)) return 1;
 		if (pack) return CheckFL93(d3d, *pack) ? 0 : 1;
 		if (d3d.GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0) return 77;
 		if (!latency && !CheckStaticWriteOnlyBuffers(d3d)) return 1;

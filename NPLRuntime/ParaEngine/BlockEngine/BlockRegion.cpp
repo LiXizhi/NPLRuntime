@@ -8,13 +8,22 @@
 //-----------------------------------------------------------------------------
 #include "ParaEngine.h"
 #include "BlockRegion.h"
+#include "NPL/NPLHelper.h"
+#include "util/StringHelper.h"
+#include <cctype>
+#include <cmath>
 #include "RegionSaveSnapshot.h"
 #include "IO/FileUtils.h"
-#include <climits>
-#include <new>
-#ifdef _WIN32
-#include "util/StringHelper.h"
+#include "IO/ZipArchive.h"
+#ifdef USE_TINYXML2
+#include <tinyxml2.h>
 #else
+#include <tinyxml.h>
+#endif
+#include <climits>
+#include <cstring>
+#include <new>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -29,6 +38,7 @@
 
 #include <zlib.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ParaEngine
 {
@@ -1638,31 +1648,83 @@ namespace ParaEngine
 		return true;
 	}
 
-	bool BlockRegion::ValidateStagedFile(const std::string& path, int size)
-	try
+	// Never validate an asset fallback or just a prefix of a growing file.
+	static bool ReadRegionBytes(const std::string& path, int size, std::string& bytes)
 	{
-		if (size < 12) return false;
-		std::unique_ptr<char[]> bytes(new char[size]);
+		if (size <= 0) return false;
+		bytes.resize(size);
 		auto file = CFileUtils::OpenFile(path.c_str(), DiskFileMode::Read);
 		if (!file.IsValid()) return false;
-		const bool read = CFileUtils::ReadBytes(file, bytes.get(), size) == size;
-		if (!CFileUtils::CloseFile(file) || !read) return false;
-		CParaFile raw(bytes.get(), size);
+		char extra;
+		const bool complete = CFileUtils::ReadBytes(file, &bytes[0], size) == size &&
+			CFileUtils::ReadBytes(file, &extra, 1) == 0;
+		return CFileUtils::CloseFile(file) && complete;
+	}
+
+	uint32_t RegionBlockKey(int x, int y, int z)
+	{
+		// Local X/Z allow explicit region copies. Bias whole sections so even
+		// negative Y fits in the high 20 bits, preserving the RAW cell index.
+		const auto section = CalcPackedChunkID(x & 511, static_cast<int16_t>(y - BlockConfig::MinBlockY), z & 511);
+		return (section << 12) | CalcPackedBlockID(x & 511, static_cast<int16_t>(y), z & 511);
+	}
+
+	struct BlockRegion::RawChecks
+	{
+		RegionBlockChecks& expected;
+		const RegionXmlRules* rules;
+		std::unordered_set<uint32_t> sections;
+		size_t matched = 0;
+
+		RawChecks(RegionBlockChecks& blocks, const RegionXmlRules* snapshot) : expected(blocks), rules(snapshot)
+		{
+			for (const auto& block : expected) sections.insert(block.first & ~0xfffu);
+		}
+
+		bool Match(uint32_t key, uint16_t id)
+		{
+			auto cell = expected.find(key);
+			if (cell == expected.end()) return true;
+			if (rules)
+			{
+				auto remap = rules->remap.find(id);
+				if (remap != rules->remap.end()) id = remap->second;
+			}
+			if (!id || cell->second != id) return false;
+			// Keep the key so a second assignment cannot mask a conflict.
+			cell->second = 0;
+			++matched;
+			return true;
+		}
+	};
+
+	bool BlockRegion::ReadRegionRaw(const std::string& path, int size, std::string& bytes,
+		RegionBlockChecks* checks, const RegionXmlRules* rules)
+	try
+	{
+		if (size < 12 || !ReadRegionBytes(path, size, bytes)) return false;
+		CParaFile raw(&bytes[0], size);
 		// A detached decoder checks the same records as a normal load but
 		// must never create chunks, look up templates or run terrain scripts.
 		auto decoder = std::make_unique<BlockRegion>(0, 0, nullptr);
-		decoder->ParseRegion(&raw);
+		if (checks && !checks->empty())
+		{
+			RawChecks cells(*checks, rules);
+			decoder->ParseRegion(&raw, &cells);
+			if (cells.matched != checks->size()) return false;
+		}
+		else decoder->ParseRegion(&raw);
 		return decoder->m_nEventAsyncLoadWorldFinished == LoadSucceeded;
 	}
 	catch (...) { return false; }
 
-	void BlockRegion::ParseRegion(CParaFile* pFile)
+	void BlockRegion::ParseRegion(CParaFile* pFile, RawChecks* checks)
 	{
 		const uint32_t fileTypeId = !pFile->isEof() && pFile->getSize() >= 6 ? pFile->ReadDWORD() : 0;
 
 		if (fileTypeId == 0x626c6f63)
 		{
-			ParserFile(pFile);
+			ParserFile(pFile, checks);
 		}
 		else if (fileTypeId == 0x626c6f63 + 1)
 		{
@@ -1672,7 +1734,7 @@ namespace ParaEngine
 			{
 			case 0x0101:
 			case 0x0100:
-				ParserFile1_0(pFile);
+				ParserFile1_0(pFile, checks);
 				break;
 			default:
 				break;
@@ -1680,7 +1742,7 @@ namespace ParaEngine
 		}
 	}
 
-	void BlockRegion::ParserFile(CParaFile* pFile)
+	void BlockRegion::ParserFile(CParaFile* pFile, RawChecks* checks)
 	{
 		const auto remaining = [pFile] { return pFile->getSize() - pFile->getPos(); };
 		const auto readEncoded = [pFile](auto& value) {
@@ -1842,6 +1904,8 @@ namespace ParaEngine
 			uint16_t offset_x = (chunkX << 4);
 			int offset_y = chunkY * 16;
 			uint16_t offset_z = (chunkZ << 4);
+			const auto base = checks ? RegionBlockKey(offset_x, offset_y, offset_z) : 0u;
+			const bool inspect = checks && checks->sections.count(base);
 
 			if ((chunkId_and_dataMask & ChunkDataMask_HasCustomData) > 0)
 			{
@@ -1917,6 +1981,9 @@ namespace ParaEngine
 							pFile->read(&blockIndices[0], nBlockCount * sizeof(uint16_t));
 						}
 						if (std::any_of(blockIndices.begin(), blockIndices.end(), [cellLimit](uint16_t cell) { return cell >= cellLimit; })) return;
+						if (inspect)
+							for (auto cell : blockIndices)
+								if (!checks->Match(base | cell, nBlockID)) return;
 						if (m_pBlockWorld && nBlockCount > 0)
 						{
 							uint16_t mappedBlockID = m_pBlockWorld->RemapLoadedBlockId(nBlockID);
@@ -1963,6 +2030,9 @@ namespace ParaEngine
 				}
 
 				if (std::any_of(blockData.begin(), blockData.end(), [cellLimit](const auto& cell) { return cell.first >= cellLimit; })) return;
+				if (inspect)
+					for (const auto& cell : blockData)
+						if (!checks->Match(base | cell.first, cell.second)) return;
 				if (BlockChunk* pChunk = m_pBlockWorld ? GetChunk(chunkId, true) : nullptr)
 				{
 					pChunk->ReserveBlocks(pChunk->GetBlockCount() + blockCount);
@@ -2023,7 +2093,7 @@ namespace ParaEngine
 
 	}
 
-	void BlockRegion::ParserFile1_0(CParaFile* pFile)
+	void BlockRegion::ParserFile1_0(CParaFile* pFile, RawChecks* checks)
 	{
 		if (pFile->getSize() - pFile->getPos() < 8) return;
 		const auto uncompressedSize = pFile->ReadDWORD();
@@ -2032,7 +2102,7 @@ namespace ParaEngine
 		if (uncompressedSize < 8 || uncompressedSize > INT_MAX) return;
 		if (compressedSize == 0)
 		{
-			if (remaining == uncompressedSize) ParserFile(pFile);
+			if (remaining == uncompressedSize) ParserFile(pFile, checks);
 			return;
 		}
 		if (compressedSize != remaining) return;
@@ -2045,7 +2115,7 @@ namespace ParaEngine
 			reinterpret_cast<const Bytef*>(pFile->getPointer()), compressedSize) != Z_OK || size != uncompressedSize)
 			return;
 		CParaFile memFile(data.get(), static_cast<int>(size));
-		ParserFile(&memFile);
+		ParserFile(&memFile, checks);
 	}
 
 	bool BlockRegion::TryLoadFromFile(const char* filename)
@@ -2066,11 +2136,291 @@ namespace ParaEngine
 		return true;
 	}
 
+	// These checks run on physical bytes, including for regions never opened
+	// by the current client. Keep the vocabulary in sync with ReadRegionXml
+	// in RegionContainer.lua. No callback or access to a live world here.
+	static bool RegionNumber(const char* text, double& value)
+	{
+		if (!text || !*text) return false;
+		char* end;
+		value = std::strtod(text, &end);
+		return end != text && !*end && std::isfinite(value);
+	}
+
+	// Mirror the bounded octree grammar, without allocating a render tree.
+	static bool RegionVoxelNode(const char*& pos, unsigned depth)
+	{
+		if (*pos == '-') { ++pos; return true; }
+		if (*pos == '(')
+		{
+			if (!depth) return false;
+			++pos;
+			for (int i = 0; i < 8; ++i)
+				if (!RegionVoxelNode(pos, depth - 1)) return false;
+			if (*pos != ')') return false;
+			++pos;
+			return true;
+		}
+		for (int i = 0; i < 6; ++i)
+		{
+			if (!std::isxdigit(static_cast<unsigned char>(*pos))) return false;
+			++pos;
+		}
+		return true;
+	}
+
+	static bool ValidRegionVoxel(const std::string& bytes)
+	{
+		if (bytes.size() > 1800000 || (bytes.compare(0, 3, "v1:") && bytes.compare(0, 3, "v2:"))) return false;
+		const char* pos = bytes.c_str() + 3;
+		return RegionVoxelNode(pos, bytes[1] == '1' ? 6 : 9) && !*pos;
+	}
+
+	// Parse data only, never execute a script or instantiate a rail. The
+	// save format is Coaster.valid: indexed spans with two local frames.
+	static bool ValidRegionRails(const char* text)
+	{
+		using Type = NPL::NPLObjectBase;
+		auto spans = NPL::NPLHelper::StringToNPLTable(text);
+		if (spans.GetType() != Type::NPLObjectType_Table)
+		{
+			// An empty table is represented by a null proxy.
+			std::string compact(text);
+			compact.erase(std::remove_if(compact.begin(), compact.end(),
+				[](char c){ return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }), compact.end());
+			return compact == "{}" || compact == "{};";
+		}
+		if (spans.begin() != spans.end()) return false;
+		for (auto it = spans.index_begin(); it != spans.index_end(); ++it)
+		{
+			auto& span = it->second;
+			if (it->first < 0 || it->first >= 67108864 || span.GetType() != Type::NPLObjectType_Table ||
+				span["kind"].GetType() != Type::NPLObjectType_String) return false;
+			for (const char* label : {"prev", "next"})
+			{
+				auto& dir = span[label];
+				if (dir.GetType() != Type::NPLObjectType_Table) return false;
+				bool nonzero = false;
+				for (int i = 1; i <= 3; ++i)
+				{
+					if (dir[i].GetType() != Type::NPLObjectType_Number) return false;
+					double n = dir[i];
+					if (n != -1 && n != 0 && n != 1) return false;
+					if (n != 0) nonzero = true;
+				}
+				if (!nonzero) return false;
+			}
+			double v[24];
+			for (int i = 0; i < 24; ++i)
+			{
+				if (span[i+1].GetType() != Type::NPLObjectType_Number) return false;
+				v[i] = span[i+1];
+				if (!(std::abs(v[i]) <= 2)) return false;
+			}
+			auto dot = [&](int i, int j) { return v[i]*v[j]+v[i+1]*v[j+1]+v[i+2]*v[j+2]; };
+			const bool smooth = span["smooth"].GetType() == Type::NPLObjectType_Bool && bool(span["smooth"]);
+			for (int i = 3; i < 12; i += 3)
+				if (std::abs(dot(i,i)-1) > .002 || std::abs(dot(i+12,i+12)-1) > .002 ||
+					(!smooth && dot(i,i+12) <= 0)) return false;
+			const double length = std::sqrt(dot(0,0) + dot(12,12) - 2*dot(0,12));
+			if (!(length >= .00001 && length <= 1.8)) return false;
+			if (smooth && (dot(12,3)-dot(0,3) < -.0001 || dot(12,15)-dot(0,15) < -.0001)) return false;
+		}
+		return true;
+	}
+
+	template<typename Element>
+	static bool ValidRegionEntities(const Element* root, int key, const RegionXmlRules* rules, RegionBlockChecks* checks)
+	{
+		const char* rails = root->Attribute("railSpans");
+		if (rails && !ValidRegionRails(rails)) return false;
+		const auto* secret = root->Attribute("privateKey");
+		if (rules && !rules->privateKey.empty() && secret && rules->privateKey != secret) return false;
+		std::unordered_map<uint32_t, const Element*> fixed;
+		std::unordered_map<std::string, std::string> voxels;
+		for (auto* dict = root->FirstChildElement("voxelData"); dict; dict = dict->NextSiblingElement("voxelData"))
+		{
+			for (auto* entry = dict->FirstChildElement(); entry; entry = entry->NextSiblingElement())
+			{
+				const char* hash = entry->Attribute("hash");
+				const char* data = entry->GetText();
+				if (std::strcmp(entry->Value(), "voxel") || !hash || !data) return false;
+				std::string text(data);
+				text.erase(text.find_last_not_of(" \t\r\n") + 1);
+				if (StringHelper::md5(text) != hash || !voxels.emplace(hash, std::move(text)).second) return false;
+			}
+		}
+		for (auto* node = root->FirstChildElement(); node; node = node->NextSiblingElement())
+		{
+			if (!std::strcmp(node->Value(), "voxelData")) continue;
+			const char* name = node->Attribute("class");
+			if (std::strcmp(node->Value(), "entity") || !name || !name[std::strspn(name, " \t\r\n")]) return false;
+			bool block = false;
+			double id = 0;
+			const char* item = node->Attribute("item_id");
+			if (item && (!RegionNumber(item, id) || id != std::floor(id) || id < 0 || id > INT_MAX)) return false;
+			if (rules && (!rules->offline || rules->regional.count(name)))
+			{
+				auto cls = rules->regional.find(name);
+				if (cls == rules->regional.end()) return false;
+				auto mapped = rules->items.find(int(id));
+				if (mapped != rules->items.end())
+				{
+					cls = rules->regional.find(mapped->second);
+					if (cls == rules->regional.end()) return false;
+				}
+				name = cls->first.c_str();
+				block = cls->second;
+				if (block && id == 0)
+				{
+					auto def = rules->defaultIds.find(name);
+					if (def != rules->defaultIds.end()) id = def->second;
+				}
+				auto model = rules->blocks.find(int(id));
+				if (block && model != rules->blocks.end() && model->second != name) return false;
+			}
+			double x, y, z;
+			if (block || node->Attribute("bx") || node->Attribute("by") || node->Attribute("bz"))
+			{
+				if (!RegionNumber(node->Attribute("bx"), x) || !RegionNumber(node->Attribute("by"), y) ||
+					!RegionNumber(node->Attribute("bz"), z) || std::floor(x) != x || std::floor(y) != y || std::floor(z) != z ||
+					std::floor(x/512) != key % 64 || std::floor(z/512) != key / 64 || y < INT_MIN || y > INT_MAX) return false;
+				if (block)
+				{
+					if (!BlockConfig::IsBlockY(int(y)) || (rules->legacyHeight && (y < 0 || y > 255))) return false;
+					const auto pos = RegionBlockKey(int(x), int(y), int(z));
+					auto added = fixed.emplace(pos, node);
+					if (checks && added.second)
+					{
+						// EntityBlockBase:init requires this ID at the exact cell.
+						if (id <= 0 || id > UINT16_MAX) return false;
+						checks->emplace(pos, static_cast<uint16_t>(id));
+					}
+					if (!added.second)
+					{
+						if (std::strcmp(name, "EntityMovieClip")) return false;
+#ifdef USE_TINYXML2
+						tinyxml2::XMLPrinter before, after;
+#else
+						TiXmlPrinter before, after;
+#endif
+						added.first->second->Accept(&before);
+						node->Accept(&after);
+						if (std::strcmp(before.CStr(), after.CStr())) return false;
+					}
+				}
+			}
+			else if (!RegionNumber(node->Attribute("x"), x) || !RegionNumber(node->Attribute("y"), y) ||
+				!RegionNumber(node->Attribute("z"), z)) return false;
+
+			const auto* voxel = node->FirstChildElement("voxel");
+			const bool model = !std::strcmp(name, "EntityVoxelModel");
+			if (model && (!voxel || voxel->NextSiblingElement("voxel"))) return false;
+			for (; voxel; voxel = voxel->NextSiblingElement("voxel"))
+			{
+				const char* hash = voxel->Attribute("hash");
+				if (hash)
+				{
+					auto found = voxels.find(hash);
+					if (found == voxels.end() || (model && !ValidRegionVoxel(found->second))) return false;
+				}
+				else if (model)
+				{
+					std::string text = voxel->GetText() ? voxel->GetText() : "";
+					text.erase(text.find_last_not_of(" \t\r\n") + 1);
+					if (!ValidRegionVoxel(text)) return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	// Read the physical file, never an asset fallback. Publication compares
+	// the bytes about to be installed against this exact validated image.
+	bool BlockRegion::ReadRegionXml(const std::string& path, int size, std::string& bytes, int key,
+		const RegionXmlRules* rules, RegionBlockChecks* checks)
+	try
+	{
+		if (!ReadRegionBytes(path, size, bytes)) return false;
+
+		std::string decoded;
+		const bool packed = IsZipData(bytes.data(), bytes.size());
+		if (packed && !GetWorldXmlData(bytes.data(), bytes.size(), decoded)) return false;
+		const auto& xml = packed ? decoded : bytes;
+		if (xml.empty() || xml.find('\0') != std::string::npos) return false;
+#ifdef USE_TINYXML2
+		tinyxml2::XMLDocument doc;
+		doc.Parse(xml.c_str(), xml.size());
+		const auto* root = doc.RootElement();
+		if (doc.Error() || !root || std::strcmp(root->Name(), "entities")) return false;
+#else
+		TiXmlDocument doc;
+		const auto* tail = doc.Parse(xml.c_str(), nullptr, TIXML_ENCODING_UTF8);
+		const auto* root = doc.RootElement();
+		if (doc.Error() || (tail && *tail) || !root || std::strcmp(root->Value(), "entities")) return false;
+#endif
+		// Both parsers accept more than one top-level element. An empty
+		// entities root is legitimate when the last entity was removed.
+		for (const auto* node = doc.FirstChild(); node; node = node->NextSibling())
+			if (node != root && !node->ToComment() && !node->ToDeclaration()) return false;
+		// Text belongs inside an entity, never in place of the entity list.
+		// Keep extension elements (e.g. voxelData) and XML comments valid.
+		for (const auto* node = root->FirstChild(); node; node = node->NextSibling())
+		{
+			if (const auto* text = node->ToText())
+			{
+				const char* value = text->Value();
+				if (value[std::strspn(value, " \t\r\n")]) return false;
+			}
+			else if (!node->ToElement() && !node->ToComment()) return false;
+		}
+		return key < 0 || ValidRegionEntities(root, key, rules, checks);
+	}
+	catch (...) { return false; }
+
+	bool BlockRegion::ReadRegionPair(const std::string& xmlPath, int xmlSize, const std::string& rawPath, int rawSize,
+		int key, const RegionXmlRules* rules, std::string& xmlBytes, std::string& rawBytes)
+	{
+		xmlBytes.clear();
+		rawBytes.clear();
+		if (key < 0 || key >= 64 * 64 || (xmlPath.empty() && rawPath.empty())) return false;
+		RegionBlockChecks checks;
+		if (!xmlPath.empty() && !ReadRegionXml(xmlPath, xmlSize, xmlBytes, key, rules, &checks)) return false;
+		if (rawPath.empty()) return checks.empty();
+		return ReadRegionRaw(rawPath, rawSize, rawBytes, &checks, rules);
+	}
+
 	void BlockRegion::LoadFromFile(const char* sFilename)
 	try
 	{
 		m_cacheLoadedSurface = !sFilename || !*sFilename;
 		auto& info = m_pBlockWorld->GetWorldInfo();
+#ifndef NPLRUNTIME_SERVER
+		// The region-loaded callback otherwise turns an unreadable entity
+		// list into an editable empty one and overwrites it on the next save.
+		// Explicit imports have their own entity file and recovery checks.
+		if (m_cacheLoadedSurface)
+		{
+			const auto name = std::to_string(m_regionX) + "_" + std::to_string(m_regionZ) + ".region.xml";
+			for (bool staged : {true, false})
+			{
+				const auto path = CFileUtils::GetWritableFullPathForFilename(info.GetBlockGameSaveDir(staged) + name);
+				if (CFileUtils::IsDiskFileMissing(path.c_str())) continue;
+				std::string bytes;
+				if (!ReadRegionXml(path, CFileUtils::GetFileSize(path.c_str()), bytes))
+				{
+					// Require a fresh load after repair. An automatic RAW-only
+					// retry must not fall back to an older entity generation.
+					m_cacheLoadedSurface = false;
+					m_loadFailed = true;
+					m_nEventAsyncLoadWorldFinished = LoadError;
+					OUTPUT_LOG("error: preserving region with unreadable entity file %s\n", path.c_str());
+					return;
+				}
+				break;
+			}
+		}
+#endif
 		std::string fileName = m_cacheLoadedSurface ?
 			info.GetBlockRegionFileName(m_regionX, m_regionZ, true) : sFilename;
 		CParaFile tempFile, gameSaveFile;
@@ -2758,6 +3108,18 @@ namespace ParaEngine
 		return m_nChunksLoaded;
 	}
 
+	// The callback can nest another load or unload the original region.
+	// Restore only the thread-local owner, never a field on a stale region.
+	static thread_local BlockRegion* checkingEntities = nullptr;
+
+	HRESULT BlockRegion::RejectEntityLoad_s(BlockRegion* region)
+	{
+		if (region != checkingEntities) return E_FAIL;
+		region->m_loadFailed = true;
+		region->SetModified(false);
+		return S_OK;
+	}
+
 	void BlockRegion::OnLoadWorldFinished()
 	{
 		if (m_nEventAsyncLoadWorldFinished > 0)
@@ -2838,6 +3200,12 @@ namespace ParaEngine
 				m_pBlockWorld->SetVisibleChunkDirty(true);
 			}
 			m_nEventAsyncLoadWorldFinished = LoadIdle;
+			struct EntityLoadScope
+			{
+				BlockRegion* previous;
+				~EntityLoadScope() { checkingEntities = previous; }
+			} scope{checkingEntities};
+			checkingEntities = this;
 			m_pBlockWorld->OnLoadBlockRegion(GetRegionX(), GetRegionZ());
 		}
 	}
@@ -2989,6 +3357,7 @@ namespace ParaEngine
 		pClass->AddField("DeleteAllBlocks", FieldType_void, (void*)DeleteAllBlocks_s, NULL, NULL, "", bOverride);
 		pClass->AddField("IsRegionWriteOwner", FieldType_Bool, NULL, (void*)IsRegionWriteOwner_s, NULL, "", bOverride);
 		pClass->AddField("LoadFailed", FieldType_Bool, nullptr, (void*)HasLoadFailed_s, nullptr, nullptr, bOverride);
+		pClass->AddField("RejectEntityLoad", FieldType_void, (void*)RejectEntityLoad_s, nullptr, nullptr, nullptr, bOverride);
 		pClass->AddField("IsLocked", FieldType_Bool, (void*)SetLocked_s, (void*)IsLocked_s, NULL, NULL, bOverride);
 		pClass->AddField("ClearAllLight", FieldType_void, (void*)ClearAllLight_s, NULL, NULL, "", bOverride);
 		pClass->AddField("RefreshLightChunkColumns", FieldType_Vector3, (void*)RefreshLightChunkColumns_s, (void*)0, NULL, NULL, bOverride);

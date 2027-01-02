@@ -5,6 +5,7 @@
 #include "Core/ParaEngineAppBase.h"
 #include "Core/ParaWorldAsset.h"
 #include "BlockEngine/BlockWorld.h"
+#include "BlockEngine/BlockIndex.h"
 #include "BlockEngine/BlockRegion.h"
 #include "BlockEngine/AsyncWorldSave.h"
 #include "BlockEngine/RegionSaveSnapshot.h"
@@ -18,12 +19,14 @@
 #include "IO/AsyncWorldBackup.h"
 #include "IO/ZipWriter.h"
 #include "util/Log.h"
+#include "util/StringBuilder.h"
 #include "StringHelper.h"
 extern "C" {
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
 }
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -799,6 +802,38 @@ static void CheckAsyncJournal(const disk::path& profile)
 	using Tx = WorldSaveTransaction;
 	const char* dir = "worlds/AsyncJournal/";
 	const char* tag = "worlds/AsyncJournal/tag.xml";
+#ifdef _MSC_VER
+	// Both begin and ordinary work use CollectJournalWork. Hold a worker
+	// past result publication to exercise the gap before its handle signals.
+	struct ExitGate
+	{
+		std::atomic<bool>& entered;
+		std::atomic<bool>& release;
+		~ExitGate()
+		{
+			const auto start = GetTickCount64();
+			entered = true;
+			while (!release && GetTickCount64() - start < 250) Sleep(1);
+		}
+	};
+	std::atomic<bool> entered{false}, releaseExit{false};
+	Check(Tx::Begin(dir) && Tx::StartWork([&] {
+		thread_local ExitGate gate{entered, releaseExit};
+		return true;
+	}, false), "start journal exit guard");
+	const auto until = GetTickCount64() + 5000;
+	while (!entered && GetTickCount64() < until) Sleep(1);
+	const auto pollStart = std::chrono::steady_clock::now();
+	const int polled = Tx::PollWork(false);
+	const auto elapsed = std::chrono::steady_clock::now() - pollStart;
+	const bool retained = Tx::WorkPending();
+	releaseExit = true;
+	const int drained = Tx::PollWork(true);
+	std::printf("WORLD_SAVE_EXIT_POLL status=%d elapsed_ms=%.3f\n", polled,
+		std::chrono::duration<double, std::milli>(elapsed).count());
+	Check(entered && polled == 0 && retained && drained == 1 && Tx::Owns(dir) && Tx::Finish(false),
+		"nonblocking journal poll must not join a worker in thread teardown");
+#endif
 	// A single locked output must fail a grouped flush. The other files
 	// must all be recoverable even when their own flushes succeeded.
 	for (bool fail : {true, false})
@@ -830,6 +865,24 @@ static void CheckAsyncJournal(const disk::path& profile)
 			Check(ReadBytes((std::string(dir) + std::to_string(i) + ".xml").c_str()) == (fail ? "old" : "new"),
 				"all grouped output bytes");
 	}
+	const auto asyncRevision = profile / dir / "revision.xml";
+	for (const auto& value : std::vector<std::string>{"", "invalid", "7", "12\r\n", "9.1", std::string(64, '1')})
+	{
+		Put(asyncRevision, value.c_str());
+		Check(Tx::StartBegin(dir) && Tx::TakeOpenedRevision(dir).empty() && Tx::PollBegin(true) == 1,
+			"revision unavailable before lock handoff");
+		const auto expected = value == "7" || value == "12\r\n" ? value : std::string();
+		Check(Tx::TakeOpenedRevision("worlds/other/").empty() && Tx::Pause(true) &&
+			Tx::TakeOpenedRevision(dir).empty() && Tx::Pause(false) &&
+			Tx::TakeOpenedRevision(dir) == expected && Tx::TakeOpenedRevision(dir).empty() &&
+			Tx::Finish(false), "opening revision belongs to its unpaused owner and is consumed once");
+	}
+	Put(asyncRevision, "99");
+	const auto heldRevision = CreateFileW(asyncRevision.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+	Check(heldRevision != INVALID_HANDLE_VALUE && Tx::StartBegin(dir) && Tx::PollBegin(true) == 1 &&
+		Tx::TakeOpenedRevision(dir).empty() && Tx::Finish(false), "locked revision requires a fresh check");
+	CloseHandle(heldRevision);
+	disk::remove(asyncRevision);
 	Put(profile / tag, "original");
 	const auto owner = std::this_thread::get_id();
 	int rollbacks = 0;
@@ -852,8 +905,23 @@ static void CheckAsyncJournal(const disk::path& profile)
 	contender.join();
 	Check(blocked && Tx::PollBegin(true) == 1 && !Tx::WorkPending() && Tx::PollBegin(false) == -1 &&
 		Tx::Owns(dir) && Tx::Pause(true), "accept one async begin and pause before backup");
+	auto foreignBlocked = [&] {
+		bool denied = false;
+		std::thread writer([&] {
+			const auto alias = Path(profile / "worlds/ASYNCJOURNAL");
+			denied = Tx::IsReserved(alias) && !Tx::IsReserved("worlds/AsyncJournal2/") &&
+				!Tx::Begin(alias + "/sub") && !Tx::Protect("worlds/ASYNCJOURNAL/./tag.xml") &&
+				!CFileUtils::DeleteFile(tag) && !CFileUtils::OpenFile(tag, DiskFileMode::Write).IsValid() &&
+				Tx::Begin("worlds/AsyncJournal2/") && Tx::Protect("temp/settings.xml") &&
+				!Tx::Protect(tag) && Tx::Finish(false);
+		});
+		writer.join();
+		return denied;
+	};
+	Check(foreignBlocked(), "a paused journal still rejects unrelated NPL writers");
 	Check(guarded() && !Tx::StartWork({}, true) && !Tx::StartRollback() && Tx::Pause(false) && Tx::Owns(dir),
 		"paused world write guard");
+	Check(foreignBlocked(), "foreign writes remain blocked after the owner accepts its journal");
 	Tx::OnRollback(rollback);
 	// Keep the handoff open deterministically without relying on disk speed.
 	std::promise<void> release;
@@ -865,11 +933,12 @@ static void CheckAsyncJournal(const disk::path& profile)
 		return true;
 	}, false), "start journal work");
 	const bool protectedWorld = Tx::WorkPending() && Tx::PollBegin(false) == -1 && Tx::PollWork(false) == 0 && guarded() &&
-		!Tx::Pause(false) && !Tx::StartWork({}, true) && !Tx::StartRollback();
+		!Tx::Pause(false) && !Tx::StartWork({}, true) && !Tx::StartRollback() && foreignBlocked();
 	release.set_value();
 	Check(Tx::PollWork(true) == 1 && protectedWorld && !Tx::WorkPending() && Tx::Owns(dir) &&
 		ReadBytes(tag) == "staged", "handoff guards and owner resume");
-	Check(Tx::Finish(false) && rollbacks == 1 && restored == owner && ReadBytes(tag) == "original",
+	Check(Tx::Finish(false) && !Tx::IsReserved(dir) && !Tx::HasReservations() &&
+		rollbacks == 1 && restored == owner && ReadBytes(tag) == "original",
 		"cancel after successful staging");
 
 	for (bool raise : {false, true})
@@ -961,9 +1030,17 @@ static void CheckAsyncJournal(const disk::path& profile)
 	}
 	Check(dispatched && Tx::Recover(dir), "owner exit releases an uncollected begin for recovery");
 
+	Check(Tx::Begin(dir) && !Tx::Protect("worlds/") && Tx::Finish(false),
+		"the writer cannot remove an ancestor of its journal");
 	Check(Tx::Begin(dir), "begin async commit");
 	Tx::OnRollback(rollback);
-	Check(Tx::StartWork([=] { WriteFileBytes(tag, "published"); return true; }, true), "dispatch async seal");
+	bool detached = false;
+	Check(Tx::StartWork([=] { WriteFileBytes(tag, "published"); return true; }, true, [&](bool ok) {
+		detached = ok && std::this_thread::get_id() != owner && !Tx::Owns(dir) &&
+			!Tx::Protect(tag) && !Tx::Protect("worlds/AsyncJournal/cache.imp") &&
+			Tx::Protect("worlds/AsyncJournal/cache.region.imp") && foreignBlocked();
+		throw std::runtime_error("injected optional cache failure");
+	}), "dispatch async seal");
 	const auto start = GetTickCount64();
 	int result;
 	while ((result = Tx::PollWork(false)) == 0)
@@ -971,7 +1048,7 @@ static void CheckAsyncJournal(const disk::path& profile)
 		Check(GetTickCount64() - start < 20000, "async commit timeout");
 		Sleep(1);
 	}
-	Check(result == 1 && !Tx::Active() && !Tx::WorkPending() && rollbacks == 4 &&
+	Check(result == 1 && detached && !Tx::Active() && !Tx::WorkPending() && rollbacks == 4 &&
 		Tx::Recover(dir) && ReadBytes(tag) == "published", "successful async seal persists and releases the lock");
 	MeasureRollbackCallbacks(dir);
 }
@@ -1073,7 +1150,70 @@ static void CheckRegionBatches(const disk::path& profile)
 		if (file.path().filename().string().find(".pe-prep-") == 0 && disk::exists(file.path() / "63.raw"))
 			abandoned = file.path();
 	Check(!abandoned.empty(), "find unpublished RAW batch");
+	// Deny delete sharing on two files. The last unlocked RAW disappearing
+	// proves the initial pass hit both locks before either one is released.
+	auto waitRemoved = [](const disk::path& path, const char* message) {
+		const auto start = GetTickCount64();
+		while (disk::exists(path))
+		{
+			Check(GetTickCount64() - start < 5000, message);
+			Sleep(1);
+		}
+	};
+	const auto reused = abandoned / "0.raw", locked = abandoned / "1.raw";
+	const auto unrelated = parent / ".pe-prep-other-client" / "0.raw";
+	Put(unrelated, "other client");
+	const auto replacement = abandoned / "replacement.tmp";
+	Put(replacement, "replacement");
+	HANDLE blocked = CreateFileW(locked.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	HANDLE replaced = CreateFileW(reused.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	Check(blocked != INVALID_HANDLE_VALUE && replaced != INVALID_HANDLE_VALUE, "lock two unconsumed RAW files");
 	rollback();
+	waitRemoved(abandoned / "63.raw", "retire unlocked snapshots without waiting for locked RAW files");
+	Check(disk::exists(locked) && disk::exists(reused), "both injected sharing violations reached cleanup");
+	CloseHandle(replaced);
+	Check(MoveFileExW(replacement.c_str(), reused.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE,
+		"replace a locked name between delete attempts");
+	CloseHandle(blocked);
+	waitRemoved(locked, "retry locked RAW after the owner stopped polling");
+	Check(disk::exists(reused) && disk::file_size(reused) == 11 && disk::exists(unrelated),
+		"retry never removes a replacement at the same path or another client's batch");
+	disk::remove(reused);
+	waitRemoved(abandoned, "retry removal of the original empty directory");
+	disk::remove(unrelated);
+	disk::remove(unrelated.parent_path());
+
+	// Cancel immediately after dispatch, before polling a completed write.
+	// No subsequent save should be required to join the last writer.
+	DWORD handlesBefore = 0, handlesAfter = 0;
+	Check(GetProcessHandleCount(GetCurrentProcess(), &handlesBefore) != FALSE, "count handles before RAW cancellation");
+	const auto burst = GetTickCount64();
+	for (int i = 0; i < 16; ++i)
+	{
+		while (!AsyncWorldSave::Start(&blocks))
+		{
+			Check(GetTickCount64() - burst < 20000, "drain cancelled RAW batches under backpressure");
+			Sleep(1);
+		}
+		while (AsyncWorldSave::IsCapturing())
+			Check(AsyncWorldSave::Poll() >= 0, "dispatch snapshot writer before cancellation");
+		AsyncWorldSave::Release();
+	}
+	int idle = 0;
+	while (idle < 3)
+	{
+		bool found = false;
+		for (const auto& file : disk::directory_iterator(parent))
+			if (file.path().filename().string().find(".pe-prep-") == 0) found = true;
+		Check(GetProcessHandleCount(GetCurrentProcess(), &handlesAfter) != FALSE, "count handles after RAW cancellation");
+		idle = !found && handlesAfter <= handlesBefore + 4 ? idle + 1 : 0;
+		Check(GetTickCount64() - burst < 20000, "join cancelled RAW writers and retire their private files");
+		Sleep(5);
+	}
+	Check(blocks.region.IsModified() && !disk::exists(profile / raw(0)),
+		"cancelled RAW writes leave live data dirty and publish nothing");
 	std::vector<std::string> expected;
 	for (bool deferred : {false, true})
 	{
@@ -1125,9 +1265,45 @@ static void CheckRegionBatches(const disk::path& profile)
 			deferred ? "worker" : "synchronous", count, calls, peak, total, wall);
 		rollback();
 	}
+	int step;
+	// New NPL brackets object traversal. Even a native-only edit in that
+	// interval invalidates the object snapshot, including a newly dirty key.
+	prepare();
+	auto* late = blocks.GetRegion(count - 1, 0);
+	late->SetModified(false);
+	Check(AsyncWorldSave::SnapshotRegions(false) == 1 && AsyncWorldSave::StepRegions() < 0,
+		"object traversal must finish before RAW capture");
+	late->SetModified(true);
+	Check(AsyncWorldSave::SnapshotRegions(true) == -2 && !AsyncWorldSave::Publish(false),
+		"dirty set changed during object traversal");
+	rollback();
+
+	prepare();
+	late->SetModified(false);
+	Check(AsyncWorldSave::SnapshotRegions(false) == 1 && AsyncWorldSave::SnapshotRegions(true) == 1,
+		"freeze the exact set of object-matched RAW versions");
+	blocks.region.SetChunkColumnTimeStamp(0, 0, 78);
+	late->SetModified(true);
+	while ((step = AsyncWorldSave::StepRegions()) == 0) {}
+	Check(step == 2 && Tx::PollWork(true) == 1, "write frozen RAW versions");
+	while ((step = AsyncWorldSave::StepRegions()) == 0) {}
+	Check(step == 1 && AsyncWorldSave::Publish(false) && Tx::PollWork(true) == 1 &&
+		ReadBytes(raw(0).c_str()) == expected[0] && !disk::exists(profile / raw(count - 1)) &&
+		blocks.region.IsModified() && late->IsModified() && blocks.cached == count - 2,
+		"preserve the old bytes and defer both later edits");
+	rollback();
+
+	prepare();
+	blocks.region.SetChunkColumnTimeStamp(0, 0, 79); // preparation is too old
+	Check(AsyncWorldSave::SnapshotRegions(false) == 1 && AsyncWorldSave::SnapshotRegions(true) == 1,
+		"snapshot after an edit during preparation");
+	blocks.region.SetChunkColumnTimeStamp(0, 0, 80);
+	Check(AsyncWorldSave::StepRegions() == -2 && !AsyncWorldSave::Publish(false),
+		"missing generation must retry instead of capturing newer RAW");
+	rollback();
+
 	prepare();
 	blocks.region.SetChunkColumnTimeStamp(0, 0, 81);
-	int step;
 	while ((step = AsyncWorldSave::StepRegions()) == 0) {}
 	Check(step == 2 && Tx::PollWork(true) == 1, "recapture edited RAW on worker path");
 	BlockRegion decoded(0, 0, &blocks);
@@ -1162,17 +1338,28 @@ static void CheckRegionBatches(const disk::path& profile)
 		"partial batch restored previous files and retained edits");
 }
 
+// A dropped item is regional but does not require a matching block in the
+// empty terrain used by these fixtures. Keep its coordinates in the named file.
+static std::string RegionItemXml(size_t rx, size_t rz, const std::string& name)
+{
+	return "<entities><entity class=\"EntityItem\" bx=\"" + std::to_string(rx * 512 + 1) +
+		"\" by=\"64\" bz=\"" + std::to_string(rz * 512 + 1) + "\" name=\"" + name +
+		"\"><itemstack id=\"1\" count=\"1\"/></entity></entities>";
+}
+
 static void CheckRegionLoadFailures(const disk::path& profile)
 {
 	const char* file = "worlds/BadRegion/blockWorld.lastsave/0_0.raw";
 	const char* saved = "worlds/BadRegion/blockWorld/0_0.raw";
 	const char* stagedEntities = "worlds/BadRegion/blockWorld.lastsave/0_0.region.xml";
 	const char* savedEntities = "worlds/BadRegion/blockWorld/0_0.region.xml";
+	const auto newer = RegionItemXml(0, 0, "staged");
+	const auto previous = RegionItemXml(0, 0, "saved");
 	for (bool async : {false, true})
 	{
 		// The reopen at the end of each pass publishes the repaired pair.
-		Put(profile / stagedEntities, "<staged/>");
-		Put(profile / savedEntities, "<saved/>");
+		Put(profile / stagedEntities, newer.c_str());
+		Put(profile / savedEntities, previous.c_str());
 		Put(profile / saved, "installed");
 		AsyncSaveTestWorld blocks;
 		blocks.GetWorldInfo().ResetWorldName("worlds/BadRegion/worldconfig.txt");
@@ -1190,18 +1377,49 @@ static void CheckRegionLoadFailures(const disk::path& profile)
 			blocks.GetNumOfLockedBlockRegion() == 0, "reject invalid RAW without consuming a loader slot");
 		region.SetModified();
 		region.SaveToFile();
-		blocks.AddRegions(2);
+		blocks.AddRegions(3);
 		auto& healthy = *blocks.extra.front();
 		healthy.SetModified();
 		healthy.SetChunkColumnTimeStamp(0, 0, async ? 24 : 23);
+		// Clean region 2 was loaded successfully before its quick save was
+		// damaged. Saving region 1 must not publish either half of pair 2.
+		const auto stagedRaw = "worlds/BadRegion/blockWorld.lastsave/2_0.raw";
+		const auto savedRaw = "worlds/BadRegion/blockWorld/2_0.raw";
+		const auto stagedXml = "worlds/BadRegion/blockWorld.lastsave/2_0.region.xml";
+		const auto savedXml = "worlds/BadRegion/blockWorld/2_0.region.xml";
+		const auto previousLoaded = RegionItemXml(2, 0, "saved");
+		const auto newerLoaded = RegionItemXml(2, 0, "staged");
+		Put(profile / savedXml, previousLoaded.c_str());
+		Put(profile / stagedXml, newerLoaded.c_str());
+		BlockRegion seed(2, 0, &blocks);
+		seed.SetModified();
+		seed.SetChunkColumnTimeStamp(0, 0, 17);
+		seed.SaveToFile(savedRaw);
+		const auto before = ReadBytes(savedRaw);
+		seed.SetModified();
+		seed.SetChunkColumnTimeStamp(0, 0, 31);
+		seed.SaveToFile(stagedRaw);
+		const auto intact = ReadBytes(stagedRaw);
+		auto& loaded = *blocks.extra.back();
+		blocks.SetUseAsyncLoadWorld(false);
+		loaded.Load();
+		Check(!loaded.IsLoading() && !loaded.HasLoadFailed() && !loaded.IsModified() &&
+			loaded.GetChunkColumnTimeStamp(0, 0) == 31 && intact != before,
+			"load the newer RAW before damaging its on-disk copy");
+		auto damaged = intact;
+		if (async) damaged[0] ^= 0x40; // same length, invalid magic
+		else damaged.resize(6);
+		WriteFileBytes(stagedRaw, damaged);
 		// After a restart the failed region may not have been visited. Its
 		// staging pair must stay out of publication, even if XML is seen first.
 		const auto unseen = "worlds/BadRegion/blockWorld.lastsave/3_4.raw";
 		const auto committed = "worlds/BadRegion/blockWorld/3_4.raw";
 		const auto xml = "worlds/BadRegion/blockWorld/3_4.region.xml";
 		Put(profile / committed, "original");
-		Put(profile / xml, "original entities");
-		Put(profile / "worlds/BadRegion/blockWorld.lastsave/3_4.region.xml", "stale entities");
+		const auto previousUnseen = RegionItemXml(3, 4, "saved");
+		const auto newerUnseen = RegionItemXml(3, 4, "staged");
+		Put(profile / xml, previousUnseen.c_str());
+		Put(profile / "worlds/BadRegion/blockWorld.lastsave/3_4.region.xml", newerUnseen.c_str());
 		WriteFileBytes(unseen, std::string("colb\0\0\0\0\4\0\0\x40", 12));
 		if (async)
 		{
@@ -1218,21 +1436,27 @@ static void CheckRegionLoadFailures(const disk::path& profile)
 			AsyncWorldSave::Release();
 		}
 		else Check(blocks.SaveToFile(true) && blocks.SaveToFile(false), "publish healthy neighbor");
-		Check(!region.IsModified() && !healthy.IsModified() && blocks.GetNumOfFailedBlockRegion() == 2 &&
-			ReadBytes(committed) == "original" && ReadBytes(xml) == "original entities" &&
+		Check(!loaded.IsModified() && blocks.FailedRegionFiles()[2] && ReadBytes(savedRaw) == before &&
+			ReadBytes(savedXml) == previousLoaded && ReadBytes(stagedRaw) == damaged && ReadBytes(stagedXml) == newerLoaded,
+			"damage after load preserves the committed pair and both quick-save files");
+		Check(!region.IsModified() && !healthy.IsModified() && blocks.GetNumOfFailedBlockRegion() == 3 &&
+			ReadBytes(committed) == "original" && ReadBytes(xml) == previousUnseen &&
 			ReadBytes(file) == "broken" && ReadBytes(saved) == "installed" &&
-			ReadBytes(stagedEntities) == "<staged/>" && ReadBytes(savedEntities) == "<saved/>",
+			ReadBytes(stagedEntities) == newer && ReadBytes(savedEntities) == previous,
 			"failed load protects both RAW and entity copies");
 		const auto good = ReadBytes("worlds/BadRegion/blockWorld/1_0.raw");
 		WriteFileBytes(file, good);
 		blocks.SetUseAsyncLoadWorld(false);
-		Check(region.RetryLoad() && !region.IsLocked() && blocks.GetNumOfFailedBlockRegion() == 1 &&
+		Check(region.RetryLoad() && !region.IsLocked() && blocks.GetNumOfFailedBlockRegion() == 2 &&
 			region.GetChunkColumnTimeStamp(0, 0) == (async ? 24 : 23), "retry reads repaired file");
 		WriteFileBytes(unseen, good);
+		WriteFileBytes(stagedRaw, intact);
 		AsyncSaveTestWorld reopened;
 		reopened.GetWorldInfo().ResetWorldName("worlds/BadRegion/worldconfig.txt");
 		Check(reopened.SaveToFile(false) && !reopened.GetNumOfFailedBlockRegion() && ReadBytes(committed) == good &&
-			ReadBytes(xml) == "stale entities", "reopen publishes valid unvisited quick saves");
+			ReadBytes(xml) == newerUnseen, "reopen publishes valid unvisited quick saves");
+		Check(ReadBytes(savedRaw) == intact && ReadBytes(savedXml) == newerLoaded,
+			"reopen after repair publishes a valid RAW with no chunks and its matching XML");
 	}
 
 	AsyncSaveTestWorld blocks;
@@ -1336,6 +1560,470 @@ static void CheckRegionLoadFailures(const disk::path& profile)
 	AsyncWorldSave::Release();
 }
 
+// No region XML in this world. Verify the actual archived bytes and prove
+// that a failed selection leaves the last usable ZIP available for recovery.
+static void CheckTerrainOnlyBackup(const disk::path& profile, const std::string& oldRaw, const std::string& newRaw)
+{
+	using Tx = WorldSaveTransaction;
+	const std::string dir = "worlds/TerrainOnly/";
+	const auto full = dir + "blockWorld/", stage = dir + "blockWorld.lastsave/";
+	disk::create_directories(profile / full);
+	disk::create_directories(profile / stage);
+	const auto zip = Path(profile / "terrain-only.zip");
+	auto backup = [&] {
+		Check(Tx::Begin(dir) && AsyncWorldBackup::StartChecked(dir, "TerrainOnly", zip, false,
+			std::make_shared<RegionXmlRules>()), "start terrain-only backup");
+		int status = 0;
+		for (int i = 0; i < 5000 && status >= 0 && status < 100; ++i)
+		{
+			status = AsyncWorldBackup::Poll();
+			if (status >= 0 && status < 100) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		AsyncWorldBackup::Release();
+		Check(Tx::Finish(status == 100) && (status == 100 || status < 0), "finish terrain-only backup");
+		return status == 100;
+	};
+	auto verify = [&](const char* name, const std::string& bytes, bool expectCache) {
+		auto* manager = CFileManager::GetInstance();
+		Check(manager->OpenArchive(zip), "mount terrain-only backup");
+		const std::string root = "TerrainOnly/blockWorld.lastsave/";
+		CParaFile entry;
+		const bool matched = entry.OpenFile((root + name).c_str()) && entry.getSize() == bytes.size() &&
+			std::string(entry.getBuffer(), entry.getSize()) == bytes;
+		entry.close();
+		const bool cache = manager->DoesFileExist((root + "0_0.region.imp").c_str());
+		const bool duplicate = manager->DoesFileExist((root +
+			(std::string(name) == "0_0.raw" ? "Old_House_0_0.raw" : "0_0.raw")).c_str());
+		manager->CloseArchive(zip);
+		Check(matched && !duplicate && cache == expectCache, "one verified terrain generation and its cache");
+	};
+	const auto original = full + "0_0.raw", quick = stage + "0_0.raw", legacy = full + "Old_House_0_0.raw";
+	const auto cache = stage + "0_0.region.imp";
+	const auto truncated = newRaw.substr(0, newRaw.size() - 1);
+	WriteFileBytes(original.c_str(), oldRaw);
+	Check(backup(), "published terrain alone needs no XML");
+	verify("0_0.raw", oldRaw, false);
+	WriteFileBytes(quick.c_str(), truncated);
+	WriteFileBytes(cache.c_str(), "new cache");
+	Check(backup(), "fall back to published terrain without XML");
+	verify("0_0.raw", oldRaw, false);
+	Check(ReadBytes(original.c_str()) == oldRaw && ReadBytes(quick.c_str()) == truncated &&
+		ReadBytes(cache.c_str()) == "new cache", "a backup must not repair source files in place");
+	disk::rename(profile / original, profile / legacy);
+	Check(backup(), "restore legacy terrain name on fallback");
+	verify("Old_House_0_0.raw", oldRaw, false);
+
+	const auto previous = ReadBytes(zip.c_str());
+	auto reject = [&](const char* reason) {
+		Check(!backup() && ReadBytes(zip.c_str()) == previous, reason);
+	};
+	WriteFileBytes(original.c_str(), newRaw);
+	reject("ambiguous published terrain");
+	disk::remove(profile / original);
+	disk::remove(profile / legacy);
+	reject("truncated staged terrain without a fallback");
+	Put(profile / quick, "");
+	reject("zero-byte terrain is not an empty region");
+	WriteFileBytes(quick.c_str(), truncated);
+	auto invalid = oldRaw;
+	invalid[0] = 0; // intact length, invalid RAW magic
+	WriteFileBytes(original.c_str(), invalid);
+	reject("both terrain generations invalid");
+	disk::remove(profile / quick);
+	reject("invalid published terrain alone");
+	WriteFileBytes(quick.c_str(), newRaw);
+	WriteFileBytes((stage + "Old_House_0_0.raw").c_str(), oldRaw);
+	reject("ambiguous staged terrain");
+	disk::remove(profile / stage / "Old_House_0_0.raw");
+	Check(backup(), "a valid staged repair supersedes corrupt terrain");
+	verify("0_0.raw", newRaw, true);
+	disk::remove(profile / original);
+	Check(backup(), "new terrain without a published copy");
+	verify("0_0.raw", newRaw, true);
+}
+
+static void CheckRegionXmlPublication(const disk::path& profile)
+{
+	using Tx = WorldSaveTransaction;
+	const char* dir = "worlds/RegionXml/";
+	const char* config = "worlds/RegionXml/worldconfig.txt";
+	const auto stage = std::string(dir) + "blockWorld.lastsave/";
+	const auto full = std::string(dir) + "blockWorld/";
+	const auto previous = [](size_t x) { return RegionItemXml(x, 0, "saved"); };
+	const auto valid = [](size_t x) {
+		return "<?xml version=\"1.0\"?>\n" + RegionItemXml(x, 0, "a &amp; b") + "\n";
+	};
+	const std::string broken = "<entities><entity></entities>";
+	// Region 0 is already loaded. Each following sample has an unvisited
+	// region of its own, so no NPL load callback can flag it before publication.
+	struct Sample { bool valid; std::string xml; bool paired = true; };
+	std::vector<Sample> samples = {{false, broken}, {true, valid(1)}, {false, ""}};
+	std::string zip, pkg, badZip, badPkg;
+	Check(AsyncWorldBackup::EncodeXml(valid(samples.size()), zip) &&
+		AsyncWorldBackup::EncodePrivateXml(valid(samples.size() + 1), pkg) &&
+		AsyncWorldBackup::EncodeXml(broken, badZip) && AsyncWorldBackup::EncodePrivateXml(broken, badPkg),
+		"encode public and private region fixtures");
+	samples.push_back({true, zip});
+	samples.push_back({true, pkg});
+	// Use coordinate-independent content so a wrong-region check cannot
+	// accidentally hide a regression in the archive validation.
+	std::string crcMismatch, invalidPkg;
+	Check(AsyncWorldBackup::EncodeXml("<entities/>", crcMismatch) &&
+		AsyncWorldBackup::EncodePrivateXml("<entities/>", invalidPkg) && invalidPkg.size() > 24,
+		"encode region archives for corruption checks");
+	// Keep both ZIP header CRCs consistent with each other, but incorrect
+	// for the decoded XML. A parser-only check would accept this file.
+	const auto central = crcMismatch.rfind("PK\001\002");
+	Check(central != std::string::npos && central + 16 < crcMismatch.size(), "locate ZIP directory");
+	crcMismatch[14] ^= 1;
+	crcMismatch[central + 16] ^= 1;
+	invalidPkg[24] = char(0xff); // comment length outside the archive
+	samples.insert(samples.end(), {
+		{false, "<entities><entity/>"}, {false, "<entity/>"},
+		{false, "<entities/>trailing"}, {false, "<entities/><entities/>"},
+		{false, std::string("<entities/>") + '\0' + "tail"}, {false, badZip}, {false, badPkg},
+		{false, zip.substr(0, zip.size() / 2)}, {false, pkg.substr(0, pkg.size() / 2)},
+		{true, "<entities/>", false}, {false, "not XML", false},
+		{false, crcMismatch}, {false, invalidPkg}, {true, "<entities><voxelData/></entities>"},
+		{false, "<entities>garbage</entities>"}, {true, "<entities>\n <!-- empty -->\n</entities>"},
+		{false, "<entities><entity/></entities>"},
+		{false, "<entities><unexpected/></entities>"},
+		{false, "<entities railSpans=\"false\"/>"}, {false, "<entities railSpans=\"{[0]={}}\"/>"},
+		{true, "<entities railSpans=\"{}\"/>"},
+		{false, "<entities><entity class=\"EntityItem\" by=\"64\" bz=\"1\"/></entities>"},
+		{false, RegionItemXml(0, 0, "wrong X")}, {false, "<entities><unexpected/></entities>", false}
+	});
+	samples.push_back({false, RegionItemXml(samples.size(), 1, "wrong Z")});
+	// Well-formed files that cannot be loaded must not replace good data,
+	// even when the first entity is valid, or the archive checksum matches.
+	auto partial = valid(samples.size());
+	partial.insert(partial.find("</entities>"), "<entity/>");
+	samples.push_back({false, partial});
+	const std::string type = "class=\"EntityItem\"";
+	for (const auto replacement : {"", "class=\"\""})
+	{
+		auto xml = valid(samples.size());
+		xml.replace(xml.find(type), type.size(), replacement);
+		samples.push_back({false, xml});
+	}
+	std::string missingClass, unknownNode;
+	Check(AsyncWorldBackup::EncodeXml("<entities><entity/></entities>", missingClass) &&
+		AsyncWorldBackup::EncodePrivateXml("<entities><unexpected/></entities>", unknownNode),
+		"encode well-formed but incomplete entity lists");
+	samples.push_back({false, missingClass});
+	samples.push_back({false, unknownNode});
+	samples.push_back({true, valid(samples.size())});
+	disk::create_directories(profile / stage);
+	disk::create_directories(profile / full);
+	for (bool async : {false, true})
+	{
+		AsyncSaveTestWorld blocks;
+		blocks.GetWorldInfo().ResetWorldName(config);
+		auto makeRaw = [&](int stamp) {
+			blocks.region.SetModified(true);
+			blocks.region.SetChunkColumnTimeStamp(0, 0, stamp);
+			blocks.region.SaveToFile();
+			Check(!blocks.region.IsModified(), "save XML test terrain");
+			return ReadBytes((stage + "0_0.raw").c_str());
+		};
+		const auto oldRaw = makeRaw(17);
+		const auto newRaw = makeRaw(31);
+		Check(oldRaw != newRaw, "distinct valid terrain generations");
+		if (!async) CheckTerrainOnlyBackup(profile, oldRaw, newRaw);
+		// On initial load a broken entity file must not reach OnLoadBlockRegion:
+		// the script would otherwise serialize an empty region over the source.
+		for (bool staged : {true, false})
+		{
+			const auto folder = std::string("worlds/") + (staged ? "InvalidQuickXml/" : "InvalidPublishedXml/");
+			const auto xml = folder + (staged ? "blockWorld.lastsave/" : "blockWorld/") + "0_0.region.xml";
+			disk::create_directories(profile / folder / "blockWorld.lastsave");
+			disk::create_directories(profile / folder / "blockWorld");
+			WriteFileBytes(xml.c_str(), staged ? broken : crcMismatch);
+			WriteFileBytes((folder + "blockWorld.lastsave/0_0.raw").c_str(), newRaw);
+			if (staged) WriteFileBytes((folder + "blockWorld/0_0.region.xml").c_str(), previous(0));
+			AsyncSaveTestWorld loading;
+			loading.GetWorldInfo().ResetWorldName((folder + "worldconfig.txt").c_str());
+			loading.SetIsServerWorld(false);
+			loading.SetUseAsyncLoadWorld(async);
+			loading.region.Load();
+			for (int i = 0; i < 3000 && !loading.region.CanUnload(); ++i)
+			{
+				Sleep(1);
+				loading.region.OnFrameMove();
+			}
+			Check(loading.region.HasLoadFailed() && loading.region.IsLocked() && loading.region.CanUnload() &&
+				!loading.region.IsModified() && !loading.region.CanClear() && !loading.GetNumOfLockedBlockRegion(),
+				"quarantine failed XML loads without consuming a loader slot");
+			Check(loading.SaveToFile(false) && loading.GetNumOfFailedBlockRegion() == 1 &&
+				ReadBytes(xml.c_str()) == (staged ? broken : crcMismatch) &&
+				(!staged || ReadBytes((folder + "blockWorld/0_0.region.xml").c_str()) == previous(0)),
+				"a full save preserves the failed load and the previous published XML");
+		}
+		for (size_t i = 0; i < samples.size(); ++i)
+		{
+			Check(!i || !blocks.GetRegion(static_cast<uint16_t>(i), 0), "publish without first loading the region");
+			const auto stem = std::to_string(i) + "_0";
+			if (samples[i].paired)
+			{
+				WriteFileBytes((full + stem + ".raw").c_str(), oldRaw);
+				WriteFileBytes((stage + stem + ".raw").c_str(), newRaw);
+			}
+			WriteFileBytes((full + stem + ".region.xml").c_str(), previous(i));
+			WriteFileBytes((stage + stem + ".region.xml").c_str(), samples[i].xml);
+		}
+		if (async)
+		{
+			Check(AsyncWorldSave::Start(&blocks), "prepare region XML publication");
+			WaitForSnapshot();
+			Check(AsyncWorldSave::Arm(&blocks) && Tx::Begin(dir) && AsyncWorldSave::Publish(true) &&
+				Tx::PollWork(true) == 1 && AsyncWorldSave::Seal() && Tx::PollWork(true) == 1,
+				"worker publishes healthy neighbors of corrupt region XML");
+			AsyncWorldSave::Release();
+		}
+		else Check(blocks.SaveToFile(false), "publish healthy neighbors of corrupt region XML");
+		const auto failed = blocks.FailedRegionFiles();
+		for (size_t i = 0; i < samples.size(); ++i)
+		{
+			const auto& sample = samples[i];
+			const auto stem = std::to_string(i) + "_0";
+			const auto xml = stem + ".region.xml";
+			Check(failed[i] == !sample.valid, ("unexpected publication status for " + xml).c_str());
+			Check(ReadBytes((full + xml).c_str()) == (sample.valid ? sample.xml : previous(i)),
+				"only valid region XML may replace the committed copy");
+			Check(sample.xml.empty() ? disk::file_size(profile / stage / xml) == 0 :
+				ReadBytes((stage + xml).c_str()) == sample.xml, "retain original staged XML for repair");
+			if (sample.paired)
+				Check(ReadBytes((full + stem + ".raw").c_str()) == (sample.valid ? newRaw : oldRaw) &&
+					ReadBytes((stage + stem + ".raw").c_str()) == newRaw, "preserve RAW and XML as one generation");
+			if (!sample.valid) WriteFileBytes((stage + xml).c_str(), valid(i));
+		}
+		AsyncSaveTestWorld reopened;
+		reopened.GetWorldInfo().ResetWorldName(config);
+		Check(reopened.SaveToFile(false) && !reopened.GetNumOfFailedBlockRegion(), "reopen after XML repair");
+		for (size_t i = 0; i < samples.size(); ++i)
+		{
+			if (samples[i].valid) continue;
+			const auto stem = std::to_string(i) + "_0";
+			Check(ReadBytes((full + stem + ".region.xml").c_str()) == valid(i) &&
+				(!samples[i].paired || ReadBytes((full + stem + ".raw").c_str()) == newRaw),
+				"repair publishes each rejected XML with its retained terrain");
+		}
+	}
+}
+
+static void CheckRegionPairPublication(const disk::path& profile)
+{
+	using Tx = WorldSaveTransaction;
+	auto rules = std::make_shared<RegionXmlRules>();
+	rules->regional["EntityCode"] = true;
+	rules->blocks[219] = "EntityCode";
+	rules->remap[722] = 219;
+	// /copyregion shifts XML coordinates but copies the RAW as-is. Keep
+	// the original region stamp, and use a nontrivial local cell in both.
+	auto terrain = [](uint16_t id, int16_t y, bool grouped = false) {
+		CParaFile file;
+		Check(file.OpenFile("<memory>", false), "create region pair terrain");
+		if (grouped)
+			file.WriteDWORD(0x626c6f63); // legacy header
+		else
+		{
+			file.WriteDWORD(0x626c6f64);
+			file.WriteWORD(0x0101);
+			file.WriteDWORD(20); // two header fields and one single-cell chunk
+			file.WriteDWORD(0);
+		}
+		file.WriteDWORD((37u << 16) | 37u);
+		file.WriteDWORD(4);
+		const auto chunk = CalcPackedChunkID(265, y, 260);
+		const auto cell = CalcPackedBlockID(265, y, 260);
+		if (grouped)
+		{
+			file.WriteDWORD(chunk | ChunkDataMask_HasCustomData);
+			file.WriteEncodedUInt(1);
+			file.WriteEncodedUInt(ChunkCustomDataType_Blocks);
+			file.WriteEncodedUInt(id);
+			file.WriteEncodedUInt(1);
+			file.WriteWORD(cell);
+		}
+		else
+		{
+			file.WriteDWORD(chunk);
+			file.WriteDWORD(1);
+			file.WriteWORD(cell);
+			file.WriteWORD(id);
+		}
+		const auto* bytes = static_cast<StringBuilder*>(file.GetHandlePtr());
+		return std::string(bytes->c_str(), bytes->size());
+	};
+	auto xml = [](int x, int y, int dx = 0, const char* text = "edited") {
+		return "<entities><entity class=\"EntityCode\" item_id=\"219\" bx=\"" +
+			std::to_string(x * 512 + 265 + dx) + "\" by=\"" + std::to_string(y) +
+			"\" bz=\"20740\"><cmd>" + text + "</cmd></entity></entities>";
+	};
+	const auto saved = terrain(219, 13), other = terrain(228, 13), grouped = terrain(219, 13, true);
+	const auto negative = terrain(219, -17), high = terrain(219, 9000);
+	std::string zipped;
+	Check(AsyncWorldBackup::EncodeXml(xml(42, 13, 1), zipped), "pack displaced code block");
+	// Empty strings indicate absent files. Cases 43-46 change just one
+	// member, including both identical and missing copies of its companion.
+	struct Sample { int x; bool valid; std::string beforeRaw, beforeXml, stagedRaw, stagedXml; };
+	const std::vector<Sample> samples{
+		{40, true,  saved, xml(40, 13, 0, "old"), grouped, xml(40, 13)},
+		{41, false, saved, xml(41, 13, 0, "old"), other, xml(41, 13)},
+		{42, false, saved, xml(42, 13), grouped, zipped},
+		{43, false, saved, xml(43, 13), other, xml(43, 13)},
+		{44, false, saved, xml(44, 13), other, {}},
+		{45, false, saved, xml(45, 13), {}, xml(45, 9001)},
+		{46, true,  saved, xml(46, 13, 0, "old"), {}, xml(46, 13)},
+		{47, false, {}, "<entities/>", {}, xml(47, 13)},
+		{48, true,  saved, xml(48, 13), negative, xml(48, -17)},
+		{49, true,  saved, xml(49, 13), high, xml(49, 9000)},
+		{50, false, saved, xml(50, 13), saved, xml(50, 14)},
+		{51, true,  saved, xml(51, 13, 0, "old"), terrain(722, 13), xml(51, 13)},
+	};
+	for (bool async : {false, true})
+	{
+		const std::string dir = async ? "worlds/PairWorker/" : "worlds/PairSync/";
+		const auto stage = dir + "blockWorld.lastsave/", full = dir + "blockWorld/";
+		disk::create_directories(profile / stage);
+		disk::create_directories(profile / full);
+		AsyncSaveTestWorld blocks;
+		blocks.GetWorldInfo().ResetWorldName((dir + "worldconfig.txt").c_str());
+		for (const auto& row : samples)
+		{
+			const auto stem = std::to_string(row.x) + "_40";
+			Check(!blocks.GetRegion(static_cast<uint16_t>(row.x), 40), "pair check must cover unvisited terrain");
+			if (!row.beforeRaw.empty()) WriteFileBytes((full + stem + ".raw").c_str(), row.beforeRaw);
+			WriteFileBytes((full + stem + ".region.xml").c_str(), row.beforeXml);
+			if (!row.stagedRaw.empty()) WriteFileBytes((stage + stem + ".raw").c_str(), row.stagedRaw);
+			if (!row.stagedXml.empty()) WriteFileBytes((stage + stem + ".region.xml").c_str(), row.stagedXml);
+		}
+		auto accepts = [&](int x, const RegionXmlRules& snapshot) {
+			const auto base = CFileUtils::GetWritableFullPathForFilename(stage + std::to_string(x) + "_40");
+			const auto entities = base + ".region.xml", raw = base + ".raw";
+			std::string xmlBytes, rawBytes;
+			return BlockRegion::ReadRegionPair(entities, CFileUtils::GetFileSize(entities.c_str()),
+				raw, CFileUtils::GetFileSize(raw.c_str()), x + 64 * 40, &snapshot, xmlBytes, rawBytes);
+		};
+		auto legacy = *rules;
+		legacy.legacyHeight = true;
+		Check(accepts(40, legacy) && !accepts(48, legacy) && !accepts(49, legacy),
+			"legacy sessions reject matching terrain outside 0..255");
+		Check(accepts(51, legacy), "compare against remapped terrain IDs");
+		legacy.remap.clear();
+		Check(!accepts(51, legacy), "remaps must belong to the selected world");
+		if (async)
+		{
+			Check(AsyncWorldSave::Start(&blocks), "prepare region pairs");
+			WaitForSnapshot();
+			Check(AsyncWorldSave::Arm(&blocks) && Tx::Begin(dir) && AsyncWorldSave::PublishChecked(true, rules) &&
+				Tx::PollWork(true) == 1 && AsyncWorldSave::Seal() && Tx::PollWork(true) == 1, "publish checked region pairs");
+			AsyncWorldSave::Release();
+		}
+		else Check(blocks.SaveToFile(false, rules.get()), "publish checked region pairs synchronously");
+		const auto failed = blocks.FailedRegionFiles();
+		auto expect = [&](const std::string& path, const std::string& bytes) {
+			Check(bytes.empty() ? !disk::exists(profile / path) : ReadBytes(path.c_str()) == bytes, path.c_str());
+		};
+		for (const auto& row : samples)
+		{
+			const auto stem = std::to_string(row.x) + "_40";
+			Check(failed[row.x + 64 * 40] == !row.valid, ("wrong region pair status: " + stem).c_str());
+			expect(full + stem + ".raw", row.valid && !row.stagedRaw.empty() ? row.stagedRaw : row.beforeRaw);
+			expect(full + stem + ".region.xml", row.valid && !row.stagedXml.empty() ? row.stagedXml : row.beforeXml);
+			expect(stage + stem + ".raw", row.stagedRaw);
+			expect(stage + stem + ".region.xml", row.stagedXml);
+		}
+	}
+}
+
+static void CheckScriptSaveCompatibility(const disk::path& profile)
+{
+	using Tx = WorldSaveTransaction;
+	AsyncSaveTestWorld blocks;
+	auto& region = blocks.region;
+	auto& info = blocks.GetWorldInfo();
+	info.ResetWorldName("worlds/ScriptSave/worldconfig.txt");
+	const char* dir = "worlds/ScriptSave/";
+	const char* xml = "worlds/ScriptSave/entity.xml";
+	const auto raw = info.GetBlockRegionFileName(0, 0, true);
+	disk::create_directories(profile / info.GetBlockGameSaveDir(true));
+	auto edit = [&](int stamp) {
+		region.SetModified(true);
+		region.SetChunkColumnTimeStamp(0, 0, stamp);
+	};
+	auto prepare = [&] {
+		Check(AsyncWorldSave::Start(&blocks), "prepare script save");
+		WaitForSnapshot();
+		Check(AsyncWorldSave::Arm(&blocks, true) && Tx::Begin(dir), "arm before NPL traversal");
+	};
+	auto reject = [&](int stamp) {
+		const auto previous = ReadBytes(raw.c_str());
+		const auto entity = ReadBytes(xml);
+		Check(AsyncWorldSave::StepRegions() == -2 && !AsyncWorldSave::Publish(false) &&
+			!AsyncWorldSave::Seal() && Tx::StartRollback() && Tx::PollWork(true) == 1,
+			"old NPL cannot publish newer RAW with stale XML");
+		AsyncWorldSave::Release();
+		Check(previous == ReadBytes(raw.c_str()) && entity == ReadBytes(xml) &&
+			region.IsModified() && region.GetChunkColumnTimeStamp(0, 0) == stamp,
+			"rollback preserves previous files and latest live edit");
+	};
+	auto seal = [&](int stamp) {
+		int result;
+		do
+		{
+			result = AsyncWorldSave::StepRegions();
+			if (result == 2) Check(Tx::PollWork(true) == 1, "write script RAW");
+		} while (result == 0 || result == 2);
+		Check(result == 1 && AsyncWorldSave::Publish(false) && Tx::PollWork(true) == 1 &&
+			AsyncWorldSave::Seal() && Tx::PollWork(true) == 1, "seal script save");
+		AsyncWorldSave::Release();
+		BlockRegion diskRegion(0, 0, &blocks);
+		Check(BlockRegion::LoadFromFile_s(&diskRegion, raw.c_str()) == S_OK &&
+			diskRegion.GetChunkColumnTimeStamp(0, 0) == stamp &&
+			ReadBytes(xml) == "<entity>" + std::to_string(stamp) + "</entity>", "matching RAW and XML on disk");
+	};
+	edit(40);
+	Check(blocks.SaveToFile(true), "initial script RAW");
+	WriteFileBytes(xml, "<entity>40</entity>");
+	edit(41);
+	prepare();
+	Check(AsyncWorldSave::QueueText(xml, "<entity>41</entity>", false) == 1 && Tx::Pause(true),
+		"old NPL yielded after serializing objects");
+	edit(42);
+	Check(Tx::Pause(false), "resume legacy script");
+	reject(42);
+
+	// Without explicit snapshot calls, the first RAW step must still freeze
+	// versions before yielding to a script batch. A later edit stays dirty.
+	prepare();
+	region.SetLocked(true);
+	Check(AsyncWorldSave::QueueText(xml, "<entity>42</entity>", false) == 1 &&
+		AsyncWorldSave::StepRegions() == 0, "wait for locked script region");
+	region.SetLocked(false);
+	edit(43);
+	seal(42);
+	Check(region.IsModified(), "preserve the newer script edit");
+
+	// A locked region was not prepared. There are no matching bytes to reuse.
+	region.SetLocked(true);
+	prepare();
+	Check(AsyncWorldSave::QueueText(xml, "<entity>43</entity>", false) == 1 &&
+		AsyncWorldSave::StepRegions() == 0, "old NPL waits without a prepared version");
+	region.SetLocked(false);
+	edit(44);
+	reject(44);
+
+	// New NPL deliberately takes its baseline after opening the journal.
+	prepare();
+	edit(45);
+	Check(AsyncWorldSave::SnapshotRegions(false) == 1 &&
+		AsyncWorldSave::QueueText(xml, "<entity>45</entity>", false) == 1 &&
+		AsyncWorldSave::SnapshotRegions(true) == 1, "explicit snapshot supersedes Arm");
+	seal(45);
+	Check(!region.IsModified(), "new script committed the latest edit");
+}
+
 static void CheckAsyncSave(const disk::path& profile)
 {
 	Check(AsyncWorldSave::EscapeXmlPart("a  b   c    d\r\n\t<&>\"'", false) ==
@@ -1345,6 +2033,9 @@ static void CheckAsyncSave(const disk::path& profile)
 	CheckAsyncJournal(profile);
 	CheckRegionBatches(profile);
 	CheckRegionLoadFailures(profile);
+	CheckRegionXmlPublication(profile);
+	CheckRegionPairPublication(profile);
+	CheckScriptSaveCompatibility(profile);
 	AsyncSaveTestWorld blocks;
 	auto& region = blocks.region;
 	const char* dir = "worlds/AsyncTest/";
@@ -1362,7 +2053,7 @@ static void CheckAsyncSave(const disk::path& profile)
 	WaitForSnapshot();
 	Check(!AsyncWorldSave::IsCapturing() && region.IsModified() && !disk::exists(profile / file),
 		"prepare does not publish or clear dirty state");
-	Check(AsyncWorldSave::PreparedCount() == 1 && AsyncWorldSave::Arm(&blocks), "prepared region");
+	Check(AsyncWorldSave::PreparedCount() == 1 && AsyncWorldSave::Arm(&blocks, true), "prepared region");
 	Check(WorldSaveTransaction::Begin(dir) && blocks.SaveToFile(true), "quick publish in outer transaction");
 	Check(AsyncWorldSave::ConsumedCount() == 1 && disk::exists(profile / file), "consumed prepared bytes");
 	Check(WorldSaveTransaction::Finish(false), "rollback prepared save");
@@ -1421,6 +2112,46 @@ static void CheckAsyncSave(const disk::path& profile)
 		!WorldSaveTransaction::Active() && ReadBytes(version) == "12", "seal revision after metadata");
 	Check(!region.IsModified() && AsyncWorldSave::ConsumedCount() == 1, "dirty cleared only after publication");
 	AsyncWorldSave::Release();
+	const char* entity = "worlds/AsyncTest/blockWorld.lastsave/0_0.region.xml";
+	const char* cache = "worlds/AsyncTest/blockWorld.lastsave/0_0.region.imp";
+	const auto regionXml = RegionItemXml(0, 0, std::string(65536, 'x'));
+	const auto payload = "PIMP" + std::string(16, '\0');
+	for (int pass = 0; pass < 3; ++pass)
+	{
+		Check(AsyncWorldSave::Start(&blocks) && AsyncWorldSave::Arm(&blocks) && WorldSaveTransaction::Begin(dir),
+			"start region cache transaction");
+		Check(AsyncWorldSave::QueueText(entity, regionXml, true) == 1 &&
+			!AsyncWorldSave::QueueRegionCache(metadata, payload, "") &&
+			!AsyncWorldSave::QueueRegionCache(entity, "PIMP", "") &&
+			AsyncWorldSave::QueueRegionCache(entity, payload, "") &&
+			!AsyncWorldSave::QueueRegionCache(entity, payload, ""), "attach once to current region only");
+		Check(AsyncWorldSave::Publish(false) && WorldSaveTransaction::PollWork(true) == 1 &&
+			AsyncWorldSave::RegionCacheSignature(entity).empty() && !disk::exists(profile / cache), "cache waits for seal");
+		if (pass == 0)
+		{
+			Check(WorldSaveTransaction::StartRollback() && WorldSaveTransaction::PollWork(true) == 1 &&
+				AsyncWorldSave::RegionCacheSignature(entity).empty() && !disk::exists(profile / cache) &&
+				!disk::exists(profile / entity), "rollback discards pending cache");
+		}
+		else
+		{
+			if (pass == 2)
+				Check(AsyncWorldSave::QueuePrivateXml(entity, regionXml) == 1 &&
+					!AsyncWorldSave::QueueRegionCache(entity, payload, ""), "private xml rejects cache");
+			Check(AsyncWorldSave::Seal() && WorldSaveTransaction::PollWork(true) == 1, "seal region");
+			if (pass == 1)
+			{
+				const auto sig = StringHelper::md5(ReadBytes(entity), true).substr(0, 8);
+				Check(AsyncWorldSave::RegionCacheSignature(entity) == sig &&
+					ReadBytes(cache) == payload.substr(0, 12) + sig, "cache signs final compressed bytes");
+				disk::remove(profile / cache);
+			}
+			else
+				Check(AsyncWorldSave::RegionCacheSignature(entity).empty() && !disk::exists(profile / cache),
+					"private replacement cancels queued cache");
+		}
+		AsyncWorldSave::Release();
+	}
 	Check(AsyncWorldSave::Start(&blocks) && AsyncWorldSave::Arm(&blocks) && WorldSaveTransaction::Begin(dir),
 		"start failed parts save without dirty regions");
 	Check(AsyncWorldSave::BeginParts(plainParts, false, false) == 1 &&

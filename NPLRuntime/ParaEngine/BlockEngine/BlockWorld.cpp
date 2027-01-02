@@ -41,6 +41,13 @@
 #include <future>
 #include <thread>
 #include <atomic>
+#include <mutex>
+#include <deque>
+#ifndef _WIN32
+#include <cerrno>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #endif
 #include "FileManager.h"
 using namespace ParaEngine;
@@ -392,7 +399,8 @@ static bool CopyBlockFile(const std::string& src, const std::string& dst, int ex
 // inspect a live region or assume a quick save was read in this session.
 struct RegionPublication
 {
-	std::bitset<64 * 64> failed, loaded;
+	std::bitset<64 * 64> failed;
+	std::string rawPrefix;
 	std::string prefix;
 
 	explicit RegionPublication(CBlockWorld* world)
@@ -401,12 +409,8 @@ struct RegionPublication
 		failed = world->FailedRegionFiles();
 		prefix = world->GetWorldInfo().GetWorldName();
 		if (!prefix.empty()) prefix += '_';
+		rawPrefix = prefix;
 		for (char& ch : prefix) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-		for (size_t i = 0; i < loaded.size(); ++i)
-		{
-			auto* region = world->GetRegion(i % 64, i / 64);
-			if (region && !region->IsLoading() && !failed[i]) loaded.set(i);
-		}
 	}
 
 	// WorldNameFactory prefixes RAW names in legacy worlds. The paired
@@ -425,7 +429,7 @@ struct RegionPublication
 };
 
 static bool PublishBlockChanges(const std::string& from, const std::string& to, RegionPublication& regions,
-	const std::string& workFile = {})
+	const RegionXmlRules* rules, const std::string& workFile = {})
 {
 	// Never promote stale installation-side staging files. Previous quick
 	// saves may include unloaded regions, so the live dirty set is insufficient.
@@ -433,7 +437,13 @@ static bool PublishBlockChanges(const std::string& from, const std::string& to, 
 	const auto gameSaveDir = CFileUtils::GetWritableFullPathForFilename(to);
 	CSearchResult result;
 	if (!ListWorldFiles(result, lastSaveDir, false)) return false;
-	std::vector<const CFileFindData*> changes;
+	struct RegionChange
+	{
+		const CFileFindData* raw = nullptr;
+		const CFileFindData* xml = nullptr;
+	};
+	std::map<int, RegionChange> changedRegions;
+	std::vector<const CFileFindData*> otherFiles;
 	uint64_t required = 0;
 	for (int i = 0; i < result.GetNumOfResult(); ++i)
 	{
@@ -449,14 +459,14 @@ static bool PublishBlockChanges(const std::string& from, const std::string& to, 
 		const auto match = MatchWorldFile(dst, src, static_cast<int>(item->m_dwFileSize), oldSize);
 		if (match == WorldFileMatch::Error) return false;
 		if (match == WorldFileMatch::Same) continue;
-		if (key >= 0 && raw && !regions.loaded[key] &&
-			!BlockRegion::ValidateStagedFile(src, static_cast<int>(item->m_dwFileSize)))
+		if (key >= 0)
 		{
-			OUTPUT_LOG("error: preserving committed region, invalid staged file %s\n", src.c_str());
-			regions.failed.set(key);
-			continue;
+			auto& change = changedRegions[key];
+			auto& member = raw ? change.raw : change.xml;
+			if (member) return false; // Ambiguous names for the same region file.
+			member = item;
 		}
-		changes.push_back(item);
+		else otherFiles.push_back(item);
 		// Allow space for the replacement, before-images and journal records.
 		required += static_cast<uint64_t>(item->m_dwFileSize) + oldSize + 8192;
 		const auto staging = dst + ".writing";
@@ -467,7 +477,7 @@ static bool PublishBlockChanges(const std::string& from, const std::string& to, 
 			required += staleSize;
 		}
 	}
-	if (changes.empty()) return true;
+	if (changedRegions.empty() && otherFiles.empty()) return true;
 	const double available = WorldFreeBytes(gameSaveDir);
 	if (available >= 0 && available < static_cast<double>(required))
 	{
@@ -478,12 +488,8 @@ static bool PublishBlockChanges(const std::string& from, const std::string& to, 
 	// The empty-file copy path uses the native filesystem directly, so it
 	// needs the directory even if the very first published file is empty.
 	if (!CFileUtils::MakeDirectoryFromFilePath(gameSaveDir.c_str())) return false;
-	for (const auto* item : changes)
+	auto publish = [&](const CFileFindData* item, const std::string& verified)
 	{
-		// Its XML may have been enumerated before a damaged RAW.
-		bool raw;
-		const int key = regions.Key(item->m_sFileName, raw);
-		if (key >= 0 && regions.failed[key]) continue;
 		const auto src = lastSaveDir + item->m_sFileName;
 		const auto dst = gameSaveDir + item->m_sFileName;
 		const auto staging = workFile.empty() ? dst + ".writing" : workFile;
@@ -491,11 +497,46 @@ static bool PublishBlockChanges(const std::string& from, const std::string& to, 
 			CParaFile::CopyFile(src.c_str(), staging.c_str(), true);
 		if (!copied ||
 			CFileUtils::GetFileSize(staging.c_str()) != static_cast<int>(item->m_dwFileSize) ||
+			(!verified.empty() && MatchWorldText(staging, verified) != WorldFileMatch::Same) ||
 			!CParaFile::MoveFile(staging.c_str(), dst.c_str()))
 		{
 			OUTPUT_LOG("failed to publish block world file %s\n", dst.c_str());
 			return false;
 		}
+		return true;
+	};
+	for (const auto* item : otherFiles)
+		if (!publish(item, {})) return false;
+	// A successful load says nothing about the bytes on disk now. Validate
+	// both changed members before replacing either, keeping only one pair
+	// in memory. A change during copying must roll back the transaction.
+	for (const auto& entry : changedRegions)
+	{
+		const auto* raw = entry.second.raw;
+		const auto* xml = entry.second.xml;
+		// A single changed member must match its unchanged counterpart too.
+		// Do not substitute a missing file for an inaccessible one.
+		const auto stem = std::to_string(entry.first % 64) + "_" + std::to_string(entry.first / 64);
+		auto source = [&](const CFileFindData* item, const std::string& name)
+		{
+			if (item) return lastSaveDir + item->m_sFileName;
+			const auto path = gameSaveDir + name;
+			return CFileUtils::IsDiskFileMissing(path.c_str()) ? std::string() : path;
+		};
+		const auto xmlPath = source(xml, stem + ".region.xml");
+		const auto rawPath = source(raw, regions.rawPrefix + stem + ".raw");
+		std::string terrain, entities;
+		if (!BlockRegion::ReadRegionPair(xmlPath, xml ? static_cast<int>(xml->m_dwFileSize) :
+			(xmlPath.empty() ? 0 : CFileUtils::GetFileSize(xmlPath.c_str())),
+			rawPath, raw ? static_cast<int>(raw->m_dwFileSize) :
+			(rawPath.empty() ? 0 : CFileUtils::GetFileSize(rawPath.c_str())), entry.first, rules, entities, terrain))
+		{
+			OUTPUT_LOG("error: preserving committed region, invalid or mismatched XML/RAW for %s%s\n", lastSaveDir.c_str(), stem.c_str());
+			regions.failed.set(entry.first);
+			continue;
+		}
+		if (xml && !publish(xml, entities)) return false;
+		if (raw && !publish(raw, terrain)) return false;
 	}
 	return true;
 }
@@ -513,46 +554,143 @@ namespace AsyncWorldSave
 		constexpr int Ready = 100;
 		constexpr size_t Budget = sizeof(void*) == 4 ? 32u * 1024 * 1024 : 128u * 1024 * 1024;
 
+		// Only retry an unlink if both the original directory and the failed
+		// file still belong to this batch. A name alone is not an ownership
+		// token, especially if a world was moved or another client restarted.
+		struct ScratchIdentity
+		{
+#ifdef _WIN32
+			DWORD volume = 0, high = 0, low = 0;
+			FILETIME created{};
+
+			bool CheckHandle(HANDLE file, bool directory, bool remember) noexcept
+			{
+				BY_HANDLE_FILE_INFORMATION info{};
+				if (!GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+					!!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != directory) return false;
+				if (!remember)
+					return volume == info.dwVolumeSerialNumber && high == info.nFileIndexHigh &&
+						low == info.nFileIndexLow && CompareFileTime(&created, &info.ftCreationTime) == 0;
+				volume = info.dwVolumeSerialNumber;
+				high = info.nFileIndexHigh;
+				low = info.nFileIndexLow;
+				created = info.ftCreationTime;
+				return true;
+			}
+#else
+			dev_t volume = 0;
+			ino_t inode = 0;
+#endif
+			bool Check(const fs::path& path, bool directory, bool remember) noexcept
+			{
+#ifdef _WIN32
+				const auto file = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+					nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+				if (file == INVALID_HANDLE_VALUE) return false;
+				const bool ok = CheckHandle(file, directory, remember);
+				CloseHandle(file);
+				return ok;
+#else
+				struct stat info{};
+				if (::lstat(path.c_str(), &info) != 0 || !(directory ? S_ISDIR(info.st_mode) : S_ISREG(info.st_mode)))
+					return false;
+				if (!remember) return volume == info.st_dev && inode == info.st_ino;
+				volume = info.st_dev;
+				inode = info.st_ino;
+				return true;
+#endif
+			}
+		};
+
+		struct ScratchFile
+		{
+			fs::path path;
+			ScratchIdentity identity;
+			bool identified = false;
+
+			void Remember() noexcept
+			{
+				identified = identity.Check(path, false, true);
+				if (!identified) path.clear();
+			}
+
+			void Remove() noexcept
+			{
+				if (path.empty()) return;
+				// The reusable publishing slot is usually empty after a move.
+				if (!identified) Remember();
+				if (path.empty()) return;
+#ifdef _WIN32
+				// Delete through the verified handle, not a second path lookup.
+				const auto file = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+					FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+				if (file == INVALID_HANDLE_VALUE)
+				{
+					const auto error = GetLastError();
+					if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) path.clear();
+					return;
+				}
+				FILE_DISPOSITION_INFO disposition{TRUE};
+				const bool done = !identity.CheckHandle(file, false, false) ||
+					SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition));
+				CloseHandle(file);
+				if (!done) return;
+#else
+				if (identity.Check(path, false, false) && ::unlink(path.c_str()) != 0) return;
+#endif
+				path.clear();
+			}
+		};
+
 		struct Item
 		{
 			RegionSaveSnapshot snapshot;
-			fs::path physical;
+			ScratchFile physical;
 			std::string filename;
 		};
 
 		struct Batch;
 		bool PreparePaths(Batch& batch);
 
+		struct RegionCache
+		{
+			std::string data, signature;
+		};
+
 		// No world pointers, scripting objects or journal state on this side
 		// of the thread boundary. A worker writes only its own new files.
 		struct Batch
 		{
 			std::map<uint16_t, Item> items;
+			std::map<std::string, RegionCache> caches;
+			bool privateBatch = false, cachesPublished = false;
 			fs::path scratch;
+			ScratchIdentity directory;
+			ScratchFile stage;
 			std::string rootPath, scratchName, workFile;
 			std::bitset<64 * 64> failedRegions;
 			std::atomic<int> progress{0};
 
+			const std::string& StagePath()
+			{
+				if (stage.path.empty()) stage.path = scratch / "publish.writing";
+				return workFile;
+			}
+
 			void RetireSnapshots() noexcept
 			{
-				std::error_code ec;
-				for (auto& entry : items)
-				{
-					auto& path = entry.second.physical;
-					if (path.empty()) continue;
-					fs::remove(path, ec);
-					if (!ec) path.clear();
-				}
+				if (scratch.empty() || !directory.Check(scratch, true, false)) return;
+				for (auto& entry : items) entry.second.physical.Remove();
 			}
 
 			void Cleanup() noexcept
 			{
-				if (scratch.empty()) return;
-				RetireSnapshots();
+				if (scratch.empty() || !directory.Check(scratch, true, false)) return;
+				for (auto& entry : items) entry.second.physical.Remove();
+				stage.Remove();
 				std::error_code ec;
-				fs::remove(scratch / "publish.writing", ec);
 				fs::remove(scratch, ec);
-				scratch.clear();
+				if (!ec) scratch.clear();
 			}
 			~Batch() { Cleanup(); }
 
@@ -566,7 +704,23 @@ namespace AsyncWorldSave
 						for (auto& entry : items)
 						{
 							auto& item = entry.second;
-							if (progress.load() == CancelRequested || !item.snapshot.Write(item.filename)) break;
+							if (progress.load() == CancelRequested) break;
+							item.physical.path = scratch / (std::to_string(entry.first) + ".raw");
+							if (!item.snapshot.Write(item.filename))
+							{
+								// Write uses CREATE_NEW / O_EXCL. A colliding file is
+								// never ours, even inside the private directory.
+#ifdef _WIN32
+								const auto error = GetLastError();
+								if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
+#else
+								if (errno == EEXIST)
+#endif
+									item.physical.path.clear();
+								else item.physical.Remember();
+								break;
+							}
+							item.physical.Remember();
 							std::string().swap(item.snapshot.bytes);
 							const int next = (++done * Ready) / static_cast<int>(items.size());
 							if (!progress.compare_exchange_strong(previous, next)) break;
@@ -576,8 +730,7 @@ namespace AsyncWorldSave
 					}
 				}
 				catch (...) {}
-				Cleanup();
-				items.clear();
+				for (auto& entry : items) std::string().swap(entry.second.snapshot.bytes);
 				progress.store(-1);
 			}
 		};
@@ -592,6 +745,8 @@ namespace AsyncWorldSave
 			std::vector<std::string> parts;
 			size_t total = 0;
 			enum State { Receiving, Complete, Failed } state = Receiving;
+			bool cacheRequested = false;
+			std::string cacheData, coordinatePrefix;
 
 			bool Append(const std::string& bytes, bool last)
 			{
@@ -618,12 +773,116 @@ namespace AsyncWorldSave
 		// and PollWork. The owner then accepts them in region-key order.
 		struct RegionStage
 		{
+			struct Version { uint16_t key; uint64_t generation, source; };
+			enum class Mode { Legacy, Tracking, Frozen };
+			Mode mode = Mode::Legacy;
+			std::vector<Version> versions;
 			std::vector<RawFile> files;
 			size_t next = 0, accepted = 0, bytes = 0;
 			bool writing = false, published = false, done = false;
 			bool advancing = false, failed = false;
 			int restarts = 0;
 			std::chrono::steady_clock::time_point waitingSince{};
+
+			bool Snapshot(CBlockWorld* world, bool finish)
+			{
+				if (!finish) versions.clear();
+				size_t index = 0;
+				Scoped_WriteLock<BlockReadWriteLock> lock(world->GetReadWriteLock(), __func__);
+				for (uint16_t key = 0; key < 64 * 64; ++key)
+				{
+					auto* region = world->GetRegion(key % 64, key / 64);
+					if (!region || !region->IsModified() || region->IsLoading() || region->HasLoadFailed()) continue;
+					if (!finish)
+					{
+						versions.push_back({key, region->GetSaveGeneration(), region->DistantSource()});
+						continue;
+					}
+					if (index == versions.size()) return false;
+					const auto& version = versions[index++];
+					if (version.key != key || version.generation != region->GetSaveGeneration() ||
+						version.source != region->DistantSource()) return false;
+				}
+				return !finish || index == versions.size();
+			}
+		};
+
+		// A cancelled writer still owns its last file until it returns.
+		// Join it off the owner thread, even if there is never another save.
+		// Bound the outstanding batches and use one drain task per session.
+		struct RetireQueue
+		{
+			struct Job
+			{
+				std::shared_ptr<Batch> batch;
+				std::thread writer;
+			};
+			std::mutex mutex;
+			std::deque<Job> pending;
+			std::future<void> task;
+			bool running = false;
+			std::atomic<bool> stopping{false};
+
+			bool Full()
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				return pending.size() >= 4;
+			}
+
+			void Drain() noexcept
+			{
+				for (;;)
+				{
+					Job job;
+					{
+						std::lock_guard<std::mutex> lock(mutex);
+						if (pending.empty())
+						{
+							running = false;
+							return;
+						}
+						job = std::move(pending.front());
+						pending.pop_front();
+					}
+					if (job.writer.joinable()) job.writer.join();
+					auto& batch = *job.batch;
+					batch.caches.clear();
+					batch.Cleanup();
+					// Keep only failed names, never snapshot payloads, during
+					// backoff. Do not extend shutdown for transient file locks.
+					for (auto it = batch.items.begin(); it != batch.items.end(); )
+					{
+						if (it->second.physical.path.empty()) it = batch.items.erase(it);
+						else ++it;
+					}
+					for (int ms = 10; !batch.scratch.empty() && ms <= 320 && !stopping.load(); ms *= 2)
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+						batch.Cleanup();
+					}
+				}
+			}
+
+			void Push(std::shared_ptr<Batch>& batch, std::thread& writer)
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				if (!running)
+				{
+					task = std::async(std::launch::async, &RetireQueue::Drain, this);
+					running = true;
+				}
+				// Both allocations above and below can fail. Transfer ownership
+				// only after the worker and a queue slot are available.
+				pending.emplace_back();
+				pending.back().batch = std::move(batch);
+				pending.back().writer = std::move(writer);
+			}
+
+			~RetireQueue()
+			{
+				stopping.store(true);
+				if (task.valid()) task.wait();
+			}
 		};
 
 		struct Session
@@ -632,11 +891,12 @@ namespace AsyncWorldSave
 			TextFiles texts;
 			std::shared_ptr<double> size;
 			std::thread writer;
-			// Early failures (lock, backup, serializer) can leave thousands
-			// of private files. Keep their lifetime independent of a retry.
-			std::vector<std::future<void>> retiring;
+			RetireQueue retiring;
 			std::shared_ptr<Batch> batch;
 			std::shared_ptr<RegionStage> regions;
+			// Keep separate until StepRegions. A synchronous SaveBlockWorld
+			// may still consume this prepared batch without any region steps.
+			std::shared_ptr<RegionStage> nplBaseline;
 			// Main thread only. Never retain a region address across ticks.
 			std::vector<std::pair<uint16_t, uint64_t>> pending;
 			std::shared_ptr<RegionSaveCursor> cursor;
@@ -655,8 +915,7 @@ namespace AsyncWorldSave
 			}
 		};
 
-		// Match the thread-local native save transaction. A cancellation
-		// keeps the joinable handle until its final file has closed.
+		// Match the thread-local native save transaction.
 		thread_local Session session;
 
 		bool PreparePaths(Batch& batch)
@@ -677,6 +936,7 @@ namespace AsyncWorldSave
 			auto scratch = root.parent_path() / batch.scratchName;
 			fs::create_directories(root.parent_path());
 			if (!fs::create_directory(scratch)) return false;
+			if (!batch.directory.Check(scratch, true, true)) return false;
 			batch.scratch = std::move(scratch);
 			// The single journal worker reuses a private file on the same
 			// volume. Only real destinations need durable before-images.
@@ -690,11 +950,11 @@ namespace AsyncWorldSave
 			for (auto& entry : batch.items)
 			{
 				auto& item = entry.second;
-				item.physical = batch.scratch / (std::to_string(entry.first) + ".raw");
+				const auto physical = batch.scratch / (std::to_string(entry.first) + ".raw");
 #if defined(_WIN32) && defined(DEFAULT_FILE_ENCODING)
-				item.filename = StringHelper::WideCharToMultiByte(item.physical.generic_wstring().c_str(), DEFAULT_FILE_ENCODING);
+				item.filename = StringHelper::WideCharToMultiByte(physical.generic_wstring().c_str(), DEFAULT_FILE_ENCODING);
 #else
-				item.filename = item.physical.generic_string();
+				item.filename = physical.generic_string();
 #endif
 				if (item.filename.empty() || !CParaFile::IsWritablePath(item.filename)) return false;
 			}
@@ -705,12 +965,9 @@ namespace AsyncWorldSave
 	bool Start(CBlockWorld* world)
 	{
 		if (!world || currentOwner || WorldSaveTransaction::Active()) return false;
-		if (session.writer.joinable())
-		{
-			if (session.batch->progress.load() == CancelRequested) return false;
-			session.writer.join();
-			session.batch.reset();
-		}
+		// A saturated disk must not produce an unbounded queue of snapshots.
+		// Only the owner can enqueue, so this reserves a slot until Release.
+		if (session.retiring.Full()) return false;
 		try
 		{
 			session.directory = world->GetWorldInfo().GetWorldDirectory();
@@ -815,11 +1072,22 @@ namespace AsyncWorldSave
 		return progress < 0 || progress == Ready ? progress : 50 + progress / 2;
 	}
 
-	bool Arm(CBlockWorld* world)
+	bool Arm(CBlockWorld* world, bool beforeNpl)
 	{
 		if (!world || currentOwner != world || session.armed || IsCapturing() || Poll() != Ready ||
 			world->GetWorldInfo().GetWorldDirectory() != session.directory) return false;
 		if (session.writer.joinable()) session.writer.join();
+		if (beforeNpl)
+		{
+			try
+			{
+				auto baseline = std::make_shared<RegionStage>();
+				baseline->mode = RegionStage::Mode::Tracking;
+				baseline->Snapshot(world, false);
+				session.nplBaseline = std::move(baseline);
+			}
+			catch (...) { return false; }
+		}
 		session.armed = true;
 		return true;
 	}
@@ -842,31 +1110,22 @@ namespace AsyncWorldSave
 		session.texts.clear();
 		session.size.reset();
 		session.regions.reset();
+		session.nplBaseline.reset();
 		session.pending.clear();
 		session.cursor.reset();
-		const int prior = session.batch->progress.exchange(CancelRequested);
-		if (prior >= 0 && prior < Ready && session.writer.joinable()) return; // worker owns cleanup
-		if (session.writer.joinable()) session.writer.join();
-		auto& retired = session.retiring;
-		for (auto it = retired.begin(); it != retired.end(); )
-		{
-			if (it->wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-				it = retired.erase(it);
-			else ++it;
-		}
-		if (session.batch.use_count() == 1 && !session.batch->scratch.empty() && !session.batch->items.empty())
+		session.batch->progress.store(CancelRequested);
+		// The writer may still be creating scratch. Never inspect the batch
+		// before joining, or while the journal owns a reference.
+		if (session.batch.use_count() == 1 && (session.writer.joinable() || !session.batch->scratch.empty()))
 		{
 			try
 			{
-				// Only detached paths within this batch's own scratch folder.
-				// Futures are also drained when the owning thread shuts down.
-				retired.emplace_back(std::async(std::launch::async, [batch = session.batch] {
-					batch->Cleanup();
-					batch->items.clear();
-				}));
+				session.retiring.Push(session.batch, session.writer);
+				return;
 			}
-			catch (...) {} // The last reference still runs Batch::~Batch.
+			catch (...) {} // Dispatch failed. Join before dropping the last reference.
 		}
+		if (session.writer.joinable()) session.writer.join();
 		session.batch.reset();
 	}
 
@@ -970,6 +1229,37 @@ namespace AsyncWorldSave
 		return EnqueueText(filename, bytes, true, true);
 	}
 
+	bool QueueRegionCache(const std::string& xml, const std::string& data, const std::string& prefix)
+	{
+		if (!currentOwner || !session.armed || session.texts.empty() || !PartsComplete() ||
+			!WorldSaveTransaction::Owns(session.directory)) return false;
+		auto& file = session.texts.back();
+		// No independent destination is accepted. An empty payload requests
+		// only the signature for models whose assets are still loading.
+		if (file.privateXml || file.cacheRequested || file.path.size() <= 11 ||
+			file.path.compare(file.path.size() - 11, 11, ".region.xml") != 0 ||
+			(!data.empty() && (data.size() < 20 || data.size() > 8 * 1024 * 1024 || data.compare(0, 4, "PIMP") != 0)) ||
+			(!prefix.empty() && (prefix.size() != 13 || prefix.compare(0, 5, "PIMP1") != 0))) return false;
+		try
+		{
+			if (CFileUtils::GetWritableFullPathForFilename(xml) != file.path) return false;
+			file.cacheData = data;
+			file.coordinatePrefix = prefix;
+			file.cacheRequested = true;
+			return true;
+		}
+		catch (...) { return false; }
+	}
+
+	std::string RegionCacheSignature(const std::string& xml)
+	{
+		if (!currentOwner || !session.armed || WorldSaveTransaction::Active() ||
+			WorldSaveTransaction::WorkPending() || !session.batch->cachesPublished) return {};
+		const auto& caches = session.batch->caches;
+		const auto it = caches.find(CFileUtils::GetWritableFullPathForFilename(xml));
+		return it == caches.end() ? std::string() : it->second.signature;
+	}
+
 	// Validate without building a second copy of the document in NPL tables.
 	static bool ValidSaveXml(const std::string& xml)
 	{
@@ -983,10 +1273,32 @@ namespace AsyncWorldSave
 		return !doc.Error() && doc.RootElement() != nullptr;
 	}
 
-	static bool WriteTexts(TextFiles& files, const std::string& stage)
+	static bool ReplaceText(const std::string& name, const std::string& bytes, const std::string& stage, bool verify)
 	{
+		const auto match = MatchWorldText(name, bytes);
+		if (match == WorldFileMatch::Error) return false;
+		if (match == WorldFileMatch::Same) return true;
+		if (stage.empty() || !CFileUtils::MakeDirectoryFromFilePath(name.c_str())) return false;
+		auto file = CFileUtils::OpenFile(stage.c_str(), DiskFileMode::Write);
+		if (!file.IsValid()) return false;
+		const int n = static_cast<int>(bytes.size());
+		const bool complete = CFileUtils::WriteBytes(file, bytes.data(), n) == n;
+		if (!CFileUtils::CloseFile(file) || !complete) return false;
+		if (verify && MatchWorldText(stage, bytes) != WorldFileMatch::Same) return false;
+		return CParaFile::MoveFile(stage.c_str(), name.c_str());
+	}
+
+	static bool WriteTexts(TextFiles& files, Batch& batch)
+	{
+		// Private worlds have no public display cache. In particular, a later
+		// private write may alias an earlier public path on Windows.
 		for (auto& entry : files)
 		{
+			if (entry.privateXml && !batch.privateBatch)
+			{
+				batch.privateBatch = true;
+				batch.caches.clear();
+			}
 			const auto& name = entry.path;
 			// Assemble on the worker and free the parts before parsing the XML.
 			// Existing single-string callers need no additional copy.
@@ -1007,19 +1319,43 @@ namespace AsyncWorldSave
 				if (!ok || archive.empty() || archive.size() > INT_MAX) return false;
 				bytes.swap(archive);
 			}
-			const auto match = MatchWorldText(name, bytes);
-			if (match == WorldFileMatch::Error) return false;
-			if (match == WorldFileMatch::Same) continue;
-			if (stage.empty() || !CFileUtils::MakeDirectoryFromFilePath(name.c_str())) return false;
-			auto file = CFileUtils::OpenFile(stage.c_str(), DiskFileMode::Write);
-			if (!file.IsValid()) return false;
-			const int n = static_cast<int>(bytes.size());
-			const bool complete = CFileUtils::WriteBytes(file, bytes.data(), n) == n;
-			if (!CFileUtils::CloseFile(file) || !complete) return false;
-			if (entry.compress && MatchWorldText(stage, bytes) != WorldFileMatch::Same) return false;
-			if (!CParaFile::MoveFile(stage.c_str(), name.c_str())) return false;
+			if (!ReplaceText(name, bytes, batch.StagePath(), entry.compress)) return false;
+			// Only the final write to a given path counts. Use the exact bytes
+			// just compared or installed, including any ZIP wrapper.
+			batch.caches.erase(name);
+			if (entry.cacheRequested && !batch.privateBatch && bytes.size() <= 64 * 1024 * 1024 && bytes.compare(0, 4, ".pkg") != 0)
+			{
+				try
+				{
+					auto sig = entry.coordinatePrefix.empty() ? StringHelper::md5(bytes, true) :
+						StringHelper::md5(entry.coordinatePrefix + StringHelper::md5(bytes), true);
+					sig.resize(8);
+					if (!entry.cacheData.empty()) entry.cacheData.replace(12, 8, sig);
+					batch.caches.emplace(name, RegionCache{std::move(entry.cacheData), std::move(sig)});
+				}
+				catch (...) { OUTPUT_LOG("world save: skipped region display cache\n"); }
+			}
 		}
 		return true;
+	}
+
+	static void PublishRegionCaches(Batch& batch)
+	{
+		for (auto& item : batch.caches)
+		{
+			auto& cache = item.second;
+			if (cache.data.empty()) continue;
+			bool saved = false;
+			try
+			{
+				const auto path = item.first.substr(0, item.first.size() - 3) + "imp";
+				saved = ReplaceText(path, cache.data, batch.StagePath(), true);
+			}
+			catch (...) {}
+			if (!saved) cache.signature.clear();
+			std::string().swap(cache.data);
+		}
+		batch.cachesPublished = true;
 	}
 
 	// All RAW destinations belong to the same .lastsave directory. Use
@@ -1030,24 +1366,58 @@ namespace AsyncWorldSave
 		for (auto& file : stage.files)
 		{
 			const bool prepared = !file.prepared.empty();
-			const auto& source = prepared ? file.prepared : batch.workFile;
+			const auto& source = prepared ? file.prepared : batch.StagePath();
 			if (!prepared)
 			{
 				if (!file.snapshot.Write(source)) return false;
 				std::string().swap(file.snapshot.bytes);
 			}
 			if (!CParaFile::MoveFile(source.c_str(), file.snapshot.filename.c_str())) return false;
-			if (prepared) batch.items.at(file.key).physical.clear();
+			if (prepared) batch.items.at(file.key).physical.path.clear();
 		}
 		stage.published = true;
 		return true;
+	}
+
+	// Only the owner reads live regions. Preparation can predate the journal,
+	// so take the version list here, in the same slice as the first NPL read.
+	int SnapshotRegions(bool finish)
+	{
+		if (!currentOwner || !session.armed || !PartsComplete() || !WorldSaveTransaction::Owns(session.directory) ||
+			currentOwner->GetWorldInfo().GetWorldDirectory() != session.directory) return -1;
+		try
+		{
+			if (!finish)
+			{
+				if (session.regions) return -1;
+				// Explicit bracketing starts later, after the journal opened.
+				// Edits during that wait belong to this script's snapshot.
+				session.regions = std::move(session.nplBaseline);
+				if (!session.regions) session.regions = std::make_shared<RegionStage>();
+				session.regions->mode = RegionStage::Mode::Tracking;
+			}
+			const auto& stage = session.regions;
+			if (!stage || stage->failed || stage->mode != RegionStage::Mode::Tracking) return -1;
+			stage->failed = true;
+			if (!stage->Snapshot(currentOwner, finish)) return -2;
+			if (finish)
+			{
+				auto& info = currentOwner->GetWorldInfo();
+				if (QueueText(info.GetBlockMaterialFileName(true), BuildBlockMaterialXml(), false) != 1) return -1;
+				stage->mode = RegionStage::Mode::Frozen;
+			}
+			stage->failed = false;
+			return 1;
+		}
+		catch (...) { return -1; }
 	}
 
 	static int AdvanceRegions(CBlockWorld* world, RegionStage& stage)
 	{
 		using Clock = std::chrono::steady_clock;
 		const auto deadline = Clock::now() + std::chrono::milliseconds(3);
-		constexpr size_t count = 64 * 64;
+		const bool frozen = stage.mode == RegionStage::Mode::Frozen;
+		const size_t count = frozen ? stage.versions.size() : 64 * 64;
 		auto waitForWriter = [&]() {
 			if (stage.waitingSince == Clock::time_point{}) stage.waitingSince = Clock::now();
 			return Clock::now() - stage.waitingSince < std::chrono::seconds(10) ? 0 : -1;
@@ -1084,8 +1454,11 @@ namespace AsyncWorldSave
 		Scoped_WriteLock<BlockReadWriteLock> lock(world->GetReadWriteLock(), __func__);
 		while (stage.next < count && stage.bytes < Budget)
 		{
-			const auto key = static_cast<uint16_t>(stage.next);
+			const auto* version = frozen ? &stage.versions[stage.next] : nullptr;
+			const auto key = version ? version->key : static_cast<uint16_t>(stage.next);
 			auto* region = world->GetRegion(key % 64, key / 64);
+			if (version && (!region || !region->IsModified() || region->IsLoading() || region->HasLoadFailed() ||
+				region->DistantSource() != version->source)) return -2;
 			if (region && region->IsLocked())
 			{
 				if (region->IsLoading() || region->HasLoadFailed() || !region->IsModified())
@@ -1105,7 +1478,8 @@ namespace AsyncWorldSave
 					stage.files.push_back({key, {}, {}});
 					const auto found = session.batch->items.find(key);
 					if (found != session.batch->items.end() &&
-						found->second.snapshot.generation == region->GetSaveGeneration() &&
+						found->second.snapshot.generation == (version ? version->generation : region->GetSaveGeneration()) &&
+						found->second.snapshot.source == region->DistantSource() &&
 						found->second.snapshot.filename == world->GetWorldInfo().GetBlockRegionFileName(key % 64, key / 64, true))
 					{
 						stage.files.back().snapshot = found->second.snapshot;
@@ -1115,6 +1489,9 @@ namespace AsyncWorldSave
 				auto& file = stage.files.back();
 				if (file.prepared.empty())
 				{
+					// Without complete bytes for the pinned generation we must
+					// retry NPL and RAW together. Never resume with newer blocks.
+					if (version && version->generation != region->GetSaveGeneration()) return -2;
 					// A partial serialization cannot mix generations. After two
 					// interruptions finish just this region in one owner slice.
 					// Compression and file I/O stay on the worker.
@@ -1156,12 +1533,12 @@ namespace AsyncWorldSave
 			return 1;
 		}
 		stage.writing = true;
-		return WorldSaveTransaction::StartWork([batch = session.batch, regions = session.regions] {
+		return WorldSaveTransaction::StartWork([batch = session.batch, regions = session.regions, count] {
 			try
 			{
 				if (PreparePaths(*batch) && WriteRegions(*batch, *regions))
 				{
-					if (regions->next == 64 * 64) batch->RetireSnapshots();
+					if (regions->next == count) batch->RetireSnapshots();
 					return true;
 				}
 			}
@@ -1180,6 +1557,15 @@ namespace AsyncWorldSave
 			currentOwner->GetWorldInfo().GetWorldDirectory() != session.directory) return -1;
 		try
 		{
+			// Old NPL reaches its first region step with object XML already
+			// collected. Fail and roll back if any RAW version changed since
+			// Arm. Later steps must use only the matching frozen generations.
+			if (!session.regions && session.nplBaseline)
+			{
+				session.regions = std::move(session.nplBaseline);
+				const int result = SnapshotRegions(true);
+				if (result != 1) return result;
+			}
 			if (!session.regions)
 			{
 				session.regions = std::make_shared<RegionStage>();
@@ -1192,7 +1578,7 @@ namespace AsyncWorldSave
 			}
 			// The callback can close the world and release the session.
 			const auto stage = session.regions;
-			if (stage->advancing || stage->failed) return -1;
+			if (stage->advancing || stage->failed || stage->mode == RegionStage::Mode::Tracking) return -1;
 			if (stage->done) return 1;
 			stage->advancing = true;
 			const int result = AdvanceRegions(currentOwner, *stage);
@@ -1209,6 +1595,11 @@ namespace AsyncWorldSave
 
 	bool Publish(bool full)
 	{
+		return PublishChecked(full, nullptr);
+	}
+
+	bool PublishChecked(bool full, std::shared_ptr<const RegionXmlRules> rules)
+	{
 		if (session.regions && !session.regions->done) return false;
 		if (!currentOwner || !session.armed || !PartsComplete() || !WorldSaveTransaction::Owns(session.directory)) return false;
 		const auto from = currentOwner->GetWorldInfo().GetBlockGameSaveDir(true);
@@ -1216,10 +1607,10 @@ namespace AsyncWorldSave
 		if (full && (from.empty() || to.empty())) return false;
 		session.size = std::make_shared<double>(-1);
 		return WorldSaveTransaction::StartWork([full, from, to, path = session.directory,
-			regions = RegionPublication(full ? currentOwner : nullptr),
+			regions = RegionPublication(full ? currentOwner : nullptr), rules = std::move(rules),
 			size = session.size, batch = session.batch, files = std::move(session.texts)]() mutable {
-			if (!PreparePaths(*batch) || !WriteTexts(files, batch->workFile) ||
-				(full && from != to && !PublishBlockChanges(from, to, regions, batch->workFile))) return false;
+			if (!PreparePaths(*batch) || !WriteTexts(files, *batch) ||
+				(full && from != to && !PublishBlockChanges(from, to, regions, rules.get(), batch->StagePath()))) return false;
 			batch->failedRegions = regions.failed;
 			*size = WorldSizeBytes(path);
 			return *size >= 0;
@@ -1238,12 +1629,12 @@ namespace AsyncWorldSave
 		if (WorldSaveTransaction::WorkPending()) return false;
 		currentOwner->RememberFailedRegions(session.batch->failedRegions);
 		return WorldSaveTransaction::StartWork([batch = session.batch, files = std::move(session.texts)]() mutable {
-			const bool ok = WriteTexts(files, batch->workFile);
-			// No more writes can use this scratch folder after the final
-			// batch. Retire unused snapshots and staging files off-thread.
+			return WriteTexts(files, *batch);
+		}, true, [batch = session.batch](bool committed) {
+			if (committed) PublishRegionCaches(*batch);
+			else batch->caches.clear();
 			batch->Cleanup();
-			return ok;
-		}, true);
+		});
 	}
 
 	// The rollback actions refer to live regions. Do not evict them between
@@ -1274,7 +1665,7 @@ namespace AsyncWorldSave
 				{
 					if (!region->SavePrepared(item.snapshot, item.filename)) return false;
 					// SavePrepared moved this file. No need to unlink it at release.
-					item.physical.clear();
+					item.physical.path.clear();
 					++session.consumed;
 					return true;
 				}
@@ -1288,7 +1679,7 @@ namespace AsyncWorldSave
 }
 #endif
 
-bool CBlockWorld::SaveToFile(bool saveToTemp)
+bool CBlockWorld::SaveToFile(bool saveToTemp, const RegionXmlRules* rules)
 {
 #ifdef PE_HAS_ASYNC_WORLD_SAVE
 	// An OnSaveBlockRegion callback must not consume a batch a second time.
@@ -1356,7 +1747,7 @@ bool CBlockWorld::SaveToFile(bool saveToTemp)
 		if (!lastSaveDir.empty() && !gameSaveDir.empty() && lastSaveDir != gameSaveDir)
 		{
 			RegionPublication regions(this);
-			if (!PublishBlockChanges(lastSaveDir, gameSaveDir, regions)) return false;
+			if (!PublishBlockChanges(lastSaveDir, gameSaveDir, regions, rules)) return false;
 			RememberFailedRegions(regions.failed);
 		}
 	}
@@ -2029,6 +2420,12 @@ bool CBlockWorld::UnregisterTemplate(uint16_t id)
 void CBlockWorld::SetLoadBlockIdRemap(const std::unordered_map<uint16_t, uint16_t>& remap)
 {
 	m_loadBlockIdRemap = remap;
+}
+
+void CBlockWorld::CopyRegionLoadRules(RegionXmlRules& rules) const
+{
+	rules.legacyHeight = m_legacyHeightSession;
+	rules.remap = m_loadBlockIdRemap;
 }
 
 void CBlockWorld::ClearLoadBlockIdRemap()
@@ -3286,6 +3683,8 @@ int ParaEngine::CBlockWorld::OnBeforeLoadBlockRegion(int x, int y)
 
 int CBlockWorld::OnLoadBlockRegion(int x, int y)
 {
+	// A previously failed pair is safe again only after a successful load.
+	if (unsigned(x) < 64 && unsigned(y) < 64) m_unloadedFailedRegions.reset(x + y * 64);
 	ScriptCallback* pCallback = GetScriptCallback(Type_LoadBlockRegion);
 	if (pCallback) {
 		char sMsg[100];
@@ -3509,7 +3908,6 @@ std::bitset<64 * 64> ParaEngine::CBlockWorld::FailedRegionFiles() const
 	{
 		auto* region = entry.second;
 		if (region->NeedsFileProtection()) failed.set(entry.first);
-		else if (!region->IsLoading()) failed.reset(entry.first);
 	}
 	return failed;
 }

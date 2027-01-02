@@ -28,6 +28,7 @@
 namespace ParaEngine
 {
 	class BlockRegion;
+	struct RegionXmlRules;
 	class RenderableChunk;
 	class CBlockLightGridBase;
 	class BlockRenderTask;
@@ -291,7 +292,7 @@ namespace ParaEngine
 		bool SaveBlockMaterialData();
 		bool RequiresExtendedHeight() const { return m_requiresExtendedHeight; }
 		void LoadBlockMaterialData();
-		bool SaveToFile(bool saveToTemp);
+		bool SaveToFile(bool saveToTemp, const RegionXmlRules* rules = nullptr);
 		virtual void CacheDistantRegion(BlockRegion&, const std::string&) {}
 
 		/** return world info*/
@@ -305,6 +306,7 @@ namespace ParaEngine
 		/** Set a load-time block ID remapping table (oldId -> newId) for world migration/collision defense. */
 		void SetLoadBlockIdRemap(const std::unordered_map<uint16_t, uint16_t>& remap);
 		void ClearLoadBlockIdRemap();
+		void CopyRegionLoadRules(RegionXmlRules& rules) const;
 		inline uint16_t RemapLoadedBlockId(uint16_t id) const
 		{
 			if (!m_loadBlockIdRemap.empty())
