@@ -438,10 +438,22 @@ void ParaEngine::CBatchedElementDraw::DrawBatchedParticles(bool bClear /*= true*
 		s_VertexData.resize(2 * 3 * sizeof(SPRITEVERTEX) * (MaxParticlesPerBatch+10));
 		
 		RenderDevicePtr pRenderDevice = CGlobals::GetRenderDevice();
+		const DWORD oldZEnable = pRenderDevice->GetRenderState(ERenderState::ZENABLE);
+		const DWORD oldZWriteEnable = pRenderDevice->GetRenderState(ERenderState::ZWRITEENABLE);
+		const DWORD oldSepAlphaBlend = pRenderDevice->GetRenderState(ERenderState::SEPARATEALPHABLENDENABLE);
+		const DWORD oldSrcBlendAlpha = pRenderDevice->GetRenderState(ERenderState::SRCBLENDALPHA);
+		const DWORD oldDestBlendAlpha = pRenderDevice->GetRenderState(ERenderState::DESTBLENDALPHA);
+		const DWORD oldBlendOpAlpha = pRenderDevice->GetRenderState(ERenderState::BLENDOPALPHA);
+		pRenderDevice->SetRenderState(ERenderState::ZENABLE, TRUE);
+		pRenderDevice->SetRenderState(ERenderState::ZWRITEENABLE, FALSE);
 		pRenderDevice->SetRenderState(ERenderState::ALPHATESTENABLE, FALSE);
 		pRenderDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
 		pRenderDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
 		pRenderDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
+		pRenderDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, TRUE);
+		pRenderDevice->SetRenderState(ERenderState::SRCBLENDALPHA, D3DBLEND_ONE);
+		pRenderDevice->SetRenderState(ERenderState::DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+		pRenderDevice->SetRenderState(ERenderState::BLENDOPALPHA, D3DBLENDOP_ADD);
 		pEffectManager->SetCullingMode(false);
 
 		// get camera billboarding rotations
@@ -494,6 +506,13 @@ void ParaEngine::CBatchedElementDraw::DrawBatchedParticles(bool bClear /*= true*
 					2 * NumParticlesThisBatch, (SPRITEVERTEX*)(&s_VertexData[0]), sizeof(SPRITEVERTEX));
 			}
 		}
+
+		pRenderDevice->SetRenderState(ERenderState::ZENABLE, oldZEnable);
+		pRenderDevice->SetRenderState(ERenderState::ZWRITEENABLE, oldZWriteEnable);
+		pRenderDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, oldSepAlphaBlend);
+		pRenderDevice->SetRenderState(ERenderState::SRCBLENDALPHA, oldSrcBlendAlpha);
+		pRenderDevice->SetRenderState(ERenderState::DESTBLENDALPHA, oldDestBlendAlpha);
+		pRenderDevice->SetRenderState(ERenderState::BLENDOPALPHA, oldBlendOpAlpha);
 
 		pEffect->EndPass();
 		pEffect->end();

@@ -927,6 +927,8 @@ bool TGlslOutputTraverser::traverseBinary( bool preVisit, TIntermBinary *node, T
 				return true;
 			}
 
+			// In HLSL-to-GLSL here, mul(v, M) emits (M * v) and matrices are uploaded without
+			// transpose, so HLSL row `r` is GLSL column M[r] and HLSL (r, c) is M[r].fields[c].
 			unsigned column[4] = {0}, row[4] = {0};
 			for (unsigned i = 0; i != elements.size(); ++i)
 			{
@@ -935,41 +937,41 @@ bool TGlslOutputTraverser::traverseBinary( bool preVisit, TIntermBinary *node, T
 				row[i] = val / 4;
 			}
 
-			bool sameColumn = true;
+			bool sameRow = true;
 			for (unsigned i = 1; i != elements.size(); ++i)
-				sameColumn &= column[i] == column[i-1];
+				sameRow &= row[i] == row[i-1];
 
 			static const char* fields = "xyzw";
 			
-			if (sameColumn)
+			if (sameRow)
 			{				
-				//select column, then swizzle row
+				//select HLSL row (GLSL column), then swizzle HLSL column component
 				if (node->getLeft())
 					node->getLeft()->traverse(goit);
-				out << "[" << column[0] << "].";
+				out << "[" << row[0] << "].";
 				
 				for (unsigned i = 0; i < elements.size(); ++i)
-					out << fields[row[i]];
+					out << fields[column[i]];
 			}
 			else
 			{
 				// Insert constructor, and dereference individually
 
 				// Might need to account for different types here 
-				assert( elements.size() != 1); //should have hit same collumn case
+				assert( elements.size() != 1); //should have hit same row case
 				out << "vec" << elements.size() << "(";
 				if (node->getLeft())
 					node->getLeft()->traverse(goit);
-				out << "[" << column[0] << "].";
-				out << fields[row[0]];
+				out << "[" << row[0] << "].";
+				out << fields[column[0]];
 				
 				for (unsigned i = 1; i < elements.size(); ++i)
 				{
 					out << ", ";
 					if (node->getLeft())
 						node->getLeft()->traverse(goit);
-					out << "[" << column[i] << "].";
-					out << fields[row[i]];
+					out << "[" << row[i] << "].";
+					out << fields[column[i]];
 				}
 				out << ")";
 			}
@@ -1061,8 +1063,8 @@ bool TGlslOutputTraverser::traverseBinary( bool preVisit, TIntermBinary *node, T
 			   }
 			   
 			   for (unsigned i = 0; i != n_swizzles; ++i) {
-				   unsigned col = swizzles[i] / 4;
-				   unsigned row = swizzles[i] % 4;
+				   unsigned row = swizzles[i] / 4;
+				   unsigned col = swizzles[i] % 4;
 				   
 				   current->beginStatement();
 				   lexp->traverse(goit);

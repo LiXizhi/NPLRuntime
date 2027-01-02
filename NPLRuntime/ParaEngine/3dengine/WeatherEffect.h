@@ -32,9 +32,24 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(CWeatherEffect, SetDetailedPrecipitation_s, bool) { cls->SetDetailedPrecipitation(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(CWeatherEffect, GetDetailedPrecipitation_s, bool*) { *p1 = cls->IsDetailedPrecipitation(); return S_OK; }
 
+		ATTRIBUTE_METHOD1(CWeatherEffect, SetUseCustomSpawnCenter_s, bool) { cls->SetUseCustomSpawnCenter(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(CWeatherEffect, IsUseCustomSpawnCenter_s, bool*) { *p1 = cls->IsUseCustomSpawnCenter(); return S_OK; }
+
+		ATTRIBUTE_METHOD1(CWeatherEffect, SetSpawnCenter_s, Vector3) { cls->SetSpawnCenter(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(CWeatherEffect, GetSpawnCenter_s, Vector3*) { *p1 = cls->GetSpawnCenter(); return S_OK; }
+
+		ATTRIBUTE_METHOD1(CWeatherEffect, SetParticleScale_s, float) { cls->SetParticleScale(p1); return S_OK; }
+		ATTRIBUTE_METHOD1(CWeatherEffect, GetParticleScale_s, float*) { *p1 = cls->GetParticleScale(); return S_OK; }
+
 	public:
 		bool IsDetailedPrecipitation() const { return m_detailedPrecipitation; }
 		void SetDetailedPrecipitation(bool enabled);
+		bool IsUseCustomSpawnCenter() const { return m_useCustomSpawnCenter; }
+		void SetUseCustomSpawnCenter(bool enabled) { m_useCustomSpawnCenter = enabled; }
+		const Vector3& GetSpawnCenter() const { return m_spawnCenter; }
+		void SetSpawnCenter(const Vector3& center) { m_spawnCenter = center; }
+		float GetParticleScale() const { return m_particleScale; }
+		void SetParticleScale(float scale);
 		float GetWind() const { return m_wind; }
 		static float GetPrecipitationSurface(uint16 bx, uint16 bz);
 		WeatherParticle* AddParticle(float x, float y, float z, WeatherType weather_type);
@@ -97,6 +112,9 @@ namespace ParaEngine
 		unordered_array<WeatherParticle*> m_particles;
 		Tick m_updateTick;
 		bool m_detailedPrecipitation = false;
+		bool m_useCustomSpawnCenter = false;
+		Vector3 m_spawnCenter = Vector3(0.f, 0.f, 0.f);
+		float m_particleScale = 1.f;
 		float m_windPhase = 0.f;
 		float m_wind = 1.f;
 	};

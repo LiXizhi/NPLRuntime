@@ -104,6 +104,9 @@ end)
 local roadMat = scene:physical({color = "#ffffff", map = roadTex, roughness = 0.28, reflection = 0.3, uvRepeat = {1, 12}})
 ```
 
+### Custom HLSL Shaders (`onBeforeCompile` / `:shaderMaterial`)
+All Scene3D shader positions (`x.w, y.w, z.w`, `wp`, `i.worldU.xyz`, `shapesEye.xyz`, `shapesLightPos0..7`, and `shapesClipPlane0..3`) stay in **Scene3D's fixed Three.js-style origin-relative space** (`sceneLocal * shapesTime.w`, identical to `sceneLocal` when `unit = 1`). ParaEngine's floating camera origin is handled internally (keeping full vertex projection precision even 100+ km from `origin`) without shifting application shader coordinates. Use `ShapesWorldToClip(pos)` / `ShapesWorldToViewZ(pos)` if a `#HOOK_VS_END` displaces vertices in huge worlds, and `shapesOrigin.xyz` (`origin`) / `shapesOrigin.w` (`1 / unit`) for ParaEngine world coordinates or unscaled local units.
+
 ### Performance Guardrails for Single-Thread WebParacraft (WASM/WebGL2)
 1. **Pool dynamic objects or use `:instancedMesh`:** Pre-allocate obstacle/particle/building pools during `visuals.init()` and hide unused slots with `:visible(false)` or scale `0`. Never call `:box()`/`:sphere()`/`:dispose()` inside `onUpdate`.
 2. **Keep lights tight:** Batch moving lights into a single `scene:pointLights(flatArray)` call (keep <= 8–16 active lights with tight radii).

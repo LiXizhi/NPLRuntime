@@ -208,18 +208,19 @@ void DrawBackground(bool primaryViewport)
 struct SavedState
 {
     IRenderDevice *d;
-    ERenderState keys[8] = {
+    ERenderState keys[12] = {
         ERenderState::ZENABLE,  ERenderState::ZWRITEENABLE, ERenderState::CULLMODE, ERenderState::ALPHABLENDENABLE,
-        ERenderState::SRCBLEND, ERenderState::DESTBLEND,    ERenderState::BLENDOP,  ERenderState::ZFUNC};
-    uint32_t values[8];
+        ERenderState::SRCBLEND, ERenderState::DESTBLEND,    ERenderState::BLENDOP,  ERenderState::ZFUNC,
+        ERenderState::SEPARATEALPHABLENDENABLE, ERenderState::SRCBLENDALPHA, ERenderState::DESTBLENDALPHA, ERenderState::BLENDOPALPHA};
+    uint32_t values[12];
     explicit SavedState(IRenderDevice *d) : d(d)
     {
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < 12; i++)
             values[i] = d->GetRenderState(keys[i]);
     }
     ~SavedState()
     {
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < 12; i++)
             d->SetRenderState(keys[i], values[i]);
         for (int stream = 0; stream < 2; ++stream)
         {
@@ -438,10 +439,38 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
     if (!d || !d->GetCaps().supportsInstancing || !scene->GetCurrentCamera())
         return;
 
-    const Vector3 eye = scene->GetCurrentCamera()->GetEyePosition();
-    const auto base = origin - scene->GetRenderOrigin();
+    const DVector3 eyeD = scene->GetCurrentCamera()->GetEyePosition();
+    const Vector3 renderOrigin = scene->GetRenderOrigin();
+    const DVector3 baseD = origin - DVector3(renderOrigin.x, renderOrigin.y, renderOrigin.z);
+    const Vector3 base(float(baseD.x), float(baseD.y), float(baseD.z));
     const auto view = effects->GetViewTransform(), proj = effects->GetProjTransform();
-    const auto vp = view * proj;
+    const auto renderVP = view * proj;
+    // Fold (origin - renderOrigin) into shapesView / shapesVP in double precision so all
+    // shader-visible positions (x.w/y.w/z.w, wp, i.worldU.xyz, shapesEye, lights, clip planes)
+    // stay in Scene3D's fixed Three.js-style origin-relative space. Internally, built-in vertex
+    // shaders also receive shapesRenderShift / shapesRenderView / shapesRenderVP so vertex
+    // projection retains full camera floating-origin precision even 100+ km from scene origin.
+    double svD[4][4];
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 4; ++c)
+            svD[r][c] = double(view.m[r][c]);
+    for (int c = 0; c < 4; ++c)
+        svD[3][c] = baseD.x * double(view.m[0][c])
+                  + baseD.y * double(view.m[1][c])
+                  + baseD.z * double(view.m[2][c])
+                  + double(view.m[3][c]);
+    Matrix4 sceneView, sceneVP;
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            sceneView.m[r][c] = float(svD[r][c]);
+            double s = 0.0;
+            for (int k = 0; k < 4; ++k)
+                s += svD[r][k] * double(proj.m[k][c]);
+            sceneVP.m[r][c] = float(s);
+        }
+    }
     const float nearZ = proj._33 != 0 ? std::abs(proj._43 / proj._33) : 0.f;
     const bool deferred = !transparent && blocks && blocks->GetBlockRenderMethod() == BLOCK_RENDER_FANCY_SHADER;
     bool hasNonPointLight = false;
@@ -622,9 +651,9 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
         auto finishSurface = n.surface;
         if (useCells && n.useBlockLight)
         {
-            const auto pos = p * unit + origin;
+            const DVector3 pos(double(p.x) * unit + origin.x, double(p.y) * unit + origin.y, double(p.z) * unit + origin.z);
             Uint16x3 cell;
-            BlockCommon::ConvertToBlockIndex(pos.x, pos.y, pos.z, cell.x, cell.y, cell.z);
+            BlockCommon::ConvertToBlockIndex(float(pos.x), float(pos.y), float(pos.z), cell.x, cell.y, cell.z);
             const uint64_t key = 1 + (uint64_t(cell.x) | (uint64_t(cell.y) << 16) | (uint64_t(cell.z) << 32));
             auto &entry = lightsCache[(cell.x + cell.y * 7u + cell.z * 19u) & 63u];
             if (entry.key != key)
@@ -644,7 +673,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
 
         auto buildRow = [&](const Matrix4 &mat, const Vector4 &tint, const Vector4 &surf,
                             const Vector4 &fin, const Vector4 &uvt, const Vector4 &ext) -> Instance {
-            Vector3 rp = Vector3(mat._41, mat._42, mat._43) * unit + base;
+            Vector3 rp = Vector3(mat._41, mat._42, mat._43) * unit;
             Instance row{{mat._11 * unit, mat._21 * unit, mat._31 * unit, rp.x},
                          {mat._12 * unit, mat._22 * unit, mat._32 * unit, rp.y},
                          {mat._13 * unit, mat._23 * unit, mat._33 * unit, rp.z},
@@ -718,7 +747,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
                 if (transparent)
                 {
                     Vector3 wp(row.x.w, row.y.w, row.z.w);
-                    alpha.push_back({k, (wp * view).z, row});
+                    alpha.push_back({k, ((wp + base) * view).z, row});
                 }
                 else
                     b.rows.push_back(row);
@@ -789,7 +818,8 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
         return;
 
     auto sun = -scene->GetSunLight().GetSunDirection();
-    const auto e = eye - scene->GetRenderOrigin();
+    const DVector3 eyeRelD = eyeD - origin;
+    const Vector3 e(float(eyeRelD.x), float(eyeRelD.y), float(eyeRelD.z));
     const bool fogOn = fogOverride ? true : scene->IsFogEnabled();
     const float fogModeFlag = fogOverride ? 2.f : (fogOn ? 1.f : 0.f);
     const LinearColor fogCol = fogOverride
@@ -809,7 +839,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
             if (enableClip && cp < activeClipPlanes)
             {
                 const auto &pl = clipPlanes[cp];
-                float dWorld = pl.w * unit - (pl.x * base.x + pl.y * base.y + pl.z * base.z);
+                float dWorld = pl.w * unit;
                 targetFx->SetVector4(clipNames[cp], {pl.x, pl.y, pl.z, dWorld});
             }
             else
@@ -822,12 +852,16 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
     };
 
     auto setCommonUniforms = [&](CEffectFile *targetFx) {
-        targetFx->SetMatrix("shapesVP", vp);
-        targetFx->SetMatrix("shapesView", view);
+        targetFx->SetMatrix("shapesVP", sceneVP);
+        targetFx->SetMatrix("shapesView", sceneView);
+        targetFx->SetMatrix("shapesRenderVP", renderVP);
+        targetFx->SetMatrix("shapesRenderView", view);
+        targetFx->SetVector4("shapesRenderShift", {float(-baseD.x), float(-baseD.y), float(-baseD.z), 0.f});
         targetFx->SetVector4("shapesEye", {e.x, e.y, e.z, fogEnd});
         targetFx->SetVector4("shapesSun", {sun.x, sun.y, sun.z, blocks ? blocks->GetSunIntensity() : 1.f});
         const float tSec = float(clock);
         targetFx->SetVector4("shapesTime", {tSec, std::sin(tSec), std::cos(tSec), unit});
+        targetFx->SetVector4("shapesOrigin", {float(origin.x), float(origin.y), float(origin.z), unit > 1e-6f ? (1.f / unit) : 1.f});
         setClipUniforms(targetFx, true);
         if (!shadow)
         {
@@ -870,7 +904,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
                 else if (lt.type == 4)
                 {
                     // RectAreaLight: pos.w = -2 - halfW, dir.xyz = normal * halfH, dir.w = invRadius
-                    const auto l = base + lt.position * unit;
+                    const auto l = lt.position * unit;
                     const float halfW = (std::max)(0.05f, lt.angle * 0.5f * unit);
                     const float halfH = (std::max)(0.05f, lt.penumbra * 0.5f * unit);
                     Vector3 rn = lt.direction;
@@ -882,7 +916,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
                 }
                 else
                 {
-                    const auto l = base + lt.position * unit;
+                    const auto l = lt.position * unit;
                     targetFx->SetVector4(posNames[slot], {l.x, l.y, l.z, 1.f / (std::max)(.001f, lt.radius * unit)});
                     targetFx->SetVector4(colNames[slot], {c.x, c.y, c.z, c.x + c.y + c.z});
                     if (lt.type == 2)
@@ -971,6 +1005,49 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
     bool currentAlphaEnable = transparent;
     bool currentBlocky = false;
 
+    auto applyAlphaBlend = [&](bool enable, uint8_t blend) {
+        d->SetRenderState(ERenderState::ALPHABLENDENABLE, enable ? TRUE : FALSE);
+        if (!enable)
+        {
+            d->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, FALSE);
+            return;
+        }
+        d->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, TRUE);
+        d->SetRenderState(ERenderState::BLENDOPALPHA, kBlendOpAdd);
+        if (blend == BLEND_ADDITIVE)
+        {
+            d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
+            d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
+            d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
+            d->SetRenderState(ERenderState::SRCBLENDALPHA, RSV_BLEND_ZERO);
+            d->SetRenderState(ERenderState::DESTBLENDALPHA, RSV_BLEND_ONE);
+        }
+        else if (blend == BLEND_MULTIPLY)
+        {
+            d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
+            d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_DESTCOLOR);
+            d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ZERO);
+            d->SetRenderState(ERenderState::SRCBLENDALPHA, RSV_BLEND_ZERO);
+            d->SetRenderState(ERenderState::DESTBLENDALPHA, RSV_BLEND_ONE);
+        }
+        else if (blend == BLEND_SUBTRACTIVE)
+        {
+            d->SetRenderState(ERenderState::BLENDOP, kBlendOpRevSubtract);
+            d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
+            d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
+            d->SetRenderState(ERenderState::SRCBLENDALPHA, RSV_BLEND_ZERO);
+            d->SetRenderState(ERenderState::DESTBLENDALPHA, RSV_BLEND_ONE);
+        }
+        else
+        {
+            d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
+            d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
+            d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_INVSRCALPHA);
+            d->SetRenderState(ERenderState::SRCBLENDALPHA, RSV_BLEND_ONE);
+            d->SetRenderState(ERenderState::DESTBLENDALPHA, RSV_BLEND_INVSRCALPHA);
+        }
+    };
+
     auto ensureEffectAndPass = [&](CEffectFile *wantFx, int wantPass) -> bool {
         if (!wantFx || !wantFx->IsValid())
             wantFx = defaultFx;
@@ -1000,34 +1077,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
         d->SetRenderState(ERenderState::ZWRITEENABLE, currentZWrite ? TRUE : FALSE);
         d->SetRenderState(ERenderState::ZFUNC, RSV_CMP_LESSEQUAL);
         d->SetRenderState(ERenderState::CULLMODE, currentCull);
-        d->SetRenderState(ERenderState::ALPHABLENDENABLE, currentAlphaEnable ? TRUE : FALSE);
-        if (currentAlphaEnable)
-        {
-            if (currentBlend == BLEND_ADDITIVE)
-            {
-                d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
-                d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
-                d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
-            }
-            else if (currentBlend == BLEND_MULTIPLY)
-            {
-                d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
-                d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_DESTCOLOR);
-                d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ZERO);
-            }
-            else if (currentBlend == BLEND_SUBTRACTIVE)
-            {
-                d->SetRenderState(ERenderState::BLENDOP, kBlendOpRevSubtract);
-                d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
-                d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
-            }
-            else
-            {
-                d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
-                d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
-                d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_INVSRCALPHA);
-            }
-        }
+        applyAlphaBlend(currentAlphaEnable, currentBlend);
         setCommonUniforms(activeFx);
         return true;
     };
@@ -1076,34 +1126,7 @@ void Scene::draw(bool shadow, bool transparent, bool primary, bool background)
         {
             currentAlphaEnable = wantAlpha;
             currentBlend = wantBlend;
-            d->SetRenderState(ERenderState::ALPHABLENDENABLE, currentAlphaEnable ? TRUE : FALSE);
-            if (currentAlphaEnable)
-            {
-                if (currentBlend == BLEND_ADDITIVE)
-                {
-                    d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
-                    d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
-                    d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
-                }
-                else if (currentBlend == BLEND_MULTIPLY)
-                {
-                    d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
-                    d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_DESTCOLOR);
-                    d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ZERO);
-                }
-                else if (currentBlend == BLEND_SUBTRACTIVE)
-                {
-                    d->SetRenderState(ERenderState::BLENDOP, kBlendOpRevSubtract);
-                    d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
-                    d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_ONE);
-                }
-                else
-                {
-                    d->SetRenderState(ERenderState::BLENDOP, kBlendOpAdd);
-                    d->SetRenderState(ERenderState::SRCBLEND, RSV_BLEND_SRCALPHA);
-                    d->SetRenderState(ERenderState::DESTBLEND, RSV_BLEND_INVSRCALPHA);
-                }
-            }
+            applyAlphaBlend(currentAlphaEnable, currentBlend);
         }
 
         if (!shadow || range.key.pass == 3)

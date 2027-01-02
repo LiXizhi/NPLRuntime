@@ -82,6 +82,8 @@ void ParaEngine::CWeatherEffect::ClearParticles()
 void ParaEngine::CWeatherEffect::Cleanup()
 {
 	ClearParticles();
+	m_useCustomSpawnCenter = false;
+	m_particleScale = 1.f;
 	for (auto spawner_info : m_particle_spawners)
 	{
 		spawner_info->SetEnabled(false);
@@ -118,6 +120,11 @@ float ParaEngine::CWeatherEffect::GetPrecipitationSurface(uint16 bx, uint16 bz)
 	auto* block = BlockWorldClient::GetInstance()->GetBlockTemplate(bx, y, bz);
 	const bool water = block && block->GetCategoryID() == 8 && block->IsMatchAttribute(BlockTemplate::batt_liquid);
 	return BlockCommon::ConvertToRealY(y) + (water ? 0.8f : 1.f) * BlockCoordinates::Scene().BlockSize();
+}
+
+void ParaEngine::CWeatherEffect::SetParticleScale(float scale)
+{
+	m_particleScale = Math::Clamp(scale, 0.25f, 6.0f);
 }
 
 void ParaEngine::CWeatherEffect::SetDetailedPrecipitation(bool enabled)
@@ -201,11 +208,13 @@ void ParaEngine::CWeatherEffect::SpawnParticles(WeatherParticleSpawner& weather_
 	float count = 0;
 	int HowManyDropsPerTick = (int)Math::Ceil(Math::Min(300.f, 3.f * strength * strength));
 	
-	Vector3 eye_pos = CGlobals::GetScene()->GetCurrentCamera()->GetEyePosition();
+	Vector3 center_pos = m_useCustomSpawnCenter
+		? m_spawnCenter
+		: CGlobals::GetScene()->GetCurrentCamera()->GetEyePosition();
 	
-	float camera_x = eye_pos.x;
-	float camera_y = eye_pos.y;
-	float camera_z = eye_pos.z;		
+	float camera_x = center_pos.x;
+	float camera_y = center_pos.y;
+	float camera_z = center_pos.z;		
 
 	for (int rainTimes = 0; rainTimes < HowManyDropsPerTick; rainTimes ++)
 	{
@@ -289,6 +298,9 @@ int ParaEngine::CWeatherEffect::InstallFields(CAttributeClass* pClass, bool bOve
 	CBaseObject::InstallFields(pClass, bOverride);
 
 	pClass->AddField("DetailedPrecipitation", FieldType_Bool, (void*)SetDetailedPrecipitation_s, (void*)GetDetailedPrecipitation_s, NULL, NULL, bOverride);
+	pClass->AddField("UseCustomSpawnCenter", FieldType_Bool, (void*)SetUseCustomSpawnCenter_s, (void*)IsUseCustomSpawnCenter_s, NULL, NULL, bOverride);
+	pClass->AddField("SpawnCenter", FieldType_Vector3, (void*)SetSpawnCenter_s, (void*)GetSpawnCenter_s, NULL, NULL, bOverride);
+	pClass->AddField("ParticleScale", FieldType_Float, (void*)SetParticleScale_s, (void*)GetParticleScale_s, NULL, NULL, bOverride);
 	pClass->AddField("EnableSnow", FieldType_Bool, (void*)EnableSnow_s, NULL, NULL, NULL, bOverride);
 	pClass->AddField("EnableRain", FieldType_Bool, (void*)EnableRain_s, NULL, NULL, NULL, bOverride);
 	pClass->AddField("RainStrength", FieldType_Float, (void*)SetRainStrength_s, NULL, NULL, NULL, bOverride);

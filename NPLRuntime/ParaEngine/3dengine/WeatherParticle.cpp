@@ -154,9 +154,11 @@ void ParaEngine::WeatherParticle::RecollectMe()
 
 void ParaEngine::WeatherParticle::Draw(SceneState * pSceneState, CCameraFrustum* pFrustum, const Vector3& vRenderOffset)
 {
+	const float scale = GetWeatherSpawner()->GetWeatherEffect()->GetParticleScale();
+	const float cullHeight = height * scale;
 	Vector3 v[2] = {
-		{ x + vRenderOffset.x, y + vRenderOffset.y - height, z + vRenderOffset.z },
-		{ x + vRenderOffset.x, y + vRenderOffset.y + height, z + vRenderOffset.z }
+		{ x + vRenderOffset.x, y + vRenderOffset.y - cullHeight, z + vRenderOffset.z },
+		{ x + vRenderOffset.x, y + vRenderOffset.y + cullHeight, z + vRenderOffset.z }
 	};
 	if (pFrustum->CullPointsWithFrustum(v, 2))
 	{
@@ -184,7 +186,7 @@ int ParaEngine::WeatherParticle::RenderParticle(SPRITEVERTEX** ppVertexBuffer, S
 		float vZ = z + m_vRenderOffset.z;
 		ParticleRectUV& uv = GetWeatherSpawner()->GetTileUV(tileIndex);
 
-		uint8 brightness;
+		uint8 brightness = 15;
 		Uint16x3 blockPos;
 		BlockCommon::ConvertToBlockIndex(x, y + height + 0.01f, z, blockPos.x, blockPos.y, blockPos.z);
 		BlockWorldClient::GetInstance()->GetBlockBrightness(blockPos, &brightness, 1, -1);
@@ -192,16 +194,20 @@ int ParaEngine::WeatherParticle::RenderParticle(SPRITEVERTEX** ppVertexBuffer, S
 		const float fade = detailed ? Math::Min(1.f, Math::Max(0.f, lifetime) * 5.f) : 1.f;
 		DWORD color = Color(brightness, brightness, brightness, (uint8)(255.f * opacity * fade));
 
+		const float scale = GetWeatherSpawner()->GetWeatherEffect()->GetParticleScale();
+		const float drawWidth = width * scale;
+		const float drawHeight = height * scale;
+
 		SPRITEVERTEX* pVertexBuffer = *ppVertexBuffer;
 		// 2 triangle list with 6 vertices
 		auto& bb = pSceneState->BillBoardInfo();
-		Vector3 right = bb.TransformVertexWithoutY(Vector3(width, 0.f, 0.f));
-		Vector3 up(0.f, height, 0.f);
+		Vector3 right = bb.TransformVertexWithoutY(Vector3(drawWidth, 0.f, 0.f));
+		Vector3 up(0.f, drawHeight, 0.f);
 		if (detailed && GetType() == WeatherType_Rain)
 		{
 			// The top of the streak trails behind the falling drop.
-			up.x = height * speed_x / speed_y;
-			up.z = height * speed_z / speed_y;
+			up.x = drawHeight * speed_x / speed_y;
+			up.z = drawHeight * speed_z / speed_y;
 		}
 		else if (detailed && GetType() == WeatherType_Snow)
 		{
@@ -210,8 +216,8 @@ int ParaEngine::WeatherParticle::RenderParticle(SPRITEVERTEX** ppVertexBuffer, S
 			const Vector3 vertical = camera->GetWorldUp();
 			const float tilt = 0.7f * sinf(phase);
 			const float c = cosf(tilt), s = sinf(tilt);
-			right = (across * c + vertical * s) * (width * (0.55f + 0.45f * fabsf(cosf(phase))));
-			up = (vertical * c - across * s) * height;
+			right = (across * c + vertical * s) * (drawWidth * (0.55f + 0.45f * fabsf(cosf(phase))));
+			up = (vertical * c - across * s) * drawHeight;
 		}
 		const Vector3 corners[] = {-right - up, up - right, right + up, right - up};
 		for (int i = 0; i < 4; ++i)

@@ -46,6 +46,7 @@
 #include "BipedObject.h"
 #include "MultiFrameBlockWorldRenderer.h"
 #include "DistantImpostorRenderer.h"
+#include "WeatherEffect.h"
 #include "BlockWorldClient.h"
 
 #include "ParaScriptingCommon.h"
@@ -749,11 +750,28 @@ namespace ParaEngine
 				pEffectManager->BeginEffect(TECH_BLOCK, &pEffect);
 			}
 
-			if (nRenderPass == BlockRenderPass_AlphaBlended || nRenderPass == BlockRenderPass_ReflectedWater)
+			const bool bAlphaPass = (nRenderPass == BlockRenderPass_AlphaBlended || nRenderPass == BlockRenderPass_ReflectedWater);
+			const bool bPremulAlphaPass = bAlphaPass && !(dwRenderMethod == BLOCK_RENDER_FANCY_SHADER && nRenderPass != BlockRenderPass_AlphaBlended);
+			DWORD oldSepAlphaBlend = FALSE;
+			DWORD oldSrcBlendAlpha = D3DBLEND_SRCALPHA;
+			DWORD oldDestBlendAlpha = D3DBLEND_INVSRCALPHA;
+			DWORD oldBlendOpAlpha = D3DBLENDOP_ADD;
+			if (bAlphaPass)
 			{
 				pDevice->SetRenderState(ERenderState::ALPHABLENDENABLE, TRUE);
 				pDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
 				pDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
+				if (bPremulAlphaPass)
+				{
+					oldSepAlphaBlend = pDevice->GetRenderState(ERenderState::SEPARATEALPHABLENDENABLE);
+					oldSrcBlendAlpha = pDevice->GetRenderState(ERenderState::SRCBLENDALPHA);
+					oldDestBlendAlpha = pDevice->GetRenderState(ERenderState::DESTBLENDALPHA);
+					oldBlendOpAlpha = pDevice->GetRenderState(ERenderState::BLENDOPALPHA);
+					pDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, TRUE);
+					pDevice->SetRenderState(ERenderState::SRCBLENDALPHA, D3DBLEND_ONE);
+					pDevice->SetRenderState(ERenderState::DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+					pDevice->SetRenderState(ERenderState::BLENDOPALPHA, D3DBLENDOP_ADD);
+				}
 			}
 			else
 			{
@@ -1366,6 +1384,13 @@ namespace ParaEngine
 				}
 			}
 
+			if (bPremulAlphaPass)
+			{
+				pDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, oldSepAlphaBlend);
+				pDevice->SetRenderState(ERenderState::SRCBLENDALPHA, oldSrcBlendAlpha);
+				pDevice->SetRenderState(ERenderState::DESTBLENDALPHA, oldDestBlendAlpha);
+				pDevice->SetRenderState(ERenderState::BLENDOPALPHA, oldBlendOpAlpha);
+			}
 			if (nRenderPass != BlockRenderPass_AlphaBlended)
 			{
 				if (nRenderPass == BlockRenderPass_AlphaTest)
@@ -3724,6 +3749,24 @@ namespace ParaEngine
 		m_playerTracked = true;
 	}
 
+	static Uint16x3 GetPrecipitationFocusBlockId(BlockWorldClient& world)
+	{
+		if (auto* scene = CGlobals::GetScene())
+		{
+			if (auto* weather = dynamic_cast<CWeatherEffect*>(scene->GetChildByName("WeatherEffect", false)))
+			{
+				if (weather->IsUseCustomSpawnCenter())
+				{
+					const Vector3& center = weather->GetSpawnCenter();
+					Uint16x3 blockId(0, 0, 0);
+					BlockCommon::ConvertToBlockIndex(center.x, center.y, center.z, blockId.x, blockId.y, blockId.z);
+					return blockId;
+				}
+			}
+		}
+		return world.GetEyeBlockId();
+	}
+
 	Vector4 BlockWorldClient::UpdateWaterRipples()
 	{
 		const Vector4 inactive(0, 0, 0, 0);
@@ -3735,7 +3778,7 @@ namespace ParaEngine
 		while (!m_playerWaves.empty() && now - m_playerWaves.front().time >= std::chrono::milliseconds(1450))
 			m_playerWaves.pop_front();
 		if (m_rainImpacts.empty() && m_playerWaves.empty()) return inactive;
-		const auto& eye = GetEyeBlockId();
+		const Uint16x3 eye = GetPrecipitationFocusBlockId(*this);
 		constexpr int side = 32;
 		const Uint16x3 origin((std::max)(0, int(eye.x) - side / 2), int16_t(eye.y) - 120, (std::max)(0, int(eye.z) - side / 2));
 		if (!m_rippleMap)
@@ -3786,7 +3829,7 @@ namespace ParaEngine
 		if (!IsInBlockWorld() || !CGlobals::GetScene() || BlockCoordinates::Scene().BlockSize() <= 0.f)
 			return unavailable;
 		constexpr int side = 64;
-		const auto& eye = GetEyeBlockId();
+		const Uint16x3 eye = GetPrecipitationFocusBlockId(*this);
 		auto anchor = [side](int coord) { return (std::max)(0, (std::min)(65536 - side, ((coord + 4) / 8) * 8 - side / 2)); };
 		const Uint16x3 origin(anchor(eye.x), static_cast<uint16_t>(BlockConfig::MinBlockY), anchor(eye.z));
 		const auto now = std::chrono::steady_clock::now();
@@ -5061,7 +5104,8 @@ namespace ParaEngine
 			{
 				if (lamp.color.squaredLength() <= 0) continue;
 				DeferredLightSample sample{};
-				sample.position = s.origin - origin + lamp.position * s.unit;
+				const DVector3 relOrigin = s.origin - DVector3(origin.x, origin.y, origin.z);
+				sample.position = Vector3(float(relOrigin.x), float(relOrigin.y), float(relOrigin.z)) + lamp.position * s.unit;
 				sample.color = lamp.color;
 				sample.range = lamp.radius * s.unit;
 				plan.points.push_back(sample);

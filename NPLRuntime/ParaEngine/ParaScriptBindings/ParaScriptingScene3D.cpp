@@ -83,9 +83,22 @@ void result(lua_State *L, Vector3 v)
     lua_pushnumber(L, v.y);
     lua_pushnumber(L, v.z);
 }
+double dnumber(lua_State *L, int i)
+{
+    if (!lua_isnumber(L, i))
+        luaL_error(L, "Scene3D: number expected");
+    double v = lua_tonumber(L, i);
+    if (!std::isfinite(v) || std::abs(v) > 1e12)
+        luaL_error(L, "Scene3D: invalid number");
+    return v;
+}
 Vector3 vectorAt(lua_State *L, int i)
 {
     return Vector3(number(L, i), number(L, i + 1), number(L, i + 2));
+}
+DVector3 dvectorAt(lua_State *L, int i)
+{
+    return DVector3(dnumber(L, i), dnumber(L, i + 1), dnumber(L, i + 2));
 }
 
 int geometry(lua_State *L, Scene &s)
@@ -1012,7 +1025,7 @@ int dispatch(lua_State *L)
     if (!strcmp(op, "create"))
     {
         static unsigned sequence = 0;
-        auto origin = vectorAt(L, 2);
+        auto origin = dvectorAt(L, 2);
         float unit = number(L, 5);
         if (unit <= 0)
             return luaL_error(L, "Scene3D: positive unit required");
@@ -1091,7 +1104,7 @@ int dispatch(lua_State *L)
         return sync(L, s);
     if (!strcmp(op, "setOrigin"))
     {
-        s.origin = vectorAt(L, 3);
+        s.origin = dvectorAt(L, 3);
         return 0;
     }
     if (!strcmp(op, "follow"))

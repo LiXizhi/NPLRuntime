@@ -159,12 +159,20 @@ namespace
 			pEffect->EnableAlphaBlending(true);
 			pd3dDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_ONE);
 			pd3dDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_ONE);
+			pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, TRUE);
+			pd3dDevice->SetRenderState(ERenderState::SRCBLENDALPHA, D3DBLEND_ZERO);
+			pd3dDevice->SetRenderState(ERenderState::DESTBLENDALPHA, D3DBLEND_ONE);
+			pd3dDevice->SetRenderState(ERenderState::BLENDOPALPHA, D3DBLENDOP_ADD);
 			break;
 		case 2: // ALPHA_BLEND
 			pEffect->EnableAlphaTesting(false);
 			pEffect->EnableAlphaBlending(true);
 			pd3dDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
 			pd3dDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
+			pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, TRUE);
+			pd3dDevice->SetRenderState(ERenderState::SRCBLENDALPHA, D3DBLEND_ONE);
+			pd3dDevice->SetRenderState(ERenderState::DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+			pd3dDevice->SetRenderState(ERenderState::BLENDOPALPHA, D3DBLENDOP_ADD);
 			break;
 		case 3: // TRANSPARENT
 			pEffect->EnableAlphaTesting(true);
@@ -176,6 +184,10 @@ namespace
 			pEffect->EnableAlphaBlending(true);
 			pd3dDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
 			pd3dDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_ONE);
+			pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, TRUE);
+			pd3dDevice->SetRenderState(ERenderState::SRCBLENDALPHA, D3DBLEND_ZERO);
+			pd3dDevice->SetRenderState(ERenderState::DESTBLENDALPHA, D3DBLEND_ONE);
+			pd3dDevice->SetRenderState(ERenderState::BLENDOPALPHA, D3DBLENDOP_ADD);
 			break;
 		}
 	}
@@ -185,11 +197,15 @@ namespace
 		switch (blendMode)
 		{
 		case 0:
-		case 2:
 		case 3:
 			break;
+		case 2:
+			pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, FALSE);
+			break;
+		case 1:
 		case 4:
 		default:
+			pd3dDevice->SetRenderState(ERenderState::SEPARATEALPHABLENDENABLE, FALSE);
 			pd3dDevice->SetRenderState(ERenderState::SRCBLEND, D3DBLEND_SRCALPHA);
 			pd3dDevice->SetRenderState(ERenderState::DESTBLEND, D3DBLEND_INVSRCALPHA);
 			break;

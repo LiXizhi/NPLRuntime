@@ -504,7 +504,7 @@ void Scene::update(double dt, bool primary)
         if (auto *obj = CGlobals::GetScene()->GetGlobalObject(followObject))
         {
             DVector3 pos = obj->GetPosition();
-            origin = Vector3(float(pos.x), float(pos.y), float(pos.z)) + followOffset;
+            origin = pos + DVector3(followOffset.x, followOffset.y, followOffset.z);
         }
     }
 
@@ -535,7 +535,8 @@ void Scene::update(double dt, bool primary)
     }
 
     auto *camera = CGlobals::GetScene()->GetCurrentCamera();
-    const Vector3 eye = camera ? (camera->GetEyePosition() - origin) / unit : Vector3::ZERO;
+    const DVector3 eyeD = camera ? (camera->GetEyePosition() - origin) / double(unit) : DVector3(0.0, 0.0, 0.0);
+    const Vector3 eye(float(eyeD.x), float(eyeD.y), float(eyeD.z));
     float projected = camera ? std::abs(camera->GetProjMatrix()->_22) : 1;
     auto &root = nodes[0];
     root.bounds.reset();

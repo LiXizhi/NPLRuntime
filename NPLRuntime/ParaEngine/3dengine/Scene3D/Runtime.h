@@ -1,6 +1,7 @@
 #pragma once
 #include "Scene3D.h"
 #include "Framework/Interface/Render/IRenderDevice.h"
+#include "math/ParaDVector3.h"
 #include "math/ParaQuaternion.h"
 #include <array>
 #include <chrono>
@@ -421,7 +422,7 @@ struct Scene
         Vector4(0, 0, 0, 1), Vector4(0, 0, 0, 1), Vector4(0, 0, 0, 1), Vector4(0, 0, 0, 1)};
     uint8_t activeClipPlanes = 0;
     bool clipIntersection = false;
-    Vector3 origin = Vector3::ZERO;
+    DVector3 origin{0.0, 0.0, 0.0};
     std::string followObject;
     Vector3 followOffset = Vector3::ZERO;
     Vector3 skyColor{.57f, .64f, .82f}, groundColor{.33f, .23f, .22f};

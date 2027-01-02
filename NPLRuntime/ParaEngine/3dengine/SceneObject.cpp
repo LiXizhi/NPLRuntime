@@ -2463,7 +2463,7 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 	CAutoCamera* pCamera = (CAutoCamera*)GetCurrentCamera();
 	sceneState.dTimeDelta = dTimeDelta;
 	auto* activeViewport = CGlobals::GetViewportManager() ? CGlobals::GetViewportManager()->GetActiveViewPort() : nullptr;
-	const bool primaryScene3DViewport = !activeViewport || activeViewport->GetRenderTarget() == nullptr;
+	const bool primaryScene3DViewport = !activeViewport || activeViewport->GetRenderTarget() == nullptr || activeViewport->IsTransparentSky();
 	Scene3D::Advance(dTimeDelta, primaryScene3DViewport);
 	auto* app = CGlobals::GetApp();
 	if (m_characterBudget.UsesHaqiPreset())
@@ -2805,13 +2805,21 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 #ifdef _WIN32
 	sceneTrace.Lap("skyWater");
 #endif
+	const bool bDeferParticlesPastTransparentSkyPost = sceneState.IsDeferredShading()
+		&& activeViewport && activeViewport->IsTransparentSky();
 	m_pBlockWorldClient->DoPostRenderingProcessing(BlockRenderPass_Opaque);
 
 	// draw overlays solid
 	RenderHeadOnDisplay(2);
 
 	// draw transparent particles
-	m_pBatchedElementDraw->DrawBatchedParticles(true);
+	// In deferred shading on a transparent-sky viewport, FinalPS / CompositeFXAA clears
+	// zero-depth sky pixels to alpha 0, which discards depth-write-disabled weather particles
+	// rendered into _HDRColorRT. Draw them onto the restored viewport RT after post-processing.
+	if (!bDeferParticlesPastTransparentSkyPost)
+	{
+		m_pBatchedElementDraw->DrawBatchedParticles(true);
+	}
 
 	// alpha blended objects should be rendered after deferred shading with normal rendering order. 
 	m_pBlockWorldClient->Render(BlockRenderPass_AlphaBlended);
@@ -2824,6 +2832,10 @@ HRESULT CSceneObject::AdvanceScene(double dTimeDelta, int nPipelineOrder)
 
 	CParaXModel::RenderQueuedGlass(sceneState);
 	m_pBlockWorldClient->DoPostRenderingProcessing(BlockRenderPass_AlphaBlended);
+	if (bDeferParticlesPastTransparentSkyPost)
+	{
+		m_pBatchedElementDraw->DrawBatchedParticles(true);
+	}
 
 	if (CGlobals::WillGenReport())
 	{
@@ -4315,7 +4327,7 @@ void CSceneObject::RenderShadowMap()
 		// Drawing Render list with Instancing
 		RenderShadowList(sceneState.listShadowCasters, sceneState);
 		auto* activeShadowVP = CGlobals::GetViewportManager() ? CGlobals::GetViewportManager()->GetActiveViewPort() : nullptr;
-		Scene3D::Draw(true, false, !activeShadowVP || activeShadowVP->GetRenderTarget() == nullptr);
+		Scene3D::Draw(true, false, !activeShadowVP || activeShadowVP->GetRenderTarget() == nullptr || activeShadowVP->IsTransparentSky());
 
 		sceneState.dTimeDelta = oldDelta;
 		sceneState.SetShadowPass(false);

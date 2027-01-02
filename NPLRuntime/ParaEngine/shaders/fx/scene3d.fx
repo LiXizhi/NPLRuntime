@@ -1,14 +1,21 @@
 // Runtime shapes with Three.js-grade PBR, textures, 8 scene lights, lines, and billboards.
-// Positions are relative to the same floating origin as the block world.
+// All application-facing shader positions (x.w/y.w/z.w, wp, i.worldU.xyz, shapesEye.xyz, lights,
+// clip planes) stay in Scene3D's fixed Three.js-style origin-relative space (meters = sceneLocal * shapesTime.w).
+// Internally, vertex projection shifts by shapesRenderShift (= renderOrigin - sceneOrigin) before
+// applying shapesRenderView / shapesRenderVP to preserve full camera floating-origin precision at huge distances.
 float4x4 shapesVP;
 float4x4 shapesView;
+float4x4 shapesRenderVP;   // internal camera floating-origin VP (view * proj)
+float4x4 shapesRenderView; // internal camera floating-origin view matrix
+float4 shapesRenderShift;  // xyz = renderOrigin - sceneOrigin (internal floating-origin shift)
 float4 shapesSun;
-float4 shapesEye;      // xyz = eye, w = fogEnd
+float4 shapesEye;      // xyz = eye (scene-origin-relative), w = fogEnd
 float4 shapesSky;      // rgb = sky, w = fogStart
 float4 shapesGround;   // rgb = ground, w = fogEnabled
 float4 shapesFogColor; // rgb = fog color
 float4 shapesTexFlags; // x = colorMap, y = normalMap, z = ormMap, w = emissiveMap
 float4 shapesTime;     // x = clock seconds, y = sin(clock), z = cos(clock), w = unit scale
+float4 shapesOrigin;   // xyz = scene anchor in ParaEngine world space, w = 1.0 / unit
 float4 shapesClipPlane0;
 float4 shapesClipPlane1;
 float4 shapesClipPlane2;
@@ -80,6 +87,16 @@ sampler emissiveSampler : register(s3) = sampler_state
     MipFilter = Linear;
 };
 
+float4 ShapesWorldToClip(float3 scenePos)
+{
+    return mul(float4(scenePos - shapesRenderShift.xyz, 1.0), shapesRenderVP);
+}
+
+float ShapesWorldToViewZ(float3 scenePos)
+{
+    return mul(float4(scenePos - shapesRenderShift.xyz, 1.0), shapesRenderView).z;
+}
+
 // #HOOK_PARS
 
 struct ShapeOut {
@@ -131,6 +148,7 @@ ShapeOut ShapeVS(float3 p : POSITION, float3 n : NORMAL, float2 uv : TEXCOORD0, 
     }
 
     float4 wp;
+    float4 rp;
     float3 normal;
     if (bBillboard > 0.5)
     {
@@ -138,18 +156,24 @@ ShapeOut ShapeVS(float3 p : POSITION, float3 n : NORMAL, float2 uv : TEXCOORD0, 
         float3 center = float3(x.w, y.w, z.w);
         float sx = length(float3(x.x, y.x, z.x));
         float sy = length(float3(x.y, y.y, z.y));
-        float3 right = float3(shapesView._11, shapesView._21, shapesView._31);
-        float3 up = bBillboard > 1.5 ? float3(0.0, 1.0, 0.0) : float3(shapesView._12, shapesView._22, shapesView._32);
+        float3 right = mul(shapesRenderView, float4(1.0, 0.0, 0.0, 0.0)).xyz;
+        float3 up = bBillboard > 1.5 ? float3(0.0, 1.0, 0.0) : mul(shapesRenderView, float4(0.0, 1.0, 0.0, 0.0)).xyz;
         float3 fwd = normalize(shapesEye.xyz - center);
         if (bBillboard > 1.5)
             right = normalize(cross(up, fwd));
-        wp = float4(center + right * (localPos.x * sx) + up * (localPos.y * sy), 1.0);
+        float3 billOffset = right * (localPos.x * sx) + up * (localPos.y * sy);
+        wp = float4(center + billOffset, 1.0);
+        rp = float4((center - shapesRenderShift.xyz) + billOffset, 1.0);
         normal = fwd;
     }
     else
     {
-        float4 v = float4(localPos, 1.0);
-        wp = float4(dot(x, v), dot(y, v), dot(z, v), 1.0);
+        float3 instOrigin = float3(x.w, y.w, z.w);
+        float3 localWorld = float3(dot(x.xyz, localPos), dot(y.xyz, localPos), dot(z.xyz, localPos));
+        wp = float4(instOrigin + localWorld, 1.0);
+        // Subtract floating-origin shift from instOrigin before adding localWorld so small mesh
+        // details retain full float32 precision even 100+ km from Scene3D's fixed origin.
+        rp = float4((instOrigin - shapesRenderShift.xyz) + localWorld, 1.0);
         // Cofactors give the inverse transpose, including nonuniform parent scales.
         float3 nx = cross(y.xyz, z.xyz);
         float3 ny = cross(z.xyz, x.xyz);
@@ -159,8 +183,8 @@ ShapeOut ShapeVS(float3 p : POSITION, float3 n : NORMAL, float2 uv : TEXCOORD0, 
             normal = -normal;
     }
 
-    o.pos = mul(wp, shapesVP);
-    o.normalDepth = float4(normal, mul(wp, shapesView).z);
+    o.pos = mul(rp, shapesRenderVP);
+    o.normalDepth = float4(normal, mul(rp, shapesRenderView).z);
     // Preserve deferred material slot encoding in tint.a (> 1.0) while applying vertex color.
     float outAlpha = tint.a > 1.001 ? tint.a : (tint.a * localVColor.a);
     o.color = float4(tint.rgb * localVColor.rgb, outAlpha);
@@ -833,9 +857,11 @@ ShadowOut ShadowVS(float3 p : POSITION,
     float4 x : TEXCOORD1, float4 y : TEXCOORD2, float4 z : TEXCOORD3)
 {
     ShadowOut o;
-    float4 v = float4(p, 1.0);
-    float4 wp = float4(dot(x, v), dot(y, v), dot(z, v), 1.0);
-    o.pos = mul(wp, shapesVP);
+    float3 instOrigin = float3(x.w, y.w, z.w);
+    float3 localWorld = float3(dot(x.xyz, p), dot(y.xyz, p), dot(z.xyz, p));
+    float4 wp = float4(instOrigin + localWorld, 1.0);
+    float4 rp = float4((instOrigin - shapesRenderShift.xyz) + localWorld, 1.0);
+    o.pos = mul(rp, shapesRenderVP);
     o.depthWp = float4(o.pos.z, wp.xyz);
     return o;
 }
@@ -850,9 +876,11 @@ ShadowCutoutOut ShadowCutoutVS(float3 p : POSITION, float2 uv : TEXCOORD0,
     float4 tint : TEXCOORD4, float4 uvTransform : TEXCOORD5, float4 extra : TANGENT)
 {
     ShadowCutoutOut o;
-    float4 v = float4(p, 1.0);
-    float4 wp = float4(dot(x, v), dot(y, v), dot(z, v), 1.0);
-    o.pos = mul(wp, shapesVP);
+    float3 instOrigin = float3(x.w, y.w, z.w);
+    float3 localWorld = float3(dot(x.xyz, p), dot(y.xyz, p), dot(z.xyz, p));
+    float4 wp = float4(instOrigin + localWorld, 1.0);
+    float4 rp = float4((instOrigin - shapesRenderShift.xyz) + localWorld, 1.0);
+    o.pos = mul(rp, shapesRenderVP);
     float2 tuv = uv * uvTransform.xy + uvTransform.zw;
     o.depthUvAlpha = float4(o.pos.z, tuv.x, tuv.y, extra.y);
     o.wpAlpha = float4(wp.xyz, tint.a);
@@ -879,12 +907,14 @@ LineOut LineVS(float3 p : POSITION, float2 uv : TEXCOORD0, float4 vColor : BINOR
     float4 tint : TEXCOORD4, float4 finish : BLENDINDICES, float4 uvTransform : TEXCOORD5)
 {
     LineOut o;
-    float4 v = float4(p, 1.0);
-    float4 wp = float4(dot(x, v), dot(y, v), dot(z, v), 1.0);
-    o.pos = mul(wp, shapesVP);
+    float3 instOrigin = float3(x.w, y.w, z.w);
+    float3 localWorld = float3(dot(x.xyz, p), dot(y.xyz, p), dot(z.xyz, p));
+    float4 wp = float4(instOrigin + localWorld, 1.0);
+    float4 rp = float4((instOrigin - shapesRenderShift.xyz) + localWorld, 1.0);
+    o.pos = mul(rp, shapesRenderVP);
     float3 emissive = finish.w > 0.5 ? pow(max(finish.xyz, 1e-7), 1.0 / 2.2) : float3(0.0, 0.0, 0.0);
     o.color = float4(tint.rgb * vColor.rgb + emissive, tint.a * vColor.a);
-    o.worldDepth = float4(wp.xyz, mul(wp, shapesView).z);
+    o.worldDepth = float4(wp.xyz, mul(rp, shapesRenderView).z);
     float dashScale = uvTransform.z > 0.0001 ? uvTransform.z : 1.0;
     float isDashed = uvTransform.w > 0.5 ? 1.0 : 0.0;
     o.dashInfo = float4(uv.x * dashScale, uvTransform.x * isDashed, uvTransform.y * isDashed, 0.0);
