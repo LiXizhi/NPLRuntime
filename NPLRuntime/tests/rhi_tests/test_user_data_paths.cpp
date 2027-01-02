@@ -7,6 +7,7 @@
 #include "BlockEngine/BlockWorld.h"
 #include "BlockEngine/BlockIndex.h"
 #include "BlockEngine/BlockRegion.h"
+#include "BlockEngine/ChunkGeneratorFast.h"
 #include "BlockEngine/AsyncWorldSave.h"
 #include "BlockEngine/RegionSaveSnapshot.h"
 #include "WindowsStorage.h"
@@ -487,6 +488,10 @@ static void CheckWorldDeletes(const disk::path& app, const disk::path& profile)
 		"recreation must not seed old files or merge the previous terrain");
 }
 
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+static void CheckGeneratedTerrainAndTemplates(const disk::path& app, const disk::path& profile);
+#endif
+
 static void Run(const disk::path& fixture)
 {
 	CheckNplSaveSlices();
@@ -584,6 +589,9 @@ static void Run(const disk::path& fixture)
 	CheckWindowsArchive(data);
 	CheckWorldSources(app, data);
 	CheckWorldDeletes(app, data);
+#ifdef PE_HAS_ASYNC_WORLD_SAVE
+	CheckGeneratedTerrainAndTemplates(app, data);
+#endif
 	for (bool missing : {false, true})
 	{
 		CZipWriter backup;
@@ -922,6 +930,20 @@ static void CheckAsyncJournal(const disk::path& profile)
 	Check(guarded() && !Tx::StartWork({}, true) && !Tx::StartRollback() && Tx::Pause(false) && Tx::Owns(dir),
 		"paused world write guard");
 	Check(foreignBlocked(), "foreign writes remain blocked after the owner accepts its journal");
+	const auto lod = std::string(dir) + "blockWorld.lastsave/0_0.raw.lod";
+	const auto tempLod = lod + ".20270102T040506.123456-5.writing";
+	disk::create_directories((profile / lod).parent_path());
+	bool cacheWritten = false;
+	std::thread cacheWriter([&] {
+		CParaFile file;
+		cacheWritten = file.CreateNewFile(tempLod.c_str(), true) && file.WriteString("tile", 4) == 4 &&
+			file.CloseChecked() && CParaFile::MoveFile(tempLod.c_str(), lod.c_str()) &&
+			!Tx::Protect(std::string(dir) + "blockWorld.lastsave/0_0.raw") &&
+			!Tx::Protect(std::string(dir) + "blockWorld.lastsave/0_0.raw.lod.xml") &&
+			!Tx::Protect(std::string(dir) + "outside/0_0.raw.lod");
+	});
+	cacheWriter.join();
+	Check(cacheWritten && ReadBytes(lod.c_str()) == "tile", "distant terrain cache writer during a save");
 	Tx::OnRollback(rollback);
 	// Keep the handoff open deterministically without relying on disk speed.
 	std::promise<void> release;
@@ -938,7 +960,7 @@ static void CheckAsyncJournal(const disk::path& profile)
 	Check(Tx::PollWork(true) == 1 && protectedWorld && !Tx::WorkPending() && Tx::Owns(dir) &&
 		ReadBytes(tag) == "staged", "handoff guards and owner resume");
 	Check(Tx::Finish(false) && !Tx::IsReserved(dir) && !Tx::HasReservations() &&
-		rollbacks == 1 && restored == owner && ReadBytes(tag) == "original",
+		rollbacks == 1 && restored == owner && ReadBytes(tag) == "original" && ReadBytes(lod.c_str()) == "tile",
 		"cancel after successful staging");
 
 	for (bool raise : {false, true})
@@ -1092,6 +1114,74 @@ public:
 		m_pRegions[0] = nullptr;
 	}
 };
+
+static void CheckGeneratedTerrainAndTemplates(const disk::path& app, const disk::path& profile)
+{
+	const std::string dir = "worlds/InstalledTerrain/";
+	const auto raw = dir + "blockWorld/0_0.raw";
+	const auto xml = dir + "blockWorld/0_0.region.xml";
+	const auto stage = dir + "blockWorld.lastsave/0_0.region.xml";
+	disk::create_directories((app / raw).parent_path());
+	disk::create_directories((profile / stage).parent_path());
+	const auto flags = BlockTemplate::batt_obstruction | BlockTemplate::batt_solid | BlockTemplate::batt_cubeModel;
+	{
+		AsyncSaveTestWorld blocks;
+		blocks.GetWorldInfo().ResetWorldName((dir + "worldconfig.txt").c_str());
+		auto* single = blocks.RegisterTemplate(4011, flags, 0);
+		auto* grouped = blocks.RegisterTemplate(4012, flags, 0);
+		auto& region = blocks.region;
+		blocks.SetGeneratingTerrain(true);
+		region.SetBlockTemplateByIndex(3, 8, 2, single);
+		region.SetBlockUserDataByIndex(3, 8, 2, 77889);
+		blocks.SetGeneratingTerrain(false);
+		Check(region.IsModified() && !region.HasBlockEdits(), "flat terrain needs saving but permits recovery");
+		WorldGen::ChunkColumnBuffer column;
+		column.Reset(1, 0);
+		column.FillBox(0, 1, 0, 15, 4, 15, grouped->GetID(), 311);
+		Check(column.CommitToRegion(&blocks, &region, 1, 0) && !blocks.IsGeneratingTerrain() &&
+			region.IsModified() && !region.HasBlockEdits(), "native generator distinguishes edits");
+		Check(WorldSaveTransaction::Begin(dir) && blocks.SaveToFile(true) && !region.IsModified() &&
+			WorldSaveTransaction::Finish(false) && region.IsModified() && !region.HasBlockEdits(),
+			"rolling back a save restores the original dirty reason");
+		region.SetBlockUserDataByIndex(3, 8, 2, 77890);
+		Check(region.HasBlockEdits() && column.CommitToRegion(&blocks, &region, 1, 0) && region.HasBlockEdits(),
+			"generation cannot erase an earlier user edit");
+		region.SaveToFile(Path(app / raw).c_str());
+		Check(!region.IsModified() && !region.HasBlockEdits(), "save clears both dirty flags");
+	}
+	AsyncSaveTestWorld loaded;
+	loaded.GetWorldInfo().ResetWorldName((dir + "worldconfig.txt").c_str());
+	loaded.SetUseAsyncLoadWorld(false);
+	loaded.region.Load();
+	auto verify = [](BlockRegion& region) {
+		auto* hidden = region.GetBlockTemplateByIndex(3, 8, 2);
+		Check(hidden && hidden->GetID() == 4011 && hidden->IsMatchAttribute(BlockTemplate::batt_invisible) &&
+			!hidden->IsMatchAttribute(BlockTemplate::batt_obstruction) &&
+			region.GetBlockUserDataByIndex(3, 8, 2) == 77890 &&
+			region.GetBlockTemplateIdByIndex(21, 2, 5) == 4012 && region.GetBlockUserDataByIndex(21, 2, 5) == 311,
+			"single and grouped plugin blocks retain their IDs and data");
+	};
+	verify(loaded.region);
+	RegionXmlRules rules;
+	rules.regional["EntityCode"] = true;
+	const auto text = "<entities><entity class=\"EntityCode\" item_id=\"4011\" bx=\"3\" by=\"8\" bz=\"2\"/></entities>";
+	WriteFileBytes(stage.c_str(), text);
+	Check(loaded.SaveToFile(false, &rules) && !loaded.GetNumOfFailedBlockRegion() &&
+		ReadBytes(xml.c_str()) == text && !disk::exists(profile / raw), "pair a user XML edit with installed terrain");
+	loaded.region.SetBlockTemplateByIndex(1, 9, 1, loaded.RegisterTemplate(44, flags, 0));
+	Check(loaded.SaveToFile(false, &rules) && !loaded.GetNumOfFailedBlockRegion(), "resave while the plugin is missing");
+	AsyncSaveTestWorld reopened;
+	reopened.GetWorldInfo().ResetWorldName((dir + "worldconfig.txt").c_str());
+	reopened.SetUseAsyncLoadWorld(false);
+	reopened.region.Load();
+	verify(reopened.region);
+	auto* hidden = reopened.region.GetBlockTemplateByIndex(3, 8, 2);
+	Check(!reopened.GetBlockTemplate(4011) && reopened.RegisterTemplate(4011, flags, 0) == hidden &&
+		hidden->IsMatchAttribute(BlockTemplate::batt_obstruction) && !hidden->IsMatchAttribute(BlockTemplate::batt_invisible) &&
+		reopened.region.GetBlockUserDataByIndex(3, 8, 2) == 77890, "plugin reactivates the original cell in place");
+	Check(reopened.UnregisterTemplate(4011) && !reopened.GetBlockTemplate(4011), "unregister plugin");
+	verify(reopened.region);
+}
 
 static void WaitForSnapshot()
 {
@@ -1451,6 +1541,10 @@ static void CheckRegionLoadFailures(const disk::path& profile)
 			region.GetChunkColumnTimeStamp(0, 0) == (async ? 24 : 23), "retry reads repaired file");
 		WriteFileBytes(unseen, good);
 		WriteFileBytes(stagedRaw, intact);
+		Check(blocks.SaveToFile(true) && blocks.GetNumOfFailedBlockRegion() == 2 &&
+			blocks.SaveToFile(false) && !blocks.GetNumOfFailedBlockRegion() &&
+			ReadBytes(savedRaw) == intact && ReadBytes(savedXml) == newerLoaded && ReadBytes(committed) == good,
+			"a full save revalidates repaired files without a world restart");
 		AsyncSaveTestWorld reopened;
 		reopened.GetWorldInfo().ResetWorldName("worlds/BadRegion/worldconfig.txt");
 		Check(reopened.SaveToFile(false) && !reopened.GetNumOfFailedBlockRegion() && ReadBytes(committed) == good &&
@@ -1570,9 +1664,12 @@ static void CheckTerrainOnlyBackup(const disk::path& profile, const std::string&
 	disk::create_directories(profile / full);
 	disk::create_directories(profile / stage);
 	const auto zip = Path(profile / "terrain-only.zip");
+	auto rules = std::make_shared<RegionXmlRules>();
+	rules->privateKey = "owner";
+	rules->regional["EntityCode"] = true;
 	auto backup = [&] {
-		Check(Tx::Begin(dir) && AsyncWorldBackup::StartChecked(dir, "TerrainOnly", zip, false,
-			std::make_shared<RegionXmlRules>()), "start terrain-only backup");
+		Check(Tx::Begin(dir) && AsyncWorldBackup::StartChecked(dir, "TerrainOnly", zip, false, rules),
+			"start terrain backup");
 		int status = 0;
 		for (int i = 0; i < 5000 && status >= 0 && status < 100; ++i)
 		{
@@ -1640,6 +1737,31 @@ static void CheckTerrainOnlyBackup(const disk::path& profile, const std::string&
 	disk::remove(profile / original);
 	Check(backup(), "new terrain without a published copy");
 	verify("0_0.raw", newRaw, true);
+
+	const auto xml = stage + "0_0.region.xml";
+	const std::string plugin = "<entities privateKey=\"owner\"><entity class=\"Plugin\" bx=\"2\" by=\"3\" bz=\"4\"/></entities>";
+	WriteFileBytes(xml.c_str(), plugin);
+	Check(backup(), "unvisited missing plugin must not veto a backup");
+	auto* manager = CFileManager::GetInstance();
+	Check(manager->OpenArchive(zip), "open missing-plugin backup");
+	CParaFile entry;
+	Check(entry.OpenFile("TerrainOnly/blockWorld.lastsave/0_0.region.xml") &&
+		std::string(entry.getBuffer(), entry.getSize()) == plugin, "unknown XML survives byte for byte");
+	entry.close();
+	manager->CloseArchive(zip);
+	const auto preserved = ReadBytes(zip.c_str());
+	for (const auto bad : {
+		"<entities privateKey=\"another\"><entity class=\"Plugin\" bx=\"2\" by=\"3\" bz=\"4\"/></entities>",
+		"<entities><entity class=\"Plugin\" bx=\"512\" by=\"3\" bz=\"4\"/></entities>",
+		"<entities><entity class=\"Plugin\"/></entities>",
+		"<entities><entity class=\"Plugin\" bx=\"2\" by=\"3\" bz=\"4\"><voxel hash=\"missing\"/></entity></entities>"})
+	{
+		WriteFileBytes(xml.c_str(), bad);
+		Check(!backup() && ReadBytes(zip.c_str()) == preserved, "structural and owner checks remain mandatory");
+	}
+	disk::remove(profile / quick);
+	WriteFileBytes(xml.c_str(), "<entities><entity class=\"EntityCode\" item_id=\"219\" bx=\"2\" by=\"3\" bz=\"4\"/></entities>");
+	Check(!backup() && ReadBytes(zip.c_str()) == preserved, "known fixed entities still need a RAW");
 }
 
 static void CheckRegionXmlPublication(const disk::path& profile)

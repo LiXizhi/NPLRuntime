@@ -978,6 +978,13 @@ namespace ParaEngine
 			if (!world || !region || region->IsLocked())
 				return false;
 
+			struct GenerationScope
+			{
+				CBlockWorld* world;
+				bool previous;
+				~GenerationScope() { world->SetGeneratingTerrain(previous); }
+			} scope{world, world->IsGeneratingTerrain()};
+			world->SetGeneratingTerrain(true);
 			FinalizeHeights(world);
 
 			const uint16_t chunkX_rs = chunkX & 0x1fu;

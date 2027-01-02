@@ -763,20 +763,39 @@ namespace AsyncWorldBackup
 				// Only a cache or unrelated files can bypass validation.
 				// Terrain-only regions have no entity document.
 				if (!xml && !raw) return true;
-				auto valid = [&] {
-					return BlockRegion::ReadRegionPair(xml ? xml->m_filename : "", xml ? xml->Size() : 0,
-						raw ? raw->m_filename : "", raw ? raw->Size() : 0, key, rules, xmlBytes, rawBytes);
+				auto valid = [&](bool published, const RegionXmlRules* check) {
+					const auto* terrain = published ? publishedRaw : raw;
+					return BlockRegion::ReadRegionPair(xml ? (published ? xml->published : xml->m_filename) : "",
+						xml ? (published ? xml->publishedSize : xml->Size()) : 0,
+						terrain ? (published ? terrain->published : terrain->m_filename) : "",
+						terrain ? (published ? terrain->publishedSize : terrain->Size()) : 0,
+						key, check, xmlBytes, rawBytes);
 				};
-				if (valid()) return true;
+				if (valid(false, rules)) return true;
 				// Never combine staged entities with fallback terrain. Ignore
 				// the display cache when replacing a damaged generation.
-				if (!publishedRaw || (xml && xml->published.empty()) ||
-					(!raw->Staged() && (!xml || !xml->Staged()))) return false;
+				const bool havePublished = publishedRaw && (!xml || !xml->published.empty()) &&
+					(raw->Staged() || (xml && xml->Staged()));
+				if (!havePublished || !valid(true, rules))
+				{
+					// Only an archive may preserve an unrecognized plugin or
+					// orphaned entity verbatim. Still enforce ownership and
+					// structurally validate XML, rails, voxels and the whole RAW.
+					if (!rules || !xml) return false;
+					RegionXmlRules structure;
+					structure.privateKey = rules->privateKey;
+					structure.offline = true;
+					if (!raw) structure.regional = rules->regional;
+					const bool staged = valid(false, &structure);
+					if (!staged && (!havePublished || !valid(true, &structure))) return false;
+					OUTPUT_LOG("warning: backing up region (%d,%d) with unresolved entities verbatim\n", key % 64, key / 64);
+					if (staged) return true;
+				}
 				fallback = true;
 				if (xml) xml->UsePublished();
 				raw = publishedRaw;
 				raw->UsePublished();
-				return valid();
+				return true;
 			}
 		};
 
