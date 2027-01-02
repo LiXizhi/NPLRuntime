@@ -34,6 +34,7 @@ EM_JS(int, pe_emscripten_rasterize_fallback_glyph, (
 	int lineHeight,
 	int bold,
 	int wantColorEmoji,
+	float outlinePx,
 	uint8_t* outRgba,
 	int maxBufW,
 	int maxBufH,
@@ -42,10 +43,10 @@ EM_JS(int, pe_emscripten_rasterize_fallback_glyph, (
 	try {
 		if (typeof document === "undefined" || !cp || fontPx <= 1) return 0;
 		var cache = Module.__peFallbackGlyphCanvas;
-		if (!cache) {
+		if (!cache || cache.canvas.width < maxBufW || cache.canvas.height < maxBufH) {
 			var c = document.createElement("canvas");
-			c.width = 160;
-			c.height = 160;
+			c.width = Math.max(224, maxBufW);
+			c.height = Math.max(224, maxBufH);
 			var g = c.getContext("2d", { willReadFrequently: true });
 			if (!g) return 0;
 			cache = Module.__peFallbackGlyphCanvas = { canvas: c, ctx: g };
@@ -58,18 +59,20 @@ EM_JS(int, pe_emscripten_rasterize_fallback_glyph, (
 			str += "\uFE0F";
 		}
 
+		var useOutline = (!wantColorEmoji && outlinePx > 0);
 		var kColorEmojiScale = 1.30;
 		var maxEmojiH = Math.max(8, lineHeight > 0 ? lineHeight * 0.94 : fontPx * 1.15);
 		var emojiPx = Math.min(fontPx * (0.88 * kColorEmojiScale), maxEmojiH);
 		var drawPx = wantColorEmoji ? emojiPx : fontPx;
 
-		var w = Math.min(maxBufW, c.width, Math.max(48, Math.ceil(drawPx * 2.6) + 16));
-		var h = Math.min(maxBufH, c.height, Math.max(48, Math.ceil(drawPx * 2.6) + 16));
+		var outlinePad = useOutline ? Math.ceil(outlinePx * 2) : 0;
+		var w = Math.min(maxBufW, c.width, Math.max(48, Math.ceil(drawPx * 2.6) + outlinePad + 16));
+		var h = Math.min(maxBufH, c.height, Math.max(48, Math.ceil(drawPx * 2.6) + outlinePad + 16));
 
 		var weight = (!wantColorEmoji && bold) ? "bold " : "";
 		var fontStr = wantColorEmoji
 			? (drawPx.toFixed(2) + "px 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Twemoji Mozilla', 'Android Emoji', sans-serif")
-			: (weight + drawPx.toFixed(2) + "px system-ui, -apple-system, 'Segoe UI Symbol', 'Apple Symbols', 'Noto Sans Symbols 2', 'DejaVu Sans', sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji'");
+			: (weight + drawPx.toFixed(2) + "px system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI Symbol', 'Apple Symbols', 'Noto Sans Symbols 2', 'DejaVu Sans', sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji'");
 
 		ctx.clearRect(0, 0, w, h);
 		ctx.font = fontStr;
@@ -81,8 +84,74 @@ EM_JS(int, pe_emscripten_rasterize_fallback_glyph, (
 		var adv = Math.round(tm.width || drawPx);
 		if (adv <= 0) adv = Math.round(drawPx);
 
-		var penX = Math.max(4, Math.min(w - 8, Math.floor(w * 0.25)));
-		var penY = Math.max(8, Math.min(h - 8, Math.floor(h * 0.72)));
+		var penX = Math.max(4 + Math.ceil(outlinePx), Math.min(w - 8, Math.floor(w * 0.25)));
+		var penY = Math.max(8 + Math.ceil(outlinePx), Math.min(h - 8, Math.floor(h * 0.72)));
+
+		if (useOutline) {
+			ctx.fillText(str, penX, penY);
+			var fillData = ctx.getImageData(0, 0, w, h).data;
+
+			ctx.clearRect(0, 0, w, h);
+			ctx.font = fontStr;
+			ctx.textBaseline = "alphabetic";
+			ctx.textAlign = "left";
+			ctx.lineWidth = outlinePx * 2.0;
+			ctx.lineJoin = "round";
+			ctx.lineCap = "round";
+			ctx.strokeStyle = "#ffffff";
+			ctx.fillStyle = "#ffffff";
+			ctx.strokeText(str, penX, penY);
+			ctx.fillText(str, penX, penY);
+			var strokeData = ctx.getImageData(0, 0, w, h).data;
+
+			var minX = w, maxX = -1, minY = h, maxY = -1;
+			for (var y = 0; y < h; y++) {
+				var rowOff = y * w * 4;
+				for (var x = 0; x < w; x++) {
+					var idx = rowOff + x * 4 + 3;
+					if (strokeData[idx] > 0 || fillData[idx] > 0) {
+						if (x < minX) minX = x;
+						if (x > maxX) maxX = x;
+						if (y < minY) minY = y;
+						if (y > maxY) maxY = y;
+					}
+				}
+			}
+
+			if (maxX < minX || maxY < minY) {
+				HEAP32[(outMetrics >> 2) + 0] = 0;
+				HEAP32[(outMetrics >> 2) + 1] = 0;
+				HEAP32[(outMetrics >> 2) + 2] = 0;
+				HEAP32[(outMetrics >> 2) + 3] = 0;
+				HEAP32[(outMetrics >> 2) + 4] = adv;
+				HEAP32[(outMetrics >> 2) + 5] = 0;
+				return 1;
+			}
+
+			var cropW = maxX - minX + 1;
+			var cropH = maxY - minY + 1;
+			var dstOff = outRgba;
+			for (var ry = 0; ry < cropH; ry++) {
+				var srcRow = (minY + ry) * w * 4;
+				for (var rx = 0; rx < cropW; rx++) {
+					var si = srcRow + (minX + rx) * 4 + 3;
+					var oa = strokeData[si];
+					var fa = fillData[si];
+					HEAPU8[dstOff++] = oa;
+					HEAPU8[dstOff++] = fa;
+					HEAPU8[dstOff++] = 0;
+					HEAPU8[dstOff++] = oa;
+				}
+			}
+
+			HEAP32[(outMetrics >> 2) + 0] = cropW;
+			HEAP32[(outMetrics >> 2) + 1] = cropH;
+			HEAP32[(outMetrics >> 2) + 2] = minX - penX;
+			HEAP32[(outMetrics >> 2) + 3] = penY - minY;
+			HEAP32[(outMetrics >> 2) + 4] = adv;
+			HEAP32[(outMetrics >> 2) + 5] = 0;
+			return 1;
+		}
 
 		ctx.fillText(str, penX, penY);
 		var img = ctx.getImageData(0, 0, w, h).data;
@@ -929,15 +998,17 @@ namespace
 #elif defined(__EMSCRIPTEN__)
 	unsigned char* rasterizeEmscriptenFallbackOrEmoji(
 		char32_t cp, bool explicitEmojiVS, float scaledFontSize, int lineHeight, bool bold, bool wantColorEmoji,
+		float outlinePx, bool forceGrayscale,
 		long& outWidth, long& outHeight, CCRect& outRect, int& xAdvance, bool& outIsColor)
 	{
 		if (cp == 0 || scaledFontSize <= 1.0f)
 			return nullptr;
 
-		constexpr int kMaxBuf = 160;
+		constexpr int kMaxBuf = 224;
 		std::vector<uint8_t> rgba(static_cast<size_t>(kMaxBuf * kMaxBuf * 4), 0);
 		int metrics[6] = { 0, 0, 0, 0, 0, 0 };
 
+		const bool useOutline = (!wantColorEmoji && outlinePx > 0.0f);
 		const int ok = pe_emscripten_rasterize_fallback_glyph(
 			static_cast<uint32_t>(cp),
 			explicitEmojiVS ? 1 : 0,
@@ -945,6 +1016,7 @@ namespace
 			lineHeight,
 			bold ? 1 : 0,
 			wantColorEmoji ? 1 : 0,
+			useOutline ? outlinePx : 0.0f,
 			rgba.data(),
 			kMaxBuf,
 			kMaxBuf,
@@ -957,7 +1029,7 @@ namespace
 		const int bitmapLeft = metrics[2];
 		const int bitmapTop = metrics[3];
 		const int adv = metrics[4];
-		const bool isColor = (metrics[5] != 0);
+		const bool isColor = (!useOutline && !forceGrayscale && metrics[5] != 0);
 
 		xAdvance = adv > 0 ? adv : static_cast<int>(std::floor(scaledFontSize + 0.5f));
 		if (cropW <= 0 || cropH <= 0 || cropW > kMaxBuf || cropH > kMaxBuf)
@@ -973,14 +1045,30 @@ namespace
 		}
 
 		outRect.origin.x = static_cast<float>(bitmapLeft);
-		outRect.origin.y = static_cast<float>(-bitmapTop);
+		outRect.origin.y = useOutline
+			? (static_cast<float>(-bitmapTop) + outlinePx)
+			: static_cast<float>(-bitmapTop);
 		outRect.size.width = static_cast<float>(cropW);
 		outRect.size.height = static_cast<float>(cropH);
 		outWidth = cropW;
 		outHeight = cropH;
 		outIsColor = isColor;
 
-		if (isColor)
+		if (useOutline)
+		{
+			// Two-channel LA88 buffer matching FreeType outline layout: [outlineAlpha, fillAlpha]
+			const size_t pixelCount = static_cast<size_t>(cropW * cropH);
+			unsigned char* outLA = new (std::nothrow) unsigned char[pixelCount * 2];
+			if (!outLA)
+				return nullptr;
+			for (size_t i = 0; i < pixelCount; ++i)
+			{
+				outLA[i * 2 + 0] = rgba[i * 4 + 0];
+				outLA[i * 2 + 1] = rgba[i * 4 + 1];
+			}
+			return outLA;
+		}
+		else if (isColor)
 		{
 			const size_t byteLen = static_cast<size_t>(cropW * cropH * 4);
 			unsigned char* outBuf = new (std::nothrow) unsigned char[byteLen];
@@ -1251,7 +1339,8 @@ unsigned char* FontFreeType::getGlyphBitmap(char32_t rawCharKey, long &outWidth,
     {
         const float scaledSize = _requestedFontSize * GL_CONTENT_SCALE_FACTOR();
         unsigned char* emojiBmp = rasterizeEmscriptenFallbackOrEmoji(
-            theChar, explicitEmojiVS, scaledSize, _lineHeight, _bold, true, outWidth, outHeight, outRect, xAdvance, outIsColor);
+            theChar, explicitEmojiVS, scaledSize, _lineHeight, _bold, true, 0.0f, false,
+            outWidth, outHeight, outRect, xAdvance, outIsColor);
         if (emojiBmp && outWidth > 0 && outHeight > 0)
         {
             outOwnsBuffer = true;
@@ -1335,14 +1424,17 @@ unsigned char* FontFreeType::getGlyphBitmap(char32_t rawCharKey, long &outWidth,
                 }
             }
 #elif defined(__EMSCRIPTEN__)
-            if (!_distanceFieldEnabled && _outlineSize <= 0.0f)
             {
                 const float scaledSize = _requestedFontSize * GL_CONTENT_SCALE_FACTOR();
+                const float outlinePx = (!_distanceFieldEnabled && _outlineSize > 0.0f) ? _outlineSize : 0.0f;
+                const bool allowColor = !_distanceFieldEnabled && outlinePx <= 0.0f;
                 unsigned char* webBmp = rasterizeEmscriptenFallbackOrEmoji(
-                    theChar, explicitEmojiVS, scaledSize, _lineHeight, _bold, wantColorEmoji, outWidth, outHeight, outRect, xAdvance, outIsColor);
+                    theChar, explicitEmojiVS, scaledSize, _lineHeight, _bold,
+                    allowColor && wantColorEmoji, outlinePx, !allowColor,
+                    outWidth, outHeight, outRect, xAdvance, outIsColor);
                 if (webBmp || xAdvance > 0)
                 {
-                    if (webBmp && !outIsColor && hasBakedShadow() && outWidth > 0 && outHeight > 0)
+                    if (webBmp && !outIsColor && !_distanceFieldEnabled && outlinePx <= 0.0f && hasBakedShadow() && outWidth > 0 && outHeight > 0)
                     {
                         unsigned char* bakedBmp = composeBakedShadowBitmap(
                             webBmp, static_cast<int>(outWidth), outWidth, outHeight, outRect,

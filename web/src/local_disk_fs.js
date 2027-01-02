@@ -14,7 +14,6 @@
         "config.txt",
         "version.txt",
         "paraengine.sig",
-        "fonts/droidsansfallback.ttf",
         "fonts/tahoma.ttf",
         "fonts/tahomabd.ttf",
         "fonts/opensans-regular.ttf",

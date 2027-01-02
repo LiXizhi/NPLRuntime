@@ -566,6 +566,8 @@ def build_disk_manifest(root_real: str, prefixes, fallback_font_path: str, latin
                         continue
                     if not matches_searchpath(rel_posix, prefixes):
                         continue
+                    if rel_posix.lower() == VIRTUAL_CJK_FONT_REL.lower() and not fallback_font_path:
+                        continue
                     if rel_posix.lower() in seen_lower:
                         continue
                     try:
@@ -1235,7 +1237,11 @@ def main():
     )
     if portal_dir and not os.path.isdir(portal_dir):
         raise SystemExit(f"Missing --portal-dir directory: {args.portal_dir}")
-    font_file = detect_host_cjk_font(args.font_file)
+    # WebParacraft uses browser Canvas 2D system fonts for CJK/emoji/outline fallback;
+    # only expose a virtual fonts/DroidSansFallback.ttf when explicitly requested via --font-file.
+    font_file = translate_cross_os_path(args.font_file) if args.font_file else ""
+    if font_file and not os.path.isfile(font_file):
+        font_file = ""
     latin_fonts = detect_host_latin_fonts(root)
 
     cfg = ServerConfig(
