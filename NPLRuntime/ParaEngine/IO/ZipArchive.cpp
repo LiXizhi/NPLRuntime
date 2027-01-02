@@ -273,6 +273,146 @@ bool ParaEngine::GetFirstFileData(const char *src, size_t size, std::string &out
 	}
 }
 
+namespace
+{
+	// A world XML file is a single ZIP member or its PKG v2 equivalent.
+	// Read from the supplied bytes only, including on the journal worker.
+	struct WorldXmlReader
+	{
+		const char* bytes;
+		size_t remaining;
+
+		const char* Take(size_t length)
+		{
+			if (length > remaining) return nullptr;
+			const char* start = bytes;
+			bytes += length;
+			remaining -= length;
+			return start;
+		}
+
+		template<class T> bool Read(T& value)
+		{
+			const char* data = Take(sizeof(T));
+			if (!data) return false;
+			memcpy(&value, data, sizeof(T));
+			return true;
+		}
+	};
+
+	struct WorldXmlMember
+	{
+		const char* data;
+		WORD method;
+		DWORD packed, unpacked, crc;
+
+		bool ReadZip(WorldXmlReader reader)
+		{
+			const auto start = reader.bytes;
+			SZIPFileHeader local;
+			// Allow only the UTF-8 name and deflate level flags. World
+			// writers place the complete sizes and CRC in the local header.
+			if (!reader.Read(local) || local.Sig != ZIP_CONST_LOCALHEADERSIG ||
+				(local.GeneralBitFlag & ~0x806) || !local.FilenameLength) return false;
+			const auto name = reader.Take(local.FilenameLength);
+			if (!name || !reader.Take(local.ExtraFieldLength)) return false;
+			method = local.CompressionMethod;
+			packed = local.DataDescriptor.CompressedSize;
+			unpacked = local.DataDescriptor.UncompressedSize;
+			crc = local.DataDescriptor.CRC32;
+			data = reader.Take(packed);
+			const auto central = reader.bytes;
+			ZIP_CentralDirectory entry;
+			if (!data || !reader.Read(entry) || entry.Sig != ZIP_CONST_CENSIG || entry.LocalHeaderOffset ||
+				entry.DiskNumberStart || entry.Flags != local.GeneralBitFlag || entry.CompressionMethod != method ||
+				entry.PackSize != packed || entry.UnPackSize != unpacked || entry.FileCRC != crc ||
+				entry.NameSize != local.FilenameLength) return false;
+			const auto centralName = reader.Take(entry.NameSize);
+			if (!centralName || memcmp(centralName, name, entry.NameSize) ||
+				!reader.Take(entry.ExtraSize) || !reader.Take(entry.CommentSize)) return false;
+			const auto end = reader.bytes;
+			ZIP_EndOfCentralDirectoryBlock footer;
+			return reader.Read(footer) && !reader.remaining && footer.sig == ZIP_CONST_ENDSIG &&
+				!footer.thisDiskNumber && !footer.startCentralDirDisk && !footer.commentSize &&
+				footer.entriesForThisDisk == 1 && footer.entriesForWholeCentralDir == 1 &&
+				footer.offsetOfCentralDir == size_t(central - start) &&
+				footer.centralDirSize == size_t(end - central);
+		}
+
+		bool ReadPkg(WorldXmlReader reader)
+		{
+			const auto start = reader.bytes;
+			DWORD version, comment, count, names, compressedNames, offset, hash, position;
+			BYTE ignoreCase;
+			WORD length;
+			// WritePkgIndexV2 only compresses name blocks >= 100 KiB. A single
+			// name has a 16-bit length and one terminating zero.
+			if (!reader.Take(4) || !reader.Read(version) || version != PKG_FILE_VERSION2 ||
+				!reader.Take(4 * sizeof(DWORD)) || !reader.Read(comment) || !reader.Take(comment) ||
+				!reader.Read(ignoreCase) || ignoreCase > 1 || !reader.Read(count) || count != 1 ||
+				!reader.Read(names) || !reader.Read(compressedNames) || compressedNames) return false;
+			const char* name = reader.Take(names);
+			if (!name || !reader.Read(length) || !length || names != size_t(length) + 1 ||
+				name[length] || memchr(name, 0, length) || !reader.Read(offset) || offset ||
+				!reader.Read(hash) || hash != SZipFileEntry::Hash(name, ignoreCase != 0) ||
+				!reader.Read(method) || !reader.Read(packed) || !reader.Read(unpacked) ||
+				!reader.Read(position) || packed != reader.remaining) return false;
+			data = reader.bytes;
+			DWORD expected = static_cast<DWORD>(data - start);
+			if (length >= 4)
+				expected += name[0] * PKG_KEY1 + name[1] * PKG_KEY2 + name[2] * PKG_KEY3 + name[3] * PKG_KEY4;
+			return position == expected;
+		}
+
+		bool Extract(std::string& xml) const
+		{
+			if (!packed || !unpacked || unpacked > INT_MAX) return false;
+			if (method == 0 && packed == unpacked)
+			{
+				xml.assign(data, packed);
+				return true;
+			}
+			if (method != 8) return false;
+			z_stream stream{};
+			stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data));
+			stream.avail_in = packed;
+			if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) return false;
+			struct EndInflate { z_stream* stream; ~EndInflate() { inflateEnd(stream); } } cleanup{&stream};
+			// Grow only as bytes are produced, never from a damaged size field.
+			char buffer[32768];
+			int status;
+			do
+			{
+				stream.next_out = reinterpret_cast<Bytef*>(buffer);
+				stream.avail_out = sizeof(buffer);
+				status = inflate(&stream, Z_NO_FLUSH);
+				const auto produced = sizeof(buffer) - stream.avail_out;
+				if (produced > unpacked - xml.size()) return false;
+				xml.append(buffer, produced);
+			} while (status == Z_OK);
+			return status == Z_STREAM_END && !stream.avail_in && xml.size() == unpacked;
+		}
+	};
+}
+
+bool ParaEngine::GetWorldXmlData(const char* src, size_t size, std::string& out)
+{
+	if (!src || size < 4 || size > INT_MAX) return false;
+	try
+	{
+		WorldXmlMember member{};
+		const bool pkg = IsPkgData(src);
+		if (!(pkg ? member.ReadPkg({src, size}) : member.ReadZip({src, size}))) return false;
+		std::string xml;
+		if (!member.Extract(xml)) return false;
+		// PKG v2 stores a filename hash and lengths only. ZIP also stores a CRC.
+		if (!pkg && crc32(0, reinterpret_cast<const Bytef*>(xml.data()), member.unpacked) != member.crc) return false;
+		out.swap(xml);
+		return true;
+	}
+	catch (...) { return false; }
+}
+
 CZipArchive::CZipArchive(void)
 	: m_pFile(NULL), m_bIgnoreCase(true), m_zipComment(NULL), m_pEntries(NULL), m_bRelativePath(false), m_bDirty(true)
 {

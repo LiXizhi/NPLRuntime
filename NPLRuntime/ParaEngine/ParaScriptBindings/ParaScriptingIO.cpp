@@ -2031,6 +2031,9 @@ namespace ParaScripting
 #endif
 	int ParaXML::LuaXML_ParseFile(lua_State* L) {
 		const char* sFileName = luaL_checkstring(L, 1);
+		// World saves must never be regenerated from a partial DOM. Preserve
+		// the tolerant one-argument API used by other asset loaders.
+		const bool strictWorld = lua_isboolean(L, 2) && lua_toboolean(L, 2);
 
 		int nResult = 0;
 
@@ -2047,12 +2050,15 @@ namespace ParaScripting
 				if ((int)file.getSize() > 0)
 				{
 					sCode.resize((int)file.getSize());
-					file.read(&(sCode[0]), (int)file.getSize());
+					const auto bytes = file.read(&sCode[0], sCode.size());
+					if (strictWorld && bytes != sCode.size())
+						return 0;
 				}
 
 				if (ParaEngine::IsZipData(sCode.c_str(), sCode.size()))
 				{
-					if (ParaEngine::GetFirstFileData(sCode.c_str(), sCode.size(), uncompressedData))
+					if (strictWorld ? ParaEngine::GetWorldXmlData(sCode.data(), sCode.size(), uncompressedData)
+						: ParaEngine::GetFirstFileData(sCode.c_str(), sCode.size(), uncompressedData))
 					{
 						pData = &uncompressedData;
 					}
@@ -2062,6 +2068,8 @@ namespace ParaScripting
 					}
 				}
 
+				if (strictWorld && (pData->empty() || pData->find('\0') != std::string::npos))
+					return 0;
 #ifdef USE_TINYXML2
 				namespace TXML = tinyxml2;
 				TXML::XMLDocument doc(true, TXML::COLLAPSE_WHITESPACE);
@@ -2073,10 +2081,18 @@ namespace ParaScripting
 				}
 #else
 				TiXmlDocument doc;
-				doc.Parse(pData->c_str(), 0, TIXML_ENCODING_UTF8);
+				const auto* tail = doc.Parse(pData->c_str(), 0, TIXML_ENCODING_UTF8);
+				if (strictWorld && (doc.Error() || (tail && *tail)))
+					return 0;
 #endif
 				lua_newtable(L);
 				LuaXML_ParseNode(L, &doc);
+				if (strictWorld)
+				{
+					// Old runtimes ignore the second argument and return just the DOM.
+					lua_pushboolean(L, 1);
+					return 2;
+				}
 				nResult = 1;
 			}
 			catch (...)

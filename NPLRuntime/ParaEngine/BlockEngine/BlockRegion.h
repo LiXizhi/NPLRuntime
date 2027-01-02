@@ -20,6 +20,21 @@
 namespace ParaEngine
 {
 	struct RegionSaveSnapshot;
+	// Only the positions occupied by fixed entities are required from RAW.
+	using RegionBlockChecks = std::unordered_map<uint32_t, uint16_t>;
+	uint32_t RegionBlockKey(int x, int y, int z);
+	// Detached on the world thread. Save workers cannot consult the live
+	// NPL state, block templates or the currently open world.
+	struct RegionXmlRules
+	{
+		std::string privateKey;
+		bool legacyHeight = false;
+		bool offline = false;
+		std::unordered_map<uint16_t, uint16_t> remap;
+		std::unordered_map<std::string, uint16_t> defaultIds;
+		std::unordered_map<std::string, bool> regional; // true for fixed block entities
+		std::unordered_map<int, std::string> blocks, items;
+	};
 	struct RegionSaveCursor;
 	class VerticalChunkIterator;
 	class BlockRegion;
@@ -46,6 +61,9 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(BlockRegion, SetChunksLoaded_s, int) { cls->SetChunksLoaded((uint32)p1); return S_OK; }
 
 		ATTRIBUTE_METHOD1(BlockRegion, HasLoadFailed_s, bool*) { *p1 = cls->HasLoadFailed(); return S_OK; }
+		// NPL checks the actual entity source (including private-world
+		// ownership) in the synchronous region-loaded callback.
+		ATTRIBUTE_METHOD(BlockRegion, RejectEntityLoad_s);
 		ATTRIBUTE_METHOD1(BlockRegion, IsLocked_s, bool*) { *p1 = !cls->CanClear(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, IsRegionWriteOwner_s, bool*) { *p1 = cls->IsRegionWriteOwner(); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, SetLocked_s, bool) { cls->SetLocked(p1); return S_OK; }
@@ -155,8 +173,16 @@ namespace ParaEngine
 		void Load();
 		// Owner thread only. Retry the original world, never a script import.
 		bool RetryLoad();
-		// Check a previous session's staged bytes without a live world or callbacks.
-		static bool ValidateStagedFile(const std::string& path, int size);
+		// Return the physical bytes validated without a live world or callbacks.
+		// Optional expected IDs are consumed while matching the decoded cells.
+		static bool ReadRegionRaw(const std::string& path, int size, std::string& bytes,
+			RegionBlockChecks* checks = nullptr, const RegionXmlRules* rules = nullptr);
+		static bool ReadRegionXml(const std::string& path, int size, std::string& bytes,
+			int key = -1, const RegionXmlRules* rules = nullptr, RegionBlockChecks* checks = nullptr);
+		// Empty paths mean the member is absent. An entity-only update may
+		// still require the unchanged terrain from the published layer.
+		static bool ReadRegionPair(const std::string& xmlPath, int xmlSize, const std::string& rawPath, int rawSize,
+			int key, const RegionXmlRules* rules, std::string& xmlBytes, std::string& rawBytes);
 		bool NeedsFileProtection() const { return m_loadFailed || m_loadAttempts != 0; }
 
 		// called every frame move 
@@ -291,9 +317,10 @@ namespace ParaEngine
 
 		void StartAsyncRead();
 		void ClearBlockData();
-		void ParseRegion(CParaFile* pFile);
-		void ParserFile(CParaFile* pFile);
-		void ParserFile1_0(CParaFile* pFile);
+		struct RawChecks;
+		void ParseRegion(CParaFile* pFile, RawChecks* checks = nullptr);
+		void ParserFile(CParaFile* pFile, RawChecks* checks);
+		void ParserFile1_0(CParaFile* pFile, RawChecks* checks);
 
 
 

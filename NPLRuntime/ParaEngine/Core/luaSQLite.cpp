@@ -36,6 +36,7 @@
 #include <chrono>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #endif
 
@@ -233,9 +234,91 @@ namespace
 		if (close) profiles.erase(it);
 	}
 
+	// The only profile write a world save creates. Keep the same localserver
+	// representation as UserProfile:SaveLocalData without handing SQL or
+	// references to NPL objects to the worker.
+	struct ProfileStamp
+	{
+		int server, version;
+		double created;
+		std::string url, data;
+		bool queued;
+
+		bool Write(sqlite3* db) const
+		{
+			std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(nullptr, sqlite3_finalize);
+			auto prepare = [&](const char* sql) {
+				stmt.reset();
+				sqlite3_stmt* s = nullptr;
+				const int rc = sqlite3_prepare(db, sql, -1, &s, nullptr);
+				stmt.reset(s);
+				return rc == SQLITE_OK && s;
+			};
+			auto text = [&](int index, const std::string& value) {
+				return sqlite3_bind_text(stmt.get(), index, value.c_str(), -1, SQLITE_STATIC) == SQLITE_OK;
+			};
+			auto number = [&](int index, sqlite3_int64 value) {
+				return sqlite3_bind_int64(stmt.get(), index, value) == SQLITE_OK;
+			};
+			auto changed = [&]() {
+				return sqlite3_step(stmt.get()) == SQLITE_DONE && sqlite3_changes(db) == 1;
+			};
+
+			// Verify the store is still live. Never update another user's
+			// payload in place if multiple entries share its body.
+			if (!prepare("SELECT p.PayloadID, (SELECT count(*) FROM Entries WHERE PayloadID=e.PayloadID), e.EntryID "
+				"FROM Versions v JOIN Servers s ON s.ServerID=v.ServerID "
+				"LEFT JOIN Entries e ON e.VersionID=v.VersionID AND e.Url=?1 "
+				"LEFT JOIN Payloads p ON p.PayloadID=e.PayloadID "
+				"WHERE v.VersionID=?2 AND s.ServerID=?3") ||
+				!text(1, url) || !number(2, version) || !number(3, server) ||
+				sqlite3_step(stmt.get()) != SQLITE_ROW) return false;
+			const auto old = sqlite3_column_int64(stmt.get(), 0);
+			const bool exclusive = old > 0 && sqlite3_column_int(stmt.get(), 1) == 1;
+			const bool found = sqlite3_column_type(stmt.get(), 2) != SQLITE_NULL;
+			if (sqlite3_step(stmt.get()) != SQLITE_DONE) return false;
+
+			if (!prepare(exclusive ?
+				"UPDATE Payloads SET CreationDate=?1,Headers=NULL,StatusLine=NULL,StatusCode=200 WHERE PayloadID=?2" :
+				"INSERT INTO Payloads(CreationDate,StatusCode) VALUES(?1,200)") ||
+				sqlite3_bind_double(stmt.get(), 1, created) != SQLITE_OK ||
+				(exclusive && !number(2, old)) || !changed()) return false;
+			const auto id = exclusive ? old : sqlite3_last_insert_rowid(db);
+			if (!prepare("INSERT OR REPLACE INTO ResponseBodies(Data,BodyID) VALUES(?1,?2)") ||
+				!text(1, data) || !number(2, id) || !changed()) return false;
+			if (exclusive) return true;
+			return prepare(found ?
+				"UPDATE Entries SET PayloadID=?1,Src=NULL,Redirect=NULL,IgnoreQuery=0 WHERE VersionID=?2 AND Url=?3" :
+				"INSERT INTO Entries(PayloadID,VersionID,Url,IgnoreQuery) VALUES(?1,?2,?3,0)") &&
+				number(1, id) && number(2, version) && text(3, url) && changed();
+		}
+
+		// A failed timestamp must not roll back settings queued before the
+		// save. Only END failures may use the existing commit-only retry.
+		int Stage(sqlite3* db, decltype(&sqlite3_get_autocommit) autocommit) const
+		{
+			auto exec = [&](const char* sql) { return sqlite3_exec(db, sql, nullptr, nullptr, nullptr); };
+			int rc = exec(queued ? "SAVEPOINT world_profile" : "BEGIN IMMEDIATE");
+			if (rc == SQLITE_OK)
+			{
+				if (Write(db) && (!queued || exec("RELEASE world_profile") == SQLITE_OK)) return 1;
+				rc = sqlite3_errcode(db);
+				if (!autocommit(db) && exec(queued ?
+					"ROLLBACK TO world_profile; RELEASE world_profile" : "ROLLBACK") != SQLITE_OK)
+				{
+					// A failed undo must never be followed by a commit of a
+					// partial timestamp. Report a lost transaction only if ended.
+					return autocommit(db) ? -2 : -5;
+				}
+			}
+			if (queued && autocommit(db)) return -2;
+			return rc == SQLITE_BUSY || rc == SQLITE_LOCKED ? -3 : -4;
+		}
+	};
+
 	// Old ParaSqlite packages need not export the optional inspection
 	// functions. Resolve them from the exact DLL implementing sqlite3_exec.
-	bool StartProfileFlush(DB* db)
+	bool StartProfileFlush(DB* db, std::unique_ptr<ProfileStamp> stamp = {})
 	{
 #ifdef _DEBUG
 		const auto module = GetModuleHandleW(L"ParaSqlite_d.dll");
@@ -256,12 +339,19 @@ namespace
 		auto& state = it->second;
 		if (!state.eligible || state.outstanding || state.entity->GetRefCount() != 1) return false;
 		auto* handle = state.entity->GetDBHandle();
-		if (!handle || !mutex(handle) || next(handle, nullptr) || autocommit(handle)) return false;
+		if (!handle || !mutex(handle) || next(handle, nullptr)) return false;
+		const bool inTransaction = !autocommit(handle);
+		if (stamp ? stamp->queued != inTransaction : !inTransaction) return false;
 		try
 		{
 			// The wrapper keeps its DBEntity reference on the owner. The worker
 			// only borrows the serialized SQLite connection, never an NPL state.
-			state.worker = std::async(std::launch::async, [handle, autocommit]() noexcept {
+			state.worker = std::async(std::launch::async, [handle, autocommit, stamp = std::move(stamp)]() noexcept {
+				if (stamp)
+				{
+					const int staged = stamp->Stage(handle, autocommit);
+					if (staged != 1) return staged;
+				}
 				if (sqlite3_exec(handle, "END", nullptr, nullptr, nullptr) == SQLITE_OK) return 1;
 				return autocommit(handle) ? -2 : -1;
 			});
@@ -287,6 +377,31 @@ namespace
 FUNC(l_sqlite3_start_profile_flush)
 {
 	lua_pushboolean(L, StartProfileFlush(static_cast<DB*>(lua_touserdata(L, 1))));
+	return 1;
+}
+
+FUNC(l_sqlite3_start_profile_save)
+{
+	auto* db = static_cast<DB*>(lua_touserdata(L, 1));
+	const int server = luaL_checkint(L, 2), version = luaL_checkint(L, 3);
+	const double created = luaL_checknumber(L, 4);
+	size_t urlSize, dataSize;
+	const char* url = luaL_checklstring(L, 5, &urlSize);
+	const char* data = luaL_checklstring(L, 6, &dataSize);
+	bool started = false;
+	if (server > 0 && version > 0 && urlSize <= 512 && dataSize <= 128 &&
+		urlSize == strlen(url) && dataSize == strlen(data) &&
+		(!strcmp(url, "last_save_time") || !strncmp(url, "last_save_time?nid=", 19)))
+	{
+		try
+		{
+			auto stamp = std::unique_ptr<ProfileStamp>(new ProfileStamp{
+				server, version, created, url, data, lua_toboolean(L, 7) != 0});
+			started = StartProfileFlush(db, std::move(stamp));
+		}
+		catch (...) {}
+	}
+	lua_pushboolean(L, started);
 	return 1;
 }
 
@@ -2004,6 +2119,7 @@ static void d(lua_State * L, d_entry entries[])
 f_entry api_entries[] = {
 #ifdef PE_HAS_PROFILE_FLUSH
 	{ "start_profile_flush", l_sqlite3_start_profile_flush },
+	{ "start_profile_save", l_sqlite3_start_profile_save },
 	{ "poll_profile_flush", l_sqlite3_poll_profile_flush },
 #endif
 	{ "backup_init",	l_sqlite3_backup_init },

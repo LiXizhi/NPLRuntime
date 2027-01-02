@@ -33,6 +33,16 @@ namespace ParaEngine
 	class ParaViewport;
 	class IRenderContext;
 
+	// Owned and polled on the render thread. Poll transfers a packed RGBA8
+	// image only on success. Dropping the request abandons its private copy.
+	class IRHIPixelReadback
+	{
+	public:
+		virtual ~IRHIPixelReadback() = default;
+		enum class Result { Pending, Ready, Failed };
+		virtual Result Poll(bool wait, std::unique_ptr<uint32_t[]>& pixels) = 0;
+	};
+
 	struct RHIRenderTargetBinding
 	{
 		uint32_t count = 0;
@@ -207,6 +217,8 @@ namespace ParaEngine
 		// Coordinates are framebuffer pixels. False selects the caller's fallback.
 		virtual bool CopyActiveDepth(IRHIRenderTarget* target, const RECT& bounds) { return false; }
 
+		// Capture the current color buffer now. A null request selects ReadPixels.
+		virtual std::unique_ptr<IRHIPixelReadback> BeginReadPixels(int width, int height) { return {}; }
 
 
 		/** check render error and print to log. only call this in debug mode, since it breaks parallelism between gpu and cpu. */

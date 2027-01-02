@@ -17,6 +17,8 @@
 #include "IO/AsyncWorldBackup.h"
 #ifdef PE_HAS_ASYNC_WORLD_SAVE
 #include "BlockEngine/BlockWorldClient.h"
+#include "BlockEngine/BlockRegion.h"
+#include "IO/FileUtils.h"
 #ifdef _WIN32
 #include "3dengine/WorldSavePreview.h"
 #endif
@@ -54,6 +56,73 @@ namespace ParaScripting
 {
 
 #ifdef PE_HAS_ASYNC_WORLD_SAVE
+// Snapshot only plain names and IDs; never retain an NPL object on a worker.
+static std::shared_ptr<const RegionXmlRules> CopyRegionRules(const luabind::object& source)
+{
+	using namespace luabind;
+	object classes = source["regional"];
+	if (type(classes) != LUA_TTABLE) return {}; // offline ZIP, no active world
+	auto rules = std::make_shared<RegionXmlRules>();
+	for (luabind::iterator it(classes), end; it != end; ++it)
+		rules->regional.emplace(object_cast<std::string>(it.key()), object_cast<bool>(*it));
+	object defaults = source["defaultIds"];
+	if (type(defaults) == LUA_TTABLE)
+		for (luabind::iterator it(defaults), end; it != end; ++it)
+			rules->defaultIds.emplace(object_cast<std::string>(it.key()), object_cast<uint16_t>(*it));
+	object offline = source["offline"];
+	rules->offline = type(offline) == LUA_TBOOLEAN && object_cast<bool>(offline);
+	if (rules->offline) return rules;
+	if (auto* world = BlockWorldClient::GetInstance()) world->CopyRegionLoadRules(*rules);
+	auto copy = [&](const char* field, std::unordered_map<int, std::string>& dest)
+	{
+		object table = source[field];
+		for (luabind::iterator it(table), end; it != end; ++it)
+			dest.emplace(object_cast<int>(it.key()), object_cast<std::string>(*it));
+	};
+	copy("blocks", rules->blocks);
+	copy("items", rules->items);
+	rules->privateKey = object_cast<std::string>(source["privateKey"]);
+	return rules;
+}
+
+static bool SaveBlockWorldChecked(const luabind::object& source)
+{
+	auto rules = CopyRegionRules(source);
+	auto* world = BlockWorldClient::GetInstance();
+	return rules && !rules->offline && world && world->SaveToFile(false, rules.get());
+}
+
+static bool PublishWorldSaveChecked(const luabind::object& source)
+{
+	auto rules = CopyRegionRules(source);
+	return rules && !rules->offline && AsyncWorldSave::PublishChecked(true, rules);
+}
+
+static bool StartWorldBackupChecked(const std::string& folder, const std::string& name,
+	const std::string& file, bool isPrivate, const luabind::object& source)
+{
+	auto rules = CopyRegionRules(source);
+	return rules && !rules->offline && AsyncWorldBackup::StartChecked(folder, name, file, isPrivate, rules);
+}
+
+static bool ValidateRegionPair(const std::string& xml, const std::string& raw, int x, int z, const luabind::object& source)
+{
+	if (x < 0 || x >= 64 || z < 0 || z >= 64) return false;
+	const auto rules = CopyRegionRules(source);
+	std::string entities, terrain;
+	return BlockRegion::ReadRegionPair(xml, xml.empty() ? 0 : CFileUtils::GetFileSize(xml.c_str()),
+		raw, raw.empty() ? 0 : CFileUtils::GetFileSize(raw.c_str()), x + 64 * z, rules.get(), entities, terrain);
+}
+
+static bool ValidateRegionFiles(const std::string& xml, const std::string& raw, int x, int z, const luabind::object& source)
+{
+	if (!raw.empty()) return ValidateRegionPair(xml, raw, x, z, source);
+	if (x < 0 || x >= 64 || z < 0 || z >= 64) return false;
+	const auto rules = CopyRegionRules(source);
+	std::string bytes;
+	return BlockRegion::ReadRegionXml(xml, CFileUtils::GetFileSize(xml.c_str()), bytes, x + 64 * z, rules.get());
+}
+
 static double WorldSaveClock()
 {
 	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -131,7 +200,7 @@ static bool StartWorldSavePreparation()
 }
 static bool ArmWorldSavePreparation()
 {
-	return AsyncWorldSave::Arm(BlockWorldClient::GetInstance());
+	return AsyncWorldSave::Arm(BlockWorldClient::GetInstance(), true);
 }
 #endif
 
@@ -234,19 +303,31 @@ void CNPLScriptingState::LoadHAPI_SceneManager()
 				def("BeginWorldSave", &WorldSaveTransaction::Begin),
 				def("FinishWorldSave", &WorldSaveTransaction::Finish),
 				def("RecoverWorldSave", &WorldSaveTransaction::Recover),
+				def("IsWorldSaveReserved", &WorldSaveTransaction::IsReserved),
 #ifdef PE_HAS_ASYNC_WORLD_SAVE
 				def("BeginWorldSaveAsync", &WorldSaveTransaction::StartBegin),
 				def("PollWorldSaveBegin", &WorldSaveTransaction::PollBegin),
+				def("TakeOpenedWorldRevision", &WorldSaveTransaction::TakeOpenedRevision),
 				def("StartWorldSavePreparation", &StartWorldSavePreparation),
 				def("IsCapturingWorldSave", &AsyncWorldSave::IsCapturing),
 				def("PauseWorldSave", &WorldSaveTransaction::Pause),
 				def("StartWorldBackup", &AsyncWorldBackup::Start),
+				def("ValidateRegionFiles", &ValidateRegionFiles),
+				def("ValidateRegionPair", &ValidateRegionPair),
+				def("StartWorldBackupChecked", &StartWorldBackupChecked),
+				// Older checked workers validated only regions with XML.
+				def("StartWorldBackupWithRawCheck", &StartWorldBackupChecked),
+				def("SaveBlockWorldChecked", &SaveBlockWorldChecked),
+				def("PublishWorldSaveChecked", &PublishWorldSaveChecked),
 				def("PollWorldBackup", &AsyncWorldBackup::Poll),
 				def("ReleaseWorldBackup", &AsyncWorldBackup::Release),
 				def("PrepareWorldSaveUndo", &AsyncWorldSave::PrepareUndo),
+				def("SnapshotWorldSaveRegions", &AsyncWorldSave::SnapshotRegions),
 				def("StepWorldSaveRegions", &AsyncWorldSave::StepRegions),
 				def("QueueWorldSaveText", &AsyncWorldSave::QueueText),
 				def("QueuePrivateWorldXml", &AsyncWorldSave::QueuePrivateXml),
+				def("QueueRegionCache", &AsyncWorldSave::QueueRegionCache),
+				def("WorldSaveRegionCacheSignature", &AsyncWorldSave::RegionCacheSignature),
 				def("BeginWorldSaveParts", &AsyncWorldSave::BeginParts),
 				def("AppendWorldSavePart", &AsyncWorldSave::AppendPart),
 				def("WorldSaveClock", &WorldSaveClock),

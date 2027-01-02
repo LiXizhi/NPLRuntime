@@ -2376,26 +2376,13 @@ namespace ParaEngine
 		return true;
 	}
 
-	bool RenderDeviceD3D11::ReadPixels(int nLeft, int nTop, int nWidth, int nHeight, void* pDataOut, uint32_t /*nDataFormat*/, uint32_t /*nDataType*/)
+	// The staging texture owns the frame after the copy has been queued.
+	// No reference to the swap-chain buffer survives a resize or a new frame.
+	static ComPtr<ID3D11Texture2D> StageColor(ID3D11Device* device, ID3D11DeviceContext* context,
+		ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& srcDesc, const D3D11_BOX& box)
 	{
-		if (IsDeviceLost() || !m_device || !m_context || !m_activeColorTex0 || !pDataOut || nWidth <= 0 || nHeight <= 0)
-			return false;
-
-		D3D11_TEXTURE2D_DESC srcDesc = {};
-		m_activeColorTex0->GetDesc(&srcDesc);
-
-		int x0 = (std::max)(0, nLeft);
-		int y0 = (std::max)(0, nTop);
-		int x1 = (std::min)(static_cast<int>(srcDesc.Width), nLeft + nWidth);
-		int y1 = (std::min)(static_cast<int>(srcDesc.Height), nTop + nHeight);
-		if (x1 <= x0 || y1 <= y0)
-			return false;
-
-		uint32_t copyW = static_cast<uint32_t>(x1 - x0);
-		uint32_t copyH = static_cast<uint32_t>(y1 - y0);
-
 		ComPtr<ID3D11Texture2D> resolvedTex;
-		ID3D11Texture2D* readSrc = m_activeColorTex0;
+		ID3D11Texture2D* readSrc = source;
 		if (srcDesc.SampleDesc.Count > 1)
 		{
 			D3D11_TEXTURE2D_DESC rd = srcDesc;
@@ -2403,15 +2390,15 @@ namespace ParaEngine
 			rd.SampleDesc.Quality = 0;
 			rd.Usage = D3D11_USAGE_DEFAULT;
 			rd.BindFlags = 0;
-			if (FAILED(m_device->CreateTexture2D(&rd, nullptr, resolvedTex.GetAddressOf())))
-				return false;
-			m_context->ResolveSubresource(resolvedTex.Get(), 0, m_activeColorTex0, 0, srcDesc.Format);
+			if (FAILED(device->CreateTexture2D(&rd, nullptr, resolvedTex.GetAddressOf())))
+				return {};
+			context->ResolveSubresource(resolvedTex.Get(), 0, source, 0, srcDesc.Format);
 			readSrc = resolvedTex.Get();
 		}
 
 		D3D11_TEXTURE2D_DESC stageDesc = {};
-		stageDesc.Width = copyW;
-		stageDesc.Height = copyH;
+		stageDesc.Width = box.right - box.left;
+		stageDesc.Height = box.bottom - box.top;
 		stageDesc.MipLevels = 1;
 		stageDesc.ArraySize = 1;
 		stageDesc.Format = srcDesc.Format;
@@ -2420,20 +2407,19 @@ namespace ParaEngine
 		stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 
 		ComPtr<ID3D11Texture2D> staging;
-		if (FAILED(m_device->CreateTexture2D(&stageDesc, nullptr, staging.GetAddressOf())))
-			return false;
+		if (FAILED(device->CreateTexture2D(&stageDesc, nullptr, staging.GetAddressOf())))
+			return {};
 
-		D3D11_BOX box = { static_cast<UINT>(x0), static_cast<UINT>(y0), 0, static_cast<UINT>(x1), static_cast<UINT>(y1), 1 };
-		m_context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, readSrc, 0, &box);
+		context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, readSrc, 0, &box);
+		return staging;
+	}
 
-		D3D11_MAPPED_SUBRESOURCE mapped = {};
-		if (FAILED(m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData)
-			return false;
+	static void CopyColorRows(const D3D11_MAPPED_SUBRESOURCE& mapped, DXGI_FORMAT format,
+		void* pDataOut, uint32_t nWidth, uint32_t copyW, uint32_t first, uint32_t end)
+	{
+		const bool isBGRA = (format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
 
-		std::memset(pDataOut, 0, static_cast<size_t>(nWidth) * static_cast<size_t>(nHeight) * 4u);
-		const bool isBGRA = (srcDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || srcDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-
-		for (uint32_t y = 0; y < copyH; ++y)
+		for (uint32_t y = first; y < end; ++y)
 		{
 			const uint8_t* srcRow = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch;
 			uint8_t* dstRow = static_cast<uint8_t*>(pDataOut) + static_cast<size_t>(y) * static_cast<size_t>(nWidth) * 4u;
@@ -2452,7 +2438,102 @@ namespace ParaEngine
 				std::memcpy(dstRow, srcRow, copyW * 4u);
 			}
 		}
+	}
 
+	class D3D11PixelReadback final : public IRHIPixelReadback
+	{
+	public:
+		D3D11PixelReadback(ID3D11DeviceContext* context, ComPtr<ID3D11Texture2D> staging,
+			uint32_t width, uint32_t height, DXGI_FORMAT format)
+			: m_context(context), m_staging(std::move(staging)), m_width(width), m_height(height), m_format(format) {}
+
+		~D3D11PixelReadback() override
+		{
+			if (m_mapped.pData) m_context->Unmap(m_staging.Get(), 0);
+		}
+
+		Result Poll(bool wait, std::unique_ptr<uint32_t[]>& pixels) override
+		{
+			if (!m_mapped.pData)
+			{
+				D3D11_MAPPED_SUBRESOURCE mapped = {};
+				const HRESULT hr = m_context->Map(m_staging.Get(), 0, D3D11_MAP_READ,
+					wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+				if (!wait && hr == DXGI_ERROR_WAS_STILL_DRAWING)
+				{
+					// Even a minimized window with no Present must make progress.
+					if (!m_submitted) { m_context->Flush(); m_submitted = true; }
+					return Result::Pending;
+				}
+				if (FAILED(hr) || !mapped.pData) return Result::Failed;
+				m_mapped = mapped;
+				m_pixels.reset(new uint32_t[static_cast<size_t>(m_width) * m_height]);
+			}
+
+			// Only this request uses the mapped staging texture. Limit the CPU
+			// copy too, including channel conversion on BGRA swap chains.
+			const uint32_t rows = (std::max)(1u, (1024u * 1024u) / (4u * m_width));
+			const uint32_t end = wait ? m_height : (std::min)(m_height, m_row + rows);
+			CopyColorRows(m_mapped, m_format, m_pixels.get(), m_width, m_width, m_row, end);
+			m_row = end;
+			if (m_row < m_height) return Result::Pending;
+			pixels = std::move(m_pixels);
+			return Result::Ready;
+		}
+
+	private:
+		ComPtr<ID3D11DeviceContext> m_context;
+		ComPtr<ID3D11Texture2D> m_staging;
+		const uint32_t m_width, m_height;
+		const DXGI_FORMAT m_format;
+		D3D11_MAPPED_SUBRESOURCE m_mapped = {};
+		std::unique_ptr<uint32_t[]> m_pixels;
+		uint32_t m_row = 0;
+		bool m_submitted = false;
+	};
+
+	std::unique_ptr<IRHIPixelReadback> RenderDeviceD3D11::BeginReadPixels(int width, int height)
+	{
+		if (IsDeviceLost() || !m_device || !m_context || !m_activeColorTex0 ||
+			width <= 0 || height <= 0 || width > INT_MAX / 4 / height) return {};
+		D3D11_TEXTURE2D_DESC desc = {};
+		m_activeColorTex0->GetDesc(&desc);
+		const UINT w = static_cast<UINT>(width), h = static_cast<UINT>(height);
+		if (w > desc.Width || h > desc.Height ||
+			(desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+			 desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) return {};
+		auto staging = StageColor(m_device.Get(), m_context.Get(), m_activeColorTex0, desc, {0, 0, 0, w, h, 1});
+		if (!staging) return {};
+		return std::make_unique<D3D11PixelReadback>(m_context.Get(), std::move(staging), w, h, desc.Format);
+	}
+
+	bool RenderDeviceD3D11::ReadPixels(int nLeft, int nTop, int nWidth, int nHeight, void* pDataOut, uint32_t /*nDataFormat*/, uint32_t /*nDataType*/)
+	{
+		if (IsDeviceLost() || !m_device || !m_context || !m_activeColorTex0 || !pDataOut || nWidth <= 0 || nHeight <= 0)
+			return false;
+
+		D3D11_TEXTURE2D_DESC srcDesc = {};
+		m_activeColorTex0->GetDesc(&srcDesc);
+
+		int x0 = (std::max)(0, nLeft);
+		int y0 = (std::max)(0, nTop);
+		int x1 = (std::min)(static_cast<int>(srcDesc.Width), nLeft + nWidth);
+		int y1 = (std::min)(static_cast<int>(srcDesc.Height), nTop + nHeight);
+		if (x1 <= x0 || y1 <= y0)
+			return false;
+
+		uint32_t copyW = static_cast<uint32_t>(x1 - x0);
+		uint32_t copyH = static_cast<uint32_t>(y1 - y0);
+
+		const D3D11_BOX box = { static_cast<UINT>(x0), static_cast<UINT>(y0), 0, static_cast<UINT>(x1), static_cast<UINT>(y1), 1 };
+		auto staging = StageColor(m_device.Get(), m_context.Get(), m_activeColorTex0, srcDesc, box);
+		if (!staging) return false;
+		D3D11_MAPPED_SUBRESOURCE mapped = {};
+		if (FAILED(m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData)
+			return false;
+
+		std::memset(pDataOut, 0, static_cast<size_t>(nWidth) * static_cast<size_t>(nHeight) * 4u);
+		CopyColorRows(mapped, srcDesc.Format, pDataOut, nWidth, copyW, 0, copyH);
 		m_context->Unmap(staging.Get(), 0);
 		return true;
 	}

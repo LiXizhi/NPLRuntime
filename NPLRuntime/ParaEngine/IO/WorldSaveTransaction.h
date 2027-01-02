@@ -20,8 +20,15 @@ namespace ParaEngine
 		static bool StartBegin(const std::string& worldDir);
 		// 0 pending, 1 ready with the lock held, -1 failed (no Finish needed).
 		static int PollBegin(bool wait);
+		// Optional, one-shot revision text from the recovered journal's world.
+		// Empty means use the ordinary reader. Never use this for commit.
+		static std::string TakeOpenedRevision(const std::string& worldDir);
 		static bool Finish(bool commit);
 		static bool Active();
+		// A reservation spans opening, handoffs and final collection, including
+		// journals held on other NPL states in this process.
+		static bool HasReservations();
+		static bool IsReserved(const std::string& worldDir);
 		static bool Owns(const std::string& worldDir);
 		static void OnRollback(std::function<void()> action);
 		static bool Protect(const std::string& filename);
@@ -29,7 +36,9 @@ namespace ParaEngine
 		// While paused or handed off, reject writes under this world on
 		// the calling thread. Unrelated file operations remain available.
 		static bool Pause(bool paused);
-		static bool StartWork(std::function<bool()> action, bool seal);
+		// Optional seal completion runs on the worker under the world lock,
+		// after the transaction outcome is final. It cannot change that outcome.
+		static bool StartWork(std::function<bool()> action, bool seal, std::function<void(bool)> afterSeal = {});
 		// Can also be started after failed work. The worker replays the
 		// journal. PollWork runs memory callbacks on the original thread.
 		static bool StartRollback();

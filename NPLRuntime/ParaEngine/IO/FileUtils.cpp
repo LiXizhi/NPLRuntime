@@ -509,7 +509,7 @@ void ParaEngine::CFileUtils::TrimString(std::string & str)
 bool ParaEngine::CFileUtils::CopyFile(const char* src, const char* dest, bool bOverride)
 {
 #ifdef PE_HAS_WORLD_SAVE_TRANSACTION
-	if (WorldSaveTransaction::Active() && !WorldSaveTransaction::Protect(dest)) return false;
+	if (WorldSaveTransaction::HasReservations() && !WorldSaveTransaction::Protect(dest)) return false;
 #endif
 	if (!bOverride)
 	{
@@ -554,7 +554,7 @@ bool ParaEngine::CFileUtils::CopyFile(const char* src, const char* dest, bool bO
 bool ParaEngine::CFileUtils::MoveFile(const char* src, const char* dest)
 {
 #ifdef PE_HAS_WORLD_SAVE_TRANSACTION
-	if (WorldSaveTransaction::Active() && (!WorldSaveTransaction::Protect(src) || !WorldSaveTransaction::Protect(dest))) return false;
+	if (WorldSaveTransaction::HasReservations() && (!WorldSaveTransaction::Protect(src) || !WorldSaveTransaction::Protect(dest))) return false;
 #endif
 #ifdef WIN32
 	return CParaFileUtils::GetInstance()->Move(WriteTarget(src), WriteTarget(dest));
@@ -610,7 +610,7 @@ std::string ParaEngine::CFileUtils::GetParentDirectoryFromPath(const std::string
 bool ParaEngine::CFileUtils::SaveBufferToFile(const string& filename, bool bReplace, char* buffer, DWORD nBufSize)
 {
 #ifdef PE_HAS_WORLD_SAVE_TRANSACTION
-	if (WorldSaveTransaction::Active() && (!WorldSaveTransaction::Protect(filename))) return false;
+	if (WorldSaveTransaction::HasReservations() && (!WorldSaveTransaction::Protect(filename))) return false;
 #endif
 #ifdef WIN32
 	return CParaFileUtils::GetInstance()->SaveBufferToFile(WriteTarget(filename), bReplace, buffer, nBufSize);
@@ -625,7 +625,7 @@ bool ParaEngine::CFileUtils::DeleteFile(const char* filename)
 	if (!filename || !*filename) return false;
 #endif
 #ifdef PE_HAS_WORLD_SAVE_TRANSACTION
-	if (WorldSaveTransaction::Active() && (!WorldSaveTransaction::Protect(filename))) return false;
+	if (WorldSaveTransaction::HasReservations() && (!WorldSaveTransaction::Protect(filename))) return false;
 #endif
 #ifdef WIN32
 	return DeleteWorldEntry(filename, false) > 0;
@@ -642,7 +642,7 @@ int ParaEngine::CFileUtils::DeleteDirectory(const char* filename)
 #ifdef PE_HAS_WORLD_SAVE_TRANSACTION
 	// Directory removal would bypass the per-file journal. A protected
 	// directory is rejected by Capture and the outer save must roll back.
-	if (WorldSaveTransaction::Active() && !WorldSaveTransaction::Protect(filename)) return 0;
+	if (WorldSaveTransaction::HasReservations() && !WorldSaveTransaction::Protect(filename)) return 0;
 #endif
 #ifdef WIN32
 	return DeleteWorldEntry(filename, true);
@@ -1070,7 +1070,7 @@ ParaEngine::FileHandle ParaEngine::CFileUtils::OpenFile(const char* filename, Di
 	}
 
 #ifdef PE_HAS_WORLD_SAVE_TRANSACTION
-	if (bWrite && WorldSaveTransaction::Active() && !WorldSaveTransaction::Protect(sFilePath)) return FileHandle();
+	if (bWrite && WorldSaveTransaction::HasReservations() && !WorldSaveTransaction::Protect(sFilePath)) return FileHandle();
 #endif
 #ifdef WIN32
 	if ((mode == DiskFileMode::Update || mode == DiskFileMode::Append) && !SeedUserData(filename, sFilePath))

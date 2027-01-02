@@ -20,9 +20,11 @@
 #include "zlib.h"
 #include "AsyncWorldBackup.h"
 #ifdef PE_HAS_ASYNC_WORLD_SAVE
+#include "BlockEngine/BlockRegion.h"
 #include "WorldFileList.h"
 #include "util/ParaTime.h"
 #include <atomic>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -682,16 +684,116 @@ namespace AsyncWorldBackup
 #endif
 		}
 
+		// Keep each region together so only one XML and RAW need to be held
+		// while checking the exact bytes that will go into the archive.
+		enum class MemberKind { RegionXml, RegionRaw, RegionCache, Other };
+
+		int RegionKey(const std::string& leaf, MemberKind& kind)
+		{
+			if (leaf.find('/') != leaf.npos) return -1;
+			const bool raw = EndsWith(leaf, ".raw");
+			const bool xml = EndsWith(leaf, ".region.xml");
+			if (!raw && !xml && !EndsWith(leaf, ".region.imp")) return -1;
+			size_t offset = 0;
+			if (raw)
+			{
+				const auto split = leaf.rfind('_');
+				if (split == leaf.npos || !split) return -1;
+				const auto prefix = leaf.rfind('_', split - 1);
+				if (prefix != leaf.npos) offset = prefix + 1;
+			}
+			unsigned x, z;
+			if (std::sscanf(leaf.c_str() + offset, "%2u_%2u", &x, &z) != 2 || x >= 64 || z >= 64) return -1;
+			const auto suffix = raw ? ".raw" : xml ? ".region.xml" : ".region.imp";
+			if (leaf.substr(offset) != std::to_string(x) + "_" + std::to_string(z) + suffix) return -1;
+			kind = raw ? MemberKind::RegionRaw : xml ? MemberKind::RegionXml : MemberKind::RegionCache;
+			return static_cast<int>(x + z * 64);
+		}
+
+		struct BackupEntry : ZipArchiveEntry
+		{
+			MemberKind kind = MemberKind::Other;
+			std::string published;
+			DWORD publishedSize = 0;
+
+			DWORD Size() const { return m_localFileHeader.DataDescriptor.UncompressedSize; }
+			bool Staged() const { return m_filename != published; }
+
+			void UsePublished()
+			{
+				m_filename = published;
+				m_localFileHeader.DataDescriptor.UncompressedSize = publishedSize;
+			}
+		};
+
+		struct BackupRegion
+		{
+			BackupEntry *xml = nullptr, *raw = nullptr, *publishedRaw = nullptr;
+			bool ambiguous = false, fallback = false;
+			std::string xmlBytes, rawBytes;
+
+			void Add(BackupEntry& file)
+			{
+				if (file.kind == MemberKind::RegionXml)
+				{
+					if (xml) ambiguous = true;
+					xml = &file;
+				}
+				else if (file.kind == MemberKind::RegionRaw)
+				{
+					// Prefixes can change between generations. Do not guess
+					// between two different names within one generation.
+					if (file.Staged())
+					{
+						if (raw) ambiguous = true;
+						raw = &file;
+					}
+					if (!file.published.empty())
+					{
+						if (publishedRaw) ambiguous = true;
+						publishedRaw = &file;
+					}
+				}
+			}
+
+			bool Read(int key, const RegionXmlRules* rules)
+			{
+				if (ambiguous) return false;
+				if (!raw) raw = publishedRaw;
+				// Only a cache or unrelated files can bypass validation.
+				// Terrain-only regions have no entity document.
+				if (!xml && !raw) return true;
+				auto valid = [&] {
+					return BlockRegion::ReadRegionPair(xml ? xml->m_filename : "", xml ? xml->Size() : 0,
+						raw ? raw->m_filename : "", raw ? raw->Size() : 0, key, rules, xmlBytes, rawBytes);
+				};
+				if (valid()) return true;
+				// Never combine staged entities with fallback terrain. Ignore
+				// the display cache when replacing a damaged generation.
+				if (!publishedRaw || (xml && xml->published.empty()) ||
+					(!raw->Staged() && (!xml || !xml->Staged()))) return false;
+				fallback = true;
+				if (xml) xml->UsePublished();
+				raw = publishedRaw;
+				raw->UsePublished();
+				return valid();
+			}
+		};
+
 		// The regular ZIP reader can search the live asset manager and loaded
 		// archives. This job uses only physical streams, even on a missing file.
 		// Reuse the existing ZIP layout and raw Deflate implementation.
-		bool WriteMember(std::ofstream& out, ZipArchiveEntry& entry)
+		bool WriteMember(std::ofstream& out, ZipArchiveEntry& entry, std::string bytes)
 		{
 			auto& header = entry.m_localFileHeader;
 			auto& data = header.DataDescriptor;
-			std::ifstream source(DiskPath(entry.m_filename), std::ios::binary);
-			std::string bytes(data.UncompressedSize, '\0');
-			if (!source.read(bytes.data(), bytes.size()) || source.peek() != EOF || source.bad()) return false;
+			if (bytes.empty())
+			{
+				std::ifstream source(DiskPath(entry.m_filename), std::ios::binary);
+				bytes.resize(data.UncompressedSize);
+				if (!source.read(bytes.data(), bytes.size()) || source.peek() != EOF || source.bad()) return false;
+			}
+			if (bytes.size() != data.UncompressedSize) return false;
 			data.CRC32 = crc32(0, reinterpret_cast<const Bytef*>(bytes.data()), data.UncompressedSize);
 			const auto ext = CParaFile::GetFileExtension(entry.m_destFilename);
 			if (!bytes.empty() && !StoreUncompressed(ext))
@@ -762,7 +864,8 @@ namespace AsyncWorldBackup
 			std::string folder, name, target, temp;
 			bool isPrivate = false;
 			fs::path scratch;
-			std::map<std::string, ZipArchiveEntry> entries;
+			std::shared_ptr<const RegionXmlRules> rules;
+			std::map<std::pair<int, std::string>, BackupEntry> entries;
 			std::atomic<bool> cancelled{false};
 			std::atomic<int> progress{0};
 			std::thread worker;
@@ -797,20 +900,31 @@ namespace AsyncWorldBackup
 						EndsWith(lower, ".raw.lod") || (isPrivate && EndsWith(lower, ".region.imp"))) continue;
 					const bool staged = lower.find("blockworld.lastsave/") == 0;
 					std::string member = relative;
+					MemberKind kind = MemberKind::Other;
+					int region = -1;
 					if (staged || lower.find("blockworld/") == 0)
+					{
+						region = RegionKey(lower.substr(lower.find('/') + 1), kind);
 						member = "blockWorld.lastsave/" + relative.substr(relative.find('/') + 1);
+					}
 					auto key = member;
 #ifdef _WIN32
 					for (auto& c : key) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
 #endif
-					auto& entry = entries[key];
-					if (!staged && !entry.m_filename.empty()) continue;
+					auto& entry = entries[{region, key}];
 					const auto dest = name + "/" + member;
 					if (dest.size() >= UINT16_MAX || entries.size() >= UINT16_MAX) return false;
 					const auto* physical = files.GetWorldSource(i);
 					auto source = physical ? *physical : folder + relative;
 					if (!CFileUtils::IsAbsolutePath(source)) source = CFileUtils::GetFullPathForFilename(source);
 					if (source.empty()) return false;
+					entry.kind = kind;
+					if (!staged && (kind == MemberKind::RegionXml || kind == MemberKind::RegionRaw))
+					{
+						entry.published = source;
+						entry.publishedSize = item->m_dwFileSize;
+					}
+					if (!staged && !entry.m_filename.empty()) continue;
 					entry.Init(dest.c_str(), source.c_str());
 					entry.m_localFileHeader.DataDescriptor.UncompressedSize = item->m_dwFileSize;
 				}
@@ -825,7 +939,7 @@ namespace AsyncWorldBackup
 				for (const auto& row : entries)
 				{
 					const auto& entry = row.second;
-					const auto n = entry.m_localFileHeader.DataDescriptor.UncompressedSize;
+					const auto n = (std::max)(entry.Size(), entry.publishedSize);
 					required += compressBound(n) + 128 + 2 * entry.m_destFilename.size();
 				}
 				const auto free = WorldFreeBytes(target.substr(0, target.find_last_of("/\\") + 1));
@@ -833,10 +947,31 @@ namespace AsyncWorldBackup
 				std::ofstream out(DiskPath(temp), std::ios::binary);
 				if (!out) return false;
 				size_t done = 0;
-				for (auto& row : entries)
+				for (auto it = entries.begin(); it != entries.end(); )
 				{
-					if (cancelled.load() || !WriteMember(out, row.second)) return false;
-					progress.store(static_cast<int>(5 + 65 * ++done / entries.size()));
+					if (cancelled.load()) return false;
+					const int key = it->first.first;
+					auto end = it;
+					BackupRegion region;
+					do { region.Add(end->second); } while (++end != entries.end() && end->first.first == key);
+					if (!region.Read(key, rules.get())) return false;
+					while (it != end)
+					{
+						if (cancelled.load()) return false;
+						auto& entry = it->second;
+						if ((entry.kind == MemberKind::RegionRaw && &entry != region.raw) ||
+							(region.fallback && entry.kind == MemberKind::RegionCache))
+						{
+							it = entries.erase(it);
+							continue;
+						}
+						std::string bytes;
+						if (&entry == region.xml) bytes = std::move(region.xmlBytes);
+						else if (&entry == region.raw) bytes = std::move(region.rawBytes);
+						if (!WriteMember(out, entry, std::move(bytes))) return false;
+						++it;
+						progress.store(static_cast<int>(5 + 65 * ++done / entries.size()));
+					}
 				}
 
 				ZIP_EndOfCentralDirectoryBlock end{};
@@ -921,6 +1056,12 @@ namespace AsyncWorldBackup
 
 	bool Start(const std::string& folder, const std::string& name, const std::string& filename, bool isPrivate)
 	{
+		return StartChecked(folder, name, filename, isPrivate, nullptr);
+	}
+
+	bool StartChecked(const std::string& folder, const std::string& name, const std::string& filename,
+		bool isPrivate, std::shared_ptr<const RegionXmlRules> rules)
+	{
 		if (job || folder.empty() || !WorldSaveTransaction::Owns(folder) || name.empty() || name == "." || name == ".." ||
 			name.find_first_of("/\\:") != std::string::npos || !EndsWith(filename, ".zip")) return false;
 		try
@@ -930,6 +1071,7 @@ namespace AsyncWorldBackup
 			if (next->folder.back() != '/' && next->folder.back() != '\\') next->folder += '/';
 			next->name = name;
 			next->isPrivate = isPrivate;
+			next->rules = std::move(rules);
 			next->target = CFileUtils::GetWritableFullPathForFilename(filename);
 			const auto parent = next->target.substr(0, next->target.find_last_of("/\\") + 1);
 			if (parent.empty() || !CParaFile::IsWritablePath(next->target)) return false;

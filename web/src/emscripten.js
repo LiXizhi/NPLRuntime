@@ -240,13 +240,15 @@ class EmscriptenWebSocket {
     async LoadSocketIO() {
         if (window.io) return;
 
-        const hostname = window.location.hostname;
-        const is_local_debug = hostname == "localhost" || hostname == "127.0.0.1";
-        const src = (window.WEBPARACRAFT_ORIGIN + "libs/socket.io-2.2.0.js") || "https://webparacraft.keepwork.com/libs/socket.io-2.2.0.js";
+        const src = (window.WEBPARACRAFT_ORIGIN ?? "https://webparacraft.keepwork.com/") + "libs/socket.io-2.2.0.js";
         return new Promise(function (resolve) {
             const script = document.createElement('script');
             script.src = src;
             script.onload = resolve;
+            script.onerror = () => {
+                script.remove();
+                resolve();
+            };
             document.body.appendChild(script);
         });
     }
@@ -275,25 +277,56 @@ class EmscriptenWebSocket {
     constructor() {
         this.m_socket = null;
         this.m_url = null;
-        this.m_id = (EmscriptenWebSocket.s_id + 1).toString();
+        this.m_id = (++EmscriptenWebSocket.s_id).toString();
     }
 
     async Open(msg) {
-        await this.LoadSocketIO();
-        if (!window.io) return;
+        // Register before the first await so a school switch can cancel an opening socket.
+        const previous = EmscriptenWebSocket.s_sockets[this.m_id];
+        if (previous) previous.Close();
+        EmscriptenWebSocket.s_sockets[this.m_id] = this;
+        this.m_nplReconnect = msg.nplReconnect === true;
+        if (this.m_nplReconnect) {
+            EmscriptenInstance.SendMsg("WebSocket", { action: "opening", id: this.m_id, nplReconnect: true });
+        }
+        try {
+            await this.LoadSocketIO();
+            if (!this.IsCurrent()) return;
+            if (!window.io) return this.OnClose();
+            this.Connect(msg);
+        } catch (err) {
+            this.OnClose();
+        }
+    }
+
+    IsCurrent() {
+        return EmscriptenWebSocket.s_sockets[this.m_id] === this;
+    }
+
+    Connect(msg) {
         const socket = this;
         const query = {};
         msg.token && (query.token = msg.token);
         msg.platform && (query.platform = msg.platform);
         msg.machineCode && (query.machineCode = msg.machineCode);
-        this.m_socket = io(msg.url, {
+        const options = {
             path: msg.path || "/socket.io/",
             query: query,
             transports: ['websocket'],
-        });
+        };
+        if (this.m_nplReconnect) {
+            // KeepworkSocket owns retries. Do not reuse a manager with a previous token.
+            options.reconnection = false;
+            options.forceNew = true;
+        }
+        this.m_socket = io(msg.url, options);
         this.m_socket.on('connect', () => { socket.OnConnect(); });
         this.m_socket.on('disconnect', () => { socket.OnClose(); });
         this.m_socket.on('error', () => { socket.OnClose(); });
+        if (this.m_nplReconnect) {
+            this.m_socket.on('connect_error', () => { socket.OnClose(); });
+            this.m_socket.on('leave/ack', (...args) => { socket.OnMsg('leave/ack', ...args); });
+        }
 
         this.m_socket.on('ping', (...args) => { socket.OnMsg('ping', ...args); });
         this.m_socket.on('msg', (...args) => { socket.OnMsg('msg', ...args); });
@@ -301,44 +334,32 @@ class EmscriptenWebSocket {
         this.m_socket.on('paracraftGlobal', (...args) => { socket.OnMsg('paracraftGlobal', ...args); });
         this.m_socket.on('app/msg', (...args) => { socket.OnMsg('app/msg', ...args); });
         this.m_socket.on('join/ack', (...args) => { socket.OnMsg('join/ack', ...args); });
-        // this.m_socket.onAny(function (...args) {
-        //     console.log("WebSocket 收到消息:", event, args);
-        //     socket.OnMsg(event, ...args);
-        // });
     }
 
     OnMsg(...args) {
-        const params = []; // 创建空数组
-
-        for (var i = 0; i < arguments.length; i++) {
-            params.push(arguments[i]); // 将参数添加到数组中
-        }
-
-        // console.log("WebSocket 收到消息:", params);
-
+        if (!this.IsCurrent() || !this.m_connected) return;
         const msg = {
             action: "message",
             id: this.m_id,
-            data: params
+            data: args
         };
 
         EmscriptenInstance.SendMsg("WebSocket", msg);
     }
 
     OnConnect() {
-        // console.log("已成功连接到 WebSocket 服务器");
-        EmscriptenWebSocket.s_sockets[this.m_id] = this;
-
-        EmscriptenInstance.SendMsg("WebSocket", {
-            action: "open",
-            id: this.m_id,
-        });
+        if (!this.IsCurrent() || this.m_connected) return;
+        this.m_connected = true;
+        const msg = { action: "open", id: this.m_id };
+        if (this.m_nplReconnect) msg.nplReconnect = true;
+        EmscriptenInstance.SendMsg("WebSocket", msg);
     }
 
     OnClose() {
-        // console.log("已断开与 WebSocket 服务器的连接");
-        EmscriptenWebSocket.s_sockets[this.m_id] = undefined;
-
+        if (!this.IsCurrent()) return;
+        this.m_connected = false;
+        // Older NPL relies on Socket.IO to reopen the same id.
+        if (this.m_nplReconnect || !this.m_socket) this.Close();
         EmscriptenInstance.SendMsg("WebSocket", {
             action: "close",
             id: this.m_id,
@@ -346,14 +367,19 @@ class EmscriptenWebSocket {
     }
 
     Send(msg) {
-        if (this.m_socket) {
+        if (this.m_connected && this.m_socket) {
             this.m_socket.emit(...msg);
         }
     }
 
     Close() {
+        // close() can synchronously dispatch disconnect.
+        if (this.IsCurrent()) delete EmscriptenWebSocket.s_sockets[this.m_id];
+        this.m_connected = false;
         if (this.m_socket) {
-            this.m_socket.close();
+            const socket = this.m_socket;
+            this.m_socket = null;
+            socket.close();
         }
     }
 }
