@@ -1091,6 +1091,22 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
 
         if (!shadow || range.key.pass == 3)
         {
+            const bool wantBlocky = range.key.colorTex && range.key.colorTex->IsSamplerStateBlocky();
+            if (wantBlocky || currentBlocky)
+            {
+                const uint32_t filt = wantBlocky ? D3DTEXF_POINT : D3DTEXF_LINEAR;
+                if (auto *em = CGlobals::GetEffectManager())
+                {
+                    em->SetSamplerState(0, ESamplerStateType::MINFILTER, filt, true);
+                    em->SetSamplerState(0, ESamplerStateType::MAGFILTER, filt, true);
+                }
+                else
+                {
+                    d->SetSamplerState(0, ESamplerStateType::MINFILTER, filt);
+                    d->SetSamplerState(0, ESamplerStateType::MAGFILTER, filt);
+                }
+                currentBlocky = wantBlocky;
+            }
             auto bindTex = [&](int slot, TextureEntity *t) -> float {
                 if (t)
                 {
@@ -1122,25 +1138,6 @@ void Scene::draw(bool shadow, bool transparent, bool primary)
                 setClipUniforms(activeFx, wantClip);
         }
         activeFx->CommitChanges();
-        if (!shadow || range.key.pass == 3)
-        {
-            const bool wantBlocky = range.key.colorTex && range.key.colorTex->IsSamplerStateBlocky();
-            if (wantBlocky || currentBlocky)
-            {
-                const uint32_t filt = wantBlocky ? D3DTEXF_POINT : D3DTEXF_LINEAR;
-                if (auto *em = CGlobals::GetEffectManager())
-                {
-                    em->SetSamplerState(0, ESamplerStateType::MINFILTER, filt, true);
-                    em->SetSamplerState(0, ESamplerStateType::MAGFILTER, filt, true);
-                }
-                else
-                {
-                    d->SetSamplerState(0, ESamplerStateType::MINFILTER, filt);
-                    d->SetSamplerState(0, ESamplerStateType::MAGFILTER, filt);
-                }
-                currentBlocky = wantBlocky;
-            }
-        }
 
         d->SetStreamSource(0, g.vb, 0, sizeof(Vertex));
         d->SetIndices((wantWire && g.wireIb) ? g.wireIb : g.ib);

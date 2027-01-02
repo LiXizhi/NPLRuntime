@@ -806,14 +806,6 @@ const TextureEntityOpenGL::TextureInfo* ParaEngine::TextureEntityOpenGL::GetText
 void ParaEngine::TextureEntityOpenGL::SetSamplerStateBlocky(bool bIsBlocky)
 {
 	m_nSamplerState = bIsBlocky ? 1 : 0;
-#ifdef PARA_ENABLE_OPENGL
-	if (m_texture)
-	{
-		const GLuint filt = bIsBlocky ? GL_NEAREST : GL_LINEAR;
-		const GLTexture2D::TexParams sampling = { filt, filt, GL_REPEAT, GL_REPEAT };
-		m_texture->setTexParameters(sampling);
-	}
-#endif
 }
 
 bool ParaEngine::TextureEntityOpenGL::IsSamplerStateBlocky()
@@ -999,11 +991,22 @@ TextureEntity* TextureEntityOpenGL::LoadUint8Buffer(const uint8 * pTexels, int w
 #ifdef PARA_ENABLE_OPENGL
 	// Model UVs can extend outside the first tile. Match the addressing of a
 	// disk-backed power-of-two texture when its pixels are edited in memory.
-	if (creatingTexture && m_texture && width == GLTexture2D::ccNextPOT(width) && height == GLTexture2D::ccNextPOT(height))
+	if (m_texture && m_texture->getName() != 0 && CGlobals::GetRenderDevice() &&
+		CGlobals::GetRenderDevice()->GetBackendType() == ERHIBackend::OpenGL)
 	{
-		const GLuint filt = IsSamplerStateBlocky() ? GL_NEAREST : GL_LINEAR;
-		const GLTexture2D::TexParams sampling = { filt, filt, GL_REPEAT, GL_REPEAT };
-		m_texture->setTexParameters(sampling);
+		const bool isPOT = (width == GLTexture2D::ccNextPOT(width) && height == GLTexture2D::ccNextPOT(height));
+		if (creatingTexture && isPOT)
+		{
+			const GLuint filt = IsSamplerStateBlocky() ? GL_NEAREST : GL_LINEAR;
+			const GLTexture2D::TexParams sampling = { filt, filt, GL_REPEAT, GL_REPEAT };
+			m_texture->setTexParameters(sampling);
+		}
+		else if (IsSamplerStateBlocky())
+		{
+			const GLuint wrap = isPOT ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+			const GLTexture2D::TexParams sampling = { GL_NEAREST, GL_NEAREST, wrap, wrap };
+			m_texture->setTexParameters(sampling);
+		}
 	}
 #endif
 	m_bIsInitialized = true;
@@ -1379,7 +1382,7 @@ HRESULT ParaEngine::TextureEntityOpenGL::LoadFromMemory(const char* buffer, DWOR
 
 void ParaEngine::TextureEntityOpenGL::SetAliasTexParameters()
 {
-	if (m_texture)
+	if (SurfaceType != TextureSequence && m_texture)
 		m_texture->setAliasTexParameters();
 }
 
