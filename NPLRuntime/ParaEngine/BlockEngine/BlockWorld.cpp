@@ -399,14 +399,14 @@ static bool CopyBlockFile(const std::string& src, const std::string& dst, int ex
 // inspect a live region or assume a quick save was read in this session.
 struct RegionPublication
 {
-	std::bitset<64 * 64> failed;
+	std::bitset<64 * 64> protectedFiles, rejected;
 	std::string rawPrefix;
 	std::string prefix;
 
 	explicit RegionPublication(CBlockWorld* world)
 	{
 		if (!world) return;
-		failed = world->FailedRegionFiles();
+		protectedFiles = world->FailedRegionFiles(false);
 		prefix = world->GetWorldInfo().GetWorldName();
 		if (!prefix.empty()) prefix += '_';
 		rawPrefix = prefix;
@@ -452,7 +452,7 @@ static bool PublishBlockChanges(const std::string& from, const std::string& to, 
 		if (item->IsDirectory() || !IsPublishedBlockFile(item->m_sFileName)) continue;
 		bool raw;
 		const int key = regions.Key(item->m_sFileName, raw);
-		if (key >= 0 && regions.failed[key]) continue;
+		if (key >= 0 && regions.protectedFiles[key]) continue;
 		const auto src = lastSaveDir + item->m_sFileName;
 		const auto dst = gameSaveDir + item->m_sFileName;
 		int oldSize = 0;
@@ -521,7 +521,15 @@ static bool PublishBlockChanges(const std::string& from, const std::string& to, 
 		{
 			if (item) return lastSaveDir + item->m_sFileName;
 			const auto path = gameSaveDir + name;
-			return CFileUtils::IsDiskFileMissing(path.c_str()) ? std::string() : path;
+			if (!CFileUtils::IsDiskFileMissing(path.c_str())) return path;
+#ifdef WIN32
+			// Resolve the unchanged member as a world read. The relative
+			// lookup includes installed files and respects deletion masks.
+			const auto logical = to + name;
+			if (!CFileUtils::IsDiskFileMissing(logical.c_str()))
+				return CFileUtils::GetFullPathForFilename(logical);
+#endif
+			return std::string();
 		};
 		const auto xmlPath = source(xml, stem + ".region.xml");
 		const auto rawPath = source(raw, regions.rawPrefix + stem + ".raw");
@@ -532,7 +540,7 @@ static bool PublishBlockChanges(const std::string& from, const std::string& to, 
 			(rawPath.empty() ? 0 : CFileUtils::GetFileSize(rawPath.c_str())), entry.first, rules, entities, terrain))
 		{
 			OUTPUT_LOG("error: preserving committed region, invalid or mismatched XML/RAW for %s%s\n", lastSaveDir.c_str(), stem.c_str());
-			regions.failed.set(entry.first);
+			regions.rejected.set(entry.first);
 			continue;
 		}
 		if (xml && !publish(xml, entities)) return false;
@@ -669,6 +677,7 @@ namespace AsyncWorldSave
 			ScratchFile stage;
 			std::string rootPath, scratchName, workFile;
 			std::bitset<64 * 64> failedRegions;
+			bool fullPublication = false;
 			std::atomic<int> progress{0};
 
 			const std::string& StagePath()
@@ -1436,8 +1445,8 @@ namespace AsyncWorldSave
 					region->DistantSource() != file.snapshot.source) return -1;
 				if (region->IsLocked()) return waitForWriter();
 				stage.waitingSince = {};
-				WorldSaveTransaction::OnRollback([world, key, region] {
-					if (world->GetRegion(key % 64, key / 64) == region) region->SetModified(true);
+				WorldSaveTransaction::OnRollback([world, key, region, edits = region->HasBlockEdits()] {
+					if (world->GetRegion(key % 64, key / 64) == region) region->SetModified(true, edits);
 				});
 				if (!region->AcceptPublishedSave(file.snapshot) || currentOwner != world ||
 					session.regions.get() != &stage || world->GetRegion(key % 64, key / 64) != region ||
@@ -1611,7 +1620,8 @@ namespace AsyncWorldSave
 			size = session.size, batch = session.batch, files = std::move(session.texts)]() mutable {
 			if (!PreparePaths(*batch) || !WriteTexts(files, *batch) ||
 				(full && from != to && !PublishBlockChanges(from, to, regions, rules.get(), batch->StagePath()))) return false;
-			batch->failedRegions = regions.failed;
+			batch->fullPublication = full;
+			batch->failedRegions = regions.rejected;
 			*size = WorldSizeBytes(path);
 			return *size >= 0;
 		}, false);
@@ -1627,7 +1637,7 @@ namespace AsyncWorldSave
 		if (session.regions && !session.regions->done) return false;
 		if (!currentOwner || !session.armed || !PartsComplete() || !WorldSaveTransaction::Owns(session.directory)) return false;
 		if (WorldSaveTransaction::WorkPending()) return false;
-		currentOwner->RememberFailedRegions(session.batch->failedRegions);
+		if (session.batch->fullPublication) currentOwner->RememberFailedRegions(session.batch->failedRegions);
 		return WorldSaveTransaction::StartWork([batch = session.batch, files = std::move(session.texts)]() mutable {
 			return WriteTexts(files, *batch);
 		}, true, [batch = session.batch](bool committed) {
@@ -1722,10 +1732,10 @@ bool CBlockWorld::SaveToFile(bool saveToTemp, const RegionXmlRules* rules)
 		{
 			// SaveToFile clears the dirty bit before the remaining files commit.
 			// Re-resolve by key because a synchronous script callback may unload it.
-			WorldSaveTransaction::OnRollback([this, key, region]()
+			WorldSaveTransaction::OnRollback([this, key, region, edits = region->HasBlockEdits()]()
 			{
 				auto it = m_regionCache.find(key);
-				if (it != m_regionCache.end() && it->second == region) region->SetModified(true);
+				if (it != m_regionCache.end() && it->second == region) region->SetModified(true, edits);
 			});
 		}
 #endif
@@ -1748,7 +1758,7 @@ bool CBlockWorld::SaveToFile(bool saveToTemp, const RegionXmlRules* rules)
 		{
 			RegionPublication regions(this);
 			if (!PublishBlockChanges(lastSaveDir, gameSaveDir, regions, rules)) return false;
-			RememberFailedRegions(regions.failed);
+			RememberFailedRegions(regions.rejected);
 		}
 	}
 #endif
@@ -1787,6 +1797,8 @@ void ParaEngine::CBlockWorld::LeaveWorld()
 
 	m_renderChunksByPosition.clear();
 	m_unloadedFailedRegions.reset();
+	m_failedPublication.reset();
+	SetGeneratingTerrain(false);
 	m_pendingRegionLoads.clear();
 	m_trimRegionCache = false;
 	m_freeRenderChunks = m_activeChunks;
@@ -2109,6 +2121,7 @@ bool CBlockWorld::IsReadOnly()
 
 void ParaEngine::CBlockWorld::ClearAllBlockTemplates()
 {
+	std::lock_guard<std::mutex> guard(m_templateLoadMutex);
 	for (auto& it : m_blockTemplates)
 	{
 		if (it.first < 256) {
@@ -2377,8 +2390,22 @@ BlockTemplate* CBlockWorld::GetBlockTemplate(uint16_t id)
 	}
 }
 
+static constexpr uint32_t PlaceholderAttributes = BlockTemplate::batt_invisible | BlockTemplate::batt_transparent;
+
+BlockTemplate* CBlockWorld::TemplateForLoad(uint16_t id)
+{
+	if (!id) return nullptr; // Air, including explicit load remaps to air.
+	if (auto* active = GetBlockTemplate(id)) return active;
+	auto& inactive = m_inactiveBlockTemplates[id];
+	if (!inactive)
+		inactive.reset(new BlockTemplate(id, PlaceholderAttributes, 0));
+	return inactive.get();
+}
+
 BlockTemplate* CBlockWorld::RegisterTemplate(uint16_t id, uint32_t attFlag, uint16_t category_id)
 {
+	Scoped_WriteLock<BlockReadWriteLock> lock(GetReadWriteLock(), __func__);
+	std::lock_guard<std::mutex> guard(m_templateLoadMutex);
 	if (GetBlockTemplate(id))
 		return NULL;
 
@@ -2406,11 +2433,13 @@ bool CBlockWorld::UnregisterTemplate(uint16_t id)
 	if (id < 2000)
 		return false;
 	Scoped_WriteLock<BlockReadWriteLock> lock(GetReadWriteLock(), __func__);
+	std::lock_guard<std::mutex> guard(m_templateLoadMutex);
 	auto it = m_blockTemplates.find(id);
 	if (it == m_blockTemplates.end())
 		return false;
 	ClearBlockRenderCache();
 	// Marking chunks dirty does not release their Block::m_pTemplate pointers.
+	it->second->Init(PlaceholderAttributes, 0);
 	m_inactiveBlockTemplates[id].reset(it->second);
 	m_blockTemplateVisibleDatas.erase(id);
 	m_blockTemplates.erase(it);
@@ -2419,6 +2448,7 @@ bool CBlockWorld::UnregisterTemplate(uint16_t id)
 
 void CBlockWorld::SetLoadBlockIdRemap(const std::unordered_map<uint16_t, uint16_t>& remap)
 {
+	std::lock_guard<std::mutex> guard(m_templateLoadMutex);
 	m_loadBlockIdRemap = remap;
 }
 
@@ -2430,6 +2460,7 @@ void CBlockWorld::CopyRegionLoadRules(RegionXmlRules& rules) const
 
 void CBlockWorld::ClearLoadBlockIdRemap()
 {
+	std::lock_guard<std::mutex> guard(m_templateLoadMutex);
 	m_loadBlockIdRemap.clear();
 }
 
@@ -3654,6 +3685,20 @@ ParaEngine::BlockRenderMethod ParaEngine::CBlockWorld::GetBlockRenderMethod()
 	return m_dwBlockRenderMethod;
 }
 
+// Generation also runs from the deferred NPL chunk queue. Only suppress
+// edits on its calling thread, never on an unrelated world writer.
+static thread_local const CBlockWorld* generatingTerrain = nullptr;
+
+bool CBlockWorld::IsGeneratingTerrain() const
+{
+	return generatingTerrain == this;
+}
+
+void CBlockWorld::SetGeneratingTerrain(bool value)
+{
+	if (value || IsGeneratingTerrain()) generatingTerrain = value ? this : nullptr;
+}
+
 void CBlockWorld::OnGenerateTerrain(int nRegionX, int nRegionY, int nChunkX, int nChunkZ)
 {
 	ScriptCallback* pCallback = GetScriptCallback(Type_GeneratorScript);
@@ -3901,9 +3946,10 @@ void ParaEngine::CBlockWorld::OnFrameMove()
 	}
 }
 
-std::bitset<64 * 64> ParaEngine::CBlockWorld::FailedRegionFiles() const
+std::bitset<64 * 64> ParaEngine::CBlockWorld::FailedRegionFiles(bool includePublication) const
 {
 	auto failed = m_unloadedFailedRegions;
+	if (includePublication) failed |= m_failedPublication;
 	for (const auto& entry : m_regionCache)
 	{
 		auto* region = entry.second;
@@ -4093,6 +4139,7 @@ int ParaEngine::CBlockWorld::InstallFields(CAttributeClass* pClass, bool bOverri
 	pClass->AddField("UnlockWorld", FieldType_void, (void*)UnlockWorld_s, NULL, NULL, "", bOverride);
 
 	pClass->AddField("IsLightUpdateSuspended", FieldType_Bool, NULL, (void*)IsLightUpdateSuspended_s, NULL, NULL, bOverride);
+	pClass->AddField("IsGeneratingTerrain", FieldType_Bool, (void*)SetGeneratingTerrain_s, (void*)IsGeneratingTerrain_s, NULL, NULL, bOverride);
 
 	pClass->AddField("SetChunkColumnTimeStamp", FieldType_Float_Float_Float, (void*)SetChunkColumnTimeStamp_s, NULL, NULL, NULL, bOverride);
 

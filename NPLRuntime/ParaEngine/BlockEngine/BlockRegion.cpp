@@ -216,7 +216,7 @@ namespace ParaEngine
 			if (pChunk)
 			{
 				pChunk->SetLightDirty();
-				if (m_pBlockWorld->IsSaveLightMap()) SetModified(true);
+				if (m_pBlockWorld->IsSaveLightMap()) SetModified(true, false);
 			}
 		}
 	}
@@ -1889,6 +1889,10 @@ namespace ParaEngine
 		while (!pFile->isEof())
 		{
 			if (remaining() < 4) return;
+			// A loader may run concurrently with another loader or template
+			// registration. Keep the palette stable until this chunk is populated.
+			std::unique_lock<std::mutex> palette;
+			if (m_pBlockWorld) palette = std::unique_lock<std::mutex>(m_pBlockWorld->m_templateLoadMutex);
 			uint32_t chunkId_and_dataMask = pFile->ReadDWORD();
 			uint32_t chunkId = chunkId_and_dataMask & 0x1fffffffu;
 
@@ -1988,8 +1992,8 @@ namespace ParaEngine
 						{
 							uint16_t mappedBlockID = m_pBlockWorld->RemapLoadedBlockId(nBlockID);
 							if (mappedBlockID != nBlockID)
-								SetModified(true);
-							BlockTemplate *pTemplate = m_pBlockWorld->GetBlockTemplate(mappedBlockID);
+								SetModified(true, false);
+							BlockTemplate *pTemplate = m_pBlockWorld->TemplateForLoad(mappedBlockID);
 							if (pTemplate)
 							{
 								BlockChunk* pChunk = GetChunk(chunkId, true);
@@ -2041,8 +2045,8 @@ namespace ParaEngine
 						std::pair<uint16_t, uint16_t>& curBlockData = blockData[i];
 						uint16_t mappedBlockID = m_pBlockWorld->RemapLoadedBlockId(curBlockData.second);
 						if (mappedBlockID != curBlockData.second)
-							SetModified(true);
-						BlockTemplate *pTemplate = m_pBlockWorld->GetBlockTemplate(mappedBlockID);
+							SetModified(true, false);
+						BlockTemplate *pTemplate = m_pBlockWorld->TemplateForLoad(mappedBlockID);
 						if (pTemplate)
 						{
 							pChunk->LoadBlock(curBlockData.first, pTemplate);
@@ -2536,7 +2540,7 @@ namespace ParaEngine
 		{
 			int nOldValue = m_chunkTimestamp[nIndex];
 			m_chunkTimestamp[nIndex] = (unsigned char)nTimeStamp;
-			if (nOldValue != m_chunkTimestamp[nIndex] && IsModified()) SetModified();
+			if (nOldValue != m_chunkTimestamp[nIndex] && IsModified()) SetModified(true, false);
 
 			if (nOldValue == 0 && nTimeStamp > 0)
 			{
@@ -2572,11 +2576,16 @@ namespace ParaEngine
 		return m_bIsModified;
 	}
 
-	void BlockRegion::SetModified(bool bModified)
+	void BlockRegion::SetModified(bool bModified, bool blockEdit)
 	{
 		if (bModified && m_loadFailed) return;
 		if (bModified)
+		{
 			m_saveGeneration.store(NextSaveGeneration(), std::memory_order_relaxed);
+			if (blockEdit && (!m_pBlockWorld || !m_pBlockWorld->IsGeneratingTerrain()))
+				m_hasBlockEdits = true;
+		}
+		else m_hasBlockEdits = false;
 		m_bIsModified = bModified;
 	}
 
@@ -3350,6 +3359,8 @@ namespace ParaEngine
 		pClass->AddField("ChunksLoaded", FieldType_Int, (void*)SetChunksLoaded_s, (void*)GetChunksLoaded_s, NULL, NULL, bOverride);
 		pClass->AddField("TotalBytes", FieldType_Int, (void*)0, (void*)GetTotalBytes_s, NULL, NULL, bOverride);
 		pClass->AddField("IsModified", FieldType_Bool, (void*)SetModified_s, (void*)IsModified_s, NULL, NULL, bOverride);
+		pClass->AddField("HasBlockEdits", FieldType_Bool, NULL, (void*)HasBlockEdits_s, NULL, NULL, bOverride);
+		pClass->AddField("MarkGeneratedDirty", FieldType_void, (void*)MarkGeneratedDirty_s, NULL, NULL, NULL, bOverride);
 		pClass->AddField("SaveToFile", FieldType_String, (void*)SaveToFile_s, (void*)0, NULL, NULL, bOverride);
 		pClass->AddField("LoadFromFile", FieldType_String, (void*)LoadFromFile_s, (void*)0, NULL, NULL, bOverride);
 		pClass->AddField("Tag", FieldType_String, (void*)SetTag_s, (void*)GetTag_s, NULL, NULL, bOverride);

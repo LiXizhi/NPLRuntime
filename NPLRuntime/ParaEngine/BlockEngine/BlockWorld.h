@@ -6,6 +6,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <unordered_set>
 #ifdef WIN32
 #include "stdint.h"
@@ -73,6 +74,10 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD(CBlockWorld, UnlockWorld_s) { cls->UnlockWorld(); return S_OK; }
 
 		ATTRIBUTE_METHOD1(CBlockWorld, IsLightUpdateSuspended_s, bool*) { *p1 = cls->IsLightUpdateSuspended(); return S_OK; }
+		ATTRIBUTE_METHOD1(CBlockWorld, IsGeneratingTerrain_s, bool*) { *p1 = cls->IsGeneratingTerrain(); return S_OK; }
+		ATTRIBUTE_METHOD1(CBlockWorld, SetGeneratingTerrain_s, bool) { cls->SetGeneratingTerrain(p1); return S_OK; }
+		bool IsGeneratingTerrain() const;
+		void SetGeneratingTerrain(bool value);
 
 		ATTRIBUTE_METHOD3(CBlockWorld, SetChunkColumnTimeStamp_s, float) { cls->SetChunkColumnTimeStamp((uint16_t)p1, (uint16_t)p2, (uint16_t)p3); return S_OK; }
 
@@ -537,8 +542,8 @@ namespace ParaEngine
 
 		/** get the total number of locked bock regions. If this is not 0, it means that the world loading is still going on in background thread. */
 		int GetNumOfLockedBlockRegion();
-		std::bitset<64 * 64> FailedRegionFiles() const;
-		void RememberFailedRegions(const std::bitset<64 * 64>& failed) { m_unloadedFailedRegions |= failed; }
+		std::bitset<64 * 64> FailedRegionFiles(bool includePublication = true) const;
+		void RememberFailedRegions(const std::bitset<64 * 64>& failed) { m_failedPublication = failed; }
 		int GetNumOfFailedBlockRegion() const { return static_cast<int>(FailedRegionFiles().count()); }
 		int GetTotalNumOfLoadedChunksInLockedBlockRegion();
 		int GetNumOfBlockRegion();
@@ -768,8 +773,15 @@ namespace ParaEngine
 		std::map<int, BlockRegion*> m_regionCache;
 		// A failed quick save must not replace its committed RAW after eviction.
 		std::bitset<64 * 64> m_unloadedFailedRegions;
+		// Report the last full save's rejected pairs without skipping the next validation.
+		std::bitset<64 * 64> m_failedPublication;
 
 		//Block templates
+		friend class BlockRegion;
+		// RAW workers do not hold the world lock. Serialize a chunk's palette
+		// access with registration, including reinitialization of a placeholder.
+		std::mutex m_templateLoadMutex;
+		BlockTemplate* TemplateForLoad(uint16_t id);
 		std::map<uint16_t, BlockTemplate*> m_blockTemplates;
 		// Chunks and render tasks borrow these addresses until the world unloads.
 		// Keep at most one inactive definition per dynamic ID, outside lookup and save.

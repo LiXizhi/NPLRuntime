@@ -69,6 +69,8 @@ namespace ParaEngine
 		ATTRIBUTE_METHOD1(BlockRegion, SetLocked_s, bool) { cls->SetLocked(p1); return S_OK; }
 
 		ATTRIBUTE_METHOD1(BlockRegion, IsModified_s, bool*) { *p1 = cls->IsModified(); return S_OK; }
+		ATTRIBUTE_METHOD1(BlockRegion, HasBlockEdits_s, bool*) { *p1 = cls->HasBlockEdits(); return S_OK; }
+		ATTRIBUTE_METHOD(BlockRegion, MarkGeneratedDirty_s) { cls->SetModified(true, false); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, SetModified_s, bool) { cls->SetModified(p1); return S_OK; }
 		ATTRIBUTE_METHOD1(BlockRegion, LoadFromFile_s, const char*) { return cls->TryLoadFromFile(p1) && !cls->HasLoadFailed() ? S_OK : E_FAIL; }
 		ATTRIBUTE_METHOD1(BlockRegion, SaveToFile_s, const char*) { cls->SaveToFile(p1); return S_OK; }
@@ -229,7 +231,9 @@ namespace ParaEngine
 		/** whether modified. */
 		bool IsModified();
 		/** set modified. */
-		void SetModified(bool bModified = true);
+		// Generated terrain still belongs in a save, but must not block recovery.
+		bool HasBlockEdits() const { return m_hasBlockEdits; }
+		void SetModified(bool bModified = true, bool blockEdit = true);
 		uint64_t DistantSource() const { return m_sectionCacheGeneration; }
         uint64_t DistantRevision(int x, int z) const {
             return m_distantRevisions[((x & 511) >> 6) + (((z & 511) >> 6) * 8)].load(std::memory_order_relaxed);
@@ -353,6 +357,7 @@ namespace ParaEngine
 
 		/** whether block is modified or not */
 		std::atomic<bool> m_bIsModified;
+		std::atomic<bool> m_hasBlockEdits{false};
 		std::atomic<uint64_t> m_saveGeneration;
 
 		Int16x3 m_minChunkId_ws;

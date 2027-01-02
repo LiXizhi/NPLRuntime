@@ -289,15 +289,33 @@ namespace
 		}
 	};
 
-	bool Conflicts(const Path& path, const Path* allowed)
+	bool Conflicts(const Path& path, const Path* allowed, Path* conflict = nullptr)
 	{
 		std::lock_guard<std::mutex> guard(reservationMutex);
 		for (const auto& entry : reservations)
 		{
 			if (allowed && Same(*allowed, entry.first)) continue;
-			if (ContainsPath(entry.first, path) || ContainsPath(path, entry.first)) return true;
+			if (ContainsPath(entry.first, path) || ContainsPath(path, entry.first))
+			{
+				if (conflict) *conflict = entry.first;
+				return true;
+			}
 		}
 		return false;
+	}
+
+	// The distant terrain worker checks the RAW signature before using
+	// a tile. It may install that derived file independently of a save.
+	bool TerrainCache(const Path& root, const Path& path)
+	{
+		const auto folder = path.parent_path();
+		if (!Same(folder.parent_path(), root) ||
+			(!Same(folder.filename(), "blockWorld") && !Same(folder.filename(), "blockWorld.lastsave"))) return false;
+		const auto name = path.filename();
+		const bool tile = name.extension() == ".lod" && name.stem().extension() == ".raw";
+		const bool staging = name.extension() == ".writing" &&
+			name.native().find(Path(".raw.lod.").native()) != Path::string_type::npos;
+		return (tile || staging) && Plain(root) && SafeChild(root, folder.filename() / name);
 	}
 
 	struct Journal
@@ -835,7 +853,9 @@ bool WorldSaveTransaction::Protect(const std::string& filename)
 				Path relative;
 				if (ContainsPath(*cacheRoot, path, &relative)) return SafeChild(*cacheRoot, relative);
 			}
-			if (Conflicts(path, journal ? &journal->root : nullptr)) return false;
+			Path conflict;
+			if (Conflicts(path, journal ? &journal->root : nullptr, &conflict))
+				return !journal && TerrainCache(conflict, path);
 			if (!journal) return true;
 		}
 		catch (...) { return false; }

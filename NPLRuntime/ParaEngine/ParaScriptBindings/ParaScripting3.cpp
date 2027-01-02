@@ -71,7 +71,12 @@ static std::shared_ptr<const RegionXmlRules> CopyRegionRules(const luabind::obje
 			rules->defaultIds.emplace(object_cast<std::string>(it.key()), object_cast<uint16_t>(*it));
 	object offline = source["offline"];
 	rules->offline = type(offline) == LUA_TBOOLEAN && object_cast<bool>(offline);
-	if (rules->offline) return rules;
+	if (rules->offline)
+	{
+		object key = source["privateKey"];
+		if (type(key) == LUA_TSTRING) rules->privateKey = object_cast<std::string>(key);
+		return rules;
+	}
 	if (auto* world = BlockWorldClient::GetInstance()) world->CopyRegionLoadRules(*rules);
 	auto copy = [&](const char* field, std::unordered_map<int, std::string>& dest)
 	{
